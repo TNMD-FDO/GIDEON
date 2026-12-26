@@ -15,7 +15,7 @@ import httpx
 from gideon.turn import embedder
 from gideon.turn.fusion import PoolEntry
 from gideon.turn.instruction import RETRIEVAL_INSTRUCTION
-from gideon.turn.passages import Passage
+from gideon.turn.passagevalue import MatterPassage, Passage
 from gideon.turn.states import State, TurnFailure
 
 RERANK_SERVED_NAME: Final = "gideon-rerank-2"
@@ -98,7 +98,7 @@ def _parse_reply(reply: object, count: int) -> dict[int, float]:
 
 
 async def score(
-    client: httpx.AsyncClient, key_file: Path | None, message: str, passages: Sequence[Passage],
+    client: httpx.AsyncClient, key_file: Path | None, message: str, passages: Sequence[Passage | MatterPassage],
 ) -> dict[str, float]:
     """Score the whole passages in length order and return scores by chunk id."""
 

@@ -18,6 +18,8 @@ from gideon.parse.readers import READERS
 VERSION_DIGESTS = {
     1: "4301f845402d45b4e7c567b17fb3df3ab0905156376d24a413999e98b2ab8b1b",
     2: "88ddd77fcde716d7f0f3de2406e0292c2a55c427f7b8c938cc3ac8f394ee9267",
+    3: "c9b00713367970a4197926d6f191e73a1009c8aad5456ae9907e06d3485ef368",
+    4: "1dc5581543d811d1be47e141f467cfd59f010ea0b99baaf158f998cf36d79a99",
 }
 
 
@@ -61,17 +63,26 @@ class Allowlist(unittest.TestCase):
         self.assertEqual(sheet.words, "Excel (.xlsx) and CSV spreadsheets")
         for key in ("ooxml-sheet", "delimited"):
             self.assertIs(allowlist.verdict_for(key), sheet)
-        for key in ("zip", "ole2"):
-            self.assertEqual(allowlist.verdict_for(key), "unlisted")
+        self.assertIs(allowlist.verdict_for("pdf"), entries["pdf"])
+        self.assertEqual(entries["pdf"].reader_key, "pdf")
+        self.assertEqual(entries["zip"], allowlist.AcceptedType("zip", "zip", "zip archives", container=True))
+        self.assertIs(allowlist.verdict_for("zip"), entries["zip"])
+        self.assertEqual({key for key, entry in entries.items() if entry.container}, {"zip"})
+        self.assertEqual(allowlist.verdict_for("ole2"), "unlisted")
 
     def test_refusal_words_match_limits_and_child(self) -> None:
         reasons = allowlist.REFUSAL_REASONS
-        self.assertEqual(reasons, READER_REFUSAL_REASONS - {"undecodable"})
+        self.assertEqual(READER_REFUSAL_REASONS, reasons | {"undecodable", "damaged", "split"})
         self.assertEqual(
             reasons,
-            {reason for reason, code in REASON_CODES.items() if code >= REASON_CODES["empty"]},
+            {reason for reason, code in REASON_CODES.items() if REASON_CODES["empty"] <= code <= REASON_CODES["unlisted"]},
         )
-        for reason in reasons:
+        self.assertEqual(
+            READER_REFUSAL_REASONS,
+            {reason for reason, code in REASON_CODES.items()
+             if code >= REASON_CODES["undecodable"] and reason != "members"},
+        )
+        for reason in READER_REFUSAL_REASONS:
             with self.subTest(reason=reason):
                 self.assertEqual(
                     CHILD_STATUS[reason] - CHILD_STATUS["empty"],
@@ -80,8 +91,10 @@ class Allowlist(unittest.TestCase):
         self.assertEqual(allowlist.RECHECKED_REASONS, reasons - {"empty", "zeros"})
 
     def test_accepted_sentence(self) -> None:
-        words = [entry.words for entry in allowlist.ACCEPTED_TYPES.values()]
-        self.assertEqual(allowlist.accepted_sentence(), f"GIDEON reads {' and '.join(words)}.")
+        self.assertEqual(
+            allowlist.accepted_sentence(),
+            "GIDEON reads plain text files, Excel (.xlsx) and CSV spreadsheets, PDF files, and zip archives.",
+        )
         fictitious = {
             key: allowlist.AcceptedType(key, key, wording)
             for key, wording in (

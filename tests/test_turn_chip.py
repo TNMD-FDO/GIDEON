@@ -21,7 +21,10 @@ def _citation_hit(facts: dict[str, Any]) -> citation.CitationHit:
     return citation.CitationHit(**(facts | {
         "decided_date": date.fromisoformat(decided) if decided is not None else None,
         "reporter_cites": tuple(facts["reporter_cites"]),
-        "risk": citation.RiskSignal(**risk) if risk is not None else None,
+        "family_names": citation.read_family_names(facts.get("family_names")),
+        "risk": citation.RiskSignal(**(risk | {
+            "family_names": citation.read_family_names(risk.get("family_names")),
+        })) if risk is not None else None,
     }))
 
 
@@ -66,6 +69,17 @@ class SourceChips(unittest.TestCase):
         for form, hit, expected in recorded_names():
             with self.subTest(form=form):
                 self.assertEqual(chip.render_name(hit), expected)
+
+    def test_pill_short_form_and_source_name_use_the_same_family_name(self) -> None:
+        hit, passage, citation_hit = self.hits[0], self.passages[0], self.citation_hits[0]
+        citation_hit = replace(citation_hit, case_name="United States v. John Bureau",
+                               family_names=("States", "Bureau"), reporter_cites=("999 F.3d 42",), en_banc=False,
+                               court_form="6th Cir.", decided_date=date(2099, 3, 4))
+        source, = chip.build_chips((hit,), (passage,), (citation_hit,), (None,), research.RESEARCH_CONFIG)
+        self.assertEqual(source.name, f"Bureau (6th Cir. 2099) [{hit.number}]")
+        self.assertEqual(source.bare_citation, "United States v. Bureau, 999 F.3d 42 (6th Cir. 2099)")
+        self.assertEqual(source.citation, f"{source.bare_citation} [{hit.number}]")
+        self.assertEqual(citation.render_citation(citation_hit, short=True), f"Bureau, 999 F.3d 42 [{hit.number}]")
 
     def test_carried_and_own_passages_of_the_same_case_have_distinct_chips(self) -> None:
         hit, passage, citation_hit = self.hits[0], self.passages[0], self.citation_hits[0]

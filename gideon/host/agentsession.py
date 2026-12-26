@@ -6,14 +6,28 @@ types in. The name the kernel reports for each ancestor survives both.
 
 Its limit: a person with root, or a session that drives another terminal's
 keys, acts outside what this process tree shows, as the session hook's own
-fence does.
+fence does. The walk matches whole names as the kernel reports them, so it
+can miss a renamed program or a custom daemon named by OPENCODE_PTY_BIN
+with no server or client above it. When the server has exited, the daemon's
+name identifies the session.
 """
 
 import os
 
 from gideon.host.sysio import Host
 
-HARNESS_NAMES = frozenset({"claude", "codex"})
+# From OpenCode v2.6.7 source, not observed in a running session.
+OPENCODE_NAMES = frozenset(
+    {
+        "opencode",  # client
+        "opencode.exe",  # server
+        "opencode-pty",  # process daemon
+        ".opencode-wrapp",  # Nix wrapper truncated to 15 bytes by the kernel
+        "opencode2",  # legacy client alias
+        "opencode-cli",  # desktop app's server
+    }
+)
+HARNESS_NAMES = frozenset({"claude", "codex"}) | OPENCODE_NAMES
 
 
 def in_agent_session(host: Host, *, parent_pid: int | None = None) -> bool:

@@ -376,6 +376,11 @@ def pool_entry(chunk_id: str, rank: int, *, pinned: bool = False, controlling_ra
 
 
 class RerankSelection(unittest.TestCase):
+    def test_a_matter_seat_past_the_depth_is_scored(self) -> None:
+        matter = replace(pool_entry("fixture-matter-seat", 4), authority_tier="matter", matter_rank=1)
+        pool = (pool_entry("fixture-voted-a", 1), pool_entry("fixture-voted-b", 2), pool_entry("fixture-voted-c", 3), matter)
+        self.assertEqual([entry.chunk_id for entry in rerank.select(pool, 1)], ["fixture-voted-a", "fixture-matter-seat"])
+
     def test_every_seat_is_scored_beside_the_depth_and_ordered_by_its_score(self) -> None:
         pool = (
             pool_entry("fixture-pin", 1, pinned=True),

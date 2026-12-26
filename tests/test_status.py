@@ -29,6 +29,7 @@ from test_improvement_upstream import watch_state_row
 import gideon
 from gideon import cli
 from gideon.evaluation import panel_record
+from gideon.evaluation.command import git_argv
 from gideon.host import (
     backupset,
     grafana,
@@ -288,6 +289,8 @@ class ReadOnlyHost:
         del check, cwd, env, timeout, passthrough
         command_argv = tuple(argv)
         self.calls.append((command_argv, input))
+        if command_argv == tuple(git_argv(CHECKOUT, *omissionruns.TAG_ARGS)):
+            return self._completed(command_argv, 0)
         if command_argv[:2] == ("docker", "compose"):
             if "psql" in command_argv:
                 if input is not None and "maintenance_window_events" in input:
@@ -300,7 +303,7 @@ class ReadOnlyHost:
                     return self._completed(
                         command_argv, self.eval_run_rc, self.eval_run_stdout
                     )
-                if input == panel_record.SITTINGS_SQL:
+                if input in (panel_record.SITTINGS_SQL, review.REVIEW_STATEMENT):
                     return self._completed(command_argv, self.psql_rc, "")
                 if input is not None and "FROM guardrail_trips" in input:
                     return self._completed(
@@ -1447,6 +1450,38 @@ class Status(unittest.TestCase):
                 self.assertEqual(waiting, expected)
                 self.assertEqual(sum(sql == upstream.STATEMENT for _argv, sql in host.calls), 1)
 
+    def test_both_commands_bind_every_report_reader_through_report_context(self) -> None:
+        host = self.make_host()
+        host.files[os.fspath(SITE_PATH)] = KEPT_SITE_TEXT
+        host.files[os.fspath(CANDIDATES_PATH)] = ""
+        build = proposals.report_context
+        contexts: list[Context] = []
+
+        def capture(*args: Any, **kwargs: Any) -> Context:
+            context = build(*args, **kwargs)
+            contexts.append(context)
+            return context
+
+        with patch.object(proposals, "report_context", side_effect=capture):
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = proposals.run_proposals(
+                    argparse.Namespace(), host=host, checkout_root=CHECKOUT, rendered_dir=RENDERED,
+                    site_path=SITE_PATH, candidates_path=CANDIDATES_PATH, sections=(),
+                )
+            self.assertEqual(code, 0)
+            self.assertEqual(len(contexts), 1)
+            code, _, stderr, _ = self.run_status(host, sections=())
+            self.assertEqual((code, stderr), (0, ""))
+            self.assertEqual(len(contexts), 2)
+
+        for command_name, context in zip(("proposals", "status"), contexts, strict=True):
+            with self.subTest(command=command_name):
+                self.assertEqual(context.query(review.REVIEW_STATEMENT), ())
+                self.assertIsInstance(context.feedback(), SectionRatings)
+                self.assertIsInstance(context.candidates(), dict)
+                self.assertEqual(context.kept_turns(), "1y")
+                self.assertEqual(context.release_tags(), {})
+
     def test_default_registry_leaves_review_out_of_the_waiting_block(self) -> None:
         self.assertEqual(command._EXCLUDED_SECTIONS, (review.REVIEW_SECTION,))
         self.assertIn(review.REVIEW_SECTION, proposals.SECTIONS)
@@ -1456,7 +1491,7 @@ class Status(unittest.TestCase):
             shape_stdout=shape_reply_line("fictional-message", "fictional-chat"),
         )
         host.files[os.fspath(SITE_PATH)] = KEPT_SITE_TEXT
-        with patch.object(command.ratings, "keeping", wraps=command.ratings.keeping) as keeping:
+        with patch.object(proposals.ratings, "keeping", wraps=proposals.ratings.keeping) as keeping:
             code, stdout, stderr, _ = self.run_status(host, sections=None)
 
         self.assertEqual((code, stderr), (0, ""))
@@ -1474,10 +1509,8 @@ class Status(unittest.TestCase):
         code, stdout, stderr, _ = self.run_status(host, sections=(review.REVIEW_SECTION,))
         self.assertEqual((code, stderr), (0, ""))
         waiting = stdout.split("waiting on you\n", 1)[1].split("\nat a glance", 1)[0]
-        self.assertEqual(
-            waiting,
-            "review: the kept-turns reading is not bound Fix: Bind the kept-turns reader in the report context, then retry.",
-        )
+        self.assertEqual(waiting, "none")
+        self.assertEqual(sum(sql == review.REVIEW_STATEMENT for _, sql in host.calls), 1)
 
     def test_committed_registry_prints_a_fired_candidates_trigger_on_the_build_box(self) -> None:
         candidates = (
@@ -1520,10 +1553,10 @@ class Status(unittest.TestCase):
                 item = _rated_item(LEGAL_PIPE_ID, "fictional-rating", -1, stamp)
                 client = FakeClient([_response({"items": [item], "total": 1})])
                 factory = Mock(return_value=cast(owui.Client, client))
-                key = patch.object(command.ratings, "_kept_turns", return_value="1y") if kept else contextlib.nullcontext()
+                key = patch.object(proposals.ratings, "_kept_turns", return_value="1y") if kept else contextlib.nullcontext()
                 with (
                     key,
-                    patch.object(command.ratings, "source", wraps=command.ratings.source) as bind,
+                    patch.object(proposals.ratings, "source", wraps=proposals.ratings.source) as bind,
                     patch.object(command.fired, "lines", wraps=command.fired.lines) as fired_lines,
                 ):
                     code, stdout, stderr, _ = self.run_status(

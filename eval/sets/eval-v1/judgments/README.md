@@ -546,4 +546,6 @@ Each question gets one row — its ordinal and line, then `ok → <id>` or `refu
 - **duplicate** — the same text as an existing query (its id named) or an earlier question in the file (its ordinal named): remove it.
 - **empty** — a marker with no question under it.
 
+Two refusals stop a run, a preview included, before any row. While another intake holds the queries directory, this one or the candidates intake, the run is refused: wait for it to finish, then run again. While the queries file holds a candidate query whose research case was never written, left by a candidates intake run that stopped, the run is refused until that run is finished: the maintaining office runs the candidates intake again and follows its fix.
+
 A run is all or nothing: any refusal appends nothing, so fix the file and run it again; a run after a success refuses every question as a duplicate. After a successful run, add the pair its summary prints to `PINNED_PREFIXES` in `tests/test_judgments_queries.py` — beside the earlier pairs, never in place of one — and append the new ids, one a line, to the `judgments` slice's id list, `../slices/judgments/queries.ids`, which the intake does not write and the eval loader's test holds to the file's ids; both in the same commit as the appended lines, then run the gate. The questions file is the CSA's to delete once the commit is made.

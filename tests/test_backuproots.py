@@ -15,7 +15,15 @@ from pathlib import Path
 from typing import cast
 from unittest import mock
 
+from test_pgbackrest import info_json
+
 from gideon.host import backup, backuproots, backupset, cas, pgbackrest, stack
+from gideon.host.render.pgbackrest import (
+    CIPHER_REPOSITORY_ROOT,
+    PLAIN_REPOSITORY_PATH,
+    PLAIN_REPOSITORY_ROOT,
+    REPOSITORY_PATH,
+)
 from gideon.host.report import Problem
 from gideon.host.sysio import Command, Host, PathLike, RealHost
 
@@ -300,6 +308,65 @@ class Take(unittest.TestCase):
                 ("run", ("rsync", "-a", "--exclude=cache/", SOURCE + "/", destination + "/"), {}),
             ],
         )
+
+
+class RepositoryPrune(unittest.TestCase):
+    def test_plaintext_repository_removed_after_last_claiming_set(self) -> None:
+        argv = ("rm", "-rf", "--", PLAIN_REPOSITORY_PATH)
+        host = FakeHost((completed(argv),), existing=(PLAIN_REPOSITORY_PATH,))
+        root = backupset.InventoryRoot(CIPHER_REPOSITORY_ROOT, REPOSITORY_PATH, (), backupset.RootKind.REPOSITORY, False)
+        (taking,) = backuproots.taking(cast(Host, host), (root,), PARTIAL, None)
+        current = later_ref("fictitious-ciphered", {CIPHER_REPOSITORY_ROOT: ()})
+        old = later_ref("fictitious-plaintext", {PLAIN_REPOSITORY_ROOT: ()})
+
+        self.assertEqual(taking.prune((current, old)), backuproots.Pruned(0, ""))
+        self.assertEqual(host.calls, [])
+        self.assertEqual(
+            taking.prune((current, replace(old, label=old.label + backupset.PARTIAL_SUFFIX, complete=False, manifest=None))),
+            backuproots.Pruned(1, f"{PLAIN_REPOSITORY_ROOT}: removed the plaintext repository"),
+        )
+        self.assertEqual(host.calls, [("exists", PLAIN_REPOSITORY_PATH, {}), ("run", argv, {"cwd": None})])
+        self.assertEqual(host.responses, [])
+
+    def test_plaintext_repository_waits_for_unreadable_manifest(self) -> None:
+        host = FakeHost(existing=(PLAIN_REPOSITORY_PATH,))
+        root = backupset.InventoryRoot(CIPHER_REPOSITORY_ROOT, REPOSITORY_PATH, (), backupset.RootKind.REPOSITORY, False)
+        (taking,) = backuproots.taking(cast(Host, host), (root,), PARTIAL, None)
+        current = later_ref("fictitious-ciphered", {CIPHER_REPOSITORY_ROOT: ()})
+        unreadable = replace(later_ref("fictitious-unreadable", {}), complete=False, manifest=None)
+        self.assertEqual(taking.prune((current, unreadable)), backuproots.Pruned(0, ""))
+        self.assertEqual(host.calls, [])
+        for suffix in (backupset.PARTIAL_SUFFIX, backupset.REMOVING_SUFFIX):
+            with self.subTest(suffix=suffix):
+                argv = ("rm", "-rf", "--", PLAIN_REPOSITORY_PATH)
+                host.responses.append(completed(argv))
+                interrupted = replace(unreadable, label=unreadable.label + suffix, path=unreadable.path + suffix)
+                self.assertEqual(taking.prune((current, interrupted)), backuproots.Pruned(1, f"{PLAIN_REPOSITORY_ROOT}: removed the plaintext repository"))
+                self.assertEqual(host.calls[-1], ("run", argv, {"cwd": None}))
+
+    def test_plaintext_repository_stays_for_a_suffixed_label_whose_manifest_names_it(self) -> None:
+        host = FakeHost(existing=(PLAIN_REPOSITORY_PATH,))
+        root = backupset.InventoryRoot(CIPHER_REPOSITORY_ROOT, REPOSITORY_PATH, (), backupset.RootKind.REPOSITORY, False)
+        (taking,) = backuproots.taking(cast(Host, host), (root,), PARTIAL, None)
+        current = later_ref("fictitious-ciphered", {CIPHER_REPOSITORY_ROOT: ()})
+        for suffix in (backupset.PARTIAL_SUFFIX, backupset.REMOVING_SUFFIX):
+            with self.subTest(suffix=suffix):
+                old = later_ref("fictitious-plaintext", {PLAIN_REPOSITORY_ROOT: ()})
+                kept = replace(old, label=old.label + suffix, path=old.path + suffix)
+                self.assertEqual(taking.prune((current, kept)), backuproots.Pruned(0, ""))
+                self.assertEqual(host.calls, [])
+
+    def test_plaintext_repository_removal_is_guarded_by_its_path(self) -> None:
+        source = f"/example/elsewhere/{CIPHER_REPOSITORY_ROOT}"
+        host = FakeHost(existing=(PLAIN_REPOSITORY_PATH,))
+        root = backupset.InventoryRoot(CIPHER_REPOSITORY_ROOT, source, (), backupset.RootKind.REPOSITORY, False)
+        (taking,) = backuproots.taking(cast(Host, host), (root,), PARTIAL, None)
+
+        self.assertEqual(taking.prune(()), Problem(
+            f"refusing plaintext repository removal outside {PLAIN_REPOSITORY_PATH}: "
+            f"/example/elsewhere/{PLAIN_REPOSITORY_ROOT}", "",
+        ))
+        self.assertEqual(host.calls, [])
 
 
 class StoreTaking(unittest.TestCase):
@@ -1906,7 +1973,7 @@ class HeldRoots(unittest.TestCase):
         ):
             with self.subTest(path=ref.path):
                 verify_argv = tuple(pgbackrest.verify_argv("/example/rendered", repository=repository))
-                host = FakeHost((completed(hash_argv, stdout="archive/file: OK\n"), completed(verify_argv)))
+                host = FakeHost((completed(hash_argv, stdout="archive/file: OK\n"), completed(verify_argv, stdout="status: ok\n")))
                 (root,) = backuproots.held(cast(Host, host), (row,), ref)
                 self.assertEqual((root.source, root.copy), (source, copy))
                 self.assertIsNone(root.verify())
@@ -1925,16 +1992,20 @@ class HeldRoots(unittest.TestCase):
         row = backupset.InventoryRoot(ROOT, source, (), backupset.RootKind.REPOSITORY, False)
         ref = replace(previous(), path=backupset.set_dir("pre-example"), manifest=manifest_with({ROOT: ()}))
         verify_argv = tuple(pgbackrest.verify_argv("/example/rendered"))
+        info_argv = tuple(pgbackrest.run_argv("/example/rendered", "info", "--output=json"))
         for response, expected in (
-            (completed(verify_argv, returncode=1, stderr="denied"), "pgBackRest verify failed: denied"),
-            (OSError("unavailable"), "pgBackRest verify failed: unavailable"),
+            (completed(verify_argv, returncode=1, stderr="denied"), "pgBackRest verify failed (exit status 1). No verification counts were reported."),
+            (OSError("unavailable"), "pgBackRest verify could not run (OSError)."),
         ):
             with self.subTest(expected=expected):
-                host = FakeHost((response,))
+                host = FakeHost((response, completed(info_argv, stdout=info_json())))
                 (root,) = backuproots.held(cast(Host, host), (row,), ref)
                 self.assertIsNone(root.verify())
                 self.assertEqual(root.prove("/example/rendered"), Problem(expected, ""))
-                self.assertEqual(host.calls, [("run", verify_argv, {"timeout": 3600.0})])
+                self.assertEqual(host.calls, [
+                    ("run", verify_argv, {"timeout": 3600.0}),
+                    ("run", info_argv, {"timeout": 60.0}),
+                ])
 
     def test_repository_verify_refuses_missing_hash_without_a_walk(self) -> None:
         source = os.path.join(backupset.STAGING, "example-repository")
@@ -2163,7 +2234,7 @@ class HeldRoots(unittest.TestCase):
         row = backupset.InventoryRoot(ROOT, source, (), backupset.RootKind.REPOSITORY, False)
         ref = replace(previous(), path=backupset.set_dir("pre-example"), manifest=manifest_with({"unknown": (entry("file"),)}))
         verify_argv = tuple(pgbackrest.verify_argv("/example/rendered"))
-        host = FakeHost((completed(verify_argv),))
+        host = FakeHost((completed(verify_argv, stdout="status: ok\n"),))
         (root,) = backuproots.held(cast(Host, host), (row,), ref)
 
         self.assertEqual(root.entries, ())

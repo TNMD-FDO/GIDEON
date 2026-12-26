@@ -26,9 +26,8 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from http.client import HTTPException
 from typing import Final, cast
-from urllib.parse import quote
 
-from gideon.host import owui, stack
+from gideon.host import owui, owuifeedbackshapes, stack
 from gideon.host.owui import Client, OwuiError, OwuiTimeout, Response
 from gideon.host.render.api import API_SERVICE_NAME
 from gideon.host.report import Problem, Timeout
@@ -38,7 +37,6 @@ PRODUCTION_RENDERED_DIR: Final = "/etc/gideon/rendered"
 # Omitting ``page`` leaves the frontend's chat list unpaged, so the listing
 # difference is the whole candidate set.
 _CHAT_LIST_PATH: Final = "/api/v1/chats/list"
-_CHAT_PATH: Final = "/api/v1/chats/"
 COMPLETIONS_PATH: Final = "/api/chat/completions"
 # A chat the caller cannot read answers 401 with the not-found detail, the one
 # status the route gives whether the chat never existed or belongs to another
@@ -97,10 +95,6 @@ class TurnChat:
 
 def _invalid(path: str) -> OwuiError:
     return OwuiError(f"Open WebUI returned an invalid response for {path}.")
-
-
-def _chat_path(chat_id: str) -> str:
-    return f"{_CHAT_PATH}{quote(chat_id, safe='')}"
 
 
 def _decoded(path: str, response: Response) -> object | None:
@@ -259,7 +253,7 @@ def _history(
 ) -> tuple[str, Mapping[str, object], Mapping[str, object]]:
     """Read a chat's record and return its path, ``history``, and ``history.messages``."""
 
-    path = _chat_path(chat_id)
+    path = owuifeedbackshapes.chat_path(chat_id)
     history, messages = _record(path, _json(client, "GET", path))
     return path, history, messages
 
@@ -272,7 +266,7 @@ def candidate_messages(client: Client, chat_id: str) -> Mapping[str, object] | N
     it reports a chat this account never owned.
     """
 
-    path = _chat_path(chat_id)
+    path = owuifeedbackshapes.chat_path(chat_id)
     response = client.request("GET", path)
     if response.status in NOT_FOUND_STATUSES:
         return None
@@ -459,7 +453,7 @@ def delete_chat(
 ) -> Problem | None:
     """Delete one chat and require Open WebUI's boolean success response."""
 
-    path = _chat_path(chat_id)
+    path = owuifeedbackshapes.chat_path(chat_id)
     try:
         response = client.request("DELETE", path)
     except OwuiError as exc:

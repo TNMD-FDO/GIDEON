@@ -14,6 +14,7 @@ from datetime import UTC, datetime, timedelta
 from unittest import mock
 
 from derivedstores_fake import empty_store_result, empty_store_secrets
+from test_pgbackrest import info_json, repository_info
 
 from gideon.host import (
     backup,
@@ -29,6 +30,11 @@ from gideon.host import (
     stages,
 )
 from gideon.host.render.opensearch import OPENSEARCH_SNAPSHOTS_ROOT
+from gideon.host.render.pgbackrest import (
+    CIPHER_REPOSITORY_ROOT,
+    REPOSITORY_PASSPHRASE_NAME,
+    REPOSITORY_PATH,
+)
 from gideon.host.render.qdrant import QDRANT_SNAPSHOTS_ROOT
 from gideon.host.report import StageResult
 from gideon.host.steps.site_dirs import AGE_IDENTITY_PATH, AGE_RECIPIENT_PATH
@@ -44,6 +50,7 @@ GIDEON_IDS = backupset.AccountIds(999, 983)
 OLD_LABEL = "20260901T120000Z"
 RESEED_ROOTS = (derivedstores.OPENSEARCH_RESEED_ASIDE, derivedstores.OPENSEARCH_RESEED_DISCARD)
 BACKUP_INFO = {
+    "repo": [repository_info()],
     "backup": [
         {
             "label": "old-full",
@@ -53,6 +60,7 @@ BACKUP_INFO = {
     ]
 }
 FRESH_INFO = {
+    "repo": [repository_info()],
     "backup": [
         {
             "label": "new-incr",
@@ -134,7 +142,7 @@ def previous_manifest() -> backupset.Manifest:
         {"gideon": {}, "openwebui": {}},
         {
             "etc-gideon": (entry("unchanged", sha256="a" * 64),),
-            "pgbackrest": (entry("old.dat", sha256="e" * 64),),
+            CIPHER_REPOSITORY_ROOT: (entry("old.dat", sha256="e" * 64),),
         },
         "b" * 64,
         (RECIPIENT,),
@@ -247,6 +255,14 @@ class FakeHost:
             raise FileNotFoundError(key)
         return self.stats[key]
 
+    def lstat(self, path: PathLike) -> os.stat_result:
+        key = os.fspath(path)
+        if key in self.stats:
+            return self.stats[key]
+        if key in self.files:
+            return stat_result(1, size=len(self.files[key]))
+        raise FileNotFoundError(key)
+
     def chmod(self, path: PathLike, mode: int) -> None:
         del path, mode
 
@@ -283,6 +299,7 @@ def _commands(
     *, old: backupset.Manifest | None = None, pre_restore: bool = False,
 ) -> dict[tuple[str, ...], list[subprocess.CompletedProcess[str]]]:
     info_argv = tuple(pgbackrest.exec_argv(RENDERED, "info", "--output=json"))
+    proof_argv = tuple(pgbackrest.passphrase_proof_argv(RENDERED, GIDEON_IDS.gid))
     label = backupset.pre_restore_label(NOW) if pre_restore else backupset.nightly_label(NOW)
     partial = backupset.partial_dir(label)
     final = backupset.set_dir(label)
@@ -297,6 +314,8 @@ def _commands(
                 ),
             )
         ],
+        ("getent", "group", secrets.SERVICE_GROUP): [result((), stdout=f"{secrets.SERVICE_GROUP}:x:{GIDEON_IDS.gid}:\n")],
+        proof_argv: [result(proof_argv, stdout=info_json())],
         tuple(stack.exec_argv(RENDERED, "postgres", "pg_isready")): [result(())],
         info_argv: [result(info_argv, stdout=json.dumps(BACKUP_INFO)), result(info_argv, stdout=json.dumps(FRESH_INFO))],
         tuple(stack.exec_argv(RENDERED, "postgres", "psql", "-U", "gideon_audit", "-d", "gideon", "-v", "ON_ERROR_STOP=1", "--single-transaction", "-f", "-")): [result(())] * 3,
@@ -332,7 +351,7 @@ def _commands(
         if inventory_root.name == "etc-gideon":
             records = "d\t4096\t1000\t1000\t755\t100.0\t\0f\t10\t1000\t1000\t644\t100.0\tunchanged\0"
             file_name = "unchanged"
-        elif inventory_root.name == "pgbackrest":
+        elif inventory_root.name == CIPHER_REPOSITORY_ROOT:
             records = (
                 "d\t4096\t1000\t1000\t755\t100.0\t\0"
                 "f\t10\t1000\t1000\t644\t100.0\tbackup.info\0"
@@ -407,6 +426,7 @@ def _commands(
 def _host(*, previous: bool = False, euid: int = 0, pre_restore: bool = False) -> FakeHost:
     files = {
         **empty_store_secrets(),
+        str(secrets.secret_path(REPOSITORY_PASSPHRASE_NAME)): "fictitious-archived-passphrase\n",
         SITE_PATH: SITE,
         f"{RENDERED}/compose.yaml": "services: {}\n",
         os.fspath(AGE_RECIPIENT_PATH): RECIPIENT + "\n",
@@ -496,7 +516,7 @@ class Preconditions(unittest.TestCase):
     def test_postgres_info_and_audit_refusals(self) -> None:
         for command, fix_text in (
             (tuple(stack.exec_argv(RENDERED, "postgres", "pg_isready")), "gideon apply"),
-            (tuple(pgbackrest.exec_argv(RENDERED, "info", "--output=json")), "gideon apply"),
+            (tuple(pgbackrest.exec_argv(RENDERED, "info", "--output=json")), "logs postgres"),
             (tuple(stack.exec_argv(RENDERED, "postgres", "psql", "-U", "gideon_audit", "-d", "gideon", "-v", "ON_ERROR_STOP=1", "--single-transaction", "-f", "-")), "logs postgres"),
         ):
             with self.subTest(command=command):
@@ -507,6 +527,18 @@ class Preconditions(unittest.TestCase):
                     code = backup.run_backup_run(argparse.Namespace(), host=host, now=NOW)
                 self.assertEqual(code, 1)
                 self.assertIn(fix_text, err.getvalue())
+
+    def test_plain_repository_refuses_before_backup_stages(self) -> None:
+        host = _host()
+        command = tuple(pgbackrest.exec_argv(RENDERED, "info", "--output=json"))
+        host.commands[command] = [result(command, stdout=info_json(cipher="none"))]
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = backup.run_backup_run(argparse.Namespace(), host=host, now=NOW)
+        self.assertEqual(code, 1)
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn("repository cipher is none", err.getvalue())
+        self.assertIn(report.apply_fix(), err.getvalue())
 
     def test_malformed_recipient_refuses_with_provision_fix(self) -> None:
         host = _host()
@@ -585,7 +617,7 @@ class BackupRun(unittest.TestCase):
         stop = NOW + timedelta(hours=1)
         host = _host()
         info_argv = tuple(pgbackrest.exec_argv(RENDERED, "info", "--output=json"))
-        fresh = {"backup": [{"label": "new-full", "type": "full", "timestamp": {"stop": stop.timestamp()}}]}
+        fresh = {"repo": [repository_info()], "backup": [{"label": "new-full", "type": "full", "timestamp": {"stop": stop.timestamp()}}]}
         host.commands[info_argv] = [
             result(info_argv, stdout=json.dumps(BACKUP_INFO)),
             result(info_argv, stdout=json.dumps(fresh)),
@@ -693,12 +725,14 @@ class BackupRun(unittest.TestCase):
                 "rsync",
                 "-a",
                 "--exclude=secrets/",
+                "--exclude=rendered/postgres/env",
                 "--exclude=rendered/open-webui/env",
                 "--exclude=rendered/searxng/env",
                 "--exclude=rendered/gideon-egress/env",
                 "--exclude=no-gpu",
                 "--exclude=build-box",
                 "--exclude=backup_age_identity",
+                "--exclude=matters-unchecked",
                 "/etc/gideon/",
                 f"{backupset.partial_dir('20260902T120000Z')}/files/etc-gideon/",
             ),
@@ -963,12 +997,12 @@ class BackupRun(unittest.TestCase):
         parsed = backupset.parse_manifest(host.files[manifest_path])
         self.assertIsInstance(parsed, backupset.Manifest)
         assert isinstance(parsed, backupset.Manifest)
-        repository = {item.path: item for item in parsed.inventory["pgbackrest"]}
+        repository = {item.path: item for item in parsed.inventory[CIPHER_REPOSITORY_ROOT]}
         self.assertEqual(repository["old.dat"].sha256, "e" * 64)
         self.assertEqual(repository["backup.info"].sha256, "d" * 64)
         self.assertEqual(repository["new.dat"].sha256, "d" * 64)
         self.assertNotIn(
-            ("sha256sum", "--", os.path.join(backupset.REPOSITORY_PATH, "old.dat")),
+            ("sha256sum", "--", os.path.join(REPOSITORY_PATH, "old.dat")),
             [call[0] for call in host.calls],
         )
 
@@ -1088,7 +1122,7 @@ class BackupRun(unittest.TestCase):
                     host.reseed_entries.append(path.name)
                     if not full and label is None:
                         info_argv = tuple(pgbackrest.exec_argv(RENDERED, "info", "--output=json"))
-                        host.commands[info_argv] = [result(info_argv, stdout='[{"backup": []}]')]
+                        host.commands[info_argv] = [result(info_argv, stdout=info_json(2))]
                     out = io.StringIO()
                     with contextlib.redirect_stdout(out):
                         code = backup.run_backup_run(
@@ -1323,7 +1357,7 @@ class BackupRun(unittest.TestCase):
         self.assertEqual(unsafe_count, 0)
         self.assertIn("outside /data/backup-staging/sets", unsafe.detail)
 
-    def test_prune_reloads_complete_sets_then_calls_every_root_and_collects_clauses(self) -> None:
+    def test_prune_reloads_sets_then_calls_every_root_and_collects_clauses(self) -> None:
         old = replace(previous_manifest(), finished=NOW - timedelta(days=8))
         current = replace(previous_manifest(), label="20260902T120000Z", finished=NOW)
         host = FakeHost(
@@ -1340,7 +1374,10 @@ class BackupRun(unittest.TestCase):
             calls.attach_mock(root.prune, f"root{index}")
         with mock.patch.object(backupset, "list_sets", wraps=backupset.list_sets) as listed:
             stage, count = backup._prune_stage(host, now=NOW, local_days=7, final=backupset.set_dir(current.label), roots=roots)
-        remaining = (backupset.SetRef(current.label, backupset.set_dir(current.label), current.finished, True, current),)
+        remaining = (
+            backupset.SetRef(current.label, backupset.set_dir(current.label), current.finished, True, current),
+            backupset.SetRef("unfinished", backupset.set_dir("unfinished"), None, False),
+        )
         self.assertEqual(listed.call_args_list, [mock.call(host, backupset.STAGING), mock.call(host, backupset.STAGING)])
         self.assertEqual(calls.mock_calls, [mock.call.root0(remaining), mock.call.root1(remaining), mock.call.root2(remaining)])
         self.assertEqual(host.calls, [(("rm", "-rf", backupset.set_dir(old.label)), None, None)])
@@ -1381,3 +1418,33 @@ class BackupRun(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertNotIn(backuplock.BACKUP_LOCK.path, host.locks)
         self.assertFalse(any(call[0][0] == "docker" and "pgbackrest" in call[0] and "backup" in call[0] for call in host.calls))
+
+    def test_missing_or_replaced_repository_passphrase_refuses_before_tar_or_set_completion(self) -> None:
+        path = str(secrets.secret_path(REPOSITORY_PASSPHRASE_NAME))
+        running_info = tuple(pgbackrest.exec_argv(RENDERED, "info", "--output=json"))
+        proof = tuple(pgbackrest.passphrase_proof_argv(RENDERED, GIDEON_IDS.gid))
+        for missing in (True, False):
+            with self.subTest(missing=missing):
+                host = _host()
+                if missing:
+                    del host.files[path]
+                else:
+                    host.files[path] = "fictitious-replaced-passphrase\n"
+                    host.commands[proof] = [result(proof, stdout=info_json(99))]
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    code = backup.run_backup_run(argparse.Namespace(full=True, label=None), host=host, now=NOW, root=CHECKOUT)
+                self.assertEqual(code, 1, out.getvalue() + err.getvalue())
+                self.assertIn("secrets: refuse", out.getvalue())
+                self.assertIn(path, out.getvalue())
+                self.assertIn("docs/runbooks/backup-restore.md §4", out.getvalue())
+                calls = [call[0] for call in host.calls]
+                self.assertIn(running_info, calls)
+                self.assertEqual(proof in calls, not missing)
+                self.assertFalse(any(argv[:2] == ("bash", "-c") and "tar -C" in argv[2] for argv in calls))
+                self.assertNotIn("postgres:", out.getvalue())
+                self.assertNotIn("manifest:", out.getvalue())
+                self.assertNotIn("fictitious-replaced-passphrase", out.getvalue() + err.getvalue() + str(calls))
+                final = backupset.set_dir(backupset.nightly_label(NOW))
+                self.assertFalse(host.exists(os.path.join(final, backupset.MANIFEST_NAME)))
+                self.assertFalse(host.exists(os.path.join(backupset.partial_dir(backupset.nightly_label(NOW)), backupset.TARBALL_NAME)))

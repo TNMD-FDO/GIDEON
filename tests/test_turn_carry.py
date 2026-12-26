@@ -257,6 +257,7 @@ class CarrySelection(unittest.TestCase):
             "chunk_id": new.passage.chunk_id, "pool_rank": pool_rank, "rank": pool_rank, "score": 0.0,
             "stage2_score": None, "leg_ranks": {}, "dupe_cluster": new.dupe_cluster, "boilerplate": new.boilerplate,
             "authority_tier": "circuit_published", "pinned": False, "object": None, "reserved": "carried", "controlling_rank": None,
+            "matter_rank": None,
         })
         self.assertEqual([(p.chunk_id, p.pool_rank) for p in result.passages], [(h.chunk_id, h.pool_rank) for h in final.hits[1:]])
         for identifier in ids:

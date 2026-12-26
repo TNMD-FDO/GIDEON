@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Protocol, cast
 
@@ -73,6 +73,16 @@ class AmendmentRun:
 
 
 @dataclass(frozen=True, slots=True)
+class MatterRun:
+    """Matter leg counts by knowledge base and the ids that returned each dealt chunk."""
+
+    gen_id: str | None
+    reservation: int
+    counts: Mapping[str, Mapping[str, int]]
+    seats: Mapping[str, tuple[str, ...]]
+
+
+@dataclass(frozen=True, slots=True)
 class RequestSpan:
     """A retrieval request's start and end on the monotonic clock in seconds."""
 
@@ -128,6 +138,8 @@ class TurnTimings:
     later_copies: RequestSpan | None = None
     carry: float = 0.0
     amendment_search: float = 0.0
+    matters: float | None = None
+    matter_spans: tuple[RequestSpan, ...] = ()
 
     def to_milliseconds(self) -> dict[str, float]:
         return {
@@ -148,8 +160,13 @@ class TurnTimings:
             "rerank": self.rerank * 1000,
             "passages": self.passages * 1000,
             "amendment_search": self.amendment_search * 1000,
+            **({"matters": self.matters * 1000} if self.matters is not None else {}),
             "retrieval": retrieval_milliseconds(
-                (*self.dense, self.controlling, *self.lexical, self.objects, *self.servable, self.later_copies), self.fusion,
+                (
+                    *self.dense, self.controlling, *self.lexical, self.objects, *self.servable, self.later_copies,
+                    *self.matter_spans,
+                ),
+                self.fusion,
             ),
             "total": self.total * 1000,
         }
@@ -360,6 +377,39 @@ def _amendment_provenance(run: AmendmentRun | None, final_set: FinalSet) -> dict
     }
 
 
+def _matter_provenance(
+    run: MatterRun | None, granted: Sequence[str], fusion: FusionResult, final_set: FinalSet, config: RetrievalConfig,
+) -> dict[str, object]:
+    """Credit each surviving seat to every grant that returned it, including shared chunks."""
+    if run is None or not granted:
+        return {"gen_id": None, "reservation": config["reservations.matter"], "by_kb": {}}
+
+    pool_seats: Counter[str] = Counter()
+    final_hits: Counter[str] = Counter()
+    final_ids = {hit.chunk_id for hit in final_set.hits}
+    for entry in fusion.entries:
+        if entry.matter_rank is None:
+            continue
+        ids = run.seats[entry.chunk_id]
+        pool_seats.update(ids)
+        if entry.chunk_id in final_ids:
+            final_hits.update(ids)
+
+    return {
+        "gen_id": run.gen_id,
+        "reservation": run.reservation,
+        "by_kb": {
+            kb: {
+                "dense": run.counts[kb]["dense"],
+                "lexical": run.counts[kb]["lexical"],
+                "pool_seats": pool_seats[kb],
+                "final_hits": final_hits[kb],
+            }
+            for kb in granted
+        },
+    }
+
+
 def retrieval_provenance(
     *, config: RetrievalConfig, collection: str, legs: Mapping[str, LegRun], fusion: FusionResult,
     objects: Sequence[TurnObject], object_leg: ObjectLegResult, stated_scope: StatedScope | None, final_set: FinalSet,
@@ -369,9 +419,13 @@ def retrieval_provenance(
     case_cite_outcomes: Mapping[int, CaseCiteOutcome] | None = None,
     later_copies: dict[str, object] | None = None,
     amendment_run: AmendmentRun | None = None,
+    matter_run: MatterRun | None = None,
+    floor_collections: Collection[str] | None = None,
+    granted: Collection[str] = (),
 ) -> dict[str, object]:
     """Describe how the turn's search queries produced the pool and final set."""
 
+    kb_ids = sorted(granted)
     seats = Counter(entry.object for entry in fusion.entries if entry.pinned)
     object_seats = cast(Mapping[int, int], final_set.counts.get("object_seats", {}))
     unresolved = _out_of_corpus_objects(objects, object_leg, stated_scope)
@@ -426,10 +480,14 @@ def retrieval_provenance(
         "objects": object_entries,
         "out_of_corpus_objects": out_of_corpus_objects,
         "filters": {
-            "floor": {"collections": [collection], "kb_ids": []},
+            "floor": {
+                "collections": [collection] if floor_collections is None else sorted(floor_collections),
+                "kb_ids": kb_ids,
+            },
             "user_stated_scope": _stated_scope_provenance(stated_scope),
             "narrowing": None,
         },
+        "matters": _matter_provenance(matter_run, kb_ids, fusion, final_set, config),
         "legs": {
             **{name: asdict(run) for name, run in legs.items()},
             "objects": {
@@ -456,6 +514,7 @@ def retrieval_provenance(
             "mode": mode,
             "ordered_by": ordered_by,
             "reserved_controlling": config["final_reserved_controlling"],
+            "reserved_matter": config["final_reserved_matter"],
             "reserved_exact_object": config["final_reserved_exact_object"],
             "per_document_cap": config["per_document_cap"],
             "budget_tokens": config["context_budget_tokens"],
@@ -477,6 +536,9 @@ def reply_body(
     case_cite_outcomes: Mapping[int, CaseCiteOutcome] | None = None,
     later_copies: dict[str, object] | None = None,
     amendment_run: AmendmentRun | None = None,
+    matter_run: MatterRun | None = None,
+    floor_collections: Collection[str] | None = None,
+    granted: Collection[str] = (),
 ) -> dict[str, object]:
     """Build the JSON-ready reply for a turn that reached retrieval."""
 
@@ -498,6 +560,7 @@ def reply_body(
             out_of_corpus_scope=out_of_corpus_scope, history_counts=history_counts, every_instance=every_instance,
             case_cite_outcomes=case_cite_outcomes,
             later_copies=later_copies, carry=carry, amendment_run=amendment_run,
+            matter_run=matter_run, floor_collections=floor_collections, granted=granted,
         ),
         "retrieval_config_hash": retrieval_config_hash,
         "timings_ms": timings.to_milliseconds(),

@@ -153,7 +153,8 @@ class KeptTurnAnnouncement(unittest.TestCase):
         for interval, words in (("60d", "60 days"), ("90d", "90 days"), ("180d", "180 days"), ("1y", "1 year")):
             with self.subTest(interval=interval):
                 text = (
-                    "Rating a Legal answer keeps a copy of its question and answer, without your name, "
+                    "Rating a Legal answer keeps a copy of the answer and the conversation before it, "
+                    "without your name, "
                     f"on this server for your office's own staff to review for {words}, "
                     "and removing the rating or deleting the chat removes that copy overnight."
                 )

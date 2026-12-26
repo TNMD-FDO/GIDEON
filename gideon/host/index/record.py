@@ -181,6 +181,22 @@ WHERE gen_id = :'v_name' AND collection = 'matters';
 COMMIT;
 """
 
+_HOLD_MATTERS_SQL = """WITH target AS (
+    SELECT * FROM public.index_generations
+    WHERE gen_id = :'v_name' AND collection = 'matters'
+    FOR UPDATE
+), held AS (
+    UPDATE public.index_generations AS g
+    SET state = 'building', lexical_built_at = NULL, dense_built_at = NULL,
+        built_at = NULL, promoted_at = NULL, clustered_at = NULL
+    FROM target WHERE g.gen_id = target.gen_id AND target.state = 'live'
+    RETURNING g.*
+)
+SELECT row_to_json(held) FROM held
+UNION ALL
+SELECT row_to_json(target) FROM target WHERE target.state = 'building';
+"""
+
 _FOOTPRINT_SQL = """WITH written AS (
     UPDATE public.index_generations
     SET counts = counts || jsonb_build_object(
@@ -316,9 +332,11 @@ COMMIT;
 """
 
 
-def _run(
+def run_sql(
     host: Host, rendered_dir: PathLike, sql: str, command_path: str,
 ) -> subprocess.CompletedProcess[str] | Problem:
+    """Run one stdin-fed statement as the worker role, refusing an unrunnable psql."""
+
     fix = f"Restore Docker Compose and psql, then run {report.command(command_path)} again."
     try:
         result = host.run(worker.psql_argv(rendered_dir), input=sql)
@@ -365,7 +383,7 @@ def _building_write(
     host: Host, rendered_dir: PathLike, payload: dict[str, str], statement: str, command_path: str,
 ) -> BuildingOutcome | Problem:
     sql = worker.bind("v_payload", json.dumps(payload, separators=(",", ":"))) + "\n" + statement
-    result = _run(host, rendered_dir, sql, command_path)
+    result = run_sql(host, rendered_dir, sql, command_path)
     if isinstance(result, Problem):
         return result
     fix = database_fix(rendered_dir, command_path)
@@ -447,7 +465,7 @@ def _read_row(
     host: Host, rendered_dir: PathLike, sql: str, command_path: str,
     matches: Callable[[GenerationRow], bool],
 ) -> GenerationRow | None | Problem:
-    result = _run(host, rendered_dir, sql, command_path)
+    result = run_sql(host, rendered_dir, sql, command_path)
     if isinstance(result, Problem):
         return result
     fix = database_fix(rendered_dir, command_path)
@@ -473,7 +491,7 @@ def make_matters_live(
     if not valid_generation_name(name) or re.fullmatch(MATTERS_GENERATION_PATTERN, name) is None:
         return Problem("invalid matters generation name", fix)
     sql = worker.bind("v_name", name) + "\n" + _MATTERS_LIVE_SQL
-    result = _run(host, rendered_dir, sql, command_path)
+    result = run_sql(host, rendered_dir, sql, command_path)
     if isinstance(result, Problem):
         return result
     if result.returncode != 0:
@@ -484,6 +502,33 @@ def make_matters_live(
         row = None
     if row is None or row.gen_id != name:
         return Problem("matters make-live write returned an invalid row", fix)
+    return row
+
+
+def hold_matters(
+    host: Host, rendered_dir: PathLike, name: str, *, command_path: str = "index level --repair",
+) -> GenerationRow | Problem:
+    """Hold a live matters generation for checking, accepting an existing hold unchanged."""
+
+    if not valid_generation_name(name) or re.fullmatch(MATTERS_GENERATION_PATTERN, name) is None:
+        return Problem("invalid matters generation name", f"Run {report.command('index report')} to list the generations.")
+    sql = worker.bind("v_name", name) + "\n" + _HOLD_MATTERS_SQL
+    result = run_sql(host, rendered_dir, sql, command_path)
+    if isinstance(result, Problem):
+        return result
+    if result.returncode != 0:
+        return Problem(f"matters hold failed (exit {result.returncode})", database_fix(rendered_dir, command_path))
+    state_fix = f"Run {report.command(f'index report {name}')} to read its state."
+    if not result.stdout.strip():
+        return Problem(f"{name} is absent or neither live nor building", state_fix)
+    try:
+        row = _parse_row(json.loads(result.stdout))
+    except ValueError:
+        row = None
+    if row is None or row.gen_id != name:
+        return Problem("matters hold returned an invalid row", database_fix(rendered_dir, command_path))
+    if row.state != "building":
+        return Problem(f"{name} is {row.state} after the hold", state_fix)
     return row
 
 
@@ -527,7 +572,7 @@ def read_generations(
         "SELECT row_to_json(generation) FROM public.index_generations AS generation "
         "ORDER BY collection, created_at, gen_id;\n"
     )
-    result = _run(host, rendered_dir, sql, command_path)
+    result = run_sql(host, rendered_dir, sql, command_path)
     if isinstance(result, Problem):
         return result
     fix = database_fix(rendered_dir, command_path)
@@ -556,7 +601,7 @@ def read_promoted(
         "    WHERE state = 'live'\n"
         ") AS promoted;\n"
     )
-    result = _run(host, rendered_dir, sql, command_path)
+    result = run_sql(host, rendered_dir, sql, command_path)
     if isinstance(result, Problem):
         return result
     fix = database_fix(rendered_dir, command_path)
@@ -591,7 +636,7 @@ def write_footprint(
         worker.bind("v_dense_bytes", str(dense_bytes)),
         _FOOTPRINT_SQL,
     ))
-    result = _run(host, rendered_dir, sql, command_path)
+    result = run_sql(host, rendered_dir, sql, command_path)
     if isinstance(result, Problem):
         return result
     fix = database_fix(rendered_dir, command_path)
@@ -618,7 +663,7 @@ def promote_generation(
 
     payload = {"name": name, "collection": collection}
     sql = worker.bind("v_payload", json.dumps(payload, separators=(",", ":"))) + "\n" + _PROMOTE_SQL
-    result = _run(host, rendered_dir, sql, command_path)
+    result = run_sql(host, rendered_dir, sql, command_path)
     if isinstance(result, Problem):
         return result
     fix = database_fix(rendered_dir, command_path)
@@ -665,7 +710,7 @@ def demote_generation(
         return Problem(f"{name}: demotion requires at least one short build half", state_fix)
     payload = {"name": name, "lexical_short": lexical_short, "dense_short": dense_short}
     sql = worker.bind("v_payload", json.dumps(payload, separators=(",", ":"))) + "\n" + _DEMOTE_SQL
-    result = _run(host, rendered_dir, sql, command_path)
+    result = run_sql(host, rendered_dir, sql, command_path)
     if isinstance(result, Problem):
         return result
     fix = database_fix(rendered_dir, command_path)
@@ -702,7 +747,7 @@ def retire_generation(
         return Problem("invalid generation name", database_fix(rendered_dir, command_path))
     payload = {"name": name}
     sql = worker.bind("v_payload", json.dumps(payload, separators=(",", ":"))) + "\n" + _RETIRE_SQL
-    result = _run(host, rendered_dir, sql, command_path)
+    result = run_sql(host, rendered_dir, sql, command_path)
     if isinstance(result, Problem):
         return result
     fix = database_fix(rendered_dir, command_path)
@@ -775,7 +820,7 @@ def read_manifest(
         "(SELECT jsonb_array_elements_text(:'v_source_ids'::jsonb)) "
         "ORDER BY source_id) AS manifest;\n"
     )
-    result = _run(host, rendered_dir, sql, command_path)
+    result = run_sql(host, rendered_dir, sql, command_path)
     if isinstance(result, Problem):
         return result
     fix = database_fix(rendered_dir, command_path)
@@ -829,7 +874,7 @@ SELECT row_to_json(opinion) FROM (
     )
 ) AS opinion;
 """
-    result = _run(host, rendered_dir, sql, command_path)
+    result = run_sql(host, rendered_dir, sql, command_path)
     if isinstance(result, Problem):
         return result
     fix = database_fix(rendered_dir, command_path)
@@ -873,7 +918,7 @@ def read_scope(
 ) AS document;
 """,
     ))
-    result = _run(host, rendered_dir, sql, command_path)
+    result = run_sql(host, rendered_dir, sql, command_path)
     if isinstance(result, Problem):
         return result
     fix = database_fix(rendered_dir, command_path)
@@ -925,7 +970,7 @@ def read_manifest_rows(
         "SELECT source_id, canonical_text_sha256, doc_id FROM public.generation_documents "
         "WHERE gen_id = :'v_name' ORDER BY source_id) AS manifest;\n"
     )
-    result = _run(host, rendered_dir, sql, command_path)
+    result = run_sql(host, rendered_dir, sql, command_path)
     if isinstance(result, Problem):
         return result
     fix = database_fix(rendered_dir, command_path)
@@ -954,7 +999,7 @@ def write_gold(
         "SELECT :'v_name', jsonb_array_elements_text(:'v_source_ids'::jsonb) "
         "ON CONFLICT DO NOTHING;\n"
     )
-    result = _run(host, rendered_dir, sql, command_path)
+    result = run_sql(host, rendered_dir, sql, command_path)
     if isinstance(result, Problem):
         return result
     if result.returncode != 0:

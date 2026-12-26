@@ -124,13 +124,18 @@ def caselaw(
         raise
 
 
-def upload(context: procrastinate.JobContext, doc_id: str, sha256: str) -> None:
+def upload(
+    context: procrastinate.JobContext, doc_id: str, sha256: str, *, depth: int | None = None,
+    attempt: int | None = None,
+) -> None:
     """Process one uploaded document outside the worker's event loop."""
 
     job_id = context.job.id
     if job_id is None:
         raise gideon.worker.upload.UploadFailure("invalid")
-    gideon.worker.upload.validate_arguments(doc_id, sha256, job_id)
+    if depth is None:
+        depth = 1
+    gideon.worker.upload.validate_arguments(doc_id, sha256, job_id, depth, attempt)
     try:
         configuration = settings.load_settings()
     except settings.WorkerSettingsError:
@@ -140,7 +145,8 @@ def upload(context: procrastinate.JobContext, doc_id: str, sha256: str) -> None:
     gideon.worker.upload.ingest(
         configuration.upload_store_root, configuration.parse_sockets, configuration.parse_client_directory,
         doc_id, sha256, job_id,
-        gideon.worker.upload.PsycopgUploadRecord(worker_settings=configuration),
+        gideon.worker.upload.PsycopgContainerRecord(worker_settings=configuration),
+        depth=depth, attempt=attempt,
     )
 
 

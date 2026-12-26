@@ -105,13 +105,13 @@ images:
     base: docker.io/library/postgres:18
     base_digest: sha256:4ef4dbc939d61acea57712655ddb4b4ab27419c913f94cca0cd57cb3ea3c2280
     build_args:
-      PGBACKREST_VERSION: 2.59.1-1.pgdg13+1
+      PGBACKREST_VERSION: 2.60.2-1.pgdg13+1
     watch:
       PGBACKREST_VERSION:
         apt_index: https://apt.postgresql.org/pub/repos/apt/dists/trixie-pgdg/main/binary-amd64/Packages
         package: pgbackrest
-    inputs_digest: sha256:0523493b9a622c5a1d3e4e0ba5a745bb878ab47ecfb09801cf72f0613ca2b790
-    digest: sha256:131964147511d0b6053c4fd41c95c5cb6801cb900281bdff82a62e40eca20523
+    inputs_digest: sha256:6de78a7488db80f702ea30c6039de0fb0b3bc7fe9033fb6bdbaa5205f458f66c
+    digest: sha256:a69cf85dbea88bcb467ef12e404254ad924d2d919b7e19489b8343ea308cc618
   # GIDEON's shared Python runtime for the gideon-api and gideon-worker
   # roles. Its dependencies are pinned as build arguments; the service package
   # is mounted by Compose rather than copied into this image. Resolved on the

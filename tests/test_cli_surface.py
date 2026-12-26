@@ -1133,6 +1133,36 @@ class IndexBuild(unittest.TestCase):
         self.assertNotIn("Traceback", err.getvalue())
 
 
+class IndexLevel(unittest.TestCase):
+    def test_bare_dispatch_and_guard(self) -> None:
+        with patch("gideon.host.index.levelcommand.run_index_level", return_value=1) as run:
+            self.assertEqual(main(["index", "level"]), 1)
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args[0].command_path, "index level")
+            self.assertFalse(run.call_args.args[0].repair)
+        err = io.StringIO()
+        with (
+            patch("gideon.host.index.levelcommand.run_index_level", side_effect=ValueError("invented fault")),
+            contextlib.redirect_stderr(err),
+        ):
+            self.assertEqual(main(["index", "level"]), 1)
+        self.assertIn("gideon index level: internal error", err.getvalue())
+        self.assertIn("Fix:", err.getvalue())
+
+    def test_help_and_no_positional_generation(self) -> None:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as ctx:
+            main(["index", "level", "--help"])
+        self.assertEqual(ctx.exception.code, 0)
+        text = collapsed(out.getvalue())
+        for phrase in ("search stores", "each matter", "Read only", "second read", "--repair"):
+            self.assertIn(phrase, text)
+        self.assertTrue(build_parser().parse_args(["index", "level", "--repair"]).repair)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+            main(["index", "level", "invented-generation"])
+        self.assertEqual(ctx.exception.code, 2)
+
+
 class IndexReseed(unittest.TestCase):
     def test_both_forms_dispatch_to_the_host_handler(self) -> None:
         for options, rollback in (([], False), (["--rollback"], True)):

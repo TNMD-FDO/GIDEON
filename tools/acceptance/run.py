@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import Final
 
 from gideon.host import install, report, site, tls
+from gideon.host.checks import Severity
+from gideon.host.checks.services import LdapCheck
 from gideon.host.lock import load_host_lock
 from gideon.host.lock import render_errors as render_lock_errors
 from gideon.host.report import StageResult, print_stage, stage_line
@@ -32,6 +34,7 @@ from tools.acceptance.context import (
     RunSpec,
     SinkFactory,
     Stage,
+    StandInFactory,
     authenticated_messages,
     checkout_git,
 )
@@ -200,9 +203,21 @@ def _teardown(ctx: HarnessContext, *, remove_vm: bool = True) -> StageResult:
         failures.append(stopped)
     elif had_sink:
         details.append("SMTP sink stopped")
+    standin = ctx.standin
+    stopped = services.stop_standin(ctx)
+    if stopped is not None:
+        failures.append(stopped)
+    elif standin is not None:
+        details.append(
+            f"LDAP stand-in stopped: {standin.binds_accepted} binds accepted, "
+            f"{standin.binds_refused} binds refused, {standin.searches} searches"
+        )
+    had_standin_rule = ctx.standin_rule is not None
     removed_rule = services.remove_rule(ctx)
     if removed_rule is not None:
         failures.append(removed_rule)
+    elif had_standin_rule:
+        details.append("acceptance UFW rules removed")
     elif had_rule:
         details.append("acceptance UFW rule removed")
 
@@ -275,15 +290,42 @@ def _preflight_stage(ctx: HarnessContext) -> StageResult:
     # The second run finds the first run's message in the sink already.
     before = len(authenticated_messages(ctx))
     transcript = ctx.spec.out / f"{ctx.stage_index:02d}-preflight.txt"
+    standin = ctx.standin if ctx.spec.synthetic_site else None
+    binds_before = standin.binds_accepted if standin is not None else 0
+    opening = f"{LdapCheck.name}: {Severity.PASS.value} — "
+    ldap_passed = False
+
+    # The row is judged before redaction, since a box site value equal to the
+    # check's name would otherwise mask the opening in the stored transcript.
+    def read_ldap_row(raw: str) -> None:
+        nonlocal ldap_passed
+        ldap_passed = any(line.startswith(opening) for line in raw.splitlines())
+
     result, _text = vm.run_product(
         ctx,
         "preflight",
         "preflight.txt",
         ["./preflight.sh"],
         timeout=_PREFLIGHT_TIMEOUT_SECONDS,
+        inspect=read_ldap_row if ctx.spec.synthetic_site else None,
     )
     if not result.ok:
         return result
+    directory_detail = ""
+    if ctx.spec.synthetic_site:
+        accepted = standin.binds_accepted if standin is not None else 0
+        if accepted <= binds_before:
+            problem = "preflight produced no new accepted bind at the LDAP stand-in"
+        elif not ldap_passed:
+            problem = f"preflight lacks the passing {LdapCheck.name} row"
+        else:
+            problem = ""
+        if problem:
+            return StageResult(
+                "preflight", False, f"{problem}; transcript {transcript}",
+                f"Inspect {transcript}, then retry acceptance.",
+            )
+        directory_detail = f"; LDAP stand-in holds {accepted} accepted bind(s)"
     found, authenticated = _wait_for_messages(ctx, before)
     if not found:
         return StageResult(
@@ -295,7 +337,7 @@ def _preflight_stage(ctx: HarnessContext) -> StageResult:
     return StageResult(
         "preflight",
         True,
-        f"preflight passed; sink holds {authenticated} authenticated TLS message(s)",
+        f"preflight passed; sink holds {authenticated} authenticated TLS message(s){directory_detail}",
         "",
     )
 
@@ -600,6 +642,7 @@ def run(
     template_path: Path,
     sleep: Callable[[float], None] = time.sleep,
     sink_factory: SinkFactory | None = None,
+    standin_factory: StandInFactory | None = None,
     stages: Sequence[Stage] = STAGES,
 ) -> int:
     """Run stages through the requested point, always cleaning up if allowed."""
@@ -613,6 +656,7 @@ def run(
         spec,
         sleep=sleep,
         sink_factory=sink_factory,
+        standin_factory=standin_factory,
     )
     successful = True
     started = time.monotonic()

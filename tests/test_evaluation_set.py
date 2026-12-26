@@ -48,6 +48,7 @@ from gideon.evaluation.evalset import (
 )
 from gideon.evaluation.judgments import Judgment, serialize
 from gideon.evaluation.signoffs import Dispute, SignOff
+from gideon.evaluation.slices import SLICE_RUNNERS
 from gideon.extraction.scoring import active_cases
 from gideon.host.courts import load_court_map
 from gideon.host.index.treatment import PATTERN_SET_PATTERN
@@ -1156,76 +1157,89 @@ class OrderAndProvenance(unittest.TestCase):
             self.assertNotEqual(loaded_with_sidecar.digest, loaded_with.digest)
 
     def test_committed_set_loads_clean_in_whatever_tree_holds_it(self) -> None:
-        court_map = load_court_map(ROOT / "courts.yaml").court_map
-        assert court_map is not None
-        result = load_set(ROOT / SET_ROOT, court_map.courts)
-        self.assertTrue(result.ok, result.findings)
-        assert result.loaded is not None
-        harvest_absent = absent_from_export(SET_ROOT / "build-gates" / "extraction.jsonl", ROOT)
-        self.assertEqual("build-gates/extraction.jsonl" in result.loaded.cases_by_file, not harvest_absent)
-        extraction_ids = tuple(
-            sorted(
-                case["id"]
-                for file, cases in result.loaded.cases_by_file.items()
-                if file.startswith("build-gates/extraction")
-                for case in cases
-                if isinstance(case["id"], str)
-            )
-        )
-        self.assertEqual(result.loaded.slices["extraction"], extraction_ids)
-        judge_ids = tuple(
-            sorted(
-                case["id"]
-                for file, cases in result.loaded.cases_by_file.items()
-                if file.startswith("judge/")
-                for case in cases
-                if isinstance(case["id"], str)
-            )
-        )
-        self.assertEqual(result.loaded.slices["judge-triples"], judge_ids)
-        # The judgments slice leaves with the queries it names, so the set holds
-        # it exactly where the boundary keeps that file.
-        queries_absent = absent_from_export(SET_ROOT / "judgments" / "queries.jsonl", ROOT)
-        self.assertEqual("judgments" in result.loaded.slices, not queries_absent)
-        if not queries_absent:
-            query_ids = tuple(
-                sorted(
-                    case["id"]
-                    for file, cases in result.loaded.cases_by_file.items()
-                    if file.startswith("judgments/")
-                    for case in cases
-                    if isinstance(case["id"], str)
-                )
-            )
-            self.assertEqual(result.loaded.slices["judgments"], query_ids)
-        research_absent = absent_from_export(
-            SET_ROOT / "research-qa" / "harvest.jsonl", ROOT
-        )
-        self.assertEqual(
-            "research-qa/harvest.jsonl" in result.loaded.cases_by_file,
-            not research_absent,
-        )
-        research_ids = tuple(sorted(
-            cast(str, case["id"]) for case in result.loaded.cases_by_file.get("research-qa/harvest.jsonl", ())
-        ))
-        if not research_absent:
-            self.assertEqual(research_ids, tuple(f"research-qa-{i:03d}" for i in range(1, 39)))
-        signed_ids = {record.case_id for record in result.loaded.signoffs}
-        unsigned_research_ids = frozenset(research_ids) - signed_ids
-        unsigned_rewrite_ids = {
-            case_id for case_id in result.loaded.active_ids
-            if case_origin(result.loaded.cases_by_id[case_id]) == REWRITE_ORIGIN
-        } - signed_ids
-        # An active drawn segmenter case stays unsigned until its checked
-        # label lands; a superseded one is neither counted nor unsigned.
-        segmenter_ids = frozenset(
+        assert_committed_set(self, ROOT)
+
+
+def assert_committed_set(test: unittest.TestCase, root: Path) -> LoadedSet:
+    """Load the set with its court map and check its slices and unsigned cases against the files present."""
+
+    court_map = load_court_map(root / "courts.yaml").court_map
+    assert court_map is not None
+    result = load_set(root / SET_ROOT, court_map.courts)
+    test.assertTrue(result.ok, result.findings)
+    loaded = result.loaded
+    assert loaded is not None
+    harvest_absent = absent_from_export(SET_ROOT / "build-gates" / "extraction.jsonl", root)
+    test.assertEqual("build-gates/extraction.jsonl" in loaded.cases_by_file, not harvest_absent)
+    extraction_ids = tuple(
+        sorted(
             case["id"]
-            for case in result.loaded.cases_by_file["build-gates/segmenter-300.jsonl"]
-            if isinstance(case["id"], str) and case["id"] in result.loaded.active_ids
-        ) - {label.case_id for label in result.loaded.segmenter_labels}
-        self.assertEqual(
-            result.loaded.unsigned_ids, unsigned_research_ids | unsigned_rewrite_ids | segmenter_ids
+            for file, cases in loaded.cases_by_file.items()
+            if file.startswith("build-gates/extraction")
+            for case in cases
+            if isinstance(case["id"], str)
         )
+    )
+    test.assertEqual(loaded.slices["extraction"], extraction_ids)
+    judge_ids = tuple(
+        sorted(
+            case["id"]
+            for file, cases in loaded.cases_by_file.items()
+            if file.startswith("judge/")
+            for case in cases
+            if isinstance(case["id"], str)
+        )
+    )
+    test.assertEqual(loaded.slices["judge-triples"], judge_ids)
+    # The judgments slice travels with the queries file. Candidate twins enter
+    # only a list that explicitly names them.
+    queries_absent = absent_from_export(SET_ROOT / "judgments" / "queries.jsonl", root)
+    test.assertEqual("judgments" in loaded.slices, not queries_absent)
+    if not queries_absent:
+        query_ids = tuple(
+            sorted(
+                case["id"]
+                for file, cases in loaded.cases_by_file.items()
+                if file.startswith("judgments/")
+                for case in cases
+                if case_origin(case) != CANDIDATE_ORIGIN and isinstance(case["id"], str)
+            )
+        )
+        listed = tuple(
+            query_id for query_id in loaded.slices["judgments"]
+            if case_origin(loaded.cases_by_id[query_id]) != CANDIDATE_ORIGIN
+        )
+        test.assertEqual(listed, query_ids)
+    research_absent = absent_from_export(
+        SET_ROOT / "research-qa" / "harvest.jsonl", root
+    )
+    test.assertEqual(
+        "research-qa/harvest.jsonl" in loaded.cases_by_file,
+        not research_absent,
+    )
+    research_ids = tuple(sorted(
+        cast(str, case["id"]) for case in loaded.cases_by_file.get("research-qa/harvest.jsonl", ())
+    ))
+    if not research_absent:
+        test.assertEqual(research_ids, tuple(f"research-qa-{i:03d}" for i in range(1, 39)))
+    signed_ids = {record.case_id for record in loaded.signoffs}
+    unsigned_research_ids = frozenset(research_ids) - signed_ids
+    unsigned_authored_ids = {
+        case_id for case_id in loaded.active_ids
+        if loaded.cases_by_id[case_id]["suite"] == "research-qa"
+        and case_origin(loaded.cases_by_id[case_id]) in {REWRITE_ORIGIN, CANDIDATE_ORIGIN}
+    } - signed_ids
+    # An active drawn segmenter case stays unsigned until its checked
+    # label lands; a superseded one is neither counted nor unsigned.
+    segmenter_ids = frozenset(
+        case["id"]
+        for case in loaded.cases_by_file["build-gates/segmenter-300.jsonl"]
+        if isinstance(case["id"], str) and case["id"] in loaded.active_ids
+    ) - {label.case_id for label in loaded.segmenter_labels}
+    test.assertEqual(
+        loaded.unsigned_ids, unsigned_research_ids | unsigned_authored_ids | segmenter_ids
+    )
+    return loaded
 
 
 def _judgment_case(case_id: str = "judgments-001", question: str = SENTINEL) -> dict[str, object]:
@@ -1689,6 +1703,40 @@ class CandidateCases(unittest.TestCase):
         self.assertEqual(result.loaded.unsigned_ids, {candidate_id, harvest["id"]})
         self.assertEqual(result.loaded.slices, {"demo": (harvest["id"],)})
         self.assertNotIn(SENTINEL, repr(result))
+
+    def test_an_appended_candidate_reaches_no_selection_and_listed_unsigned_is_never_counted(self) -> None:
+        candidate = _candidate_case()
+        candidate_id = str(candidate["id"])
+        query_id = "judgments-001"
+        query = candidate | {"id": query_id, "suite": "judgments", "category": "judgments", "cluster_id": query_id}
+        harvest = _research_qa_case()
+        retrieval = "research-qa-retrieval"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "eval-v9"
+            _write_research_cases(root, (harvest,))
+            for name in SLICE_RUNNERS:
+                _write(root, f"slices/{name}/cases.ids", str(harvest["id"]))
+            _write(root, self.relative, json.dumps(candidate))
+            _write(root, "judgments/queries.jsonl", json.dumps(query))
+            appended = load_set(root)
+            _write(root, f"slices/{retrieval}/candidates.ids", candidate_id)
+            listed = load_set(root)
+
+        self.assertTrue(appended.ok, appended.findings)
+        assert appended.loaded is not None
+        self.assertEqual(appended.loaded.slices, dict.fromkeys(SLICE_RUNNERS, (harvest["id"],)))
+        for name in SLICE_RUNNERS:
+            with self.subTest(slice=name):
+                selection = select_cases(appended.loaded, name)
+                self.assertNotIn(candidate_id, selection.counted)
+                self.assertNotIn(candidate_id, selection.unsigned)
+                self.assertNotIn(candidate_id, selection.disputed)
+        self.assertTrue(listed.ok, listed.findings)
+        assert listed.loaded is not None
+        selection = select_cases(listed.loaded, retrieval)
+        self.assertIn(candidate_id, selection.unsigned)
+        self.assertNotIn(candidate_id, selection.counted)
+        self.assertNotIn(candidate_id, selection.disputed)
 
     def test_discovery_skips_only_the_auxiliary_jsonl_paths_under_suites(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

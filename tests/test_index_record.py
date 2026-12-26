@@ -28,6 +28,7 @@ from gideon.host.index.record import (
     PromotionOutcome,
     RetirementOutcome,
     demote_generation,
+    hold_matters,
     make_matters_live,
     promote_generation,
     read_cited_opinions,
@@ -246,6 +247,57 @@ class MattersWriter(unittest.TestCase):
                     self.assertIn(f"{half}_built_at = COALESCE({half}_built_at, now())", sql)
                 self.assertIn("built_at = now(), promoted_at = now()", sql)
                 self.assertNotIn("state = 'retired'", sql)
+
+    def test_hold_binds_only_on_stdin_and_keeps_an_existing_build_unchanged(self) -> None:
+        row = replace(matters_row(), counts={"indexed": 7}, bytes=1234)
+        for building in (row, replace(row, dense_built_at=row.created_at)):
+            host = FakeHost(stdout=json.dumps(asdict(building)))
+            self.assertEqual(hold_matters(host, RENDERED, row.gen_id), building)
+            (argv, sql), = host.calls
+            self.assertEqual(argv, worker.psql_argv(RENDERED))
+            self.assertNotIn(row.gen_id, " ".join(argv))
+            assert sql is not None
+            self.assertTrue(sql.startswith(worker.bind("v_name", row.gen_id) + "\n"))
+            self.assertIn("WHERE gen_id = :'v_name' AND collection = 'matters'\n    FOR UPDATE", sql)
+            self.assertIn("FROM target WHERE g.gen_id = target.gen_id AND target.state = 'live'", sql)
+            self.assertIn("SELECT row_to_json(target) FROM target WHERE target.state = 'building'", sql)
+            self.assertIn("SET state = 'building'", sql)
+            for field in ("lexical_built_at", "dense_built_at", "built_at", "promoted_at", "clustered_at"):
+                self.assertIn(f"{field} = NULL", sql)
+            self.assertNotIn("counts =", sql)
+            self.assertNotIn("bytes =", sql)
+
+    def test_hold_refuses_absent_and_other_states_with_listing_fix(self) -> None:
+        row = matters_row()
+        for state, changes in (
+            ("absent", {}), ("built", {}), ("retired", {"retired_at": row.created_at}),
+            ("live", {}), ("failed", {"failure_reason": "store"}),
+        ):
+            with self.subTest(state=state):
+                stdout = "" if state == "absent" else json.dumps({**asdict(row), "state": state, **changes})
+                result = hold_matters(FakeHost(stdout=stdout), RENDERED, row.gen_id)
+                assert isinstance(result, Problem)
+                self.assertIn(report.command(f"index report {row.gen_id}"), result.fix)
+
+    def test_hold_refuses_bad_names_replies_and_failed_commands(self) -> None:
+        row = matters_row()
+        for name in (NAME, "invalid/name"):
+            host = FakeHost()
+            self.assertIsInstance(hold_matters(host, RENDERED, name), Problem)
+            self.assertEqual(host.calls, [])
+        valid = json.dumps(asdict(row))
+        for host in (
+            FakeHost(stdout="bad json"), FakeHost(stdout=valid + "\n" + valid),
+            FakeHost(stdout=json.dumps(asdict(row_for()))),
+            FakeHost(stdout=json.dumps(asdict(replace(row, gen_id=matters.generation_name("fictitious-other"))))),
+            FakeHost(code=3, stdout=valid, stderr="fictitious diagnostic"),
+            FakeHost(code=127), FakeHost(error=FileNotFoundError()), FakeHost(error=subprocess.SubprocessError()),
+        ):
+            result = hold_matters(host, RENDERED, row.gen_id, command_path="apply")
+            assert isinstance(result, Problem)
+            self.assertIn(report.command("apply"), result.fix)
+            self.assertNotIn("fictitious diagnostic", repr(result))
+            self.assertEqual(len(host.calls), 1)
 
     def test_write_refusals_and_wrong_identity(self) -> None:
         row = matters_row()

@@ -4,8 +4,9 @@ import json
 import os
 import re
 import subprocess
+from collections import Counter
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from typing import Any
 
 from gideon.host import secrets, stack, worker
@@ -234,7 +235,10 @@ def level_store_result(
                     {"name": name} for name in counts.get(store, {})
                 ]}}
             elif method == "POST" and count_match is not None:
-                assert json.loads(request.partition("\r\n\r\n")[2]) == {"exact": True}
+                selector = json.loads(request.partition("\r\n\r\n")[2])
+                if "filter" in selector:
+                    return None
+                assert selector == {"exact": True}
                 count = counts.get(store, {}).get(count_match.group(1))
                 status = 404 if count is None else 200
                 payload = {"status": {"error": "fictitious missing collection"}} if count is None else {"result": {"count": count}}
@@ -271,6 +275,98 @@ class LayoutStores:
         self.writes: list[tuple[str, str, str, object]] = []
         self.unconfirmed_fields: set[str] = set()
         self.reader_refused: set[str] = set()
+        self.points: list[dict[str, str]] = []
+        self.documents: list[dict[str, str]] = []
+        self.ignored_deletes: Counter[str] = Counter()
+
+    def _matching(
+        self, store: str, items: list[dict[str, str]], terms: dict[str, str], *, unkeyed: bool, delete: bool,
+    ) -> int:
+        def matches(item: dict[str, str]) -> bool:
+            if unkeyed and item.get("kb_id") is not None and item.get("doc_id") is not None:
+                return False
+            return all(item.get(key) == value for key, value in terms.items())
+
+        if not delete:
+            return sum(matches(item) for item in items)
+        if self.ignored_deletes[store]:
+            self.ignored_deletes[store] -= 1
+            return 0
+        before = len(items)
+        items[:] = [item for item in items if not matches(item)]
+        return before - len(items)
+
+    def _lexical_match(self, body: dict[str, Any], *, delete: bool) -> dict[str, object]:
+        query = body["query"]["bool"]
+        terms = {key: value for term in query.get("filter", []) for key, value in term["term"].items()}
+        unkeyed = "must_not" in query
+        if unkeyed:
+            assert query["must_not"] == [{"bool": {"filter": [
+                {"exists": {"field": key}} for key in ("kb_id", "doc_id")
+            ]}}]
+            assert delete and set(terms) <= {"kb_id"}
+        else:
+            assert set(terms) == {"kb_id", "doc_id"}
+        count = self._matching(OPENSEARCH_SERVICE_NAME, self.documents, terms, unkeyed=unkeyed, delete=delete)
+        if delete:
+            return {"failures": [], "timed_out": False, "deleted": count}
+        return {"_shards": {"failed": 0}, "count": count}
+
+    def _dense_match(self, body: dict[str, Any], *, delete: bool) -> dict[str, object]:
+        selector = body["filter"]
+        terms = {entry["key"]: entry["match"]["value"] for entry in selector.get("must", [])}
+        unkeyed = "should" in selector
+        if unkeyed:
+            assert selector["should"] == [{"is_empty": {"key": key}} for key in ("kb_id", "doc_id")]
+            assert delete and set(terms) <= {"kb_id"}
+        else:
+            assert set(terms) == {"kb_id", "doc_id"}
+        count = self._matching(QDRANT_SERVICE_NAME, self.points, terms, unkeyed=unkeyed, delete=delete)
+        if delete:
+            return {"status": "ok", "result": {"status": "completed"}}
+        assert body["exact"] is True
+        return {"status": "ok", "result": {"count": count}}
+
+    def _scroll(self, body: dict[str, Any]) -> dict[str, object]:
+        assert body["with_payload"] == ["kb_id", "doc_id"] and body["with_vector"] is False
+        points = self.points
+        if "filter" in body:
+            condition, = body["filter"]["must"]
+            assert condition["key"] == "kb_id"
+            points = [p for p in points if p.get("kb_id") == condition["match"]["value"]]
+        start = body.get("offset", 0)
+        end = start + body["limit"]
+        return {"result": {
+            "points": [
+                {"id": index, "payload": {k: point[k] for k in body["with_payload"] if k in point}}
+                for index, point in enumerate(points[start:end], start)
+            ],
+            "next_page_offset": end if end < len(points) else None,
+        }}
+
+    def _aggregation(self, body: dict[str, Any]) -> dict[str, object]:
+        assert body["size"] == 0
+        composite = body["aggs"]["pairs"]["composite"]
+        assert composite["sources"] == [
+            {key: {"terms": {"field": key, "missing_bucket": True}}} for key in ("kb_id", "doc_id")
+        ]
+        docs = self.documents
+        if "query" in body:
+            tenant = body["query"]["term"]["kb_id"]
+            docs = [doc for doc in docs if doc.get("kb_id") == tenant]
+        counts = Counter((doc.get("kb_id"), doc.get("doc_id")) for doc in docs)
+        buckets = [
+            {"key": {"kb_id": kb, "doc_id": doc}, "doc_count": counts[kb, doc]}
+            for kb, doc in sorted(counts, key=lambda pair: (pair[0] or "", pair[1] or ""))
+        ]
+        if "after" in composite:
+            start = next(i for i, bucket in enumerate(buckets) if bucket["key"] == composite["after"])
+            buckets = buckets[start + 1:]
+        page = buckets[:composite["size"]]
+        pairs: dict[str, object] = {"buckets": page}
+        if page:
+            pairs["after_key"] = page[-1]["key"]
+        return {"_shards": {"failed": 0}, "timed_out": False, "aggregations": {"pairs": pairs}}
 
     def result(
         self, command: Sequence[str], request: str | None, rendered_dir: str, *,
@@ -288,7 +384,7 @@ class LayoutStores:
                 method = json.loads(options["request"])
                 path = json.loads(options["url"]).removeprefix(f"http://127.0.0.1:{OPENSEARCH_REST_PORT}")
                 body = json.loads(json.loads(options["data"])) if "data" in options else None
-                search = method == "POST" and path.endswith("/_search")
+                search = method == "POST" and path.endswith("/_search") and isinstance(body, dict) and "aggs" not in body
                 secret = OPENSEARCH_TURN_SECRET_NAME if search else OPENSEARCH_PASSWORD_SECRET_NAME
                 user = OPENSEARCH_TURN_USER if search else OPENSEARCH_USER
                 password = files[os.fspath(secrets.secret_path(secret))].strip()
@@ -298,12 +394,13 @@ class LayoutStores:
                 headers, _, payload = request.partition("\r\n\r\n")
                 method, path, _ = headers.split("\r\n", 1)[0].split(" ")
                 body = json.loads(payload) if payload else None
-                secret = QDRANT_READ_ONLY_SECRET_NAME if path.endswith("/points/count") else QDRANT_SECRET_NAME
+                total = path.endswith("/points/count") and body == {"exact": True}
+                secret = QDRANT_READ_ONLY_SECRET_NAME if total else QDRANT_SECRET_NAME
                 key = files[os.fspath(secrets.secret_path(secret))].strip()
                 assert f"api-key: {key}" in headers.split("\r\n")
                 assert key not in str(argv)
             self.events.append(f"{store} {method} {path}")
-            if body is not None and not path.endswith(("/_search", "/points/count")):
+            if body is not None and not path.endswith(("/_search", "/_count", "/points/count", "/points/scroll")):
                 self.writes.append((store, method, path, body))
 
             alias_reply = level_store_result(
@@ -315,7 +412,14 @@ class LayoutStores:
             status = 200
             data: object
             if store == OPENSEARCH_SERVICE_NAME:
-                if method == "POST" and path.endswith("/_search"):
+                if method == "POST" and path.endswith("/_refresh"):
+                    data = {"_shards": {"failed": 0}}
+                elif method == "POST" and path.endswith(("/_count", "/_delete_by_query?refresh=true")):
+                    assert isinstance(body, dict)
+                    data = self._lexical_match(body, delete=path.endswith("?refresh=true"))
+                elif method == "POST" and path.endswith("/_search") and isinstance(body, dict) and "aggs" in body:
+                    data = self._aggregation(body)
+                elif method == "POST" and path.endswith("/_search"):
                     assert body == {"size": 0, "track_total_hits": True}
                     name = path.removeprefix("/").removesuffix("/_search")
                     if name in self.reader_refused:
@@ -341,7 +445,13 @@ class LayoutStores:
             else:
                 collection = re.fullmatch(r"/collections/([^/]+)", path)
                 index = re.fullmatch(r"/collections/([^/]+)/index\?wait=true", path)
-                if method == "GET" and collection:
+                if method == "POST" and path.endswith("/points/scroll"):
+                    assert isinstance(body, dict)
+                    data = self._scroll(body)
+                elif method == "POST" and path.endswith(("/points/count", "/points/delete?wait=true")):
+                    assert isinstance(body, dict)
+                    data = self._dense_match(body, delete=path.endswith("?wait=true"))
+                elif method == "GET" and collection:
                     name = collection[1]
                     if name in self.collections:
                         data = {"result": self.collections[name], "status": "ok"}
@@ -398,7 +508,7 @@ def matters_record_result(
     command: Sequence[str], request: str | None, rendered_dir: str, *,
     rows: dict[str, record.GenerationRow], events: list[str],
 ) -> subprocess.CompletedProcess[str] | None:
-    """Answer generation record statements without intercepting other worker SQL."""
+    """Answer generation statements and the empty binding record of a new stack."""
 
     if request is None or list(command) != worker.psql_argv(rendered_dir):
         return None
@@ -423,9 +533,27 @@ def matters_record_result(
         stderr = "NOTICE: INDEX_GENERATION:" + json.dumps({
             "name": name, "state": row.state, "outcome": outcome,
         })
+    elif "SELECT row_to_json(held)" in request:
+        events.append("record hold")
+        name = request.split("\n", 1)[0].removeprefix("\\set v_name '").removesuffix("'")
+        row = rows[name]
+        if row.state == "live":
+            row = rows[name] = replace(
+                row, state="building", lexical_built_at=None, dense_built_at=None,
+                built_at=None, promoted_at=None, clustered_at=None,
+            )
+        stdout = json.dumps(asdict(row)) if row.state == "building" else ""
     elif "SELECT row_to_json(generation) FROM public.index_generations" in request:
         events.append("record read")
         stdout = "".join(json.dumps(asdict(row)) + "\n" for row in rows.values())
+    elif "FROM public.kb_documents AS b" in request and "binding_ask(" in request:
+        events.append("record ask")
+        assert any(row.collection == "matters" and row.state == "live" for row in rows.values())
+        stdout = "0\n"
+    elif "FROM public.kb_documents b" in request and "FROM public.chunks" in request:
+        events.append("record bindings")
+    elif "FROM public.procrastinate_jobs" in request and "args->>'kb_id'" in request:
+        events.append("record jobs")
     else:
         return None
     return subprocess.CompletedProcess(list(command), 0, stdout, stderr)

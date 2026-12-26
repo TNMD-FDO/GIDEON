@@ -2,7 +2,6 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Final
 
 from gideon.host import owui, retention, site
 from gideon.host.render.owui import LEGAL_PIPE_ID
@@ -11,13 +10,11 @@ from gideon.host.sysio import Host, PathLike
 from gideon.improvement import keptfeedback, owuifeedback, sections
 from gideon.improvement.feedback import RatingsSource, SectionRatings
 
-_OFF: Final = "off"
-
 
 def rule(kept_turns: str, chats: str) -> tuple[RatingsSource, int, int]:
     """Return the source, the sections' window, and the span it covers whole."""
 
-    if kept_turns == _OFF:
+    if site.kept_turns_off(kept_turns):
         covered_days = retention.RETENTION_DAYS[chats]
         return "listed", min(sections.FEEDBACK_WINDOW_DAYS, covered_days), covered_days
     return "kept", sections.FEEDBACK_WINDOW_DAYS, retention.RETENTION_DAYS[kept_turns]

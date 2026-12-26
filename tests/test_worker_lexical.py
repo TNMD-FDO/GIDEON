@@ -84,8 +84,10 @@ def opinion_for() -> caselaw.NewOpinion:
     )
 
 
-# The lexical job reads every opinion column but the cluster's citation count, which it has no use for.
-LEXICAL_OPINION_FIELDS = tuple(item.name for item in fields(caselaw.NewOpinion) if item.name != "citation_count")
+# The lexical job has no use for citation counts or the reporter's family names.
+LEXICAL_OPINION_FIELDS = tuple(
+    item.name for item in fields(caselaw.NewOpinion) if item.name not in {"citation_count", "caption_family_names"}
+)
 
 
 def opinion_row(opinion: caselaw.NewOpinion) -> tuple[object, ...]:

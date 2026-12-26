@@ -19,7 +19,7 @@ from gideon.host.sysio import CompletedText, Host
 
 SecretKind = Literal["password", "minted", "key", "certificate"]
 """How a generated secret file is made."""
-RotationClass = Literal["rewrite", "remint", "role", "account", "seeded"]
+RotationClass = Literal["rewrite", "remint", "role", "account", "seeded", "repository"]
 """How a secret's value is held beyond its file, if anywhere.
 
 The command rotates seeded entries through the consumer's own CLI, resetting
@@ -100,6 +100,10 @@ class RotateResult:
 # reviewable without searching the renderer or Compose templates.
 SECRET_REGISTRY: Final[tuple[GeneratedSecret, ...]] = (
     GeneratedSecret("postgres_superuser_password", "password", False, "postgres", "role"),
+    GeneratedSecret(
+        "pgbackrest_repository_passphrase", "password", False,
+        "Postgres backup repository cipher", "repository",
+    ),
     GeneratedSecret("postgres_openwebui_password", "password", False, "Open WebUI database role", "role"),
     GeneratedSecret("postgres_gideon_password", "password", False, "GIDEON database role", "role"),
     GeneratedSecret(

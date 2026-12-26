@@ -33,8 +33,8 @@ TYPE_CASES = (
     TypeCase("fictitious-secret.docx", b"-----BEGIN PGP MESSAGE-----\nfictitious", "pgp", "encrypted"),
     TypeCase("fictitious-empty.wav", b"", "empty", "empty"),
     TypeCase("fictitious-zeros.png", bytes(64), "zeros", "zeros"),
-    TypeCase("fictitious-page.txt", b"%PDF-1.0\nfictitious", "pdf", "unlisted"),
-    TypeCase("fictitious-archive.json", b"PK\x03\x04fictitious", "zip", "unlisted"),
+    TypeCase("fictitious-page.txt", b"%PDF-1.0\nfictitious", "pdf", ACCEPTED_TYPES["pdf"]),
+    TypeCase("fictitious-archive.json", b"PK\x03\x04fictitious", "zip", ACCEPTED_TYPES["zip"]),
     TypeCase(
         "fictitious-phone-report.txt",
         zip_bytes({"report.xml": "<fictitious/>", "files/note.txt": "Fictitious note."}),
@@ -57,10 +57,27 @@ WORKBOOK_TYPE_CASES = (
     ),
     TypeCase(
         "fictitious-binary.xlsx", zip_bytes({"[Content_Types].xml": "", "xl/workbook.bin": ""}),
-        "zip", "unlisted",
+        "ooxml-package", "unlisted",
     ),
     TypeCase(
         "fictitious-other.xlsx", zip_bytes({"[Content_Types].xml": "", "invented/workbook.xml": ""}),
-        "zip", "unlisted",
+        "ooxml-package", "unlisted",
     ),
+    *(
+        TypeCase(
+            f"invented-{name}.txt", zip_bytes({"[Content_Types].xml": "", part: "<invented/>"}),
+            "ooxml-package", "unlisted",
+        )
+        for name, part in (
+            ("word", "word/document.xml"), ("presentation", "ppt/presentation.xml"),
+            ("xps", "Documents/1/FixedDoc.fdoc"),
+        )
+    ),
+    TypeCase(
+        "invented-letter.csv",
+        zip_bytes({"mimetype": "application/vnd.oasis.opendocument.text",
+                   "META-INF/manifest.xml": "<invented/>", "content.xml": "<invented/>"}),
+        "opendocument", "unlisted",
+    ),
+    TypeCase("invented-java.xlsx", zip_bytes({"META-INF/MANIFEST.MF": "Invented"}), "zip", ACCEPTED_TYPES["zip"]),
 )

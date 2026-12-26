@@ -199,7 +199,7 @@ def settle(request: TurnRequest, *, reranker: bool) -> SettledTurn:
         raise TurnFailure(State.STAGE_NOT_BUILT, "stop_after")
     if isinstance(evidence, frozen.FrozenEvidence) and len(evidence.passages) > config["final_k"]:
         raise TurnFailure(State.INVALID_REQUEST, "evidence")
-    if request.kb_ids:
+    if request.kb_ids and request.stop_after != "retrieve":
         raise TurnFailure(State.KB_IDS_NOT_BUILT, "kb_ids")
     analysis_repair = None
     release_unit = None

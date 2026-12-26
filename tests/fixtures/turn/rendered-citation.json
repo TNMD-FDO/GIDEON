@@ -1,5 +1,5 @@
 {
-  "citation_format": 16,
+  "citation_format": 17,
   "defaults": {
     "number": 1,
     "chunk_id": "example-chunk",
@@ -830,9 +830,32 @@
         }
       },
       "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (reversed — see Mary Lantern, 6th Cir. 2026) [1]"
+    },
+    "caption with family names": {
+      "hit": {"case_name": "Fictitious Quillwhistle v. Fictitious Mosswicket", "family_names": ["Quillwhistle", "Mosswicket"]},
+      "expected": "Quillwhistle v. Mosswicket, 999 F.3d 42 (6th Cir. 2020) [1]"
+    },
+    "short caption with family names": {
+      "hit": {"case_name": "Fictitious Quillwhistle v. Fictitious Mosswicket", "family_names": ["Quillwhistle", "Mosswicket"]},
+      "short": true,
+      "expected": "Quillwhistle, 999 F.3d 42 [1]"
+    },
+    "negative pattern with family names": {
+      "hit": {
+        "risk": {
+          "state": "negative", "source": "pattern", "signal": "overruled", "qualifier": "none",
+          "name": "United States v. John Bureau", "court_form": "6th Cir.", "year": 2099,
+          "family_names": [null, "Bureau"]
+        }
+      },
+      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (overruled — see Bureau, 6th Cir. 2099) [1]"
     }
   },
   "names": {
+    "second party with a family name": {
+      "hit": {"case_name": "United States v. John Bureau", "family_names": [null, "Bureau"]},
+      "expected": "Bureau (6th Cir. 2020) [1]"
+    },
     "government first party": {
       "hit": {"number": 3, "case_name": "United States v. Burris", "decided_date": "2019-01-10"},
       "expected": "Burris (6th Cir. 2019) [3]"

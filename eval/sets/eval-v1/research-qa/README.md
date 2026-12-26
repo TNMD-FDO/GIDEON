@@ -116,24 +116,31 @@ Write the keys in the order shown. A rewrite carries no `expected`, `gold`, or
 
 ## Candidates intake
 
-Create the directory for the next set version under `eval/sets` in the checkout.
-When you prepare that version, copy the released version's
-`judgments/queries.jsonl` into the same relative path in the new directory.
-This preserves the existing queries and lets the intake continue their id
-series. The intake requires the target directory and queries file to exist and
-refuses the released version.
-Run a preview from the checkout on the server, choosing the category that fits
-what the questions ask for. The example uses `eval-v2` as the next version.
+Append reviewed questions to the released evaluation set, `eval-v1`. Run a
+preview from the checkout on the server and choose the category that fits
+what the questions ask for.
 
 ```sh
-sudo python3 -B -m tools.judgments.candidates --set eval-v2 --category synthesis --dry-run
+sudo python3 -B -m tools.judgments.candidates --set eval-v1 --category synthesis --dry-run
 ```
+
+To target a later version, copy the released version's
+`judgments/queries.jsonl` into the same relative location in that version's
+directory. If the release has `research-qa/candidates.jsonl`, copy it too.
+This keeps the query ids in order and each candidate query paired with its
+case. Run the same command with the later version's name after `--set`.
+
+Before reading the candidates file, the intake checks that the public export
+omits both files, the candidate id lists and their references. If any would
+be public, the intake stops even on a preview. Add the paths in the refusal
+to `EXCLUDED_PREFIXES` in `tools/exportboundary.py` and the corresponding
+`export-ignore` lines to `.gitattributes`, then retry.
 
 The supplied `--category` applies to every block unless you override it with
 `--as BLOCK-ID=category`. Repeat `--as` for different block ids from the candidates
 file. Case ids continue past the highest id in the shared series in the released
 set and the target version. For a separate set root, `--set-root` takes a directory
-outside every checkout that already contains the next version's directory.
+outside every checkout that already contains the target version's directory.
 
 The preview shows the proposed case ids, categories, and paired query ids. A
 refusal names the block number and shows how to fix the problem, with flag kinds
@@ -160,12 +167,15 @@ to `judgments/queries.jsonl` in the target version. The query carries the same
 question, labels, seed, and review, and takes the next `judgments-NNN` id. The intake
 leaves the candidates file in place.
 
-Without `--dry-run` the intake runs as root and holds the review lock from its
-read of the candidates file to its last write; a review sitting that is open
-refuses it, and it takes no lock for a preview. It writes the queries file, then
-the case file, and after both, under the checkout's own set root, whether
-`--set-root` is omitted or names that root, it marks each block it took by
-rewriting its first line from `# reviewed <role-id> <date>` to
+A preview and an append both lock the target's `judgments` directory so that
+two intakes cannot assign the same query id. If another intake holds the lock,
+wait for it to finish and retry. An append also runs as root and holds the
+review lock from the time it reads the candidates file through its last write.
+Wait for any open review sitting to finish before appending.
+
+The intake writes the queries file first and the case file second. When
+`--set-root` names the checkout's own set root or you omit it, the intake
+marks each block it took. It changes the first line from `# reviewed <role-id> <date>` to
 `# taken <eval-vN> <role-id> <date>`, the rest of the line unchanged, in one
 write. A taken block is passed over by later runs and cannot be named by `--as`;
 the summary counts the blocks passed over and the blocks marked. If the mark
@@ -181,29 +191,31 @@ and that case's query, no other case or query asking it and no taken block
 claiming it, is judged again and rebuilt under the run's options with the stored
 case's and query's ids. When the rebuilt case and query equal the stored ones key
 for key, the block is shown as already held with both ids, appended nowhere, and
-marked with the run's other blocks. Run the retry with the first run's
-`--category` and `--as`: a rebuilt case or query that differs is refused by a row
-naming its id and the differing keys, and nothing is written. Otherwise remove
-the stored case and every line after it from `research-qa/candidates.jsonl`, and
-its query and every line after it from `judgments/queries.jsonl`, so the blocks
-of the run that stopped are taken again whole. When those lines reach a question
-a block marked taken for the target version asks, the refusal names that block
-and offers only the repeat under the first run's options.
+marked with the run's other blocks. Use the first run's `--category` and
+`--as` options. If either record differs, the intake names its id and the
+differing keys and writes nothing.
 
-The preview and the success summary print an export notice for each file the
-export would include. The notices cover
-`eval/sets/<version>/research-qa/candidates.jsonl` and
-`eval/sets/<version>/judgments/queries.jsonl`. Add the listed paths to
-`EXCLUDED_PREFIXES` in `tools/exportboundary.py` and add their `export-ignore`
-lines to `.gitattributes` in the same commit as the appended records.
+Keep every line and id if an attorney added a query after the paired query
+or if a block marked taken depends on those lines. In either case, retry with
+the first run's options. If the refusal offers removal, you can instead remove
+the stored case and all following lines from `research-qa/candidates.jsonl`.
+Remove its query and all following lines from `judgments/queries.jsonl` at the
+same time so the files still match.
 
-After switching the checkout to the new evaluation set version, build the
-[cited pool](../judgments/README.md#the-cited-pool) for candidates with recorded
-authorities. Check that its `set` row names the new version. Build packets from
-the pool and take back the attorneys' grades before drafting. The draft uses
-passages graded 2 or 3. Use the retrieval pool for questions that still need
-passages to grade, then use the sign-off kit below to draft and send the answers
-for sign-off.
+After an append to the checkout's released version, the summary prints the
+line count and SHA-256 digest of `judgments/queries.jsonl`. Add the printed
+pair to `PINNED_PREFIXES` in `tests/test_judgments_queries.py` in the
+same commit as the appended records. A retry that only marks the blocks
+prints the current pair too. Add it if absent, since an attorney may already
+have recorded it after appending a query. Previews and runs against a separate
+set root or a later version print no pair.
+
+Build the [cited pool](../judgments/README.md#the-cited-pool) for candidates
+with recorded authorities. Check that its `set` row names the target version.
+Build packets from the pool and take back the attorneys' grades before drafting.
+The draft uses passages graded 2 or 3. Use the retrieval pool for questions
+that still need passages to grade, then use the sign-off kit below to draft and
+send the answers for sign-off.
 
 ## The categories
 

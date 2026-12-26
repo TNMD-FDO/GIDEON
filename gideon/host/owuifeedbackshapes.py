@@ -1,11 +1,12 @@
 """The pinned Open WebUI's feedback record as GIDEON reads it.
 
-The list route and record were read from ``routers/evaluations.py`` and
+The list and ids routes and the record by id were read from ``routers/evaluations.py`` and
 ``models/feedbacks.py`` at the pinned tag, the thumb integers and down reasons
-from ``ResponseMessage.svelte`` and ``RateComment.svelte``. Two readers share
-these shapes: the retention sweep's listing and the nightly capture of rated
-Legal turns. Every reader here answers what it found, so each caller keeps
-its own acceptance rule and refusal.
+from ``ResponseMessage.svelte`` and ``RateComment.svelte``. The retention sweep's
+feedback and chat reads, the nightly capture of rated Legal turns, the kept-turn
+exits, the list adapter in ``gideon/improvement/owuifeedback.py``, and the turn
+module's chat reads share these shapes. Every reader here answers what it found,
+so each caller keeps its own acceptance rule and refusal.
 """
 
 import re
@@ -15,9 +16,12 @@ from typing import Final
 from urllib.parse import quote
 
 FEEDBACK_LIST_ROUTE: Final[str] = "/api/v1/evaluations/feedbacks/list"
-# An admin session may delete any account's row here; the frontend answers true.
+# The administrator's ids route is unpaged and joins no table.
+FEEDBACK_IDS_ROUTE: Final[str] = "/api/v1/evaluations/feedbacks/all/ids"
+# An admin session may read or delete any account's row here. Deletion answers true.
 FEEDBACK_DELETE_ROUTE: Final[str] = "/api/v1/evaluations/feedback"
 FEEDBACK_DELETE_CONFIRMATION: Final[bool] = True
+CHAT_ROUTE: Final[str] = "/api/v1/chats/"
 ITEMS_KEY: Final[str] = "items"
 TOTAL_KEY: Final[str] = "total"
 RATING_TYPE: Final[str] = "rating"
@@ -97,6 +101,10 @@ def delete_path(feedback_id: str) -> str:
     return f"{FEEDBACK_DELETE_ROUTE}/{quote(feedback_id, safe='')}"
 
 
+def chat_path(chat_id: str) -> str:
+    return f"{CHAT_ROUTE}{quote(chat_id, safe='')}"
+
+
 def read_envelope(body: object) -> tuple[list[object], int] | None:
     if not isinstance(body, Mapping):
         return None
@@ -107,7 +115,15 @@ def read_envelope(body: object) -> tuple[list[object], int] | None:
     return items, total
 
 
+def read_ids(body: object) -> list[object] | None:
+    return body if isinstance(body, list) else None
+
+
 def read_listed_item(item: object) -> ListedItem:
+    """Read a listed item, ids row, or record by id from the pinned tag's
+    ``routers/evaluations.py`` and ``models/feedbacks.py``.
+    """
+
     if not isinstance(item, Mapping):
         return ListedItem()
     data = item.get(DATA_KEY)
@@ -196,7 +212,7 @@ FROM (
             ) AS snapshot_fields
             CROSS JOIN LATERAL (SELECT messages->{MESSAGE_ID_KEY} AS rated_message) AS rated
         )
-        ELSE json_build_object('{ID_KEY}', {ID_KEY}, '{UNREADABLE_KEY}', true)
+        ELSE json_build_object('{ID_KEY}', {ID_KEY}, '{UNREADABLE_KEY}', true, '{UPDATED_AT_KEY}', {UPDATED_AT_KEY})
         END
     FROM classified
     WHERE readable IS NOT NULL

@@ -18,11 +18,12 @@ from derivedstores_fake import (
     matters_generation,
     matters_record_result,
 )
+from forms_harness import command_form
 from test_host_import_boundary import absolute_targets, iter_imports, violations
 from test_index_record import row_for
 
-from gideon.host import models, report, site
-from gideon.host.index import matters, matterslayout, record
+from gideon.host import backupset, models, report, site
+from gideon.host.index import bindingcheck, matters, matterslayout, record
 from gideon.host.render import worker
 from gideon.host.render.opensearch import OPENSEARCH_SERVICE_NAME
 from gideon.host.render.qdrant import QDRANT_SERVICE_NAME
@@ -132,12 +133,21 @@ class MattersHost(RealHost):
         })
         self.kill_after: str | None = None
         self.race_live: record.GenerationRow | None = None
+        self.fail_event: str | None = None
+        self.asked = 0
 
     def read_text(self, path: PathLike, *, encoding: str = "utf-8") -> str:
         name = os.fspath(path)
         if name not in self.files:
             raise FileNotFoundError(name)
         return self.files[name]
+
+    def exists(self, path: PathLike) -> bool:
+        return os.fspath(path) in self.files
+
+    def unlink(self, path: PathLike, *, missing_ok: bool = False) -> None:
+        if self.files.pop(os.fspath(path), None) is None and not missing_ok:
+            raise FileNotFoundError(path)
 
     def run(
         self, argv: Command, *, check: bool = False, input: str | None = None,
@@ -152,6 +162,11 @@ class MattersHost(RealHost):
         if reply is None:
             reply = self.stores.result(argv, input, RENDERED, files=self.files)
         assert reply is not None, argv
+        if self.stores.events[-1] == self.fail_event:
+            reply.returncode = 3
+            reply.stderr = "fictitious private record error"
+        elif self.stores.events[-1] == "record ask":
+            reply.stdout = f"{self.asked}\n"
         if self.kill_after == self.stores.events[-1]:
             self.kill_after = None
             raise KeyboardInterrupt
@@ -173,8 +188,8 @@ class Ensure(unittest.TestCase):
         self.dense_create = f"{QDRANT_SERVICE_NAME} PUT /collections/{self.name}"
         self.payload_create = f"{QDRANT_SERVICE_NAME} PUT /collections/{self.name}/index?wait=true"
 
-    def ensure(self, host: MattersHost) -> matters.EnsureResult:
-        return matters.ensure_generation(host, RENDERED, ROOT, SITE_PATH, command_path="apply")
+    def ensure(self, host: MattersHost, *, carry_check: bool = False) -> matters.EnsureResult:
+        return matters.ensure_generation(host, RENDERED, ROOT, SITE_PATH, command_path="apply", carry_check=carry_check)
 
     def assert_refused(self, host: MattersHost, problem: str, fix: str = "index report") -> None:
         result = self.ensure(host)
@@ -218,17 +233,24 @@ class Ensure(unittest.TestCase):
         )
         host = MattersHost([corpus])
         result = self.ensure(host)
-        self.assertEqual(result, matters.EnsureResult(self.name, "created"))
+        points = bindingcheck.summarize(bindingcheck.Judgement({}, 0, 0))
+        self.assertEqual(result, matters.EnsureResult(self.name, "created", points=points))
         self.assertIn(self.name, result.clause)
         self.assertIn("created and live", result.clause)
+        self.assertEqual(result.clause, f"matters {self.name}: created and live; {bindingcheck.binding_clause(points)}")
         self.assert_live(host)
         self.assertEqual(host.rows[corpus.gen_id], corpus)
         self.assertEqual(host.stores.events, [
             "record read", "record insert", self.lexical_read, self.dense_read,
             f"{OPENSEARCH_SERVICE_NAME} PUT /{self.name}", self.dense_create, self.dense_read,
-            *[self.payload_create for _ in matterslayout.PAYLOAD_INDEXES], self.dense_read, "record make live",
+            *[self.payload_create for _ in matterslayout.PAYLOAD_INDEXES], self.dense_read,
+            f"{QDRANT_SERVICE_NAME} POST /collections/{self.name}/points/scroll",
+            f"{OPENSEARCH_SERVICE_NAME} POST /{self.name}/_refresh",
+            f"{OPENSEARCH_SERVICE_NAME} POST /{self.name}/_search",
+            "record bindings", "record jobs", "record make live",
             f"{OPENSEARCH_SERVICE_NAME} GET /_alias/{self.collection}", f"{QDRANT_SERVICE_NAME} GET /aliases",
             f"{OPENSEARCH_SERVICE_NAME} POST /_aliases", f"{QDRANT_SERVICE_NAME} POST /collections/aliases",
+            "record ask",
         ])
         self.assertEqual(host.stores.writes[:2], [
             (OPENSEARCH_SERVICE_NAME, "PUT", f"/{self.name}", matterslayout.INDEX_BODY),
@@ -237,6 +259,161 @@ class Ensure(unittest.TestCase):
         self.assertEqual([body for _, _, path, body in host.stores.writes if path.endswith("/index?wait=true")], [
             {"field_name": field, "field_schema": schema} for field, schema in matterslayout.PAYLOAD_INDEXES.items()
         ])
+
+    def test_standing_build_repairs_points_before_promotion_then_reports_the_live_ask(self) -> None:
+        host = MattersHost([matters_generation(self.space.id)])
+        private = "a" * 64
+        host.stores.points = [{"kb_id": "fictitious-matter", "doc_id": private}]
+        host.stores.documents = list(host.stores.points)
+        host.asked = 2
+        result = self.ensure(host)
+        self.assert_live(host)
+        self.assertEqual(result.outcome, "made-live")
+        self.assertIsNone(result.problem)
+        self.assertIsNone(result.held_problem)
+        assert result.points is not None
+        self.assertEqual((result.points.unbound, result.points.dense_deleted, result.points.lexical_deleted), (1, 1, 1))
+        self.assertEqual(result.points.asked, host.asked)
+        self.assertEqual(result.clause, f"matters {self.name}: made live; {bindingcheck.binding_clause(result.points)}")
+        self.assertNotIn(private, repr(result))
+        self.assertEqual((host.stores.points, host.stores.documents), ([], []))
+        promoted = host.stores.events.index("record make live")
+        self.assertEqual(host.stores.events[promoted - 2:promoted], [
+            f"{QDRANT_SERVICE_NAME} POST /collections/{self.name}/points/count",
+            f"{OPENSEARCH_SERVICE_NAME} POST /{self.name}/_count",
+        ])
+        self.assertEqual(host.stores.events[-3:], [
+            f"{OPENSEARCH_SERVICE_NAME} POST /_aliases", f"{QDRANT_SERVICE_NAME} POST /collections/aliases", "record ask",
+        ])
+
+    def test_failed_check_refuses_or_is_held_and_the_rerun_finishes_the_same_row(self) -> None:
+        for carry in (False, True):
+            with self.subTest(carry=carry):
+                host = MattersHost()
+                host.fail_event = "record jobs"
+                result = self.ensure(host, carry_check=carry)
+                self.assertEqual(host.rows[self.name].state, "building")
+                self.assertIsNone(result.points)
+                self.assertFalse(any(host.stores.aliases.values()))
+                self.assertEqual(host.stores.events[-1], "record jobs")
+                self.assertNotIn("record make live", host.stores.events)
+                self.assertFalse(any("_alias" in event or "record ask" in event for event in host.stores.events))
+                if carry:
+                    self.assertEqual(result.outcome, "held")
+                    self.assertEqual(result.clause, f"matters {self.name}: held, points unchecked")
+                    self.assertIsNone(result.problem)
+                    problem = result.held_problem
+                else:
+                    self.assertEqual(result.outcome, "refused")
+                    self.assertIsNone(result.held_problem)
+                    problem = result.problem
+                assert isinstance(problem, report.Problem)
+                self.assertIn(report.command("apply"), problem.fix)
+                self.assertNotIn("fictitious private record error", repr(result))
+                host.fail_event = None
+                resumed = self.ensure(host, carry_check=carry)
+                self.assertEqual(resumed.outcome, "made-live")
+                self.assert_live(host)
+                self.assertEqual(host.stores.events.count("record bindings"), 2)
+                for event in ("record insert", "record make live", "record ask"):
+                    self.assertEqual(host.stores.events.count(event), 1)
+
+    def test_alias_failure_after_promotion_does_not_ask_or_carry_the_refusal(self) -> None:
+        host = MattersHost()
+        host.fail_event = f"{QDRANT_SERVICE_NAME} POST /collections/aliases"
+        result = self.ensure(host, carry_check=True)
+        self.assertEqual(result.outcome, "refused")
+        self.assertIsInstance(result.problem, report.Problem)
+        self.assertIsNone(result.held_problem)
+        self.assertEqual(host.rows[self.name].state, "live")
+        self.assertEqual(host.stores.events[-1], host.fail_event)
+        self.assertNotIn("record ask", host.stores.events)
+        # A retried apply would find the row live and skip the check and the ask.
+        assert result.problem is not None
+        self.assertIn(report.command("index level --repair"), result.problem.fix)
+        self.assertTrue(result.problem.fix.endswith(f"Then run {report.command('apply')} again."))
+
+    def test_failed_ask_refuses_with_repair_after_promotion_even_when_carrying_checks(self) -> None:
+        for installed in (True, False):
+            with self.subTest(installed=installed), command_form(installed):
+                host = MattersHost()
+                host.fail_event = "record ask"
+                result = self.ensure(host, carry_check=True)
+                self.assert_live(host)
+                self.assertEqual(result.outcome, "refused")
+                self.assertIsNone(result.held_problem)
+                self.assertIsNotNone(result.points)
+                assert result.problem is not None
+                self.assertIn(report.command("index level --repair"), result.problem.fix)
+                self.assertTrue(result.problem.fix.endswith(f"Then run {report.command('apply')} again."))
+                self.assertNotIn("fictitious private record error", repr(result))
+                host.fail_event = None
+                host.stores.events.clear()
+                self.assertEqual(self.ensure(host), matters.EnsureResult(self.name, "live"))
+                self.assertNotIn("record ask", host.stores.events)
+                self.assertNotIn("record bindings", host.stores.events)
+
+    def test_unchecked_mark_holds_a_live_row_checks_it_and_clears_the_mark(self) -> None:
+        marker = backupset.UNCHECKED_MATTERS_MARKER
+        host = self.ready()
+        host.files[str(marker)] = "restore\n"
+        result = matters.ensure_generation(
+            host, RENDERED, ROOT, SITE_PATH, command_path="apply", carry_check=True, unchecked_marker=marker,
+        )
+        self.assertEqual(result.outcome, "made-live", result.problem)
+        self.assert_live(host)
+        steps = ["record hold", "record bindings", "record make live", "record ask"]
+        self.assertEqual([event for event in host.stores.events if event in steps], steps)
+        self.assertNotIn(str(marker), host.files)
+        host.stores.events.clear()
+        again = matters.ensure_generation(
+            host, RENDERED, ROOT, SITE_PATH, command_path="apply", carry_check=True, unchecked_marker=marker,
+        )
+        self.assertEqual(again, matters.EnsureResult(self.name, "live"))
+        self.assertNotIn("record hold", host.stores.events)
+
+    def test_mark_holds_another_layouts_live_row_and_refuses_unchecked(self) -> None:
+        marker = backupset.UNCHECKED_MATTERS_MARKER
+        name = f"{matterslayout.COLLECTION_NAME}__m{matterslayout.LAYOUT_NUMBER + 1}__{self.space.id}"
+        foreign = replace(matters_generation(self.space.id, "live"), gen_id=name, inputs_hash="0" * 64)
+        host = MattersHost([foreign])
+        host.files[str(marker)] = "restore\n"
+        result = matters.ensure_generation(
+            host, RENDERED, ROOT, SITE_PATH, command_path="apply", carry_check=True, unchecked_marker=marker,
+        )
+        self.assertEqual(result.outcome, "refused")
+        assert result.problem is not None
+        self.assertIn(name, result.problem.problem)
+        self.assertEqual(host.rows[name].state, "building")
+        self.assertNotIn("record make live", host.stores.events)
+        self.assertIn(str(marker), host.files)
+
+    def test_failed_check_under_the_mark_keeps_the_mark_and_the_hold(self) -> None:
+        marker = backupset.UNCHECKED_MATTERS_MARKER
+        host = self.ready()
+        host.files[str(marker)] = "restore\n"
+        host.fail_event = "record bindings"
+        result = matters.ensure_generation(
+            host, RENDERED, ROOT, SITE_PATH, command_path="apply", carry_check=True, unchecked_marker=marker,
+        )
+        self.assertEqual(result.outcome, "held")
+        self.assertEqual(host.rows[self.name].state, "building")
+        self.assertIn(str(marker), host.files)
+
+    def test_second_building_row_refuses_before_any_store_or_check_even_with_carry(self) -> None:
+        old = matters_generation("fictitious-older-space")
+        current = matters_generation(self.space.id)
+        for rows in ([current, old], [old, current]):
+            with self.subTest(first=rows[0].gen_id):
+                host = MattersHost(rows)
+                result = self.ensure(host, carry_check=True)
+                self.assertEqual(result.outcome, "refused")
+                assert result.problem is not None
+                self.assertIn(current.gen_id, result.problem.problem)
+                self.assertIn(old.gen_id, result.problem.problem)
+                self.assertIn(report.command("index report"), result.problem.fix)
+                self.assertIsNone(result.held_problem)
+                self.assertEqual(host.stores.events, ["record read"])
 
     def test_live_rerun_writes_nothing_and_converges_stale_aliases(self) -> None:
         host = self.ready()
@@ -292,6 +469,8 @@ class Ensure(unittest.TestCase):
                 for store in (OPENSEARCH_SERVICE_NAME, QDRANT_SERVICE_NAME):
                     self.assertEqual(host.stores.aliases[store][self.collection], (old.gen_id,))
                 self.assertNotIn("record make live", host.stores.events)
+                self.assertNotIn("record bindings", host.stores.events)
+                self.assertNotIn("record ask", host.stores.events)
                 if not first:
                     self.assertEqual(host.stores.writes, [])
                 host.stores.writes.clear()
@@ -317,7 +496,10 @@ class Ensure(unittest.TestCase):
         host = MattersHost()
         other = matters_generation("fictitious-racing-space", "live")
         host.race_live = other
-        self.assertEqual(self.ensure(host), matters.EnsureResult(self.name, "building"))
+        result = self.ensure(host)
+        self.assertEqual(result.outcome, "building")
+        self.assertIsNotNone(result.points)
+        self.assertNotIn("record ask", host.stores.events)
         self.assertEqual(host.rows[self.name].state, "building")
         self.assertEqual(host.rows[other.gen_id].state, "live")
         self.assertFalse(any(host.stores.aliases.values()))
@@ -394,7 +576,7 @@ class Ensure(unittest.TestCase):
             self.ensure(host)
         self.assertEqual(host.rows[self.name].state, "building")
         self.assertEqual(host.stores.writes, [])
-        self.assertEqual(self.ensure(host).outcome, "created")
+        self.assertEqual(self.ensure(host).outcome, "made-live")
         self.assert_live(host)
         self.assertEqual(host.stores.events.count("record insert"), 1)
 
@@ -412,7 +594,7 @@ class Ensure(unittest.TestCase):
                 self.assertEqual(len(present), int(kill_after == self.payload_create))
                 host.stores.writes.clear()
                 host.stores.events.clear()
-                self.assertEqual(self.ensure(host).outcome, "created")
+                self.assertEqual(self.ensure(host).outcome, "made-live")
                 self.assert_live(host)
                 self.assertEqual([
                     body for _, method, _, body in host.stores.writes if method == "PUT"
@@ -420,8 +602,9 @@ class Ensure(unittest.TestCase):
                     {"field_name": field, "field_schema": schema}
                     for field, schema in matterslayout.PAYLOAD_INDEXES.items() if field not in present
                 ])
-                promoted = host.stores.events.index("record make live")
-                self.assertEqual(host.stores.events[promoted - 1], self.dense_read)
+                scroll = host.stores.events.index(f"{QDRANT_SERVICE_NAME} POST /collections/{self.name}/points/scroll")
+                self.assertEqual(host.stores.events[scroll - 1], self.dense_read)
+                self.assertLess(scroll, host.stores.events.index("record make live"))
 
     def test_completed_payload_write_without_tenant_readback_refuses_promotion(self) -> None:
         host = MattersHost()
@@ -432,7 +615,7 @@ class Ensure(unittest.TestCase):
         self.assertFalse(any(host.stores.aliases.values()))
         host.stores.unconfirmed_fields.clear()
         host.stores.writes.clear()
-        self.assertEqual(self.ensure(host).outcome, "created")
+        self.assertEqual(self.ensure(host).outcome, "made-live")
         self.assert_live(host)
         self.assertEqual([body for _, method, _, body in host.stores.writes if method == "PUT"], [
             {"field_name": "kb_id", "field_schema": matterslayout.PAYLOAD_INDEXES["kb_id"]},

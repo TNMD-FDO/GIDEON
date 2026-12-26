@@ -45,7 +45,7 @@ class Chip:
 def render_name(hit: CitationHit) -> str:
     """Render the party's surname form, court, year, and marker for a source chip."""
 
-    party = source_party(hit.case_name) if hit.case_name else ""
+    party = source_party(hit.case_name, hit.family_names) if hit.case_name else ""
     if not party:
         return render_citation(hit)
 

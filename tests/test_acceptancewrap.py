@@ -49,7 +49,8 @@ class Refusals(_AcceptanceFixture):
         tag = self.tag
         cases = ((), ("main",), (self.commit,), (str(self.primary),), ("v9875.01.0",),
                  ("v9875.1.0\n",), (tag, "--out", "/example"), (tag, "--name", "example"),
-                 (tag, "--keep"), (tag, "--dry-run"), (tag, "--unknown"), (tag, "extra"),
+                 (tag, "--keep"), (tag, "--dry-run"), (tag, "--synthetic-site"),
+                 (tag, "--unknown"), (tag, "extra"),
                  (tag, "--cotenant", "beside"), (tag, "--pair"), (tag, "--pair=before"),
                  (tag, "--full-restore", "--pair", "before"), (tag, "--full-restore", "--full-restore"),
                  (tag, "--cotenant", "before", "--cotenant", "after"),

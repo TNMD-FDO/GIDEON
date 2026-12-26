@@ -11,7 +11,6 @@ from typing import Final, cast
 
 from gideon.evaluation import signoffs, synthetic
 from gideon.evaluation.evalset import (
-    RESEARCH_QA_ID_PATTERN,
     REWRITE_ORIGIN,
     SET_ROOT,
     LoadedSet,
@@ -102,7 +101,9 @@ def _assert_pinned_prefixes(
 
 def _unsigned_harvest_ids(loaded: LoadedSet) -> set[str]:
     return {
-        case_id for case_id in loaded.unsigned_ids if RESEARCH_QA_ID_PATTERN.fullmatch(case_id)
+        case_id for case_id in loaded.unsigned_ids
+        if loaded.cases_by_id[case_id]["suite"] == "research-qa"
+        and case_origin(loaded.cases_by_id[case_id]) == "harvest"
     }
 
 
@@ -149,8 +150,7 @@ class ResearchQAContract(unittest.TestCase):
     def test_seeds_equal_the_judgments_harvest_seeds_in_order(self) -> None:
         query_seeds: list[object] = []
         for value in self._queries():
-            labels = value.get("labels")
-            if isinstance(labels, list) and labels and labels[0] == "harvest":
+            if case_origin(value) == "harvest":
                 query_seeds.append(value.get("seed"))
         case_seeds = tuple(value.get("seed") for value in self.cases)
         self.assertEqual(case_seeds, tuple(query_seeds))
@@ -215,7 +215,7 @@ class ResearchQAContract(unittest.TestCase):
 
 
 class UnsignedResearchCases(unittest.TestCase):
-    """The unsigned research cases are the harvest that the tree carries, less the signed."""
+    """Unsigned harvest cases follow the harvest file and its sign-offs."""
 
     def test_harvest_cases_without_signoffs_are_exactly_the_unsigned_harvest_cases(self) -> None:
         court_map = load_court_map(ROOT / "courts.yaml").court_map
@@ -223,11 +223,17 @@ class UnsignedResearchCases(unittest.TestCase):
         result = load_set(ROOT / SET_ROOT, court_map.courts)
         self.assertTrue(result.ok, result.findings)
         assert result.loaded is not None
-        harvest = () if absent_from_export(CASES_PATH, ROOT) else _read_lines(ROOT / CASES_PATH)
-        harvest_ids = {case["id"] for case in harvest}
-        signed_ids = {record.case_id for record in result.loaded.signoffs}
-        self.assertEqual(_unsigned_harvest_ids(result.loaded), harvest_ids - signed_ids)
-        self.assertEqual(result.loaded.unsigned_reference_ids, frozenset())
+        assert_unsigned_harvest(self, ROOT, result.loaded)
+
+
+def assert_unsigned_harvest(test: unittest.TestCase, root: Path, loaded: LoadedSet) -> None:
+    """Match the unsigned harvest exactly to the rows carried without sign-offs."""
+
+    harvest = () if absent_from_export(CASES_PATH, root) else _read_lines(root / CASES_PATH)
+    harvest_ids = {case["id"] for case in harvest}
+    signed_ids = {record.case_id for record in loaded.signoffs}
+    test.assertEqual(_unsigned_harvest_ids(loaded), harvest_ids - signed_ids)
+    test.assertEqual(loaded.unsigned_reference_ids, frozenset())
 
 
 class SignoffsContract(unittest.TestCase):

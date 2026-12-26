@@ -18,6 +18,7 @@ from zoneinfo import ZoneInfo
 from gideon.host import (
     announcesync,
     backuplock,
+    backupset,
     cotenants,
     derivedstores,
     egress,
@@ -123,6 +124,8 @@ class _ApplyContext:
     references: tuple[str, ...]
     judgment: RecreateJudgment
     applied: AppliedManifest | None
+    repository_empty: bool = False
+    held_problem: report.Problem | None = None
 
 
 class ApplyHost(LockingHost, ReadBytesHost, Protocol):
@@ -914,6 +917,7 @@ def _stores_stage(
         pgbackrest.ensure_repository,
         pgbackrest.ensure_stanza,
         pgbackrest.check,
+        pgbackrest.archive_history,
     ):
         operation_result = operation(io, rendered_dir)
         if not operation_result.ok:
@@ -923,12 +927,25 @@ def _stores_stage(
                 operation_result.problem or "pgBackRest convergence failed",
                 operation_result.fix,
             )
+    found = pgbackrest.info(io, rendered_dir)
+    cipher_problem = pgbackrest.require_cipher(found)
+    if cipher_problem is not None:
+        return StageResult("stores", False, cipher_problem.problem, cipher_problem.fix)
+    context.repository_empty = not found.has_backup
     generation = matters.ensure_generation(
         io, rendered_dir, Path(context.inputs.checkout), site_path,
-        command_path="apply", profile=context.inputs.profile,
+        command_path="apply", profile=context.inputs.profile, carry_check=True,
+        unchecked_marker=backupset.UNCHECKED_MATTERS_MARKER,
     )
     if generation.problem is not None:
         return StageResult("stores", False, generation.problem.problem, generation.problem.fix)
+    if generation.outcome == "held":
+        # Let the other services come up before reporting the held generation at verify.
+        assert generation.held_problem is not None
+        context.held_problem = report.Problem(
+            f"{generation.clause}: {generation.held_problem.problem}",
+            f"Run {report.command('index level --repair')}, then run {report.command('apply')} again.",
+        )
     changes: list[str] = []
     if result.created_roles:
         changes.append(f"created roles: {', '.join(result.created_roles)}")
@@ -940,7 +957,12 @@ def _stores_stage(
         changes.append(
             f"applied migrations: {', '.join(result.applied_migrations)}"
         )
-    changes.append(f"pgBackRest stanza {pgbackrest.STANZA} current; archiving verified")
+    changes.append(
+        f"pgBackRest stanza {pgbackrest.STANZA} current; archiving verified; "
+        f"repository cipher {found.cipher}"
+    )
+    if context.repository_empty:
+        changes.append("repository holds no backup; a full backup is due")
     changes.append(generation.clause)
     return StageResult(
         "stores",
@@ -1007,6 +1029,7 @@ def _apply_manifest_stage(
     sleep: Callable[[float], None],
     client_factory: Callable[..., owui.Client],
     *,
+    site_path: PathLike,
     now: datetime | None,
 ) -> StageResult:
     try:
@@ -1078,7 +1101,7 @@ def _apply_manifest_stage(
     config = context.inputs.site
     synced = announcesync.sync(
         io, rendered_dir, hostname=config.hostname, timezone=ZoneInfo(config.office.timezone),
-        kept_turns=config.retention.kept_turns,
+        site_path=site_path,
         now=now if now is not None else datetime.now(UTC), client_factory=client_factory,
     )
     if isinstance(synced, report.Problem):
@@ -1242,6 +1265,8 @@ def _verify_stage(
             grafana_ready.problem or "Grafana is not ready",
             _logs_fix(rendered_dir, "grafana"),
         )
+    if context.held_problem is not None:
+        return StageResult("verify", False, context.held_problem.problem, context.held_problem.fix)
     verify_detail = (
         "Compose services are running, ingress is verified, and Open WebUI and Grafana are ready"
     )
@@ -1480,6 +1505,7 @@ def converge(
     grafana_client_factory: Callable[..., grafana.Client] | None,
     prune_images: bool = False,
     announce: Callable[[_ApplyContext], StageResult] | None = None,
+    on_success: Callable[[_ApplyContext], None] | None = None,
     now: datetime | None = None,
 ) -> int:
     """Run apply's convergence stages after the command preconditions row."""
@@ -1560,7 +1586,7 @@ def converge(
     )
     start_stage("apply-manifest")
     apply_manifest_result = _apply_manifest_stage(
-        io, rendered_dir, context, sleep, factory, now=now,
+        io, rendered_dir, context, sleep, factory, site_path=site_path, now=now,
     )
     print_stage(apply_manifest_result)
     if not apply_manifest_result.ok:
@@ -1592,12 +1618,17 @@ def converge(
         io, rendered_dir, site_path, lock_path, models_path, root, context
     )
     print_stage(record_result)
-    if record_result.ok and prune_images:
+    if not record_result.ok:
+        return 1
+    if prune_images:
         start_stage("prune")
         prune_result = _prune_stage(io, context)
         print_stage(prune_result)
-        return int(not prune_result.ok)
-    return int(not record_result.ok)
+        if not prune_result.ok:
+            return 1
+    if on_success is not None:
+        on_success(context)
+    return 0
 
 
 def run_apply(
@@ -1652,7 +1683,12 @@ def run_apply(
     actual_egress = (
         checkout / "config" / "egress.yaml" if egress_path is None else egress_path
     )
-    raised: tuple[announcesync.RaiseHandle, str, ZoneInfo, str] | None = None
+    raised: tuple[announcesync.RaiseHandle, str, ZoneInfo] | None = None
+    repository_empty = False
+
+    def completed(context: _ApplyContext) -> None:
+        nonlocal repository_empty
+        repository_empty = context.repository_empty
 
     def announce(context: _ApplyContext) -> StageResult:
         nonlocal raised
@@ -1665,10 +1701,10 @@ def run_apply(
         timezone = ZoneInfo(config.office.timezone)
         handle, row = announcesync.raise_announcement(
             io, rendered_dir, command=report.command_name("apply"), hostname=config.hostname,
-            timezone=timezone, kept_turns=config.retention.kept_turns,
+            timezone=timezone, site_path=site_path,
             now=now if now is not None else datetime.now(UTC), client_factory=client_factory,
         )
-        raised = (handle, config.hostname, timezone, config.retention.kept_turns)
+        raised = (handle, config.hostname, timezone)
         return StageResult(row.name, row.ok, f"{row.detail} (disrupted services: {', '.join(disrupted)})", row.fix)
 
     try:
@@ -1677,7 +1713,7 @@ def run_apply(
             print_stage(StageResult("preconditions", False, problem.problem, problem.fix))
             return 1
         print_stage(preconditions_result)
-        return converge(
+        exit_code = converge(
             io,
             rendered_dir=rendered_dir,
             site_path=site_path,
@@ -1693,18 +1729,22 @@ def run_apply(
             grafana_client_factory=grafana_client_factory,
             prune_images=True,
             announce=announce,
+            on_success=completed,
             now=now,
         )
     finally:
         try:
             if raised is not None:
-                handle, hostname, timezone, kept_turns = raised
+                handle, hostname, timezone = raised
                 start_stage("clear")
                 cleared = announcesync.clear_announcement(
-                    io, rendered_dir, handle, hostname=hostname, timezone=timezone, kept_turns=kept_turns,
+                    io, rendered_dir, handle, hostname=hostname, timezone=timezone, site_path=site_path,
                     now=now if now is not None else datetime.now(UTC), client_factory=client_factory,
                 )
                 if cleared is not None:
                     print_stage(cleared)
         finally:
             backuplock.release_claim(io, lock_claim)
+    if exit_code == 0 and repository_empty:
+        print(report.next_step("backup run --full"))
+    return exit_code

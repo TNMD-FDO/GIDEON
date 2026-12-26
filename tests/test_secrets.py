@@ -15,6 +15,7 @@ from gideon.host import secrets as secrets_module
 from gideon.host.render.api import EXTRACTION_SECRET_NAME, UPLOAD_SECRET_NAME
 from gideon.host.render.command import _SMTP_PASSWORD_NAME
 from gideon.host.render.opensearch import OPENSEARCH_TURN_SECRET_NAME
+from gideon.host.render.pgbackrest import REPOSITORY_PASSPHRASE_NAME
 from gideon.host.render.proxy import PROXY_AUTH_NAME
 from gideon.host.secrets import (
     ROTATABLE_CLASSES,
@@ -190,6 +191,7 @@ class Registry(unittest.TestCase):
             PASSWORD_KIND,
             [
                 "postgres_superuser_password",
+                REPOSITORY_PASSPHRASE_NAME,
                 "postgres_openwebui_password",
                 "postgres_gideon_password",
                 "postgres_gideon_audit_password",
@@ -246,6 +248,11 @@ class Registry(unittest.TestCase):
             ("password", False, "role"),
         )
         self.assertTrue(all(secret.consumer for secret in SECRET_REGISTRY))
+        repository = next(secret for secret in SECRET_REGISTRY if secret.name == REPOSITORY_PASSPHRASE_NAME)
+        self.assertEqual((repository.kind, repository.print_once, repository.rotation), ("password", False, "repository"))
+        self.assertEqual(repository.consumer, "Postgres backup repository cipher")
+        self.assertNotIn(repository.name, ROTATABLE_NAMES)
+        self.assertNotIn(repository.rotation, ROTATABLE_CLASSES)
 
         engine = next(secret for secret in SECRET_REGISTRY if secret.name == "engine_api_key")
         self.assertEqual(engine.kind, "password")
@@ -284,6 +291,7 @@ class Registry(unittest.TestCase):
             classes,
             {
                 "postgres_superuser_password": "role",
+                REPOSITORY_PASSPHRASE_NAME: "repository",
                 "postgres_openwebui_password": "role",
                 "postgres_gideon_password": "role",
                 "postgres_gideon_audit_password": "role",

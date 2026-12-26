@@ -122,9 +122,7 @@ def _logs_fix(rendered_dir: PathLike) -> str:
 def _run_statement(
     host: Host, rendered_dir: PathLike, statement: str, values: object, action: str,
 ) -> str | Problem:
-    payload = json.dumps(values, ensure_ascii=True, separators=(",", ":"))
-    argument = payload.replace("\\", "\\\\").replace("'", "''")
-    script = f"{statement}\n\\bind '{argument}'\n\\g\n"
+    script = keptturns.bind_script(statement, values)
     argv = keptturns.psql_argv(rendered_dir, keptturns.KEEPER_ROLE, keptturns.KEEPER_DATABASE)
     return keptturns.run_psql(host, argv, script, action, _logs_fix(rendered_dir))
 

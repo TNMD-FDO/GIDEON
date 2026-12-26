@@ -42,7 +42,7 @@ class FinalHit:
     rank: int
     stage2_score: float | None
     authority_tier: str
-    seat: Literal["pin", "controlling", "score", "frozen", "amendment", "carried"]
+    seat: Literal["pin", "controlling", "matter", "score", "frozen", "amendment", "carried"]
     object: int | None
     doc_id: str
     tokens: int
@@ -92,6 +92,7 @@ def emptied_by_scope(final_set: FinalSet) -> FinalSet:
         "pinned": 0,
         "object_seats": dict.fromkeys(object_seats, 0),
         "controlling_seated": 0,
+        "matter_seated": 0,
         "by_tier": {},
         "tokens": 0,
         "budget_dropped": 0,
@@ -262,28 +263,48 @@ def choose(
             document_counts[passages[entry.chunk_id].doc_id] += 1
 
     mode = config["hierarchy.mode"]
-    seated: set[str] = set()
-    if mode != "off":
-        controlling = [entry for entry in score_candidates if entry.authority_tier in CONTROLLING_TIERS]
-        needed = config["final_reserved_controlling"] - sum(entry.chunk_id in chosen for entry in controlling)
-        if needed > 0:
-            replaceable = [
-                entry for entry in reversed(score_candidates)
-                if entry.chunk_id in chosen and entry.authority_tier not in CONTROLLING_TIERS
-            ]
-            for victim in replaceable[:needed]:
-                freed_document = passages[victim.chunk_id].doc_id
-                replacement = next((
-                    entry for entry in controlling
-                    if entry.chunk_id not in chosen and cap_admits(entry.chunk_id, freeing=freed_document)
-                ), None)
-                if replacement is None:
-                    break
-                chosen.remove(victim.chunk_id)
-                document_counts[freed_document] -= 1
-                chosen.add(replacement.chunk_id)
-                document_counts[passages[replacement.chunk_id].doc_id] += 1
-                seated.add(replacement.chunk_id)
+    controlling_reserve = config["final_reserved_controlling"] if mode != "off" else 0
+    matter_reserve = min(config["final_reserved_matter"], max(0, config["final_k"] - controlling_reserve))
+
+    reserved: dict[str, Literal["controlling", "matter"]] = {}
+
+    def reserve(
+        seat: Literal["controlling", "matter"], eligible: Sequence[PoolEntry], seats: int, protected_ids: set[str],
+    ) -> None:
+        own_ids = {entry.chunk_id for entry in eligible}
+        needed = seats - len(chosen & own_ids)
+        if needed <= 0 or own_ids <= chosen:
+            return
+        victims = chosen - own_ids - protected_ids
+        for victim in reversed(score_candidates):
+            if victim.chunk_id not in victims:
+                continue
+            freed_document = passages[victim.chunk_id].doc_id
+            replacement = next((
+                entry for entry in eligible
+                if entry.chunk_id not in chosen and cap_admits(entry.chunk_id, freeing=freed_document)
+            ), None)
+            if replacement is None:
+                break
+            chosen.remove(victim.chunk_id)
+            document_counts[freed_document] -= 1
+            chosen.add(replacement.chunk_id)
+            document_counts[passages[replacement.chunk_id].doc_id] += 1
+            reserved[replacement.chunk_id] = seat
+            needed -= 1
+            if needed == 0:
+                break
+
+    controlling = [entry for entry in score_candidates if entry.authority_tier in CONTROLLING_TIERS]
+    matters = [entry for entry in score_candidates if entry.authority_tier == "matter"]
+
+    def protected_seats(entries: Sequence[PoolEntry], seats: int) -> set[str]:
+        # Only the best already chosen hits up to the reserve are safe from replacement.
+        selected_ids = [entry.chunk_id for entry in entries if entry.chunk_id in chosen]
+        return set(selected_ids[:seats])
+
+    reserve("matter", matters, matter_reserve, protected_seats(controlling, controlling_reserve))
+    reserve("controlling", controlling, controlling_reserve, protected_seats(matters, matter_reserve))
 
     weights = config["hierarchy.weights"]
     tier_ranks = {
@@ -370,7 +391,7 @@ def choose(
     placed = {entry.chunk_id: entry for entry in appended}
 
     def hit(number: int, entry: PoolEntry, passage: _PassageMetadata, seat: Literal[
-        "pin", "controlling", "score", "amendment",
+        "pin", "controlling", "matter", "score", "amendment",
     ], ranks: PoolEntry) -> FinalHit:
         return FinalHit(
             number=number, chunk_id=entry.chunk_id, pool_rank=ranks.pool_rank, rank=ranks.rank,
@@ -385,8 +406,8 @@ def choose(
         ranks = pool.get(entry.chunk_id) or placed[entry.chunk_id]
         hits.append(hit(len(hits) + 1, entry, amendment_passages[entry.chunk_id], "amendment", ranks))
     for entry in survivors[leading:]:
-        seat: Literal["pin", "controlling", "score"] = (
-            "pin" if entry.chunk_id in pin_seats else "controlling" if entry.chunk_id in seated else "score"
+        seat: Literal["pin", "controlling", "matter", "score"] = (
+            "pin" if entry.chunk_id in pin_seats else reserved.get(entry.chunk_id, "score")
         )
         hits.append(hit(len(hits) + 1, entry, passages[entry.chunk_id], seat, entry))
     size = len(hits)
@@ -400,6 +421,7 @@ def choose(
         "pins_past_share": sum(entry.pinned for entry in candidates) - len(pin_seats),
         "object_seats": {index: len(surviving_pins & found_chunk_ids[index]) for index in protected},
         "controlling_seated": sum(hit.seat == "controlling" for hit in hits),
+        "matter_seated": sum(hit.seat == "matter" for hit in hits),
         "by_tier": dict(Counter(hit.authority_tier for hit in hits)),
         "tokens": tokens,
         "document_capped": len(capped - chosen),  # A replacement can recover an earlier cap refusal.

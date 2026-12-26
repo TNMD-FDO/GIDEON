@@ -1,5 +1,5 @@
 {
-  "version": 2,
+  "version": 3,
   "cases": [
     {
       "name": "the user's reporter cite with folded spaces in a tagged sentence",
@@ -1753,6 +1753,1863 @@
               46
             ]
           ]
+        }
+      ]
+    },
+    {
+      "name": "section sign matches a titled section by number",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions 28 U.S.C. § 2254(e)(1)."
+      },
+      "line": "The fictitious lantern register cites § 2254(e)(1) [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites § 2254(e)(1) [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 50, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "section sign matches a bare section by number",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions § 2254."
+      },
+      "line": "The fictitious lantern register cites § 2254(e)(1) [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites § 2254(e)(1) [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 50, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "Section marker matches a titled section by number",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions 28 U.S.C. § 2254(e)(1)."
+      },
+      "line": "The fictitious lantern register cites Section 2254(e)(1) [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites Section 2254(e)(1) [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 56, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "Section marker matches a bare section by number",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions § 2254."
+      },
+      "line": "The fictitious lantern register cites Section 2254(e)(1) [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites Section 2254(e)(1) [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 56, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "designator alone matches a titled section by number",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions 28 U.S.C. § 2254(e)(1)."
+      },
+      "line": "The fictitious lantern register cites 2254(d) [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites 2254(d) [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 45, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "designator alone matches a bare section by number",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions § 2254."
+      },
+      "line": "The fictitious lantern register cites 2254(d) [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites 2254(d) [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 45, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "abbreviated Section marker matches a titled section by number",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions 28 U.S.C. § 2254(e)(1)."
+      },
+      "line": "The fictitious lantern register cites Sec. 2254(d) [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites Sec. 2254(d) [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 50, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "abbreviated Section marker matches a bare section by number",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions § 2254."
+      },
+      "line": "The fictitious lantern register cites Sec. 2254(d) [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites Sec. 2254(d) [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 50, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "plural section sign matches a titled section by number",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions 28 U.S.C. § 2254(e)(1)."
+      },
+      "line": "The fictitious lantern register cites §§ 2254 [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites §§ 2254 [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 45, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "plural section sign matches a bare section by number",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions § 2254."
+      },
+      "line": "The fictitious lantern register cites §§ 2254 [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites §§ 2254 [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 45, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "plural Section marker matches a titled section by number",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions 28 U.S.C. § 2254(e)(1)."
+      },
+      "line": "The fictitious lantern register cites Sections 2254 [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites Sections 2254 [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 51, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "plural Section marker matches a bare section by number",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions § 2254."
+      },
+      "line": "The fictitious lantern register cites Sections 2254 [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites Sections 2254 [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 51, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a section sign matches the bare passage form Section 2254(d)(1)",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions Section 2254(d)(1)."
+      },
+      "line": "The fictitious lantern register cites § 2254(e)(1) [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites § 2254(e)(1) [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 50, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a section sign matches the bare passage form Sec. 2254(d)",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions Sec. 2254(d)."
+      },
+      "line": "The fictitious lantern register cites § 2254(e)(1) [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites § 2254(e)(1) [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 50, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a section sign matches the bare passage form 2254(d)",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions 2254(d)."
+      },
+      "line": "The fictitious lantern register cites § 2254(e)(1) [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites § 2254(e)(1) [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 50, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a section sign matches the bare passage form Secs. 2254",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions Secs. 2254."
+      },
+      "line": "The fictitious lantern register cites § 2254(e)(1) [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites § 2254(e)(1) [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 50, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a different designator passes against a titled section",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions 28 U.S.C. § 2254."
+      },
+      "line": "The fictitious lantern register cites § 2254(f)(9) [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites § 2254(f)(9) [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 50, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a different designator passes against a bare section",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions § 2254."
+      },
+      "line": "The fictitious lantern register cites § 2254(f)(9) [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites § 2254(f)(9) [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 50, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a bare rule passes by a criminal rule number",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions Fed. R. Crim. P. 32.1(a)."
+      },
+      "line": "The fictitious lantern register cites Rule 32.1(b) [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites Rule 32.1(b) [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 50, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a bare rule passes by a civil rule number",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions Fed. R. Civ. P. 59."
+      },
+      "line": "The fictitious lantern register cites Rule 59(b) [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites Rule 59(b) [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 48, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a bare rule passes by a federal appellate rule number",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions Fed. R. App. P. 4."
+      },
+      "line": "The fictitious lantern register cites Rule 4(b) [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites Rule 4(b) [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 47, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a bare rule passes by a federal evidence rule number",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions Fed. R. Evid. 403."
+      },
+      "line": "The fictitious lantern register cites Rule 403(b) [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites Rule 403(b) [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 49, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a bare rule passes by a 2254 habeas rule number",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions § 2254 Rule 6."
+      },
+      "line": "The fictitious lantern register cites Rule 6(b) [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites Rule 6(b) [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 47, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a bare rule passes by a 2255 habeas rule number",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions § 2255 Rule 6."
+      },
+      "line": "The fictitious lantern register cites Rule 6(b) [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites Rule 6(b) [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 47, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a bare rule passes by a Supreme Court rule number",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions Sup. Ct. R. 14.1(a)."
+      },
+      "line": "The fictitious lantern register cites Rule 14(b) [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites Rule 14(b) [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 48, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a bare rule passes by a bare rule number",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions Rule 59(e)."
+      },
+      "line": "The fictitious lantern register cites Rule 59(b) [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites Rule 59(b) [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 48, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "an unnamed habeas rule passes by number",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions § 2254 Rule 6."
+      },
+      "line": "The fictitious lantern register cites Habeas Rule 6(a) [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites Habeas Rule 6(a) [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 54, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a bare rule passes by an unnamed habeas rule number",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions Habeas Rule 6(a)."
+      },
+      "line": "The fictitious lantern register cites Rule 6(b) [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites Rule 6(b) [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 47, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a bare section passes by a regulation number",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions 28 C.F.R. § 35.130."
+      },
+      "line": "The fictitious lantern register cites § 35.130 [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites § 35.130 [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 46, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a bare section passes by an appendix statute number",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions 18 U.S.C. App. II, § 3."
+      },
+      "line": "The fictitious lantern register cites § 3(a) [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites § 3(a) [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 44, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a bare number can match across titles",
+      "users": [
+        {
+          "text": "The fictitious question names 18 U.S.C. § 924.",
+          "findings": [
+            {"start": 30, "end": 45, "form": "full", "kind": "law", "reporter_cite": null, "pincite": null}
+          ]
+        }
+      ],
+      "passages": {
+        "1": "The fictitious pier register mentions 21 U.S.C. § 924."
+      },
+      "line": "The fictitious lantern register cites § 924 [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites § 924 [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 43, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a number held nowhere stays held",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions § 2255."
+      },
+      "line": "The fictitious lantern register cites § 2254 [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites § 2254 [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 44, "user_held": false, "passes": false, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a longer section number does not hold its prefix",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions § 22541."
+      },
+      "line": "The fictitious lantern register cites § 2254 [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites § 2254 [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 44, "user_held": false, "passes": false, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a shorter section number does not hold its extension",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions § 2254."
+      },
+      "line": "The fictitious lantern register cites § 2254a [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites § 2254a [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 45, "user_held": false, "passes": false, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a lettered section stays whole",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions § 2254a."
+      },
+      "line": "The fictitious lantern register cites § 2254 [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites § 2254 [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 44, "user_held": false, "passes": false, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a lettered section number folds case",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions 18 U.S.C. § 3663A."
+      },
+      "line": "The fictitious lantern register cites § 3663a [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites § 3663a [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 45, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a hyphenated section number folds the en dash",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions 18 U.S.C. § 1234-56a."
+      },
+      "line": "The fictitious lantern register cites § 1234–56A [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites § 1234–56A [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 48, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "an untagged passage cannot supply a bare section",
+      "users": [],
+      "passages": {
+        "1": "The fictitious log mentions 28 U.S.C. § 2254.",
+        "2": "The fictitious pier stayed open."
+      },
+      "line": "The fictitious clerk reviewed the log [SRC:1]. The pier cites § 2254 [SRC:2].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious clerk reviewed the log [SRC:1].",
+          "findings": [],
+          "shielded_spans": []
+        },
+        {
+          "sentence": " The pier cites § 2254 [SRC:2].",
+          "findings": [
+            {"reason": "exact_object", "start": 16, "end": 22, "user_held": false, "passes": false, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a keyed statute cannot borrow a bare passage number",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions § 2254."
+      },
+      "line": "The fictitious lantern register cites 28 U.S.C. § 2254 [SRC:1].",
+      "findings": [
+        {"start": 38, "end": 54, "form": "full", "kind": "law", "reporter_cite": null, "pincite": null}
+      ],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites 28 U.S.C. § 2254 [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 54, "user_held": false, "passes": false, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a keyed statute cannot borrow a different title",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions 18 U.S.C. § 2254."
+      },
+      "line": "The fictitious lantern register cites 28 U.S.C. § 2254 [SRC:1].",
+      "findings": [
+        {"start": 38, "end": 54, "form": "full", "kind": "law", "reporter_cite": null, "pincite": null}
+      ],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites 28 U.S.C. § 2254 [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 54, "user_held": false, "passes": false, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a bare subsection cannot borrow a rule number",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions Rule 59(a)."
+      },
+      "line": "The fictitious lantern register cites 59(a) [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites 59(a) [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 43, "user_held": false, "passes": false, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a bare rule cannot borrow a section number",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions § 2254."
+      },
+      "line": "The fictitious lantern register cites Rule 2254 [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites Rule 2254 [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 47, "user_held": false, "passes": false, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a bare rule with a dotted number cannot borrow a Supreme Court paragraph",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions Supreme Court Rule 14.1."
+      },
+      "line": "The fictitious lantern register cites Rule 14.1 [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites Rule 14.1 [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 47, "user_held": false, "passes": false, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a bare section cannot borrow a cue-read quantity",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions under 120 months."
+      },
+      "line": "The fictitious lantern register cites § 120 [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites § 120 [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 43, "user_held": false, "passes": false, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a cue-read section cannot borrow a marked section number",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions § 2254."
+      },
+      "line": "The fictitious lantern register cites under 2254 [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites under 2254 [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 44, "end": 48, "user_held": false, "passes": false, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a cue-read quantity cannot borrow a marked section number",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions § 120."
+      },
+      "line": "The fictitious lantern register cites under 120 months [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites under 120 months [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 44, "end": 47, "user_held": false, "passes": false, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a cue-read number keeps its same-spelling pass",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions under 2254."
+      },
+      "line": "The fictitious lantern register cites under 2254 [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites under 2254 [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 44, "end": 48, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a cue-read quantity keeps its same-spelling pass",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions under 120 months."
+      },
+      "line": "The fictitious lantern register cites under 120 months [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites under 120 months [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 44, "end": 47, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a marked answer followed by a unit cannot borrow a titled number",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions 18 U.S.C. § 120."
+      },
+      "line": "The fictitious lantern register cites § 120 months [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites § 120 months [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 43, "user_held": false, "passes": false, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a marked passage followed by a unit supplies no number",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions § 120 months."
+      },
+      "line": "The fictitious lantern register cites Section 120 [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites Section 120 [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 49, "user_held": false, "passes": false, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a titled passage followed by a unit supplies no number",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions 18 U.S.C. § 120 months."
+      },
+      "line": "The fictitious lantern register cites § 120 [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites § 120 [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 43, "user_held": false, "passes": false, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a marked object followed by a unit keeps its spelling pass",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions § 120."
+      },
+      "line": "The fictitious lantern register cites § 120 months [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites § 120 months [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 43, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a keyed object followed by a unit keeps its key pass",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions 18 U.S.C. § 120."
+      },
+      "line": "The fictitious lantern register cites 18 U.S.C. § 120 months [SRC:1].",
+      "findings": [
+        {"start": 38, "end": 53, "form": "full", "kind": "law", "reporter_cite": null, "pincite": null}
+      ],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites 18 U.S.C. § 120 months [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 53, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a bare rule followed by a unit supplies no number",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions Rule 120 months."
+      },
+      "line": "The fictitious lantern register cites Rule 120(a) [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites Rule 120(a) [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 49, "user_held": false, "passes": false, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a bare rule followed by a unit cannot borrow a titled rule number",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions Fed. R. Civ. P. 120."
+      },
+      "line": "The fictitious lantern register cites Rule 120 months [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites Rule 120 months [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 46, "user_held": false, "passes": false, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a later titled list member supplies its number before prose",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions 18 U.S.C. §§ 922 and 924."
+      },
+      "line": "The fictitious lantern register cites § 924 [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites § 924 [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 43, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a bare section cannot borrow a swallowed list quantity",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions under 18 U.S.C. §§ 922 and 924, 120 months."
+      },
+      "line": "The fictitious lantern register cites § 120 [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites § 120 [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 43, "user_held": false, "passes": false, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "section 922 against a titled list running to a quantity range joined by to",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions 18 U.S.C. §§ 922 and 924, 120 to 150 months."
+      },
+      "line": "The fictitious lantern register cites § 922 [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites § 922 [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 43, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "section 924 against a titled list running to a quantity range joined by to",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions 18 U.S.C. §§ 922 and 924, 120 to 150 months."
+      },
+      "line": "The fictitious lantern register cites § 924 [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites § 924 [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 43, "user_held": false, "passes": false, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "section 120 against a titled list running to a quantity range joined by to",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions 18 U.S.C. §§ 922 and 924, 120 to 150 months."
+      },
+      "line": "The fictitious lantern register cites § 120 [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites § 120 [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 43, "user_held": false, "passes": false, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "section 150 against a titled list running to a quantity range joined by to",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions 18 U.S.C. §§ 922 and 924, 120 to 150 months."
+      },
+      "line": "The fictitious lantern register cites § 150 [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites § 150 [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 43, "user_held": false, "passes": false, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a titled answer list running to a quantity range joined by to keeps its key test",
+      "users": [],
+      "passages": {
+        "1": "The fictitious register mentions 18 U.S.C. § 922 and § 924 and § 120 and § 150."
+      },
+      "line": "The fictitious register cites 18 U.S.C. §§ 922 and 924, 120 to 150 months [SRC:1].",
+      "findings": [
+        {"start": 30, "end": 46, "form": "full", "kind": "law", "reporter_cite": null, "pincite": null}
+      ],
+      "expected": [
+        {
+          "sentence": "The fictitious register cites 18 U.S.C. §§ 922 and 924, 120 to 150 months [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 30, "end": 46, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": false},
+            {"reason": "exact_object", "start": 51, "end": 54, "user_held": false, "passes": false, "ambiguous_suffix": false, "cut": false},
+            {"reason": "exact_object", "start": 56, "end": 59, "user_held": false, "passes": false, "ambiguous_suffix": false, "cut": false},
+            {"reason": "exact_object", "start": 63, "end": 66, "user_held": false, "passes": false, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "section 922 against a titled list running to a quantity range joined by dash",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions 18 U.S.C. §§ 922 and 924, 120–150 months."
+      },
+      "line": "The fictitious lantern register cites § 922 [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites § 922 [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 43, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "section 924 against a titled list running to a quantity range joined by dash",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions 18 U.S.C. §§ 922 and 924, 120–150 months."
+      },
+      "line": "The fictitious lantern register cites § 924 [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites § 924 [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 43, "user_held": false, "passes": false, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "section 120 against a titled list running to a quantity range joined by dash",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions 18 U.S.C. §§ 922 and 924, 120–150 months."
+      },
+      "line": "The fictitious lantern register cites § 120 [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites § 120 [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 43, "user_held": false, "passes": false, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "section 150 against a titled list running to a quantity range joined by dash",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions 18 U.S.C. §§ 922 and 924, 120–150 months."
+      },
+      "line": "The fictitious lantern register cites § 150 [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites § 150 [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 43, "user_held": false, "passes": false, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "section 922 against a titled list running to a range hyphenated to its unit",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions 18 U.S.C. §§ 922 and 924, 120 to 150-month terms."
+      },
+      "line": "The fictitious lantern register cites § 922 [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites § 922 [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 43, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "section 924 against a titled list running to a range hyphenated to its unit",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions 18 U.S.C. §§ 922 and 924, 120 to 150-month terms."
+      },
+      "line": "The fictitious lantern register cites § 924 [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites § 924 [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 43, "user_held": false, "passes": false, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "section 120 against a titled list running to a range hyphenated to its unit",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions 18 U.S.C. §§ 922 and 924, 120 to 150-month terms."
+      },
+      "line": "The fictitious lantern register cites § 120 [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites § 120 [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 43, "user_held": false, "passes": false, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a quantity with a no-break hyphen after a titled list supplies no number",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions 18 U.S.C. §§ 922 and 924, 24‑month terms."
+      },
+      "line": "The fictitious lantern register cites § 24 [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites § 24 [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 42, "user_held": false, "passes": false, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "the end of an identifier split at a no-break hyphen supplies no number",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions 42 U.S.C. § 2000e‑5(e)(1)."
+      },
+      "line": "The fictitious lantern register cites § 5 [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites § 5 [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 41, "user_held": false, "passes": false, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a titled answer list running to a quantity range joined by dash keeps its key test",
+      "users": [],
+      "passages": {
+        "1": "The fictitious register mentions 18 U.S.C. § 922 and § 924 and § 120 and § 150."
+      },
+      "line": "The fictitious register cites 18 U.S.C. §§ 922 and 924, 120–150 months [SRC:1].",
+      "findings": [
+        {"start": 30, "end": 46, "form": "full", "kind": "law", "reporter_cite": null, "pincite": null}
+      ],
+      "expected": [
+        {
+          "sentence": "The fictitious register cites 18 U.S.C. §§ 922 and 924, 120–150 months [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 30, "end": 46, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": false},
+            {"reason": "exact_object", "start": 51, "end": 54, "user_held": false, "passes": false, "ambiguous_suffix": false, "cut": false},
+            {"reason": "exact_object", "start": 56, "end": 59, "user_held": false, "passes": false, "ambiguous_suffix": false, "cut": false},
+            {"reason": "exact_object", "start": 60, "end": 63, "user_held": false, "passes": false, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a titled answer list swallowing a quantity keeps its key test",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions 18 U.S.C. § 922 and § 924 and § 120."
+      },
+      "line": "The fictitious register cites 18 U.S.C. §§ 922 and 924, 120 months [SRC:1].",
+      "findings": [
+        {"start": 30, "end": 46, "form": "full", "kind": "law", "reporter_cite": null, "pincite": null}
+      ],
+      "expected": [
+        {
+          "sentence": "The fictitious register cites 18 U.S.C. §§ 922 and 924, 120 months [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 30, "end": 46, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": false},
+            {"reason": "exact_object", "start": 51, "end": 54, "user_held": false, "passes": false, "ambiguous_suffix": false, "cut": false},
+            {"reason": "exact_object", "start": 56, "end": 59, "user_held": false, "passes": false, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a bare range upper end supplies its number",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions §§ 2254-2255."
+      },
+      "line": "The fictitious lantern register cites § 2255 [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites § 2255 [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 44, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a bare range lower end supplies its number",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions §§ 2254-2255."
+      },
+      "line": "The fictitious lantern register cites § 2254 [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites § 2254 [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 44, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "an en dash bare range upper end supplies its number",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions §§ 2254–2255."
+      },
+      "line": "The fictitious lantern register cites § 2255 [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites § 2255 [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 44, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "the later member of a bare list supplies no number",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions §§ 2254 and 2255."
+      },
+      "line": "The fictitious lantern register cites § 2255 [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites § 2255 [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 44, "user_held": false, "passes": false, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a bare list in the answer has only its first exact object",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions 28 U.S.C. § 2254."
+      },
+      "line": "The fictitious lantern register cites §§ 2254 and 2255 [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites §§ 2254 and 2255 [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 45, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "the upper end of a bare quantity range supplies no number",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions §§ 120–150 months."
+      },
+      "line": "The fictitious lantern register cites § 150 [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites § 150 [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 43, "user_held": false, "passes": false, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a bare quantity range in the answer cannot borrow its upper number",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions § 120 and § 150."
+      },
+      "line": "The fictitious register cites §§ 120–150 months [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious register cites §§ 120–150 months [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 30, "end": 36, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": false},
+            {"reason": "exact_object", "start": 37, "end": 40, "user_held": false, "passes": false, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a bare range upper end running on to a quantity supplies no number",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions §§ 120–150, 180 months."
+      },
+      "line": "The fictitious lantern register cites § 150 [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious lantern register cites § 150 [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 43, "user_held": false, "passes": false, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a bare range upper end in the answer running on to a quantity cannot borrow its number",
+      "users": [],
+      "passages": {
+        "1": "The fictitious pier register mentions § 120 and § 150."
+      },
+      "line": "The fictitious register cites §§ 120–150, 180 months [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious register cites §§ 120–150, 180 months [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 30, "end": 36, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": false},
+            {"reason": "exact_object", "start": 37, "end": 40, "user_held": false, "passes": false, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a bare answer range passes by two tagged passages",
+      "users": [],
+      "passages": {
+        "1": "The fictitious log mentions 28 U.S.C. § 2254.",
+        "2": "The fictitious pier register mentions 28 U.S.C. § 2255."
+      },
+      "line": "The fictitious register cites §§ 2254-2255 [SRC:1] [SRC:2].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious register cites §§ 2254-2255 [SRC:1] [SRC:2].",
+          "findings": [
+            {"reason": "exact_object", "start": 30, "end": 37, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": false},
+            {"reason": "exact_object", "start": 38, "end": 42, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a bare answer range passes by the user and a tagged passage",
+      "users": [
+        {
+          "text": "The fictitious question names §§ 2254.",
+          "findings": []
+        }
+      ],
+      "passages": {
+        "1": "The fictitious pier register mentions 28 U.S.C. § 2255."
+      },
+      "line": "The fictitious register cites §§ 2254-2255 [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious register cites §§ 2254-2255 [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 30, "end": 37, "user_held": true, "passes": true, "ambiguous_suffix": false, "cut": false},
+            {"reason": "exact_object", "start": 38, "end": 42, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a bare answer range stays partly held with its lower end alone",
+      "users": [],
+      "passages": {
+        "1": "The fictitious log mentions 28 U.S.C. § 2254."
+      },
+      "line": "The fictitious register cites §§ 2254-2255 [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious register cites §§ 2254-2255 [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 30, "end": 37, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": false},
+            {"reason": "exact_object", "start": 38, "end": 42, "user_held": false, "passes": false, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a bare answer range stays partly held with its upper end alone",
+      "users": [],
+      "passages": {
+        "1": "The fictitious log mentions 28 U.S.C. § 2255."
+      },
+      "line": "The fictitious register cites §§ 2254–2255 [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious register cites §§ 2254–2255 [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 30, "end": 37, "user_held": false, "passes": false, "ambiguous_suffix": false, "cut": false},
+            {"reason": "exact_object", "start": 38, "end": 42, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a cut bare section with a titled number in fragment 1",
+      "users": [],
+      "passages": {
+        "1": "The fictitious lantern was blue. The fictitious register mentions 28 U.S.C. § 2254.",
+        "2": "The fictitious pier stayed open."
+      },
+      "line": "The fictitious register [SRC:1] cites Secs. 2254 [SRC:2].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious register [SRC:1] cites Secs.",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 43, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": true}
+          ],
+          "shielded_spans": [
+            [
+              38,
+              43
+            ]
+          ],
+          "cut_citation": true
+        },
+        {
+          "sentence": " 2254 [SRC:2].",
+          "findings": [
+            {"reason": "exact_object", "start": 0, "end": 5, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": true}
+          ],
+          "shielded_spans": [
+            [
+              0,
+              5
+            ]
+          ],
+          "cut_citation": true
+        }
+      ]
+    },
+    {
+      "name": "a cut bare section with a titled number in fragment 2",
+      "users": [],
+      "passages": {
+        "1": "The fictitious lantern was blue.",
+        "2": "The fictitious pier stayed open. The fictitious register mentions 28 U.S.C. § 2254."
+      },
+      "line": "The fictitious register [SRC:1] cites Secs. 2254 [SRC:2].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious register [SRC:1] cites Secs.",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 43, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": true}
+          ],
+          "shielded_spans": [
+            [
+              38,
+              43
+            ]
+          ],
+          "cut_citation": true
+        },
+        {
+          "sentence": " 2254 [SRC:2].",
+          "findings": [
+            {"reason": "exact_object", "start": 0, "end": 5, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": true}
+          ],
+          "shielded_spans": [
+            [
+              0,
+              5
+            ]
+          ],
+          "cut_citation": true
+        }
+      ]
+    },
+    {
+      "name": "a cut bare section with a titled number in fragment neither",
+      "users": [],
+      "passages": {
+        "1": "The fictitious lantern was blue.",
+        "2": "The fictitious pier stayed open."
+      },
+      "line": "The fictitious register [SRC:1] cites Secs. 2254 [SRC:2].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious register [SRC:1] cites Secs.",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 43, "user_held": false, "passes": false, "ambiguous_suffix": false, "cut": true}
+          ],
+          "shielded_spans": [
+            [
+              38,
+              43
+            ]
+          ],
+          "cut_citation": true
+        },
+        {
+          "sentence": " 2254 [SRC:2].",
+          "findings": [
+            {"reason": "exact_object", "start": 0, "end": 5, "user_held": false, "passes": false, "ambiguous_suffix": false, "cut": true}
+          ],
+          "shielded_spans": [
+            [
+              0,
+              5
+            ]
+          ],
+          "cut_citation": true
+        }
+      ]
+    },
+    {
+      "name": "a cut bare section with a bare number in fragment 1",
+      "users": [],
+      "passages": {
+        "1": "The fictitious lantern was blue. The fictitious register mentions § 2254.",
+        "2": "The fictitious pier stayed open."
+      },
+      "line": "The fictitious register [SRC:1] cites Secs. 2254 [SRC:2].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious register [SRC:1] cites Secs.",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 43, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": true}
+          ],
+          "shielded_spans": [
+            [
+              38,
+              43
+            ]
+          ],
+          "cut_citation": true
+        },
+        {
+          "sentence": " 2254 [SRC:2].",
+          "findings": [
+            {"reason": "exact_object", "start": 0, "end": 5, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": true}
+          ],
+          "shielded_spans": [
+            [
+              0,
+              5
+            ]
+          ],
+          "cut_citation": true
+        }
+      ]
+    },
+    {
+      "name": "a cut bare section with a bare number in fragment 2",
+      "users": [],
+      "passages": {
+        "1": "The fictitious lantern was blue.",
+        "2": "The fictitious pier stayed open. The fictitious register mentions § 2254."
+      },
+      "line": "The fictitious register [SRC:1] cites Secs. 2254 [SRC:2].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious register [SRC:1] cites Secs.",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 43, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": true}
+          ],
+          "shielded_spans": [
+            [
+              38,
+              43
+            ]
+          ],
+          "cut_citation": true
+        },
+        {
+          "sentence": " 2254 [SRC:2].",
+          "findings": [
+            {"reason": "exact_object", "start": 0, "end": 5, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": true}
+          ],
+          "shielded_spans": [
+            [
+              0,
+              5
+            ]
+          ],
+          "cut_citation": true
+        }
+      ]
+    },
+    {
+      "name": "a cut bare section with a bare number in fragment neither",
+      "users": [],
+      "passages": {
+        "1": "The fictitious lantern was blue.",
+        "2": "The fictitious pier stayed open."
+      },
+      "line": "The fictitious register [SRC:1] cites Secs. 2254 [SRC:2].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious register [SRC:1] cites Secs.",
+          "findings": [
+            {"reason": "exact_object", "start": 38, "end": 43, "user_held": false, "passes": false, "ambiguous_suffix": false, "cut": true}
+          ],
+          "shielded_spans": [
+            [
+              38,
+              43
+            ]
+          ],
+          "cut_citation": true
+        },
+        {
+          "sentence": " 2254 [SRC:2].",
+          "findings": [
+            {"reason": "exact_object", "start": 0, "end": 5, "user_held": false, "passes": false, "ambiguous_suffix": false, "cut": true}
+          ],
+          "shielded_spans": [
+            [
+              0,
+              5
+            ]
+          ],
+          "cut_citation": true
+        }
+      ]
+    },
+    {
+      "name": "a bare section in a passed quotation alteration passes by number",
+      "users": [],
+      "passages": {
+        "1": "Fictitious lantern stayed lit. The fictitious register mentions 28 U.S.C. § 2254."
+      },
+      "line": "The register reads “Fictitious lantern [§ 2254] stayed lit” [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The register reads “Fictitious lantern [§ 2254] stayed lit” [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 40, "end": 46, "user_held": false, "passes": true, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a bare section in a passed quotation alteration stays held without its number",
+      "users": [],
+      "passages": {
+        "1": "Fictitious lantern stayed lit. The fictitious register mentions 28 U.S.C. § 2255."
+      },
+      "line": "The register reads “Fictitious lantern [§ 2254] stayed lit” [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The register reads “Fictitious lantern [§ 2254] stayed lit” [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 40, "end": 46, "user_held": false, "passes": false, "ambiguous_suffix": false, "cut": false}
+          ],
+          "shielded_spans": []
         }
       ]
     }

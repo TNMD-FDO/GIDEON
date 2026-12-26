@@ -1,5 +1,5 @@
 {
-  "citation_format": 16,
+  "citation_format": 17,
   "en banc with a pincite": {
     "form": "full",
     "bare": "United States v. Burris, 912 F.3d 386, 397 (6th Cir. 2019) (en banc)",
@@ -829,6 +829,24 @@
     "badge_keys": []
   },
   "negative pattern with an undivided name": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020)",
+    "line": null,
+    "badge_keys": []
+  },
+  "caption with family names": {
+    "form": "full",
+    "bare": "Quillwhistle v. Mosswicket, 999 F.3d 42 (6th Cir. 2020)",
+    "line": null,
+    "badge_keys": []
+  },
+  "short caption with family names": {
+    "form": "short",
+    "bare": "Quillwhistle, 999 F.3d 42",
+    "line": null,
+    "badge_keys": []
+  },
+  "negative pattern with family names": {
     "form": "full",
     "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020)",
     "line": null,

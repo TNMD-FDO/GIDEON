@@ -446,6 +446,18 @@ def build_parser() -> menu.CommandParser:
         "--rollback", action="store_true", help="put the old data back after a reseed that stopped",
     )
     reseed.set_defaults(handler=host_cli.run_index_reseed, command_path="index reseed")
+    level = index_sub.add_parser(
+        "level", help="check the search stores against each matter's recorded passages",
+        description=(
+            "Check that the search stores hold exactly the passages the record binds to each matter. "
+            "Read only by default. Report a difference only if a second read confirms it."
+        ),
+    )
+    level.add_argument(
+        "--repair", action="store_true",
+        help="remove unbound passages and reindex missing ones",
+    )
+    level.set_defaults(handler=host_cli.run_index_level, command_path="index level")
     index_report = index_sub.add_parser(
         "report", help="print the corpus inventory from the record",
         description=(

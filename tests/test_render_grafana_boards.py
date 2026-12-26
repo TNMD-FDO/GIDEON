@@ -55,6 +55,7 @@ from gideon.host.render.grafana import (
     GrafanaRulesArtifact,
     turn_slo_share_expression,
 )
+from gideon.host.render.pgbackrest import REPOSITORY_PASSPHRASE_NAME
 from gideon.host.render.services.node_exporter import (
     BUILD_BOX_UNIT_PATTERN,
     UNIT_PATTERN,
@@ -955,6 +956,7 @@ class EvalBoard(unittest.TestCase):
                         "qdrant_api_key": "qdrant",
                         "qdrant_read_only_api_key": "qdrant-read-only",
                         EXTRACTION_SECRET_NAME: FIXED_SECRETS[EXTRACTION_SECRET_NAME],
+                        REPOSITORY_PASSPHRASE_NAME: FIXED_SECRETS[REPOSITORY_PASSPHRASE_NAME],
                     },
                 )
             ).by_path,
@@ -2067,6 +2069,7 @@ class CorpusBoard(unittest.TestCase):
                         "qdrant_read_only_api_key": "qdrant-read-only",
                         "gideon_api_key": "api",
                         EXTRACTION_SECRET_NAME: FIXED_SECRETS[EXTRACTION_SECRET_NAME],
+                        REPOSITORY_PASSPHRASE_NAME: FIXED_SECRETS[REPOSITORY_PASSPHRASE_NAME],
                     },
                 )
                 self.assertTrue(GrafanaCorpusArtifact.applies(site_inputs))
@@ -3016,6 +3019,7 @@ class GpuBoard(unittest.TestCase):
                         "qdrant_api_key": "qdrant",
                         "qdrant_read_only_api_key": "qdrant-read-only",
                         EXTRACTION_SECRET_NAME: FIXED_SECRETS[EXTRACTION_SECRET_NAME],
+                        REPOSITORY_PASSPHRASE_NAME: FIXED_SECRETS[REPOSITORY_PASSPHRASE_NAME],
                     },
                 )
             ).files

@@ -36,6 +36,7 @@ from gideon.host import (
     announcesync,
     backuplock,
     derivedstores,
+    keptturns,
     owui,
     report,
     secrets,
@@ -61,7 +62,9 @@ from gideon.host.sysio import Command, PathLike
 
 NOW = datetime(2099, 3, 4, 5, 6, 7, tzinfo=UTC)
 LOCKS = (backuplock.CORPUS_LOCK, backuplock.BACKUP_LOCK, backuplock.ENGINE_LOCK)
-ANNOUNCEMENT_LOCKS = (backuplock.UNAVAILABLE_LOCK.path, backuplock.UNAVAILABLE_NESTED_LOCK.path)
+ANNOUNCEMENT_LOCKS = (
+    backuplock.UNAVAILABLE_LOCK.path, backuplock.UNAVAILABLE_NESTED_LOCK.path, backuplock.ANNOUNCEMENTS_SYNC_LOCK.path,
+)
 STAGES = ("preconditions", "reading", "snapshot", "announce", "stop", "swap", "start", "recover", "compare", "remove", "clear", "summary")
 ROLLBACK_STAGES = ("preconditions", "announce", "stop", "swap", "start", "verify", "remove", "clear", "summary")
 RESUMED_ROLLBACK_STAGES = ("preconditions", "announce", "start", "verify", "remove", "clear", "summary")
@@ -273,6 +276,11 @@ class FakeHost:
         assert env is None
         command = list(argv)
         self.calls.append((command, input))
+        if command == keptturns.psql_argv(
+            self.rendered, keptturns.KEEPER_ROLE, keptturns.KEEPER_DATABASE, "--single-transaction",
+        ):
+            reply = "unchanged\n1234\n" if "SELECT 'on'," in (input or "") else "unchanged\n"
+            return subprocess.CompletedProcess(command, 0, reply, "")
         if tuple(command) == window_query_argv(self.rendered):
             assert input is not None and "FROM public.maintenance_window_events" in input
             return subprocess.CompletedProcess(command, 0, "", "")
@@ -494,8 +502,11 @@ class ReseedTestCase(unittest.TestCase):
             )
         self.assertEqual(host.locks, locks_before)
         attempts = host.lock_attempts[attempts_before:]
-        acquired = [path for path in attempts if path not in locks_before]
-        self.assertEqual(host.releases[releases_before:], acquired[::-1])
+        sync_path = backuplock.ANNOUNCEMENTS_SYNC_LOCK.path
+        releases = host.releases[releases_before:]
+        self.assertEqual(releases.count(sync_path), attempts.count(sync_path))
+        acquired = [path for path in attempts if path not in locks_before and path != sync_path]
+        self.assertEqual([path for path in releases if path != sync_path], acquired[::-1])
         self.assertEqual(attempts[:len(LOCKS)], [lock.path for lock in LOCKS[:len(attempts)]])
         self.assertTrue(all(path in ANNOUNCEMENT_LOCKS for path in attempts[len(LOCKS):]))
         for seen in host.event_locks:
@@ -529,7 +540,7 @@ class ReseedTestCase(unittest.TestCase):
         self.assertEqual((code, err), (0, ""), out)
         common = {
             "hostname": config.hostname, "timezone": ZoneInfo(config.office.timezone),
-            "kept_turns": config.retention.kept_turns,
+            "site_path": host.site,
             "now": NOW, "client_factory": host.client_factory,
         }
         raised.assert_called_once_with(host, host.rendered, command=report.command_name(command_path), **common)
@@ -743,7 +754,10 @@ class ForwardReseed(ReseedTestCase):
         self.assertEqual([row.split(":", 1)[0] for row in rows[:-1]], list(STAGES))
         self.assertTrue(all(": ok — " in row for row in rows[:-1]), out)
         self.assertEqual(rows[-1], report.next_step("apply"))
-        self.assertEqual(host.releases, [backuplock.UNAVAILABLE_LOCK.path, *(lock.path for lock in reversed(LOCKS))])
+        self.assertEqual(host.releases, [
+            backuplock.ANNOUNCEMENTS_SYNC_LOCK.path, backuplock.UNAVAILABLE_LOCK.path,
+            backuplock.ANNOUNCEMENTS_SYNC_LOCK.path, *(lock.path for lock in reversed(LOCKS)),
+        ])
         self.assertEqual(host.events.count("df"), 2)
         self.assertEqual(host.events.count("ps-new"), 2)
         self.assertEqual(len(host.sleeps), 1)

@@ -71,6 +71,7 @@ from gideon.host.render.parse import (
     PARSE_SPOOL_ROOT,
     parse_service_names,
 )
+from gideon.host.render.pgbackrest import REPOSITORY_PASSPHRASE_NAME
 from gideon.host.render.qdrant import (
     QDRANT_SECRET_NAME,
     QDRANT_STORAGE_MOUNT,
@@ -180,14 +181,15 @@ CI_SECRET_NAMES: Final[tuple[str, ...]] = (
 # the role passwords for its own Postgres. The corpus mount uses the production
 # file for the sibling reader so its connections can sign in to production.
 # The model-server keys are skipped because the sibling mounts production's
-# copies where the profile uses them. Grafana's password and SearXNG's key are
-# skipped because they have no sibling consumer.
+# copies where the profile uses them. Grafana's password, SearXNG's key, and
+# the repository passphrase are skipped because they have no sibling consumer.
 CI_SKIPPED_SECRETS: Final[tuple[str, ...]] = (
     ENGINE_SECRET_NAME,
     EMBED_SECRET_NAME,
     RERANK_SECRET_NAME,
     "grafana_admin_password",
     SEARXNG_SECRET_NAME,
+    REPOSITORY_PASSPHRASE_NAME,
 )
 # The sibling mints its own hook key; a fresh one reaches both of its consumers
 # only when their containers are made again, which down and up do.
@@ -305,6 +307,7 @@ def ci_compose_document(inputs: RenderInputs) -> Mapping[str, object]:
 
     postgres_definition = PostgresService()
     postgres = dict(postgres_definition.block(inputs, target))
+    del postgres["env_file"]
     postgres["volumes"] = [f"{CI_ROOT}/postgres:/var/lib/postgresql"]
     postgres["networks"] = [NETWORK_NAME]
     postgres["command"] = postgres_argv(archive=False, sizes=False)

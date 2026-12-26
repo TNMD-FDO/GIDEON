@@ -32,6 +32,7 @@ from gideon.host import (
     enginesample,
     models,
     owui,
+    owuifeedbackshapes,
     owuiturn,
     report,
     secrets,
@@ -968,16 +969,16 @@ class FakeFrontend:
                 return owui.Response(delete_status, None)
             if self.behavior().get("delete_false"):
                 return owui.Response(200, False)
-            chat_id = path.removeprefix(owuiturn._CHAT_PATH)
+            chat_id = path.removeprefix(owuifeedbackshapes.CHAT_ROUTE)
             if chat_id not in self.chat_ids:
                 return owui.Response(401, {"detail": "Not found"})
             self.chat_ids.remove(chat_id)
             self.records.pop(chat_id, None)
             return owui.Response(200, True)
-        if path.startswith(owuiturn._CHAT_PATH):
+        if path.startswith(owuifeedbackshapes.CHAT_ROUTE):
             if self.behavior().get("read_error"):
                 raise OwuiError("fixture chat read failed")
-            chat_id = path.removeprefix(owuiturn._CHAT_PATH)
+            chat_id = path.removeprefix(owuifeedbackshapes.CHAT_ROUTE)
             if chat_id not in self.records:
                 return owui.Response(401, {"detail": "Not found"})
             return owui.Response(200, self.records[chat_id])
@@ -2810,7 +2811,7 @@ class CommandTests(unittest.TestCase):
                 ]
                 for chat_id in protected:
                     self.assertIn(chat_id, frontend.chat_ids)
-                    self.assertNotIn(f"{owuiturn._CHAT_PATH}{chat_id}", delete_paths)
+                    self.assertNotIn(f"{owuifeedbackshapes.CHAT_ROUTE}{chat_id}", delete_paths)
                 if protected:
                     self.assertIn(engine._frontend_fix(RENDERED), output)
 

@@ -20,10 +20,14 @@ from gideon.host.report import Problem
 from gideon.host.worker import bind
 from gideon.improvement.feedback import FeedbackRecord, Rating, SectionRatings
 from gideon.improvement.sections import (
+    COUNTED_STATE,
     RATINGS_SOURCE_WORDS,
+    ROUTES,
+    SUPPORT_LEVELS,
+    TURN_LOG_TABLE,
+    UNROUTED,
     Context,
     Row,
-    RowState,
     Scope,
     SectionReport,
     parse_lines,
@@ -33,10 +37,6 @@ from gideon.improvement.sections import (
 # Held equal to the turn writer's vocabularies and the pool reader's batch size
 # by test; importing them would load the turn and evaluation packages' chains
 # into the report.
-TURN_LOG_TABLE: Final[str] = "turn_log"
-ROUTES: Final[tuple[str, ...]] = ("lookup", "doctrinal", "standard", "existence")
-UNROUTED: Final[str] = "unrouted"
-SUPPORT_LEVELS: Final[tuple[str, ...]] = ("none", "thin", "ok")
 UNSET: Final[str] = "unset"
 ABSTAINED: Final[str] = "abstained"
 OUTCOMES: Final[tuple[str, ...]] = (
@@ -45,7 +45,6 @@ OUTCOMES: Final[tuple[str, ...]] = (
 FLOOR_ABSTENTION: Final[str] = "floor"
 SCOPE_ABSTENTION: Final[str] = "scope"
 BATCH_SIZE: Final[int] = 500
-COUNTED_STATE: Final[RowState] = "counted"
 
 REMOVED: Final[str] = "removed"
 CITATIONS: Final[str] = "citations"

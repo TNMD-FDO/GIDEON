@@ -248,6 +248,16 @@ class Withdrawals(unittest.TestCase):
             self.assertNotIn(DIAGNOSTIC, text)
         return result
 
+    def test_switch_expires_a_still_rated_copy_and_keeps_the_one_at_the_switch(self) -> None:
+        earlier, edge = "fixture-earlier-copy", "fixture-switch-copy"
+        self.store.copies = {earlier: Copy(updated_at=BOUNDARY - 1), edge: Copy(updated_at=BOUNDARY)}
+        capture = keptturns.CaptureResult(complete=True, seen=frozenset(self.store.copies))
+
+        result = self.run_withdrawals(capture)
+
+        self.assertEqual(result, keptexits.ExitsResult(expired=1, kept=1, kept_ids=frozenset({edge})))
+        self.assertEqual(self.store.copies, {edge: Copy(updated_at=BOUNDARY)})
+
     def test_removed_and_unrated_ratings_and_deleted_chats_are_withdrawn_in_order(self) -> None:
         removed, unrated = "fixture-removed-rating", "fixture-unrated-rating"
         linked, other = "fixture-linked-rating", "fixture-other-rating"

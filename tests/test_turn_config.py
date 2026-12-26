@@ -1,5 +1,7 @@
 """The release retrieval config, override boundaries, and canonical hash."""
 
+import hashlib
+import json
 import unittest
 from types import MappingProxyType
 from typing import Final, get_args
@@ -21,11 +23,12 @@ from gideon.turn.tier import AUTHORITY_TIERS
 class Config(unittest.TestCase):
     def test_release_config_has_exactly_the_retrieval_keys(self) -> None:
         self.assertEqual(set(RETRIEVAL_CONFIG), {
-            "leg_limit", "pool_cap", "reservations.exact_object", "reservations.controlling", "exact_object_cap",
+            "leg_limit", "pool_cap", "reservations.exact_object", "reservations.controlling", "reservations.matter",
+            "exact_object_cap",
             "rrf.k", "collapse", "dense.rescore", "dense.oversampling",
             "boilerplate_weight", "query_plan", "amendment_search", "rerank.stage1", "rerank.stage2", "stage2_depth",
             "rerank.semaphore", "rerank.timeout_s", "final_k",
-            "hierarchy.mode", "hierarchy.weights", "final_reserved_controlling", "final_reserved_exact_object",
+            "hierarchy.mode", "hierarchy.weights", "final_reserved_controlling", "final_reserved_matter", "final_reserved_exact_object",
             "per_document_cap", "per_hit_chunks",
             "context_budget_tokens", "carry.last_answer", "abstention.floor", "abstention.out_of_corpus_scope", "abstention.thin_below",
         })
@@ -136,22 +139,26 @@ class Config(unittest.TestCase):
         first, second = effective_config(reranker=True), effective_config({}, reranker=True)
         assert not isinstance(first, OverrideRefusal) and not isinstance(second, OverrideRefusal)
         digest = config_hash(first)
-        self.assertEqual(digest, "13bacd71675f1390a81c512342f319827119541501fa835d1073b42259d31d4c")
+        canonical = json.dumps(dict(RETRIEVAL_CONFIG), default=dict, sort_keys=True, separators=(",", ":"))
+        self.assertEqual(digest, hashlib.sha256(canonical.encode("utf-8")).hexdigest())
         self.assertEqual(digest, config_hash(second))
         self.assertEqual(digest, config_hash(dict(reversed(list(first.items())))))
-        before_controlling = {key: value for key, value in first.items() if key != "reservations.controlling"}
-        self.assertNotEqual(digest, config_hash(before_controlling))
+        before_matter = {key: value for key, value in first.items() if key != "reservations.matter"}
+        self.assertNotEqual(digest, config_hash(before_matter))
 
         collapse = "off" if first["collapse"] == "on" else "on"
         exact_object = 1 if first["reservations.exact_object"] != 1 else _HARD_CAP
         controlling = 1 if first["reservations.controlling"] != 1 else _HARD_CAP
+        matter = 1 if first["reservations.matter"] != 1 else _HARD_CAP
         final_k = _HARD_CAP if first["final_k"] < _HARD_CAP else first["final_reserved_controlling"]
         for key, value in (
             ("collapse", collapse), ("reservations.exact_object", exact_object), ("reservations.controlling", controlling),
+            ("reservations.matter", matter),
             ("dense.oversampling", _OVERSAMPLING_FLOOR),
             ("exact_object_cap", 1 if first["exact_object_cap"] != 1 else _HARD_CAP),
             ("final_k", final_k), ("hierarchy.mode", "off" if first["hierarchy.mode"] != "off" else "weighted"),
             ("final_reserved_controlling", 0 if first["final_reserved_controlling"] else 1),
+            ("final_reserved_matter", 0 if first["final_reserved_matter"] else 1),
             ("final_reserved_exact_object", 0 if first["final_reserved_exact_object"] else 1),
             ("per_document_cap", 0 if first["per_document_cap"] else 1),
             ("context_budget_tokens", 1 if first["context_budget_tokens"] != 1 else _BUDGET_CEILING),
@@ -203,6 +210,7 @@ class Config(unittest.TestCase):
             ("pool_cap", (1, 500), (0, 501, False, "1")),
             ("reservations.exact_object", *reservation_cases),
             ("reservations.controlling", *reservation_cases),
+            ("reservations.matter", *reservation_cases),
             ("exact_object_cap", *reservation_cases),
             ("rrf.k", (1, 1001), (0, -1, True, 1.0)),
             ("collapse", ("on", "off"), (True, "ON", "fixture-mode")),
@@ -224,6 +232,7 @@ class Config(unittest.TestCase):
             ("rerank.timeout_s", (1, 60), (0, -1, 61, False, 1.0, "1")),
             ("hierarchy.mode", ("weighted", "lexicographic", "off"), (None, 1, "WEIGHTED", "fixture-mode")),
             ("final_reserved_controlling", *cap_cases),
+            ("final_reserved_matter", *cap_cases),
             ("final_reserved_exact_object", *cap_cases),
             ("per_document_cap", *cap_cases),
             ("per_hit_chunks", (per_hit,), (0, per_hit + 1, True, float(per_hit), str(per_hit))),
@@ -248,6 +257,24 @@ class Config(unittest.TestCase):
         self.assertEqual(
             effective_config({"fixture_unknown": 1}, reranker=True), OverrideRefusal("fixture_unknown", "override_not_allowed"),
         )
+
+    def test_matter_reservation_settles_even_when_it_exceeds_the_pool_cap(self) -> None:
+        """Reservations past the pool cap are resolved at the cut."""
+        key = "reservations.matter"
+        release = RETRIEVAL_CONFIG[key]
+        self.assertIs(type(release), int)
+        for seats in (release, _HARD_CAP):
+            with self.subTest(seats=seats):
+                overrides = {"pool_cap": 1, key: seats}
+                self.assertEqual(effective_config(overrides, reranker=True), {**RETRIEVAL_CONFIG, **overrides})
+
+    def test_small_final_k_settles_with_the_release_reserves(self) -> None:
+        overrides = {"final_k": RETRIEVAL_CONFIG["final_reserved_controlling"]}
+        release = RETRIEVAL_CONFIG["final_reserved_matter"]
+        self.assertIs(type(release), int)
+        self.assertEqual(effective_config(overrides, reranker=True), {**RETRIEVAL_CONFIG, **overrides})
+        overrides["final_reserved_matter"] = _HARD_CAP
+        self.assertEqual(effective_config(overrides, reranker=True), {**RETRIEVAL_CONFIG, **overrides})
 
     def test_controlling_seats_are_checked_against_final_k_after_all_overrides(self) -> None:
         key = "final_reserved_controlling"

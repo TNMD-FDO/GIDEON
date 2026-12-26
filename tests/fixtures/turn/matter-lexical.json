@@ -1,0 +1,32 @@
+{
+  "timed_out": false,
+  "_shards": {
+    "failed": 0
+  },
+  "hits": {
+    "hits": [
+      {
+        "_id": "point-shared",
+        "_source": {
+          "chunk_id": "shared",
+          "doc_id": "doc-shared",
+          "kb_id": "fixture-a",
+          "dupe_cluster": "hash-shared",
+          "boilerplate": false,
+          "section_type": "heading"
+        }
+      },
+      {
+        "_id": "point-beta",
+        "_source": {
+          "chunk_id": "beta",
+          "doc_id": "doc-beta",
+          "kb_id": "fixture-a",
+          "dupe_cluster": "hash-beta",
+          "boilerplate": false,
+          "section_type": "table"
+        }
+      }
+    ]
+  }
+}

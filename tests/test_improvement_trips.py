@@ -76,6 +76,8 @@ def _context(
         build_box=False,
         query=cast(Callable[[str], tuple[str, ...] | Problem], query),
         feedback=cast(Callable[[], SectionRatings | Problem], feedback),
+        candidates=dict,
+        kept_turns=lambda: "off",
         now=lambda: now,
     )
 

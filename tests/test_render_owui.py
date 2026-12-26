@@ -156,6 +156,7 @@ SECRETS = {
     "searxng_secret_key": "searxng-secret-key",
     "qdrant_api_key": "qdrant-api-key",
     "qdrant_read_only_api_key": "qdrant-read-only-api-key",
+    "pgbackrest_repository_passphrase": FIXED_SECRETS["pgbackrest_repository_passphrase"],
 }
 
 
@@ -1298,7 +1299,7 @@ class ComposeShape(unittest.TestCase):
             ],
         )
         self.assertIn(
-            "/data/backup-staging/pgbackrest:/data/backup-staging/pgbackrest",
+            "/data/backup-staging/pgbackrest-cipher:/data/backup-staging/pgbackrest-cipher",
             postgres["volumes"],
         )
         self.assertIn(
@@ -1508,7 +1509,7 @@ class ComposeShape(unittest.TestCase):
         drill_settings = dict(arg.split("=", 1) for arg in drill_command[2::2])
         self.assertEqual(drill_settings["max_connections"], production_settings["max_connections"])
         self.assertIn(f"{DRILL_ROOT}/postgres:/var/lib/postgresql", postgres_volumes)
-        self.assertIn("/data/backup-staging/pgbackrest:/data/backup-staging/pgbackrest:ro", postgres_volumes)
+        self.assertIn("/data/backup-staging/pgbackrest-cipher:/data/backup-staging/pgbackrest-cipher:ro", postgres_volumes)
         self.assertIn("/etc/gideon/rendered/postgres/pgbackrest.conf:/etc/pgbackrest.conf:ro", postgres_volumes)
         self.assertEqual(frontend["ports"], [f"127.0.0.1:{DRILL_PORT}:8080"])
         self.assertIn(f"{DRILL_ROOT}/openwebui:/app/backend/data", frontend_volumes)

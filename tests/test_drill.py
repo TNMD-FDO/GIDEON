@@ -21,14 +21,17 @@ from zoneinfo import ZoneInfo
 
 import yaml  # type: ignore[import-untyped]
 from derivedstores_fake import (
+    LayoutStores,
     empty_store_secrets,
     level_store_result,
+    matters_generation,
     opensearch_snapshot_entry,
     recovery_store_result,
 )
 from forms_harness import assert_logs_fix, command_form
 from test_drillturn import ELAPSED, END, _body, _event, _head
 from test_index_level import generation
+from test_pgbackrest import info_json
 from test_render import EXAMPLE, artifact_source_files, declared_source_files
 from test_stores import OWUI_LARGE_OBJECT_FENCE
 
@@ -42,10 +45,13 @@ from gideon.host import (
     drillturn,
     nogpu,
     owui,
+    pgbackrest,
     report,
     stack,
     stores,
+    worker,
 )
+from gideon.host.index import bindingcheck
 from gideon.host.index.record import DemotionOutcome, GenerationRow
 from gideon.host.render import ARTIFACTS
 from gideon.host.render.api import API_SERVICE_NAME
@@ -60,6 +66,12 @@ from gideon.host.render.opensearch import (
     OPENSEARCH_DATA_ROOT,
     OPENSEARCH_SERVICE_NAME,
     OPENSEARCH_SNAPSHOTS_ROOT,
+)
+from gideon.host.render.pgbackrest import (
+    CIPHER_REPOSITORY_ROOT,
+    PLAIN_REPOSITORY_ROOT,
+    REPOSITORY_CIPHER,
+    REPOSITORY_PATH,
 )
 from gideon.host.render.qdrant import (
     QDRANT_DATA_ROOT,
@@ -203,7 +215,7 @@ def make_manifest(*, snapshots: Sequence[str] = ()) -> backupset.Manifest:
             "checkout": (entry("gideon/__init__.py"),),
             "data-registry": (entry("image.blob"),),
             "data-bulk-openwebui": (entry("uploads/data.bin"),),
-            "pgbackrest": (entry("backup.info"),),
+            CIPHER_REPOSITORY_ROOT: (entry("backup.info"),),
             **{
                 root.name: (entry("fictitious-snapshot"),)
                 for root in backupset.inventory_roots(os.fspath(ROOT))
@@ -258,6 +270,7 @@ class FakeHost:
         self.fail_tarball = fail_tarball
         self.fail_age_probe = fail_age_probe
         self.fail_verify = fail_verify
+        self.repository_info = info_json()
         self.fail_postgres = fail_postgres
         self.fail_counts = fail_counts
         self.fail_inventory = fail_inventory
@@ -284,6 +297,10 @@ class FakeHost:
         self.turn_row_delay = 0
         self.recovery_polls_remaining = 0
         self.generations = {row.gen_id: row for row in generations}
+        self.tenant: str | None = None
+        self.bindings: list[list[object]] = []
+        self.matter_stores = LayoutStores()
+        self.fail_selection = False
         self.has_index_generations = has_index_generations
         self.copied_snapshots: set[str] = set()
         self.index_counts: dict[str, dict[str, int | None]] = {
@@ -407,7 +424,9 @@ class FakeHost:
                 stdout="" if self.fail_age_probe else base64.b64encode(AGE_HEADER_TWO).decode(),
             )
         if "pgbackrest" in command and "verify" in command:
-            return completed(command, returncode=int(self.fail_verify))
+            return completed(command, returncode=int(self.fail_verify), stdout="status: error\n" if self.fail_verify else "status: ok\n")
+        if "pgbackrest" in command and "info" in command and "--output=json" in command:
+            return completed(command, stdout=self.repository_info)
         if "pgbackrest" in command and "restore" in command:
             return completed(command, returncode=int(self.fail_postgres))
         if command[:2] == ("docker", "compose") and "up" in command:
@@ -438,6 +457,25 @@ class FakeHost:
                 assert "ON_ERROR_STOP=1" in command
                 assert input == "SELECT schemaname||'.'||relname FROM pg_stat_user_tables ORDER BY schemaname, relname;\n"
                 return completed(command, returncode=int(self.fail_inventory), stdout="".join(table + "\n" for table in sorted(self.tables[database])))
+            if input is not None and "SELECT row_to_json(held)" in input:
+                assert command == tuple(worker.psql_argv(DRILL_ROOT))
+                name = input.splitlines()[0].removeprefix("\\set v_name '").removesuffix("'")
+                row = self.generations[name]
+                assert row.collection == "matters" and row.state == "live"
+                self.generations[name] = replace(
+                    row, state="building", lexical_built_at=None, dense_built_at=None, built_at=None, promoted_at=None,
+                )
+                return completed(command, stdout=json.dumps(asdict(self.generations[name])) + "\n")
+            if input is not None and "FROM public.kb_documents" in input:
+                assert command == tuple(worker.psql_argv(DRILL_ROOT))
+                if "ORDER BY greatest(" in input:
+                    return completed(command, returncode=int(self.fail_selection), stdout=json.dumps(self.tenant) + "\n")
+                assert self.tenant and input.startswith(worker.bind("tenant", self.tenant))
+                return completed(command, stdout="".join(json.dumps(row) + "\n" for row in self.bindings))
+            if input is not None and "FROM public.procrastinate_jobs" in input:
+                assert command == tuple(worker.psql_argv(DRILL_ROOT))
+                assert self.tenant and input.startswith(worker.bind("tenant", self.tenant))
+                return completed(command)
             if input is not None and "count(*)" in input:
                 assert "ON_ERROR_STOP=1" in command
                 requested = [line.split("'")[1] for line in input.splitlines()]
@@ -527,6 +565,13 @@ class FakeHost:
         if level_reply is not None:
             return level_reply
 
+        if any(row.collection == "matters" and row.gen_id in request for row in self.generations.values()) and any(
+            path in request for path in ("/points/", "/_refresh", "/_search", "/_delete_by_query", "/_count")
+        ):
+            reply = self.matter_stores.result(command, request, DRILL_ROOT, files=self.files)
+            assert reply is not None
+            return reply
+
         snapshot = opensearch_snapshot_entry(
             "fictitious-snapshot", 1, "SUCCESS", total=1, successful=1, failed=0, indices=tuple(self.generations),
         )
@@ -535,11 +580,15 @@ class FakeHost:
         assert recovered is not None
         if QDRANT_SERVICE_NAME in command:
             name = request.split("/", 3)[2]
-            self.index_counts[QDRANT_SERVICE_NAME][name] = self.generations[name].counts["dense_total"]
+            row = self.generations[name]
+            self.index_counts[QDRANT_SERVICE_NAME][name] = (
+                len(self.matter_stores.points) if row.collection == "matters" else row.counts["dense_total"]
+            )
         elif "_restore?wait_for_completion=true" in request:
             assert DRILL_OPENSEARCH_SNAPSHOTS_ROOT in self.copied_snapshots
             self.index_counts[OPENSEARCH_SERVICE_NAME].update({
-                name: row.counts["indexed"] + row.counts["present"] for name, row in self.generations.items()
+                name: row.counts["indexed"] + row.counts["present"] if row.collection != "matters"
+                else len(self.matter_stores.documents) for name, row in self.generations.items()
             })
         return recovered
 
@@ -682,6 +731,21 @@ class Header(unittest.TestCase):
 
 
 class Preconditions(unittest.TestCase):
+    def test_newest_plaintext_set_refuses_before_any_drill_row(self) -> None:
+        value = make_manifest()
+        inventory = dict(value.inventory)
+        inventory[PLAIN_REPOSITORY_ROOT] = inventory.pop(CIPHER_REPOSITORY_ROOT)
+        host = FakeHost(manifest=replace(value, inventory=inventory))
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self.assertEqual(run(host), 1)
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn(f"set {value.label} predates the repository cipher (made by release {value.release}).", err.getvalue())
+        self.assertIn(f"Run {report.command('backup run --full')}, then retry.", err.getvalue())
+        self.assertIn("docs/runbooks/backup-restore.md §9", err.getvalue())
+        self.assertFalse(any("pgbackrest" in argv for argv, *_ in host.calls))
+        self.assertEqual(host.locks, {})
+
     def test_refusals_name_their_fixes(self) -> None:
         cases = (
             ("root", FakeHost(euid=1000), "backup drill as root"),
@@ -1056,6 +1120,8 @@ class StoreChecks(unittest.TestCase):
         self.assertLess(migration, live_query)
         self.assertIn("put-back: ok", output)
         self.assertIn("level: no generation recorded", output)
+        self.assertIn("no matters generation recorded", output)
+        self.assertFalse(any(sql and "greatest(" in sql for _, sql, _, _ in host.calls))
         self.assertIn(derivedstores.no_snapshot_clause(QDRANT_SERVICE_NAME), output)
         self.assertIn(derivedstores.no_snapshot_clause(OPENSEARCH_SERVICE_NAME), output)
         self.assertEqual(detail["level"], {})
@@ -1107,6 +1173,81 @@ class StoreChecks(unittest.TestCase):
         for value in (SNAPSHOT_METADATA, *empty_store_secrets().values()):
             self.assertNotIn(value.strip(), output)
             self.assertNotIn(value.strip(), str(detail))
+
+    def _restored_matter(
+        self, *, snapshots: Sequence[str] = (QDRANT_SNAPSHOTS_ROOT, OPENSEARCH_SNAPSHOTS_ROOT),
+    ) -> tuple[FakeHost, GenerationRow]:
+        row = matters_generation("invented-space", "live")
+        return FakeHost(manifest=make_manifest(snapshots=snapshots), generations=(row,)), row
+
+    def test_put_back_repairs_only_the_selected_matter_and_audits_counts(self) -> None:
+        host, row = self._restored_matter()
+        host.tenant = "invented-tenant"
+        removed = {"kb_id": host.tenant, "doc_id": "a" * 64}
+        other = {"kb_id": "another-tenant", "doc_id": "b" * 64}
+        host.bindings = [[host.tenant, "c" * 64, "pending", 1]]
+        host.matter_stores.points = [removed, other]
+        host.matter_stores.documents = [removed, other]
+        code, output, detail = self._observe(host)
+        self.assertEqual(code, 0, output)
+        self.assertEqual(host.generations[row.gen_id].state, "building")
+        self.assertEqual(host.matter_stores.points, [other])
+        self.assertEqual(host.matter_stores.documents, [other])
+        audit = cast(Mapping[str, Mapping[str, object]], detail["level"])[row.gen_id]
+        points = cast(dict[str, int], audit["points"])
+        self.assertEqual(points["tenants"], 1)
+        self.assertEqual(points["unbound"], 1)
+        self.assertEqual((points["dense_deleted"], points["lexical_deleted"], points["asked"]), (1, 1, 0))
+        self.assertRegex(output, bindingcheck.binding_clause_pattern())
+        self.assertIn("deleted qdrant 1 opensearch 1", output)
+        statements = [sql for _, sql, _, _ in host.calls if sql]
+        self.assertEqual(sum("ORDER BY greatest(" in sql for sql in statements), 1)
+        self.assertFalse(any("binding_ask(" in sql for sql in statements))
+        self.assertNotIn(removed["doc_id"], output + str(detail))
+
+    def test_put_back_with_no_binding_skips_the_scan(self) -> None:
+        host, row = self._restored_matter()
+        code, output, detail = self._observe(host)
+        self.assertEqual(code, 0, output)
+        self.assertIn("no binding", output)
+        self.assertEqual(host.matter_stores.events, [])
+        self.assertNotIn("points", cast(Mapping[str, Mapping[str, object]], detail["level"])[row.gen_id])
+
+    def test_put_back_refuses_a_failed_selection_with_the_drill_fix(self) -> None:
+        host, row = self._restored_matter()
+        host.fail_selection = True
+        code, output, detail = self._observe(host)
+        self.assertEqual(code, 1, output)
+        self.assertIn("put-back: refuse", output)
+        self.assertIn("binding read failed", output)
+        self.assertIn(report.command("backup drill"), output)
+        self.assertEqual(cast(Mapping[str, str], detail["checks"])["put_back"], "failed")
+
+    def test_missing_matter_store_names_the_unchecked_generation_and_passes(self) -> None:
+        host, row = self._restored_matter(snapshots=(OPENSEARCH_SNAPSHOTS_ROOT,))
+        host.tenant = "invented-tenant"
+        host.bindings = [[host.tenant, "c" * 64, "indexed", 1]]
+        code, output, detail = self._observe(host)
+        self.assertEqual(code, 0, output)
+        self.assertIn(f"{row.gen_id}: points not checked", output)
+        self.assertIn("qdrant absent", output)
+        self.assertFalse(any(sql and "greatest(" in sql for _, sql, _, _ in host.calls))
+        self.assertEqual(host.matter_stores.events, [])
+        self.assertEqual(cast(Mapping[str, Mapping[str, object]], detail["level"])[row.gen_id]["outcome"], "demoted")
+
+    def test_put_back_refuses_when_removed_points_survive_both_deletes(self) -> None:
+        host, row = self._restored_matter()
+        host.tenant = "invented-tenant"
+        host.bindings = [[host.tenant, "c" * 64, "pending", 1]]
+        host.matter_stores.points = [{"kb_id": host.tenant, "doc_id": "a" * 64}]
+        host.matter_stores.ignored_deletes[QDRANT_SERVICE_NAME] = 2
+        code, output, detail = self._observe(host)
+        self.assertEqual(code, 1, output)
+        self.assertIn("put-back: refuse", output)
+        self.assertIn("still have points after two deletes", output)
+        self.assertIn(report.command("backup drill"), output)
+        self.assertEqual(host.generations[row.gen_id].state, "building")
+        self.assertEqual(cast(Mapping[str, str], detail["checks"])["put_back"], "failed")
 
     def test_missing_snapshot_demotes_the_live_generation_and_refuses_with_full_backup_fix(self) -> None:
         live = generation("live")
@@ -1567,8 +1708,7 @@ class DrillContracts(unittest.TestCase):
         self.assertTrue(
             any(
                 value.startswith(
-                    "/data/backup-staging/pgbackrest:"
-                    "/data/backup-staging/pgbackrest:ro"
+                    f"{REPOSITORY_PATH}:{REPOSITORY_PATH}:ro"
                 )
                 for value in document["services"]["postgres"]["volumes"]
             )
@@ -1607,10 +1747,14 @@ class DrillContracts(unittest.TestCase):
         self.assertIn("base64 -w0", bash[2])
         self.assertIn("secrets.tar.age", bash[2])
         self.assertIn("tarball hash and age header passed for 2 recipient stanza(s)", out.getvalue())
+        self.assertIn(f"verify: ok — pgBackRest repository verification reported status: ok; repository cipher {REPOSITORY_CIPHER}\n", out.getvalue())
         self.assertNotIn("tar -", bash[2])
         verify = next(
             call[0] for call in host.calls if "pgbackrest" in call[0] and "verify" in call[0]
         )
+        commands = [call[0] for call in host.calls]
+        info = tuple(pgbackrest.run_argv(DRILL_ROOT, "info", "--output=json"))
+        self.assertEqual(commands[commands.index(verify) + 1], info)
         self.assertEqual(
             verify,
             tuple(
@@ -1625,6 +1769,8 @@ class DrillContracts(unittest.TestCase):
                     "pgbackrest",
                     "--stanza=gideon",
                     "verify",
+                    "--output=text",
+                    "--verbose",
                 )
             ),
         )
@@ -1642,6 +1788,22 @@ class DrillContracts(unittest.TestCase):
             call[0] for call in no_gpu.calls if "pgbackrest" in call[0] and "restore" in call[0]
         )
         self.assertEqual(no_gpu_restore, tuple(arg for arg in restore if arg != "--target-action=promote"))
+
+    def test_drill_refuses_a_verified_but_unreadable_or_wrong_cipher_repository(self) -> None:
+        for reading, fix in ((info_json(99), "docs/runbooks/backup-restore.md §4"), (info_json(cipher="none"), report.apply_fix())):
+            with self.subTest(reading=reading):
+                host = FakeHost()
+                host.repository_info = reading
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    self.assertEqual(run(host), 1)
+                self.assertIn("verify: refuse", out.getvalue())
+                self.assertIn(fix, out.getvalue())
+                commands = [call[0] for call in host.calls]
+                verify = tuple(pgbackrest.verify_argv(DRILL_ROOT))
+                info = tuple(pgbackrest.run_argv(DRILL_ROOT, "info", "--output=json"))
+                self.assertEqual(commands[commands.index(verify) + 1], info)
+                self.assertFalse(any("pgbackrest" in argv and "restore" in argv for argv in commands))
 
     def test_tarball_and_verify_fail_before_postgres_and_teardown_runs(self) -> None:
         for failure in ("tarball", "verify"):

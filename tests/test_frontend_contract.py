@@ -11,6 +11,26 @@ from gideon.api import process
 
 
 class FrontendContractDocument(unittest.TestCase):
+    def test_rows_30_and_31_name_the_kept_turn_readers_and_chat_activity_update(self) -> None:
+        document = Path(__file__).resolve().parents[1] / "docs" / "frontend-contract.md"
+        lines = document.read_text(encoding="utf-8").splitlines()
+        capture, = (line for line in lines if line.startswith("| 30 |"))
+        chats, = (line for line in lines if line.startswith("| 31 |"))
+        self.assertIn("gideon/host/keptturns.py", capture)
+        self.assertIn("tests/test_keptturns.py", capture)
+        for dependency in (
+            "gideon/host/keptexits.py",
+            "tests/test_keptexits.py",
+            "gideon/host/retention.py",
+            "tests/test_retention_sweep.py",
+            "GET /api/v1/chats/list/user/{id}",
+            "the page saves the chat after a rating",
+            "this save updates the chat's `updated_at`",
+            "The rating routes alone leave that timestamp unchanged",
+        ):
+            with self.subTest(dependency=dependency):
+                self.assertIn(dependency, chats)
+
     def test_row_33_quotes_every_hook_refusal_with_its_status_and_page_prefix(self) -> None:
         document = Path(__file__).resolve().parents[1] / "docs" / "frontend-contract.md"
         row, = (line for line in document.read_text(encoding="utf-8").splitlines() if line.startswith("| 33 |"))
@@ -41,6 +61,8 @@ class FrontendContractDocument(unittest.TestCase):
                 expected.add(f"Error loading document: {status.value} {text}")
             referenced.add(name)
         self.assertEqual(referenced, set(constants))
+        for text in (process.PAGES_TEXT, process.DAMAGED_TEXT):
+            self.assertIn(f"Error loading document: 422 {text}", expected)
 
         documented = re.findall(r"`(Error loading document: [45][0-9]{2} [^`]+)`", row)
         self.assertCountEqual(documented, expected, "Update row 33 of docs/frontend-contract.md to match the hook's replies.")

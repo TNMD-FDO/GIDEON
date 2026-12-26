@@ -46,9 +46,12 @@ ALLOWED_DEPENDENCIES = frozenset(
 # its callers import it where it is used and refuse by name when it is missing.
 _CASE_ADAPTER = "gideon.casecite.adapter"
 DEFERRED_MODULES = frozenset({_CASE_ADAPTER})
-# The converter loads the parse image's PDF library inside its functions alone,
-# and no other module of its package imports the converter.
-DEFERRED_DEPENDENCIES = {"gideon/parse/converter.py": frozenset({"docling"})}
+# The converter and the PDF reader load the parse image's PDF libraries inside
+# their functions alone, so the worker, which declares the package, never imports them.
+DEFERRED_DEPENDENCIES = {
+    "gideon/parse/converter.py": frozenset({"docling"}),
+    "gideon/parse/pdf.py": frozenset({"docling_parse", "pypdfium2"}),
+}
 _FIX = (
     "Keep service imports at module level and limited to the standard library, "
     "the image dependencies, or the service's declared sources."
@@ -274,7 +277,7 @@ class ServiceImportBoundary(unittest.TestCase):
                     )
 
     def test_the_converter_defers_its_one_image_library(self) -> None:
-        self.assertEqual(DEFERRED_DEPENDENCIES, {"gideon/parse/converter.py": frozenset({"docling"})})
+        self.assertEqual(DEFERRED_DEPENDENCIES["gideon/parse/converter.py"], frozenset({"docling"}))
         path = REPO_ROOT / "gideon/parse/converter.py"
         deferred = DEFERRED_DEPENDENCIES["gideon/parse/converter.py"]
         sources = declared_sources()
@@ -333,6 +336,7 @@ class ServiceImportBoundary(unittest.TestCase):
         modules = api_modules()
         for name, dependencies in (
             ("rerank.py", {"httpx"}),
+            ("matterlegs.py", {"httpx", "psycopg"}),
             ("repair.py", {"anyio", "httpx"}),
         ):
             with self.subTest(name=name):

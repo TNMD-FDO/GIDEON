@@ -40,6 +40,7 @@ from gideon.turn import (
     finalset,
     latercopy,
     lexical,
+    matterlegs,
     measures,
     messagebound,
     notice,
@@ -69,7 +70,7 @@ from gideon.turn.answer import (
     TokenUsage,
     stream_state,
 )
-from gideon.turn.caller import CallerRefusal, admit_caller
+from gideon.turn.caller import CallerRefusal, Floor, admit_caller
 from gideon.turn.canonical import read_canonical
 from gideon.turn.citation import CitationHit, RiskSignal, render_risk
 from gideon.turn.config import RetrievalConfig
@@ -93,6 +94,7 @@ from gideon.turn.history import ASSISTANT_ROLE, USER_ROLE, HistoryCounts, Histor
 from gideon.turn.hold import ParagraphHold
 from gideon.turn.kinds import read_user_details
 from gideon.turn.opinions import SECTION_READ_TYPES, read_opinions
+from gideon.turn.passagevalue import MatterPassage
 from gideon.turn.provenance import (
     AmendmentRun,
     CaseCiteOutcome,
@@ -120,7 +122,7 @@ from gideon.turn.research import (
 )
 from gideon.turn.scope import LockfileOutsideRelease
 from gideon.turn.snapshotvolumes import SnapshotVolumeCache
-from gideon.turn.states import LegWord, State, TurnFailure
+from gideon.turn.states import LegWord, StageWord, State, TurnFailure
 from gideon.turn.tier import Jurisdiction, authority_tier
 from gideon.turn.turnlog import (
     AbstentionMiss,
@@ -269,6 +271,7 @@ class TurnEndpoint:
     ) -> None:
         self._settings = settings
         self._read_generation = read_generation if connect is None else partial(read_generation, connect=connect)
+        self._search_matters = matterlegs.search if connect is None else partial(matterlegs.search, connect=connect)
         self._read_later_copies = (
             latercopy.read_later_copies if connect is None else partial(latercopy.read_later_copies, connect=connect)
         )
@@ -487,7 +490,7 @@ class TurnEndpoint:
                             snapshot_dates=snapshot_dates, stated_scope=stated_scope,
                             plan_outcome=plan_outcome, route=route, plan_seconds=plan_seconds,
                             history_counts=history_counts, history_seconds=history_seconds,
-                            every_instance=every_instance, carry_task=carry_task,
+                            every_instance=every_instance, carry_task=carry_task, floor=caller.floor,
                         )
                         through_rerank_ms = retrieval.through_rerank_ms
                         final_set = retrieval.final_set
@@ -828,12 +831,14 @@ class TurnEndpoint:
         snapshot_dates: snapshot.SnapshotDates | None, stated_scope: scope.StatedScope | None,
         plan_outcome: plan.PlanOutcome | None, route: plan.PlanIntent | None,
         plan_seconds: float, history_counts: HistoryCounts, history_seconds: float, every_instance: bool,
-        carry_task: asyncio.Task[None] | None,
+        carry_task: asyncio.Task[None] | None, floor: Floor,
     ) -> _Retrieval:
         settings = self._settings
         limit = config["leg_limit"]
         reservation = config["reservations.exact_object"]
         controlling_reservation = config["reservations.controlling"]
+        matter_reservation = config["reservations.matter"]
+        tenants = floor.tenants
         courts = stated_scope.courts if stated_scope is not None else None
         controlling_courts = self._jurisdiction.controlling_courts
         if courts is not None:
@@ -880,6 +885,8 @@ class TurnEndpoint:
         objects_task = asyncio.create_task(measure_objects())
         store_tasks: list[asyncio.Task[Any]] = [*lexical_tasks.values(), objects_task]
         servable_spans: tuple[RequestSpan, ...] = ()
+        matter_task: asyncio.Task[matterlegs.MatterSearch] | None = None
+        matter_seconds: float | None = None
         try:
             # The embedder and the space check are awaited first, so their refusal wins over a store's.
             embedding_started = self._clock()
@@ -889,6 +896,25 @@ class TurnEndpoint:
             reason = check_space(self._space, generation.embedding_space, embedded)
             if reason is not None:
                 raise TurnFailure(State.EMBEDDER_OUTSIDE_SPACE, reason)
+
+            if tenants is not None:
+                async def measure_matters() -> matterlegs.MatterSearch:
+                    nonlocal matter_seconds
+                    began = self._clock()
+                    try:
+                        return await self._search_matters(
+                            clients.dense, clients.lexical, settings.record, dense_key_file=settings.qdrant_key_file,
+                            lexical_user=settings.opensearch_user, lexical_password_file=settings.opensearch_password_file,
+                            message=message, embedded=embedded, space=self._space, leg_limit=limit, rrf_k=config["rrf.k"],
+                            rescore=rescore, oversampling=oversampling, collapse=collapse, reservation=matter_reservation,
+                            clock=self._clock, tenants=tenants,
+                        )
+                    finally:
+                        matter_seconds = self._clock() - began
+                        turn_log.timings_ms["matters"] = matter_seconds * 1000
+
+                matter_task = asyncio.create_task(measure_matters())
+                store_tasks.append(matter_task)
 
             message_vector = embedded.vectors[0]
             query_vectors = embedded.vectors if planned is None else embedded.vectors[1:]
@@ -918,7 +944,10 @@ class TurnEndpoint:
 
             controlling_task = asyncio.create_task(measure_controlling())
             store_tasks.append(controlling_task)
-            await asyncio.gather(*dense_tasks.values(), *lexical_tasks.values(), objects_task, controlling_task)
+            await asyncio.gather(*store_tasks)
+
+            matters = matter_task.result() if matter_task is not None else None
+            matter_spans = matters.spans if matters is not None else ()
 
             object_leg = objects_task.result()
             controlling_hits, controlling_span = controlling_task.result()
@@ -934,6 +963,12 @@ class TurnEndpoint:
             bound_words = messagebound.message_bound(settings.embed_repository, config["rerank.stage2"] == "on")
             raise TurnFailure(State.MESSAGE_OUTSIDE_WINDOW, bound_words=bound_words) from None
         except TurnFailure as failure:
+            # A named corpus pin cannot change a failure of the live matters generation.
+            if (
+                matter_task is not None and matter_task.done() and not matter_task.cancelled()
+                and matter_task.exception() is failure
+            ):
+                raise
             raise servable.for_pin(failure, generation) from None
         finally:
             with anyio.CancelScope(shield=True):
@@ -976,13 +1011,17 @@ class TurnEndpoint:
             boilerplate_weight=config["boilerplate_weight"], collapse=collapse, pool_cap=config["pool_cap"],
             pins=pins, reservation=reservation,
             controlling_hits=fused_controlling_hits, controlling_reservation=controlling_reservation,
+            matter_seats=matters.seats if matters is not None else (), matter_reservation=matter_reservation,
             tier_for=lambda hit: authority_tier(TURN_COLLECTION, hit.court, hit.precedential, self._jurisdiction),
         )
         fusion_seconds = self._clock() - fusion_started
         turn_log.timings_ms["fusion"] = fusion_seconds * 1000
         dense_spans, lexical_spans = tuple(leg_spans["dense"]), tuple(leg_spans["lexical"])
         turn_log.timings_ms["retrieval"] = retrieval_milliseconds(
-            (*dense_spans, controlling_span, *lexical_spans, object_leg.span, *servable_spans, later_copies_span),
+            (
+                *dense_spans, controlling_span, *lexical_spans, object_leg.span, *servable_spans, later_copies_span,
+                *matter_spans,
+            ),
             fusion_seconds,
         )
 
@@ -990,13 +1029,25 @@ class TurnEndpoint:
         rerank_passages = rerank_queue = rerank_seconds = passages_seconds = 0.0
         stage_scored = config["rerank.stage2"] == "on"
         candidates = rerank.select(fusion.entries, config["stage2_depth"])
+        corpus_entries = tuple(entry for entry in candidates if entry.matter_rank is None)
+        matter_entries = tuple(entry for entry in candidates if entry.matter_rank is not None)
         run_rerank = stage_scored and bool(candidates)
         passages_started = self._clock() if candidates else None
         try:
-            documents = await passages.fetch(
+            word: StageWord = "rerank" if stage_scored else "passages"
+            corpus_documents = await passages.fetch(
                 clients.lexical, settings.opensearch_user, settings.opensearch_password_file,
-                generation.stores.lexical_index, candidates, word="rerank" if stage_scored else "passages",
+                generation.stores.lexical_index, corpus_entries, word=word,
             )
+            corpus_by_id = {doc.chunk_id: doc for doc in corpus_documents}
+            by_chunk_id: dict[str, passages.Passage | MatterPassage] = dict(corpus_by_id)
+            if matter_entries:
+                assert matters is not None and tenants is not None
+                by_chunk_id.update(await matterlegs.fetch(
+                    clients.lexical, settings.opensearch_user, settings.opensearch_password_file,
+                    matters.generation.stores.lexical_index, matter_entries, tenants=tenants, word=word,
+                ))
+            documents = tuple(by_chunk_id[entry.chunk_id] for entry in candidates)
         finally:
             if passages_started is not None:
                 read_seconds = self._clock() - passages_started
@@ -1039,7 +1090,6 @@ class TurnEndpoint:
             index: frozenset(hit.chunk_id for result in results for hit in result.hits)
             for index, results in object_leg.by_object.items() if object_leg.owners[index] == index
         }
-        by_chunk_id = {document.chunk_id: document for document in documents}
         if carry_task is not None:
             await asyncio.shield(carry_task)
         final_set = finalset.choose(
@@ -1102,14 +1152,20 @@ class TurnEndpoint:
                 finally:
                     passage_read_ms = (self._clock() - carry_started) * 1000
                     turn_log.timings_ms["carry"] = (turn_log.timings_ms.get("carry") or 0.0) + passage_read_ms
+            # The whole pool sets the carried tail's ranks; a matter cluster is a content hash in a key space of
+            # its own, so it is prefixed and never reads as a corpus duplicate.
+            carry_pool = tuple(
+                replace(entry, dupe_cluster=f"matter:{entry.dupe_cluster}") if entry.matter_rank is not None else entry
+                for entry in (*ranked.entries, *final_set.appended_entries)
+            )
             selection = carry.select(
-                thread, final_set, (*ranked.entries, *final_set.appended_entries), read.found, read.missing_ids, courts=courts,
+                thread, final_set, carry_pool, read.found, read.missing_ids, courts=courts,
                 tier_for=lambda court, precedential: authority_tier(TURN_COLLECTION, court, precedential, self._jurisdiction),
                 budget=config["context_budget_tokens"],
             )
             final_set = selection.final_set
             left_out = selection.left_out
-            by_chunk_id.update((passage.chunk_id, passage) for passage in selection.passages)
+            corpus_by_id.update((passage.chunk_id, passage) for passage in selection.passages)
             turn_log.evidence = final_set.hits
 
         case_cite_outcomes = await self._case_cite_outcomes(
@@ -1120,6 +1176,8 @@ class TurnEndpoint:
             generation, ranked, final_set, config=config, plan_outcome=plan_outcome, route=route, exemption=exemption,
             out_of_corpus_scope=out_of_corpus_scope, history_counts=history_counts, every_instance=every_instance,
             later_copies=later_copies, amendment_run=amendment_run,
+            matter_run=matters.provenance(matter_reservation) if matters is not None else None,
+            floor_collections=floor.collections, granted=floor.granted,
             carry=carry.provenance_entry(thread, seated=final_set.carried_count, left_out=left_out),
             sub_queries=[{"source": "message"}] if planned is None else [
                 {"source": "plan", "index": index} for index in query_indices
@@ -1140,6 +1198,7 @@ class TurnEndpoint:
                 fusion=fusion_seconds, rerank_passages=rerank_passages, rerank_queue=rerank_queue,
                 rerank=rerank_seconds, passages=passages_seconds, total=finished - started, plan=plan_seconds,
                 servable=servable_spans, later_copies=later_copies_span,
+                matters=matter_seconds, matter_spans=matter_spans,
                 carry=(turn_log.timings_ms.get("carry") or 0.0) / 1000, amendment_search=amendment_seconds,
             ),
         )
@@ -1150,7 +1209,8 @@ class TurnEndpoint:
         turn_log.pool = cast(list[dict[str, object]], body["pool"])
         through_rerank_ms = timings_ms["total"] if run_rerank else None
         selected = tuple(
-            (amendment_passages if hit.seat == "amendment" else by_chunk_id)[hit.chunk_id] for hit in final_set.hits
+            (amendment_passages if hit.seat == "amendment" else corpus_by_id)[hit.chunk_id]
+            for hit in final_set.hits if hit.authority_tier != "matter"
         )
         return _Retrieval(body, final_set, selected, object_leg, through_rerank_ms, exemption, out_of_corpus_scope)
 
@@ -1258,7 +1318,7 @@ class TurnEndpoint:
                 court_form = self._court_file.find_citation_form(signal.court_id) if signal.court_id is not None else None
                 citation_risk = RiskSignal(
                     signal.state, signal.source, signal.signal, signal.qualifier, signal.name, court_form, signal.year,
-                    actor=signal.actor,
+                    actor=signal.actor, family_names=signal.family_names,
                 )
             prompt_hits.append(prompt.EvidenceHit(
                 number=hit.number, case_name=case.case_name, court=self._court_file.find_court_name(header.court_id),
@@ -1280,6 +1340,7 @@ class TurnEndpoint:
                 en_banc=header.en_banc,
                 authority_tier=tier, precedential=case.precedential, risk=citation_risk, case_key=case.case_key,
                 span=canonical.spans[hit.chunk_id], page_facts=None if case.borrowed else canonical.page_facts[hit.chunk_id],
+                family_names=case.family_names,
             ))
         final_set = replace(retrieval.final_set, hits=tuple(hits))
         return final_set, _AnswerEvidence(tuple(prompt_hits), tuple(citation_hits), retrieval.selected, tuple(treatment_panels))

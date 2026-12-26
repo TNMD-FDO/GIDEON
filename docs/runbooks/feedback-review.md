@@ -1,10 +1,14 @@
 # Feedback review
 
-GIDEON keeps rated Legal turns so that the office can improve its evaluation questions and review reports of guardrail refusals. The review shows one kept turn at a time at a terminal. Each office's own people read its turns, rule on reports and adopt candidate questions. The rated text, reviews and candidates stay on that office's server.
+GIDEON keeps rated Legal turns so that the office can improve its evaluation questions and review reports of guardrail refusals. The review shows one kept turn at a time at a terminal. Each office's own people read its turns, rule on reports and adopt candidate questions. The rated text, reviews and candidates stay on that office's server. A problem a user tells a person about, rather than rating, is taken as §9 describes.
 
 ## 1. What is kept, and who reads it
 
-A thumb up or down on a Legal answer makes the turn eligible for keeping while `retention.kept_turns` in the site file names an interval. The nightly retention sweep copies the rated question and answer into GIDEON's database. A kept turn can outlast its chat in the frontend. A rating on a General answer stays in the frontend until it is deleted or swept under the retention rules, as with every rating. General's ratings never enter the Legal review queue or the proposals report's rating counts.
+When `retention.kept_turns` in the site file changes from `off` to an interval, keeping starts once `gideon announcements sync` verifies that the notice is visible and records the switch. This gives users notice before a thumb up or down on a Legal answer can cause the nightly sweep to copy the question and answer into GIDEON's database.
+
+The sweep copies a rating only if its last update falls within the configured interval and at or after the recorded switch. Turning keeping on leaves earlier ratings out. If a user changes an earlier rating after the switch, the new rating can qualify. Changing the interval preserves the start time. Switching off and back on starts a new period, even if no sweep ran in between.
+
+A kept turn can outlast its chat in the frontend. A rating on a General answer stays in the frontend until it is deleted or swept under the retention rules, as with every rating. General's ratings never enter the Legal review queue or the proposals report's rating counts.
 
 With `retention.kept_turns: off`, the proposals report still counts Legal ratings from the frontend's remaining rows, and no new turn is kept. Turns already kept stay in the queue until the next successful retention sweep deletes them. After that sweep, there is no kept turn to open for review.
 
@@ -90,7 +94,7 @@ The command writes adopted blocks to `/etc/gideon/candidates.txt`, a root-owned 
 
 ## 6. Where a candidate goes next
 
-The candidates file of a receiving office stays on its own server. The maintaining office runs the candidates intake on its server when preparing the next version of the evaluation set. The [candidates intake procedure](../../eval/sets/eval-v1/research-qa/README.md#candidates-intake) gives the command, category rules and commit steps.
+The candidates file of a receiving office stays on its own server. The maintaining office runs the candidates intake on its server to add reviewed questions to the released version of the evaluation set. The [candidates intake procedure](../../eval/sets/eval-v1/research-qa/README.md#candidates-intake) gives the command, category rules and commit steps.
 
 The intake appends each reviewed question twice, as an unsigned research case and as a query for attorneys to grade passages against. Both records carry the reviewer's role ID and the review date. If a question fails the redaction checks, lacks a valid review marker, or repeats a question in the target set or the candidates file, the intake names the block by number and writes nothing. A run stopped after its appends and before it marked the blocks is finished by a retry with the same options: the procedure's retry rule shows such a block as already held and marks it taken.
 
@@ -130,3 +134,58 @@ An interrupt during a write is a refusal that identifies how far the command got
 If this server ran the retired packet command, delete every page that command wrote, along with its manifest where one exists and any partial files that an interrupted write left beside it. These pages held users' questions and answers on disk, and GIDEON no longer reads them.
 
 Check the month directories under the former home `/root/candidates` and every other directory that was supplied to the command with `--out`. A failed or interrupted run may have left a page named `candidates-<YYYY-MM>.txt` with no `manifest.json`, so delete those pages as well. Remove a directory only once it is empty. A run the command refused before writing added nothing to its destination, so leave that directory's other files alone. The command refused a directory that was not empty, so a refused destination can still hold an earlier run's page and manifest. Delete those as above.
+
+## 9. When a user reports a problem
+
+The thumbs are the one signal GIDEON keeps from a user, and they reach a person only through the review queue. A user who finds a wrong citation, thinks a refusal wrong, cannot sign in, or gets no answer also needs a person to tell, and that person is the office's CSA. A problem told to the CSA this way is separate from the report that [docs/runbooks/guardrail.md §3](guardrail.md) reviews, which is a thumbs-down in a chat where the guardrail tripped.
+
+### What to ask for
+
+Ask for the chat's address from the browser's address bar (`https://<hostname>/c/<chat id>`), the date and time shown on the question, whether the chat was Legal or General and the kind of problem. Ask for the time zone as well when the user was outside the office's. An email leaves the server while the chat's text stays on it, so the user sends no question, no answer, and no fact of a case. If an email carries such text anyway, do not forward it.
+
+Use the address whenever the address bar shows a chat ID, even if the question got no answer. The address bar shows none in two cases. A temporary chat is not stored, so it has no address, and a new chat gets its address only once its first request returns, so a first question whose request did not return may have none. Such a problem stands on the date and time, Legal or General, and the kind of problem.
+
+### Which problems are urgent
+
+| Problem | What to do | When the developer hears |
+|---|---|---|
+| Wrong or invented citation in a Legal answer | Ask whether the citation the user found wrong reached a filing, and how many. Take yes or no and the count alone, without the filing or any fact of the case, because the office's measure counts filings, which a count of problems alone cannot give. | The same business day |
+| Someone saw data they should not have seen | Where the `Conflicts-wall incident` page fired, also follow the office's conflicts procedure and that page's row in [docs/runbooks/observability.md §4](observability.md). | The same business day |
+| No answer | Run `gideon status` first and follow the firing rule's row in [docs/runbooks/observability.md §4](observability.md). | The same business day while the outage continues: when a rule is firing and its row's steps did not bring answers back, when status shows nothing needing attention and the user still gets no answer, or when status could not check |
+| A refusal the user thinks wrong, in either chat | While `retention.kept_turns` names an interval, ask the user to rate a Legal answer down, which keeps the turn for review (§1), and rule on it under [docs/runbooks/guardrail.md §3](guardrail.md). Count it by kind instead when the refusal was General's, when the Legal answer was not rated, or when keeping is off, since then a rating is counted in `gideon proposals` and its turn is not kept. | Through the review when the turn is kept, otherwise in Monday's counts |
+| Wrong or invented citation in a General answer | Count it by kind, since General's stamp says it does not verify citations. Ask the same question about a filing, of the citation the user found wrong and no other, since the office's measure counts a bad citation from either chat. | Monday's counts, with the yes or no and the count |
+| Refused sign-in or lost password | Send the user to whoever manages the office's directory accounts, because GIDEON signs users in through the directory and holds no password ([docs/runbooks/office-services-setup.md §1](office-services-setup.md)). | Not by this route |
+
+The first three kinds reach the developer the same day because each can call for the urgent fix [docs/runbooks/install-upgrade.md §2](install-upgrade.md) describes, which can be installed at any hour.
+
+### Finding the turn
+
+Sign in to GIDEON as an administrator in a browser outside any agent session and open the address the user sent. The conversation shows “Read only” in place of the message input. Cancel any dialog that asks you to confirm a prompt, because a send from this view would land in the user's chat as the user's own. Do not reach the chat through the Admin Panel's list of a user's chats: each row there has a delete button that removes the user's chat, and the view it opens offers “Clone Chat”, which copies the conversation into your own account.
+
+Find the question by the time the user sent, since a reply shows no time in this view while the user's own messages do. Your browser shows that time in its own time zone. A page that returns to the home screen means the ID is wrong or the chat is gone, deleted by its user or swept under `retention.chats`. The chat's audit rows stay on the server for a year either way.
+
+For a Legal chat, run this on the server:
+
+```sh
+gideon audit query --chat <chat id> --since <YYYY-MM-DD> --until <YYYY-MM-DD>
+```
+
+Start with the question's whole day as both bounds, because the row carries the time its turn ended, which can fall after midnight. `--since` and `--until` take office time, so convert a time from another zone first; [docs/runbooks/observability.md §6](observability.md) gives the flags' forms. Each Legal Research turn writes one `research_turn` row when it ends, showing the time in office time, the user ID, the chat ID, the outcome, the route, the support level, and counts of the documents and passages returned. Add `--json` for the whole row, with the returned passages' IDs.
+
+Pass on a row only when it is the reported turn's: the first whose time follows the question's and, where the chat has a later question, comes before it, with an outcome that fits the problem. A request that failed before GIDEON admitted it writes no `research_turn` row, so a retry's row can follow the reported question in its place. A request the conflicts wall refused writes a `conflicts_wall_denial` row instead, and such a row for the chat is an incident, followed under the `Conflicts-wall incident` row of [docs/runbooks/observability.md §4](observability.md). When the turn cannot be told from the rows returned, because none matched, an earlier turn of the same day matched in its place, or two rows fit, run the query again with the bounds widened or dropped. A turn still not identified goes on as its chat ID and time with no row. A General chat writes no `research_turn` row, so its chat ID, time, and kind stand alone, and a problem with no address has no chat ID to query by, so it goes on as its time, its chat, and its kind.
+
+### What reaches the developer
+
+What goes to the developer is the release that served the turn, which the matched row's `--json` form records, or where no row was identified the release `gideon --version` prints, named as the one installed when the problem was looked into. With it go the kind of problem, the chat ID where there is one, the date and time, and the audit row's IDs and counts where a row was identified. A wrong or invented citation adds the yes or no on a filing and the count, and no answer adds the firing rule's name or the status result. No question or answer text, no fact of a case, and no person's name goes with it, because the developer needs only enough to find the turn and judge the fix.
+
+The urgent kinds go the same business day. The waiting kinds go as counts by kind every Monday, with General citations' yes or no on a filing and their count. Make the tally of the week's problems whether or not the `Proposals waiting` email arrived ([docs/runbooks/observability.md §10](observability.md)), since a week of problems that put nothing in the queue fires no nudge. On the build server, do all of this outside any agent session and give an agent session IDs and counts alone, as §2 says of the review.
+
+### At a receiving office
+
+The route to the developer is the maintaining office's, because the developer works there. A receiving office handles each problem within the office, and nothing about an individual turn goes to the developer.
+
+### What to tell users
+
+The CSAs paste this paragraph into the email that introduces a release to the office, replacing the two addresses in angle brackets with the office's own:
+
+> If you run into a problem while chatting with GIDEON, such as a wrong or invented citation, a refusal you think was wrong, or no answer at all, please send your information to `<problems address>`. We take problems in the order they arrive and answer during business hours. Send the chat's web address from your browser (`https://<hostname>/c/<chat id>`), the date and time of your chat, whether it was Legal or General, and what the problem was. Do not paste the question, the answer, or any case facts. For a sign-in or password problem, please send a support request to `<support address>`.

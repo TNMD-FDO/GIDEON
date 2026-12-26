@@ -20,10 +20,14 @@ from gideon.extraction import contract
 from gideon.guardrail.writer import TRIP_CHAT_ID_PATTERN, USER_SOURCE
 from gideon.host.report import Problem
 from gideon.improvement.sections import (
+    COUNTED_STATE,
     FEEDBACK_WINDOW_DAYS,
+    ROUTES,
+    SUPPORT_LEVELS,
+    TURN_LOG_TABLE,
+    UNROUTED,
     Context,
     Row,
-    RowState,
     Scope,
     SectionReport,
     parse_lines,
@@ -31,16 +35,9 @@ from gideon.improvement.sections import (
     window_cutoff,
 )
 
-# Held equal to the turn writer's by test; importing them would load the turn
-# package's chain into the report.
-TURN_LOG_TABLE: Final[str] = "turn_log"
-ROUTES: Final[tuple[str, ...]] = ("lookup", "doctrinal", "standard", "existence")
-SUPPORT_LEVELS: Final[tuple[str, ...]] = ("none", "thin", "ok")
 COURT_TYPE: Final[str] = "court"
 OBJECT_TYPES: Final[tuple[str, ...]] = (*contract.OBJECT_TYPES, COURT_TYPE, "unknown")
 LOW_SUPPORT_LEVELS: Final[tuple[str, ...]] = ("none", "thin")
-UNROUTED: Final[str] = "unrouted"
-COUNTED_STATE: Final[RowState] = "counted"
 
 
 def _alternatives(words: tuple[str, ...]) -> str:

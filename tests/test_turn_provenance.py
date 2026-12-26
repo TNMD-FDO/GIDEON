@@ -15,7 +15,7 @@ from gideon.turn.carry import Thread, provenance_entry
 from gideon.turn.config import effective_config
 from gideon.turn.finalset import FinalHit, FinalSet, emptied_by_scope
 from gideon.turn.fusion import FusionResult, LegHit, PoolEntry
-from gideon.turn.generation import PinnedGeneration
+from gideon.turn.generation import MATTERS_COLLECTION, TURN_COLLECTION, PinnedGeneration
 from gideon.turn.history import HistoryCounts
 from gideon.turn.notice import OverflowCounts
 from gideon.turn.objectleg import ObjectLegResult, SearchResult
@@ -30,6 +30,8 @@ from gideon.turn.prompt import (
 from gideon.turn.provenance import (
     AmendmentRun,
     CaseCiteOutcome,
+    LegRun,
+    MatterRun,
     RequestSpan,
     StatusLineFacts,
     TurnTimings,
@@ -89,6 +91,7 @@ class TurnProvenance(unittest.TestCase):
         assert isinstance(entries, list) and isinstance(final_detail, dict)
         self.assertEqual([entry["final_seats"] for entry in entries], [1, 1, 0, 0, 0, 0])
         self.assertEqual(final_detail["reserved_exact_object"], config["final_reserved_exact_object"])
+        self.assertEqual(final_detail["reserved_matter"], config["final_reserved_matter"])
         facts = status_line_facts(
             lockfiles=self.lockfiles, plan_outcome=None, objects=objects, object_leg=object_leg,
             stated_scope=None, final_set=final_set, court_file=self.court_file, out_of_corpus_scope=False,
@@ -313,6 +316,77 @@ class TurnProvenance(unittest.TestCase):
         for value in (*named_courts, *lockfiles):
             self.assertNotIn(value, repr(facts))
 
+    def test_one_grant_with_empty_stores_keeps_its_generation_and_zero_counts(self) -> None:
+        config = effective_config({"reservations.matter": 7}, reranker=False)
+        assert isinstance(config, dict)
+        kb = "fixture-empty"
+        run = MatterRun("fixture-upload-generation", config["reservations.matter"], {kb: {"dense": 0, "lexical": 0}}, {})
+        provenance = retrieval_provenance(
+            config=config, collection=TURN_COLLECTION, legs={}, fusion=FusionResult((), {}),
+            objects=(), object_leg=ObjectLegResult({}, None, 3, 0, 0, {}, cap=0, past_cap=(), past_cap_legs=0),
+            stated_scope=None, final_set=self.final_set, plan_outcome=None, route=None, sub_queries=(),
+            exemption=None, out_of_corpus_scope=False, history_counts=HistoryCounts(0, 0), every_instance=False,
+            carry=self.carry, floor_collections={TURN_COLLECTION, MATTERS_COLLECTION}, granted={kb}, matter_run=run,
+        )
+        self.assertEqual(provenance["filters"], {
+            "floor": {"collections": sorted([TURN_COLLECTION, MATTERS_COLLECTION]), "kb_ids": [kb]},
+            "user_stated_scope": None, "narrowing": None,
+        })
+        self.assertEqual(provenance["matters"], {
+            "gen_id": run.gen_id, "reservation": config["reservations.matter"],
+            "by_kb": {kb: {"dense": 0, "lexical": 0, "pool_seats": 0, "final_hits": 0}},
+        })
+
+    def test_reply_credits_shared_chunks_to_both_grants_only_after_the_pool_cut(self) -> None:
+        """Each seat counts for every grant that returned it and leaves corpus legs separate."""
+        config = effective_config(reranker=False)
+        assert isinstance(config, dict)
+        generation = PinnedGeneration(
+            "fixture-corpus", TURN_COLLECTION, "fixture-space", self.lockfiles, FICTITIOUS_PIPELINE,
+            StoreNames("fixture-lexical", "fixture-dense"),
+        )
+        first, second = "fixture-a", "fixture-z"
+        shared = PoolEntry("shared", 2, 0.0, (), "fixture-hash", False, "matter", rank=2, matter_rank=1)
+        other = replace(shared, chunk_id="pool-only", pool_rank=3, rank=3, matter_rank=2, dupe_cluster="other-hash")
+        corpus = PoolEntry(_SELECTED.chunk_id, 1, 1.0, (("dense", 1),), _SELECTED.dupe_cluster, False, "persuasive", rank=1)
+        fusion = FusionResult((corpus, shared, other), {"matter_kept": 2, "matter_cut": 1, "matter_apart": 1})
+        run = MatterRun(
+            "fixture-upload-generation", 4,
+            {second: {"dense": 1, "lexical": 3}, first: {"dense": 2, "lexical": 0}},
+            {shared.chunk_id: (first, second), other.chunk_id: (second,), _CUT.chunk_id: (first,), corpus.chunk_id: (second,)},
+        )
+        selected = replace(
+            self.final_set.hits[0], number=2, chunk_id=shared.chunk_id, pool_rank=2, rank=2, authority_tier="matter",
+        )
+        final = replace(self.final_set, hits=(*self.final_set.hits, selected))
+        timings = TurnTimings(
+            record=0, extraction=0, plan=0, embedding=0, dense=(), controlling=None, lexical=(), objects=None,
+            fusion=0, rerank_passages=0, rerank_queue=0, rerank=0, passages=0, total=1, matters=0.375,
+        )
+        reply = reply_body(
+            generation, fusion, final, config=config, legs={"dense": LegRun("qdrant", config["leg_limit"], 1)},
+            objects=(), stated_scope=None,
+            object_leg=ObjectLegResult({}, None, 3, 0, 0, {}, cap=0, past_cap=(), past_cap_legs=0),
+            retrieval_config_hash="fixture-hash", timings=timings, plan_outcome=None, route=None, sub_queries=(),
+            exemption=None, out_of_corpus_scope=False, history_counts=HistoryCounts(0, 0), every_instance=False,
+            carry=self.carry, floor_collections=(MATTERS_COLLECTION, TURN_COLLECTION), granted=(second, first), matter_run=run,
+        )
+        provenance = reply["provenance"]
+        assert isinstance(provenance, dict)
+        self.assertEqual(provenance["filters"]["floor"], {
+            "collections": [TURN_COLLECTION, MATTERS_COLLECTION], "kb_ids": [first, second],
+        })
+        self.assertEqual(provenance["matters"], {
+            "gen_id": run.gen_id, "reservation": run.reservation,
+            "by_kb": {
+                first: {"dense": 2, "lexical": 0, "pool_seats": 1, "final_hits": 1},
+                second: {"dense": 1, "lexical": 3, "pool_seats": 2, "final_hits": 1},
+            },
+        })
+        self.assertEqual(set(provenance["legs"]), {"dense", "objects"})
+        self.assertEqual(provenance["final_set"]["reserved_matter"], config["final_reserved_matter"])
+        self.assertEqual(reply["timings_ms"], {**replace(timings, matters=None).to_milliseconds(), "matters": 375.0})
+
     def test_reply_serializes_history_counts_timing_and_every_instance(self) -> None:
         config = effective_config(reranker=False)
         assert isinstance(config, dict)
@@ -346,6 +420,11 @@ class TurnProvenance(unittest.TestCase):
                 assert isinstance(provenance, dict) and isinstance(timing_ms, dict)
                 self.assertEqual(provenance["history"], {"entries": 2, "assistant_entries": 1, "citations_removed": removed})
                 self.assertEqual(timing_ms["history"], milliseconds)
+                self.assertEqual(provenance["filters"]["floor"], {"collections": [generation.collection], "kb_ids": []})
+                self.assertEqual(provenance["matters"], {
+                    "gen_id": None, "reservation": config["reservations.matter"], "by_kb": {},
+                })
+                self.assertNotIn("matters", timing_ms)
                 self.assertEqual(
                     provenance["later_copies"],
                     later_copies if later_copies is not None else {"read": 0, "substituted": 0, "substitutions": []},
@@ -474,6 +553,9 @@ class TurnProvenance(unittest.TestCase):
         guarded = replace(stages, servable=(RequestSpan(3, 7), RequestSpan(6, 8)))
         self.assertEqual(guarded.to_milliseconds(), {**expected, "retrieval": 8250})  # [0, 8] plus fusion
         self.assertEqual(replace(stages, amendment_search=0.75).to_milliseconds(), {**expected, "amendment_search": 750})
+        self.assertEqual(replace(stages, matters=0.0).to_milliseconds(), {**expected, "matters": 0.0})
+        matter = replace(stages, matters=3.0, matter_spans=(RequestSpan(4, 7),))
+        self.assertEqual(matter.to_milliseconds(), {**expected, "matters": 3000, "retrieval": 7250})  # [0, 7] plus fusion
 
     def test_prompt_uses_the_plan_outcomes_mode(self) -> None:
         plan = QueryPlan("lookup", ("Fictitious moonbell question",), (), 0, 0, None)

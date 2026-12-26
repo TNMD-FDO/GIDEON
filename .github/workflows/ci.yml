@@ -123,6 +123,8 @@ jobs:
         # lock's inputs, and its smoke command passes — a merge whose lock
         # names an unbuilt digest is red here, the same day.
         run: python3 -m unittest tests/contract/built_images.py
+      - name: PDF page contract (stdlib unittest, no pip)
+        run: python3 -m unittest tests/contract/pdf_pages.py
       - name: Sanity
         run: python3 -m gideon --version
 

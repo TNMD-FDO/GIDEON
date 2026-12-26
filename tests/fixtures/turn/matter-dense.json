@@ -1,0 +1,40 @@
+{
+  "status": "ok",
+  "result": {
+    "points": [
+      {
+        "id": "point-alpha",
+        "payload": {
+          "chunk_id": "alpha",
+          "doc_id": "doc-alpha",
+          "kb_id": "fixture-a",
+          "dupe_cluster": "hash-alpha",
+          "boilerplate": false,
+          "section_type": "heading"
+        }
+      },
+      {
+        "id": "point-shared",
+        "payload": {
+          "chunk_id": "shared",
+          "doc_id": "doc-shared",
+          "kb_id": "fixture-a",
+          "dupe_cluster": "hash-shared",
+          "boilerplate": false,
+          "section_type": "heading"
+        }
+      },
+      {
+        "id": "point-last",
+        "payload": {
+          "chunk_id": "last",
+          "doc_id": "doc-last",
+          "kb_id": "fixture-a",
+          "dupe_cluster": "hash-last",
+          "boilerplate": false,
+          "section_type": "heading"
+        }
+      }
+    ]
+  }
+}

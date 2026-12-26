@@ -878,6 +878,19 @@ def _render_stage(
     )
 
 
+def _wipe_repair_fix() -> str:
+    """Name the sample's rebuild beside the wipe, which removes its record and stores.
+
+    Runs 51840999365 to 51847005921 refused on the sample a wipe had removed.
+    """
+
+    return (
+        f"Run sudo python3 -m tools.cistack down --wipe, then {_UP_COMMAND}. "
+        f"Run {command('index build caselaw --sample')}, then "
+        f"{command('index promote <generation>')} with the generation the build names."
+    )
+
+
 def _stores_stage(
     ci_stack: CiStack,
     io: Host,
@@ -911,7 +924,7 @@ def _stores_stage(
     generation = matters.ensure_generation(
         io, ci_stack.project_dir, ci_stack.checkout, site_path, command_path="apply",
         retry_command=_UP_COMMAND,
-        repair_fix=f"Run sudo python3 -m tools.cistack down --wipe, then {_UP_COMMAND}.",
+        repair_fix=_wipe_repair_fix(),
     )
     if generation.problem is not None:
         return StageResult("stores", False, generation.problem.problem, generation.problem.fix)
@@ -1032,11 +1045,7 @@ def _verify_stage(
         io,
         ci_stack.project_dir,
         tuple(row.gen_id for row in rows if row.state == "live"),
-        lexical_fix=(
-            "Run sudo python3 -m tools.cistack down --wipe, then sudo python3 -m tools.cistack up. "
-            f"Run {command('index build caselaw --sample')}, then "
-            f"{command('index promote <generation>')} with the generation the build names."
-        ),
+        lexical_fix=_wipe_repair_fix(),
     )
     if isinstance(readers, Problem):
         return StageResult("verify", False, readers.problem, readers.fix.replace(command("apply"), _UP_COMMAND))
@@ -1341,6 +1350,12 @@ def smoke(
         )
         if result != 0:
             return result
+        from gideon.evaluation.treeconfig import SiblingReader
+
+        # The served tree answers the expected hash: on a push the installed
+        # release runs this over the pushed tree, so its own in-process reading
+        # of a changed retrieval config differs from every turn's
+        # (runs 51826118997 and 51826777376).
         evaluator = evaluation_command.run_eval if run_eval is None else run_eval
         code = evaluator(
             Namespace(
@@ -1354,6 +1369,7 @@ def smoke(
             ),
             host=io,
             checkout_root=ci_stack.checkout,
+            reader=SiblingReader(cast(BoundedOutputHost, io), ci_stack.project_dir),
         )
         print_stage(
             StageResult(

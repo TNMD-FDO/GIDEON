@@ -183,8 +183,8 @@ class GoldIntake(unittest.TestCase):
         real_build = partial(
             sample.build.run_index_build, rendered_dir=RENDERED,
             work_root=fixture.fixture.work,
-            sources=(fixture.fixture.source,), clock=lambda: NOW,
-            sleep=lambda _seconds: None, monotonic=lambda: 0.0,
+            sources=(fixture.fixture.source,),
+            stage_clock=sample.build.StageClock(clock=lambda: NOW, sleep=lambda _seconds: None, monotonic=lambda: 0.0),
         )
         loaded = self.load()
         shutil.copytree(fixture.fixture.checkout, self.checkout, dirs_exist_ok=True)

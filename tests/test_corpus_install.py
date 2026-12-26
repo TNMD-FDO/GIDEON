@@ -23,7 +23,11 @@ from uuid import UUID
 
 import test_index_treatment
 import yaml  # type: ignore[import-untyped]
-from derivedstores_fake import empty_store_secrets, level_store_result
+from derivedstores_fake import (
+    empty_store_secrets,
+    level_store_result,
+    matters_generation,
+)
 from forms_harness import assert_logs_fix, command_form
 from test_engine_verify import models_text
 
@@ -53,6 +57,7 @@ from gideon.host.corpus.lockfile import (
 from gideon.host.corpus.sources import SourceDefinition, SourceResolution, data_file
 from gideon.host.egress import load_egress_allowlist
 from gideon.host.index import (
+    build,
     buildreport,
     generations,
     guards,
@@ -76,6 +81,10 @@ MANIFEST_PATH = Path(RENDERED) / "open-webui/manifest.yaml"
 NO_LEGAL_ROW = "coverage: ok — this host has no Legal record; nothing was written"
 PROMOTION_SENTENCE = "A built generation serves nothing until it is promoted."
 NOW = datetime(2099, 1, 5, 4, 5, 6, tzinfo=UTC)
+HOLDINGS = {
+    "named": [{"kb_id": "fictitious-kb", "chunks": 29, "documents": 3}],
+    "other_matters": 0, "other_chunks": 0, "unbound_documents": 2, "unbound_chunks": 17,
+}
 FILE_PATH = "objects/fictitious.txt"
 SITE_PATH = "/etc/gideon/site.yaml"
 
@@ -176,6 +185,11 @@ class FakeHost(RealHost):
         self.secret_reads: list[str] = []
         self.live_jobs: dict[str, tuple[int, str]] = {}
         self.projection_counts = {"ready": 3, "chunked": 2, "chunks": 11}
+        self.room: dict[str, object] = {"reserved_chunks": 0, "release_count": 0, "holds": []}
+        self.admissions: list[str] = []
+        self.release_answer = "released"
+        self.room_after_admission: dict[str, object] | None = None
+        self.cluster_reply: str | None = None
         self.promoted: tuple[PromotedRow, ...] = ()
         self.free_bytes = 16_000_000
         self.df_text: str | None = None
@@ -446,7 +460,15 @@ class FakeHost(RealHost):
             jobs = [job for job in (self.live_id, self.dense_live_id, self.cluster_live_id) if job is not None]
             jobs.extend(job for job, status in self.live_jobs.values() if status in {"todo", "doing"})
             return subprocess.CompletedProcess(command, 0, str(min(jobs)) if jobs else "", "")
-        if "DO $generation$" in input:
+        if "public.build_admit(" in input:
+            phase = "build-admit"
+        elif "public.build_release(" in input:
+            phase = "build-release"
+        elif "FROM public.search_room" in input:
+            phase = "room"
+        elif "WITH holdings AS (" in input:
+            phase = "holdings"
+        elif "DO $generation$" in input:
             phase = "generation"
         elif guards.CHUNK_PROJECTION_SQL in input:
             phase = "guard"
@@ -479,6 +501,21 @@ class FakeHost(RealHost):
             raise KeyboardInterrupt
         if self.fail_phase == phase:
             return subprocess.CompletedProcess(command, 3, "", "private diagnostic")
+        if phase == "room":
+            return subprocess.CompletedProcess(command, 0, json.dumps(self.room), "")
+        if phase == "holdings":
+            return subprocess.CompletedProcess(command, 0, json.dumps(HOLDINGS), "")
+        if phase == "build-admit":
+            generation = self.generations[self._bound(input, "v_name")]
+            answer = self.admissions.pop(0) if self.admissions else (
+                "held" if generation.state in {"building", "failed"} else "skip"
+            )
+            if self.room_after_admission is not None:
+                self.room = self.room_after_admission
+                self.room_after_admission = None
+            return subprocess.CompletedProcess(command, 0, answer, "")
+        if phase == "build-release":
+            return subprocess.CompletedProcess(command, 0, self.release_answer, "")
         if phase == "guard":
             return subprocess.CompletedProcess(command, 0, json.dumps(self.projection_counts), "")
         if phase == "reserve":
@@ -547,6 +584,10 @@ class FakeHost(RealHost):
                 self.cluster_live_id = self.next_job
             else:
                 self.live_id = self.next_job
+            if phase == "cluster-defer" and self.fail_phase == "cluster-lost-reply":
+                return subprocess.CompletedProcess(command, 3, "", "private diagnostic")
+            if phase == "cluster-defer" and self.cluster_reply is not None:
+                return subprocess.CompletedProcess(command, 0, self.cluster_reply, "")
             return subprocess.CompletedProcess(command, 0, str(self.next_job), "")
         job = int(self._bound(input, "v_job_id"))
         if self.active_task == worker_identity.DUPES_TASK:
@@ -661,6 +702,11 @@ class FakeHost(RealHost):
             assert input is not None
             statement_dir = RENDERED if command == worker.psql_argv(RENDERED) else str(CI_ROOT)
             self.statement_directories.append((statement_dir, input))
+            if (
+                "FROM public.search_room" in input or "WITH holdings AS (" in input
+                or "public.build_admit(" in input or "public.build_release(" in input
+            ):
+                return self._index_statement(command, input)
             if input.startswith("\\set v_cluster_ids "):
                 self.statements.append(input)
                 if self.interrupt_phase == "cited-read":
@@ -1368,21 +1414,55 @@ class Install(unittest.TestCase):
         monotonic: Callable[[], float] | None = None,
         sources: tuple[SourceDefinition, ...] | None = None,
         clock: Callable[[], datetime] = lambda: NOW,
+        stage_clock: build.StageClock | None = None,
         client_factory: Callable[..., owui.Client] | None = None,
     ) -> tuple[int, str, str]:
         self.host.current_label = label or self.labels[0]
         out, err = io.StringIO(), io.StringIO()
+        if stage_clock is None:
+            stage_clock = build.StageClock(
+                clock=clock, sleep=sleep or (lambda _seconds: None), monotonic=monotonic or (lambda: 0.0),
+            )
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = install.run_corpus_install(
                 argparse.Namespace(label=label or self.labels[0]),
                 host=self.host, rendered_dir=RENDERED, checkout=self.checkout,
-                snapshots_root=self.snapshots, work_root=self.work, clock=clock,
-                sleep=sleep or (lambda _seconds: None),
-                monotonic=monotonic or (lambda: 0.0),
+                snapshots_root=self.snapshots, work_root=self.work, stage_clock=stage_clock,
                 sources=sources if sources is not None else (self.source,),
                 client_factory=client_factory,
             )
         return code, out.getvalue(), err.getvalue()
+
+    def test_reused_stage_clock_resets_before_install_preconditions(self) -> None:
+        value = build.StageClock(clock=lambda: NOW, sleep=lambda _: None, monotonic=lambda: 0.0)
+        code, out, err = self.run_install(stage_clock=value)
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertEqual(value.stage, "coverage")
+        with patch.object(self.host, "geteuid", side_effect=KeyboardInterrupt):
+            code, out, err = self.run_install(stage_clock=value)
+        self.assertEqual(code, 1)
+        self.assertIn("preconditions: refuse — interrupted", err)
+
+    def test_each_collection_reports_seconds_from_its_own_start(self) -> None:
+        first = generations.COLLECTIONS[0]
+        second = replace(first, name="fictional")
+        pattern = worker_identity.ALL_GENERATION_PATTERN.replace(first.name, f"{first.name}|{second.name}")
+
+        def monotonic() -> float:
+            return (0.0, 7.0, 19.0)[len(self.host.generations)]
+
+        with (
+            patch.object(generations, "COLLECTIONS", (first, second)),
+            patch.object(worker_identity, "COLLECTION_NAMES", (first.name, second.name)),
+            patch.object(worker_identity, "ALL_GENERATION_PATTERN", pattern),
+            patch.object(build.lexical, "GENERATION_PATTERN", pattern),
+            patch.object(build.lexical, "COLLECTION_NAMES", (first.name, second.name)),
+            patch.object(buildreport, "GENERATION_PATTERN", pattern),
+        ):
+            code, out, err = self.run_install(monotonic=monotonic)
+        self.assertEqual((code, err), (0, ""), out)
+        first_report, second_report = self.host.reports
+        self.assertEqual((first_report["seconds"], second_report["seconds"]), (7, 12))
 
     def _assert_removal_fix(self, out: str) -> None:
         self.assertIn(f"remove {self.file} and {self.record_file}", out.lower())
@@ -1428,6 +1508,8 @@ class Install(unittest.TestCase):
             self.host.projection_counts[key] for key in ("ready", "chunked", "chunks")
         )
         pin = lockfile.sources[self.source.name]
+        projected = -(-chunks * ready_documents // chunked_documents)
+        hold = -(-projected * profile.chunk_guards.serving_ceiling_chunks // profile.chunk_guards.build_refusal_chunks)
         self.assertIn(
             f"preconditions: ok — {lockfile.label}: {self.source.name} {pin.snapshot_date}; "
             f"not yet recorded; embedding space {space}", out,
@@ -1436,6 +1518,10 @@ class Install(unittest.TestCase):
         tail = lines[next(index for index, line in enumerate(lines) if line.startswith("collections:")):]
         evidence = self.host.smoke_row
         assert evidence is not None
+        [admit] = [sql for sql in self.host.statements if "public.build_admit(" in sql]
+        self.assertEqual(self.host._bound(admit, "v_name"), name)
+        self.assertEqual(self.host._bound(admit, "v_chunks"), str(hold))
+        self.assertFalse(any("public.build_release(" in sql for sql in self.host.statements))
         self.assertEqual(tail, [
             f"collections: ok — {collection}: needs build; generation {name}, inputs hash {inputs_hash}",
             "collections: ok — 1 of 1 need a build",
@@ -1443,13 +1529,14 @@ class Install(unittest.TestCase):
             f"run {evidence['run_id']} ({evidence['stack']}, {evidence['kind']}, finished {NOW:%Y-%m-%dT%H:%M}Z)",
             f"generation: ok — {name}: building, created",
             f"guard: ok — {name}: ready {ready_documents}, chunked {chunked_documents}, chunks {chunks}, "
-            f"projected chunks {-(-chunks * ready_documents // chunked_documents)}; "
+            f"projected chunks {projected}; "
             f"build refusal {profile.chunk_guards.build_refusal_chunks}, "
             f"serving ceiling {profile.chunk_guards.serving_ceiling_chunks}; counted none = 0; "
             f"margin {profile.chunk_guards.serving_ceiling_chunks}/{profile.chunk_guards.build_refusal_chunks}; "
-            f"0 + {-(-chunks * ready_documents // chunked_documents)} × "
+            f"0 + {projected} × "
             f"{profile.chunk_guards.serving_ceiling_chunks}/{profile.chunk_guards.build_refusal_chunks} "
-            f"≤ serving ceiling {profile.chunk_guards.serving_ceiling_chunks}",
+            f"≤ serving ceiling {profile.chunk_guards.serving_ceiling_chunks}; "
+            f"build hold: held {hold} chunks",
             f"reserve: ok — skipped: no promoted generation for {collection}; reserve not judged; "
             f"/data free {self.host.free_bytes} bytes",
             f"cluster: ok — {name}: deferred job {cluster_job}",
@@ -1960,6 +2047,58 @@ class Install(unittest.TestCase):
         self.assertEqual(self.host.reports, [])
         self.assertIsNone(self.host.lock_holder)
 
+    def reserve_upload_room(self) -> int:
+        loaded = models.load_models_lock(self.checkout / "models.lock")
+        assert loaded.lock is not None
+        profile = loaded.lock.profile(loaded.lock.reference)
+        assert profile is not None
+        ceiling = profile.chunk_guards.serving_ceiling_chunks
+        self.host.room["reserved_chunks"] = ceiling
+        matter = matters_generation("fictitious-install-space", "live")
+        self.host.generations[matter.gen_id] = matter
+        return ceiling
+
+    def test_install_counts_the_upload_reservation_before_queuing_an_index_job(self) -> None:
+        ceiling = self.reserve_upload_room()
+        code, out, err = self.run_install()
+        self.assertEqual((code, err), (1, ""), out)
+        self.assertIn("guard: refuse", out)
+        self.assertIn(f"(points 0, reserved {ceiling})", out)
+        self.assertIn("Matters by KB id: fictitious-kb (chunks 29, documents 3)", out)
+        self.assertIn("unbound documents 2, chunks 17", out)
+        self.assertIn("bound to another matter", out)
+        self.assertIn(report.command("corpus install"), out)
+        self.assertFalse(any("public.build_admit(" in sql for sql in self.host.statements))
+        self.assertEqual((self.host.deferred, self.host.reports), ([], []))
+
+    def test_install_keeps_the_guard_refusal_when_matters_cannot_be_listed(self) -> None:
+        self.reserve_upload_room()
+        self.host.fail_phase = "holdings"
+        code, out, err = self.run_install()
+        self.assertEqual((code, err), (1, ""), out)
+        self.assertIn("guard: refuse", out)
+        self.assertIn("exceed the serving ceiling", out)
+        self.assertEqual(out.count("The matters could not be listed."), 1)
+        self.assertIn(report.command("corpus install"), out)
+        self.assertNotIn("private diagnostic", out)
+        self.assertNotIn("Matters by KB id", out)
+        self.assertEqual(sum("WITH holdings AS (" in sql for sql in self.host.statements), 1)
+        self.assertEqual((self.host.deferred, self.host.reports), ([], []))
+
+    def test_install_returns_a_new_hold_on_reserve_refusal_under_the_corpus_lock(self) -> None:
+        self.host.fail_phase = "reserve"
+        code, out, err = self.run_install()
+        self.assertEqual((code, err), (1, ""), out)
+        self.assertIn("reserve: refuse", out)
+        self.assertIn("room back", out)
+        self.assertIn(report.command("corpus install"), out)
+        [admit] = [sql for sql in self.host.statements if "public.build_admit(" in sql]
+        [release] = [sql for sql in self.host.statements if "public.build_release(" in sql]
+        self.assertEqual(self.host._bound(admit, "v_name"), self.host._bound(release, "v_name"))
+        self.assertLess(self.host.statements.index(admit), self.host.statements.index(release))
+        self.assertEqual((self.host.deferred, self.host.reports), ([], []))
+        self.assertIsNone(self.host.lock_holder)
+
     def test_resident_store_at_the_ceiling_refuses_install_before_index_jobs(self) -> None:
         """Corpus install shares the aggregate build guard and its store fix."""
 
@@ -1972,7 +2111,7 @@ class Install(unittest.TestCase):
         code, out, err = self.run_install()
         self.assertEqual((code, err), (1, ""), out)
         self.assertIn("guard: refuse", out)
-        self.assertIn(f"counted fictitious-unrecorded (unrecorded) {ceiling} = {ceiling}", out)
+        self.assertIn(f"counted fictitious-unrecorded (unrecorded) {ceiling} points = {ceiling}", out)
         self.assertIn("resident chunks plus the projection at the margin exceed the serving ceiling", out)
         self.assertIn("outside the record", out)
         self.assertEqual((self.host.deferred, self.host.reports), ([], []))

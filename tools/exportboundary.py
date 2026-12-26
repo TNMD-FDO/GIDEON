@@ -15,15 +15,15 @@ pattern names.
 A case file's ``.held-out.ids`` sidecar leaves with its excluded file, its
 boundary and attributes lines added by the same commit that writes it, as held
 by ``tests/test_export_boundary.py``.
-A version's ``research-qa/candidates.jsonl`` and ``judgments/queries.jsonl``
-leave the export, with their boundary and attributes lines added by the commit
-that writes them.
+A version's candidate paths are listed here and in the attributes before its
+first append. The intake refuses until every path is excluded.
 A version's sign-offs file leaves the export whole because its harvest lines
 name excluded cases, with its boundary and attributes lines added by the commit
 that writes it.
 """
 
 import re
+from collections.abc import Iterable
 from fnmatch import fnmatchcase, translate
 from pathlib import Path
 
@@ -103,6 +103,7 @@ EXCLUDED_PREFIXES = (
     "eval/sets/eval-v1/judgments/queries.jsonl",  # harvest-derived judgment queries pending a CSA ruling
     "eval/sets/eval-v1/judgments/judgments.jsonl",  # grades leave with the queries they name
     "eval/sets/eval-v1/research-qa/harvest.jsonl",  # harvest-derived research questions pending the same ruling
+    "eval/sets/eval-v1/research-qa/candidates.jsonl",  # reviewed candidate questions
     "eval/sets/eval-v1/research-qa/signoffs.jsonl",  # the sign-offs name the excluded harvest cases and leave whole
     "tools/judgments",  # judgment intake tooling that loads the excluded flagger
     "tools/signoffs",  # the sign-off kit tooling
@@ -127,14 +128,20 @@ EXCLUDED_PREFIXES = (
     "eval/sets/eval-v1/slices/judgments",  # the judgments slice ids must leave with their excluded queries
     "eval/sets/eval-v1/slices/gold-drop",  # the gold-drop slice ids must leave with their excluded research questions
     "eval/sets/eval-v1/slices/research-qa-retrieval/harvest.ids",  # leave with the excluded research questions
+    "eval/sets/eval-v1/slices/research-qa-retrieval/candidates.ids",  # candidate ids leave with their cases
     "eval/sets/eval-v1/slices/research-qa-synthesis/harvest.ids",  # leave with the excluded research questions
+    "eval/sets/eval-v1/slices/research-qa-synthesis/candidates.ids",  # candidate ids leave with their cases
     "eval/sets/eval-v1/slices/research-qa-lookup/harvest.ids",  # leave with the excluded research questions
+    "eval/sets/eval-v1/slices/research-qa-lookup/candidates.ids",  # candidate ids leave with their cases
     "eval/reference/extraction/harvest.json",  # the harvest reference must leave with its id list
     "eval/reference/smoke/harvest.json",  # the smoke harvest reference must leave with its id list
     "eval/reference/judgments",  # the judgments reference directory leaves whole with its excluded query list
     "eval/reference/research-qa-retrieval/harvest.json",  # the retrieval reference leaves with its excluded harvest list
+    "eval/reference/research-qa-retrieval/candidates.json",  # candidate references leave with their id lists
     "eval/reference/research-qa-synthesis/harvest.json",  # the synthesis reference leaves with its excluded harvest list
+    "eval/reference/research-qa-synthesis/candidates.json",  # candidate references leave with their id lists
     "eval/reference/research-qa-lookup/harvest.json",  # the lookup reference leaves with its excluded harvest list
+    "eval/reference/research-qa-lookup/candidates.json",  # candidate references leave with their id lists
     ".github/workflows/pin-watch.yml",  # the box pin-watch workflow
     ".github/dependabot.yml",  # Dependabot's development-repository trigger
     "bin",  # the development lifecycle launcher, naming excluded paths
@@ -160,6 +167,18 @@ OMITTED_NOTE_PATTERNS = (
 KEPT_NOTE_PATTERNS = (
     "docs/release-notes/v0.[23].0.md",  # the public notes for the two earlier minors
 )
+
+
+def candidate_paths(version: str, slices: Iterable[str], references: Iterable[str]) -> tuple[str, ...]:
+    """Return the repository paths for a candidate pair, its slice lists and their references."""
+
+    root = f"eval/sets/{version}"
+    return (
+        f"{root}/research-qa/candidates.jsonl",
+        f"{root}/judgments/queries.jsonl",
+        *(f"{root}/slices/{name}/candidates.ids" for name in slices),
+        *(f"eval/reference/{name}/candidates.json" for name in references),
+    )
 
 
 def is_excluded(relative_posix_path: str) -> bool:

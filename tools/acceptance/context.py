@@ -69,6 +69,7 @@ class RunSpec:
     transcribe_tag: str = ""
     vcpus: int = 8
     memory_mib: int = 16 * 1024
+    synthetic_site: bool = False
 
 
 StageCallable = Callable[["HarnessContext"], StageResult]
@@ -93,6 +94,22 @@ class SinkLike(Protocol):
 
 
 SinkFactory = Callable[..., SinkLike]
+
+
+class StandInLike(Protocol):
+    """The directory's listener lifecycle and operation counts."""
+
+    port: int
+    binds_accepted: int
+    binds_refused: int
+    searches: int
+
+    def start(self) -> None: ...
+
+    def stop(self) -> None: ...
+
+
+StandInFactory = Callable[..., StandInLike]
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,6 +186,9 @@ class HarnessContext:
     store_refusal: str | None = None
     docker_reading: tuple[str, str] | None = None
     transcribe_root: Path | None = None
+    standin_factory: StandInFactory | None = None
+    standin: StandInLike | None = None
+    standin_rule: tuple[str, ...] | None = None
 
 
 def authenticated_messages(ctx: "HarnessContext") -> tuple[SinkMessageLike, ...]:

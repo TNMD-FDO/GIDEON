@@ -39,6 +39,7 @@ from gideon.host.sysio import Command, PathLike
 from gideon.improvement import keptfeedback
 from gideon.parse.allowlist import RECHECKED_REASONS, REFUSAL_REASONS
 from gideon.parse.limits import BOUND_REASONS
+from gideon.parse.members import MEMBER_REASONS
 from gideon.worker import binding, latercopies, room, sectionauthors, sheets, upload
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -147,6 +148,14 @@ MIGRATIONS = {
     f"{ROOT}/migrations/0071_section_forms.sql": (ROOT / "migrations/0071_section_forms.sql").read_text(),
     f"{ROOT}/migrations/0072_owui_files.sql": (ROOT / "migrations/0072_owui_files.sql").read_text(),
     f"{ROOT}/migrations/0073_binding_learned.sql": (ROOT / "migrations/0073_binding_learned.sql").read_text(),
+    f"{ROOT}/migrations/0074_opinions_caption_family_names.sql": (
+        ROOT / "migrations/0074_opinions_caption_family_names.sql"
+    ).read_text(),
+    f"{ROOT}/migrations/0075_build_holds.sql": (ROOT / "migrations/0075_build_holds.sql").read_text(),
+    f"{ROOT}/migrations/0076_pdf_pages.sql": (ROOT / "migrations/0076_pdf_pages.sql").read_text(),
+    f"{ROOT}/migrations/0077_document_members.sql": (ROOT / "migrations/0077_document_members.sql").read_text(),
+    f"{ROOT}/migrations/0078_binding_reopen.sql": (ROOT / "migrations/0078_binding_reopen.sql").read_text(),
+    f"{ROOT}/migrations/0079_keeping_switches.sql": (ROOT / "migrations/0079_keeping_switches.sql").read_text(),
     f"{ROOT}/migrations/README.md": "not a migration",
 }
 
@@ -400,6 +409,12 @@ class Converge(unittest.TestCase):
                 "0071_section_forms",
                 "0072_owui_files",
                 "0073_binding_learned",
+                "0074_opinions_caption_family_names",
+                "0075_build_holds",
+                "0076_pdf_pages",
+                "0077_document_members",
+                "0078_binding_reopen",
+                "0079_keeping_switches",
             ),
         )
 
@@ -749,6 +764,12 @@ class Converge(unittest.TestCase):
                 "0071_section_forms",
                 "0072_owui_files",
                 "0073_binding_learned",
+                "0074_opinions_caption_family_names",
+                "0075_build_holds",
+                "0076_pdf_pages",
+                "0077_document_members",
+                "0078_binding_reopen",
+                "0079_keeping_switches",
             ),
         )
 
@@ -2141,7 +2162,7 @@ class Migration0061(unittest.TestCase):
         assert old is not None
         old_reasons = re.findall(r"'([^']+)'", old[1])
         reasons = _widened_failure_reasons(text)
-        self.assertCountEqual(reasons, [*old_reasons, *BOUND_REASONS])
+        self.assertCountEqual(reasons, [*old_reasons, *(BOUND_REASONS - {"members"})])
 
 
 
@@ -2754,7 +2775,13 @@ class Migration0067(unittest.TestCase):
         assert widened is not None
         reasons = re.findall(r"'([^']+)'", widened[1])
         self.assertEqual(reasons, [*old_reasons, room.ROOM_REASON])
-        self.assertLessEqual(upload.ROW_FAILURE_REASONS, set(reasons))
+        # A later migration widens the same constraint for the archive reader's reasons.
+        later = re.search(
+            r"ADD CONSTRAINT documents_failure_reason_check CHECK \(failure_reason IN \(([^)]+)\)\);",
+            MIGRATIONS[f"{ROOT}/migrations/0077_document_members.sql"],
+        )
+        assert later is not None
+        self.assertLessEqual(upload.ROW_FAILURE_REASONS, set(reasons) | set(re.findall(r"'([^']+)'", later[1])))
 
     def test_upload_definers_keep_their_signatures_and_named_grants(self) -> None:
         signatures = {
@@ -3335,3 +3362,470 @@ class Migration0073(unittest.TestCase):
             self.assertIn(f"REVOKE ALL ON FUNCTION {function} FROM PUBLIC;", self.sql)
             grants.append(f"GRANT EXECUTE ON FUNCTION {function} TO {worker.WORKER_ROLE};")
         self.assertEqual(re.findall(r"GRANT [^;]+;", self.sql), grants)
+
+
+class Migration0074(unittest.TestCase):
+    def test_re_runnable_add_of_nullable_text_array(self) -> None:
+        text = MIGRATIONS[f"{ROOT}/migrations/0074_opinions_caption_family_names.sql"]
+        sql = " ".join(re.sub(r"--[^\n]*", "", text).split())
+        self.assertEqual(sql, "ALTER TABLE opinions ADD COLUMN IF NOT EXISTS caption_family_names text[];")
+
+
+class Migration0075(unittest.TestCase):
+    """Build holds share the upload line's room lock and survive repeated migrations."""
+
+    def setUp(self) -> None:
+        text = MIGRATIONS[f"{ROOT}/migrations/0075_build_holds.sql"]
+        self.sql = " ".join(re.sub(r"--[^\n]*", "", text).split())
+        self.functions = dict(re.findall(
+            r"CREATE OR REPLACE FUNCTION public\.(\w+)(\(.*?\$function\$;)", self.sql,
+        ))
+
+    def test_holds_and_counters_start_empty_only_on_creation(self) -> None:
+        schema = self.sql.split("CREATE OR REPLACE FUNCTION", 1)[0]
+        for clause in (
+            "CREATE TABLE IF NOT EXISTS build_holds (",
+            "gen_id text PRIMARY KEY REFERENCES index_generations(gen_id)",
+            "held_chunks bigint NOT NULL CHECK (held_chunks >= 0)",
+            "read_points bigint NOT NULL DEFAULT 0 CHECK (read_points >= 0)",
+            "taken_at timestamptz NOT NULL DEFAULT clock_timestamp()",
+            "ALTER TABLE search_room",
+        ):
+            self.assertIn(clause, schema)
+        for column in ("held_chunks", "release_count"):
+            self.assertIn(
+                f"ADD COLUMN IF NOT EXISTS {column} bigint NOT NULL DEFAULT 0 CHECK ({column} >= 0)",
+                schema,
+            )
+        self.assertNotRegex(schema, r"\b(INSERT|UPDATE|DELETE|TRUNCATE)\b")
+
+    def test_fixed_paths_and_only_worker_entry_points(self) -> None:
+        grants = [f"GRANT SELECT ON TABLE public.build_holds TO {worker.WORKER_ROLE};"]
+        signatures = {
+            "room_left": "public.search_room",
+            "room_counts_check": "text[], bigint[]",
+            "room_sort": "bigint, text[], bigint[], text, boolean",
+            "room_read": "bigint, bigint, bigint, text[], bigint[], integer, bigint",
+            "build_admit": "text, bigint, bigint, text[], bigint[], bigint",
+            "room_release": "text, boolean",
+            "build_release": "text",
+            "build_state_release": "",
+        }
+        self.assertEqual(self.functions.keys(), signatures.keys())
+        for name, arguments in signatures.items():
+            function = f"public.{name}({arguments})"
+            self.assertIn("SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp", self.functions[name])
+            self.assertIn(f"ALTER FUNCTION {function} OWNER TO gideon;", self.sql)
+            self.assertIn(f"REVOKE ALL ON FUNCTION {function} FROM PUBLIC;", self.sql)
+            if name in ("room_read", "build_admit", "build_release"):
+                grants.append(f"GRANT EXECUTE ON FUNCTION {function} TO {worker.WORKER_ROLE};")
+        self.assertEqual(re.findall(r"GRANT [^;]+;", self.sql), grants)
+
+    def test_room_left_counts_holds_and_the_old_reader_stands(self) -> None:
+        left = self.functions["room_left"]
+        self.assertIn("(p_room public.search_room) RETURNS bigint LANGUAGE sql IMMUTABLE", left)
+        self.assertIn("WHEN (p_room).read_at IS NOT NULL", left)
+        self.assertIn(
+            "(p_room).ceiling_chunks - (p_room).margin_chunks - (p_room).other_points "
+            "- (p_room).held_chunks - greatest((p_room).reserved_chunks, (p_room).matters_points)",
+            left,
+        )
+        self.assertNotIn("FROM", left)
+        self.assertNotIn("DROP FUNCTION", self.sql)
+        self.assertEqual(self.sql.count("CREATE OR REPLACE FUNCTION public.room_read("), 1)
+        self.assertNotIn("p_other_points bigint", self.functions["room_read"])
+        self.assertNotIn("room_read(bigint, bigint, bigint, bigint, integer)", self.sql)
+
+    def test_sort_counts_missing_holders_and_only_writes_points_for_a_reading(self) -> None:
+        check = self.functions["room_counts_check"]
+        for clause in (
+            "cardinality(p_names) <> cardinality(p_counts)",
+            "c.name IS NULL OR c.name = '' OR count(*) > 1",
+            "count(c.points) = 0 OR min(c.points) < 0",
+            "RAISE EXCEPTION 'invalid collection counts'",
+        ):
+            self.assertIn(clause, check)
+        sort = self.functions["room_sort"]
+        self.assertLess(
+            sort.index("PERFORM public.room_counts_check(p_names, p_counts)"),
+            sort.index("UPDATE public.build_holds"),
+        )
+        admit = self.functions["build_admit"]
+        self.assertLess(
+            admit.index("PERFORM public.room_counts_check(p_names, p_counts)"),
+            admit.index("FROM unnest(p_names, p_counts)"),
+        )
+        for clause in (
+            "UPDATE public.build_holds AS h SET read_points = coalesce(",
+            "WHERE c.name = h.gen_id ), 0)",
+            "held_chunks = (SELECT coalesce(sum(greatest(h.held_chunks, h.read_points)), 0)",
+            "matters_points = CASE WHEN p_reading OR r.read_at IS NOT NULL THEN p_matters_points END",
+            "other_points = CASE WHEN p_reading OR r.read_at IS NOT NULL THEN",
+            "SELECT coalesce(sum(c.points), 0)",
+            "WHERE c.name IS DISTINCT FROM p_live AND NOT EXISTS",
+        ):
+            self.assertIn(clause, sort)
+        self.assertNotRegex(sort, r"(ceiling_chunks|margin_chunks|read_at|valid_until) =")
+
+    def test_reading_and_admission_check_the_locked_counter_before_writing(self) -> None:
+        read = self.functions["room_read"]
+        admit = self.functions["build_admit"]
+        for body, answer in ((read, "RETURN;"), (admit, "RETURN 'moved';")):
+            lock = body.index("FROM public.search_room AS r WHERE r.id = 1 FOR UPDATE")
+            check = body.index(f"IF v_room.release_count <> p_release_count THEN {answer}")
+            self.assertLess(lock, check)
+            self.assertNotRegex(body[:check], r"\b(INSERT INTO|UPDATE public|DELETE FROM|room_sort)\b")
+            self.assertLess(check, body.index("PERFORM public.room_sort"))
+        for clause in (
+            "p_ceiling_chunks >= 0 AND p_margin_chunks >= 0 AND p_margin_chunks <= p_ceiling_chunks",
+            "p_matters_points >= 0 AND p_valid_seconds > 0 AND p_release_count >= 0",
+            "public.room_sort(p_matters_points, p_names, p_counts, NULL, true)",
+            "SET ceiling_chunks = p_ceiling_chunks, margin_chunks = p_margin_chunks",
+            "read_at = v_read_at, valid_until = v_read_at + make_interval(secs => p_valid_seconds)",
+            "RETURNING r.matters_points, r.other_points, r.held_chunks, r.reserved_chunks, public.room_left(r)",
+        ):
+            self.assertIn(clause, read)
+
+    def test_admission_excludes_candidate_and_counts_unlisted_holds_and_reservation(self) -> None:
+        admit = self.functions["build_admit"]
+        self.assertLess(admit.index("FOR UPDATE"), admit.index("FROM public.search_room"))
+        self.assertIn("g.state IN ('building', 'failed') FOR UPDATE; IF NOT FOUND THEN RETURN 'skip'", admit)
+        for clause in (
+            "g.collection = 'matters' AND g.state = 'live'",
+            "sum(c.points) FILTER (WHERE c.name = v_live)",
+            "sum(greatest(c.points, h.held_chunks))",
+            "FULL JOIN public.build_holds AS h ON h.gen_id = c.name",
+            "WHERE coalesce(c.name, h.gen_id) <> p_gen_id",
+            "v_used - v_matters + greatest(v_matters, v_room.reserved_chunks)",
+            "IF v_used >= p_ceiling_chunks OR v_used + p_chunks > p_ceiling_chunks THEN RETURN 'room'",
+            "UPDATE public.build_holds SET held_chunks = p_chunks",
+            "v_answer := 'renewed'",
+            "INSERT INTO public.build_holds (gen_id, held_chunks) VALUES (p_gen_id, p_chunks)",
+            "v_answer := 'held'",
+            "public.room_sort(v_matters, p_names, p_counts, v_live, false)",
+        ):
+            self.assertIn(clause, admit)
+        self.assertLess(admit.index("RETURN 'room'"), admit.index("UPDATE public.build_holds"))
+        self.assertLess(admit.index("INSERT INTO"), admit.index("PERFORM public.room_sort"))
+
+    def test_both_releases_lock_in_order_and_advance_the_counter_only_for_a_hold(self) -> None:
+        run = self.functions["build_release"]
+        self.assertIn("FROM public.index_generations WHERE gen_id = p_gen_id FOR UPDATE", run)
+        self.assertLess(run.index("FOR UPDATE"), run.index("RETURN public.room_release(p_gen_id, false)"))
+        release = self.functions["room_release"]
+        lock = release.index("FROM public.search_room WHERE id = 1 FOR UPDATE")
+        self.assertLess(release.index("RETURN 'none'"), lock)
+        self.assertLess(lock, release.index("DELETE FROM public.build_holds WHERE gen_id = p_gen_id"))
+        self.assertIn("CASE WHEN p_state_write THEN greatest(held_chunks, read_points) ELSE read_points END", release)
+        self.assertIn("other_points = CASE WHEN read_at IS NOT NULL THEN other_points + v_points END", release)
+        self.assertIn("held_chunks = (SELECT coalesce(sum(greatest(h.held_chunks, h.read_points)), 0)", release)
+        self.assertIn("release_count = release_count + 1", release)
+        self.assertIn("RETURN 'released'", release)
+
+    def test_every_state_write_ending_outside_building_releases_even_failed_over_failed(self) -> None:
+        self.assertIn(
+            "DROP TRIGGER IF EXISTS build_state_release ON public.index_generations; "
+            "CREATE TRIGGER build_state_release AFTER UPDATE OF state ON public.index_generations "
+            "FOR EACH ROW WHEN (NEW.state <> 'building') EXECUTE FUNCTION public.build_state_release();",
+            self.sql,
+        )
+        self.assertNotIn("OLD.state", self.sql)
+        self.assertIn("PERFORM public.room_release(NEW.gen_id, true)", self.functions["build_state_release"])
+
+
+class Migration0076(unittest.TestCase):
+    """PDF pages widen the document and retry vocabularies and require typed anchors."""
+
+    def setUp(self) -> None:
+        self.previous = MIGRATIONS[f"{ROOT}/migrations/0067_search_room.sql"]
+        self.text = MIGRATIONS[f"{ROOT}/migrations/0076_pdf_pages.sql"]
+        self.sql = " ".join(re.sub(r"--[^\n]*", "", self.text).split())
+
+    def test_document_check_adds_damaged_to_every_previous_reason(self) -> None:
+        condition = r"ADD CONSTRAINT documents_failure_reason_check CHECK \(failure_reason IN \(([^)]+)\)\);"
+        old = re.search(condition, self.previous)
+        new = re.search(condition, self.text)
+        assert old is not None and new is not None
+        self.assertTrue(self.sql.startswith(
+            "ALTER TABLE documents DROP CONSTRAINT IF EXISTS documents_failure_reason_check, "
+            "ADD CONSTRAINT documents_failure_reason_check CHECK "
+        ))
+        reasons = re.findall(r"'([^']+)'", new[1])
+        self.assertEqual(reasons, [*re.findall(r"'([^']+)'", old[1]), "damaged"])
+        # The archive reader's migration widens the same constraint by its own reasons.
+        later = re.search(condition, MIGRATIONS[f"{ROOT}/migrations/0077_document_members.sql"])
+        assert later is not None
+        self.assertLessEqual(upload.ROW_FAILURE_REASONS, set(reasons) | set(re.findall(r"'([^']+)'", later[1])))
+
+    def test_open_only_widens_the_reopen_list_and_preserves_owner_and_grants(self) -> None:
+        function = r"CREATE OR REPLACE FUNCTION public\.upload_open\(.*?^\$function\$;"
+        old = re.search(function, self.previous, re.MULTILINE | re.DOTALL)
+        new = re.search(function, self.text, re.MULTILINE | re.DOTALL)
+        assert old is not None and new is not None
+        condition = r"v_document\.failure_reason NOT IN \(([^)]+)\)"
+        before = re.search(condition, old[0])
+        after = re.search(condition, new[0])
+        assert before is not None and after is not None
+        self.assertEqual(
+            re.findall(r"'([^']+)'", after[1]),
+            [*re.findall(r"'([^']+)'", before[1]), "damaged"],
+        )
+        self.assertEqual(new[0].replace(after[0], before[0], 1), old[0])
+        grants = re.findall(
+            r"^(?:ALTER FUNCTION|REVOKE ALL ON FUNCTION|GRANT EXECUTE ON FUNCTION) "
+            r"public\.upload_open\(text, integer\)[^\n]+;$", self.previous, re.MULTILINE,
+        )
+        self.assertEqual(len(grants), 3)
+        self.assertEqual(self.text[new.end():].strip().splitlines(), grants)
+
+    def test_page_check_requires_both_strings_only_on_pdf_page_anchors(self) -> None:
+        self.assertIn(
+            "ALTER TABLE anchors DROP CONSTRAINT IF EXISTS anchors_pdf_page_attrs_check, "
+            "ADD CONSTRAINT anchors_pdf_page_attrs_check CHECK ( "
+            "kind <> 'pdf_page' OR COALESCE( "
+            "jsonb_typeof(attrs -> 'scheme') = 'string' AND "
+            "jsonb_typeof(attrs -> 'class') = 'string', false ) );",
+            self.sql,
+        )
+
+
+class Migration0077(unittest.TestCase):
+    """Containers link their members by position and close once every member settles."""
+
+    def setUp(self) -> None:
+        text = MIGRATIONS[f"{ROOT}/migrations/0077_document_members.sql"]
+        self.assertIn("Lock order: container row, member row, then the room row.", text)
+        self.sql = " ".join(re.sub(r"--[^\n]*", "", text).split())
+        self.functions = dict(re.findall(
+            r"CREATE OR REPLACE FUNCTION public\.(\w+)(\(.*?\$function\$;)", self.sql,
+        ))
+
+    def test_archive_reasons_preserve_the_previous_constraint_and_cover_the_worker(self) -> None:
+        previous = MIGRATIONS[f"{ROOT}/migrations/0076_pdf_pages.sql"]
+        previous_sql = " ".join(re.sub(r"--[^\n]*", "", previous).split())
+
+        def allowed(sql: str) -> list[str]:
+            widened = re.search(
+                r"DROP CONSTRAINT IF EXISTS documents_failure_reason_check, "
+                r"ADD CONSTRAINT documents_failure_reason_check CHECK \(failure_reason IN \(([^)]+)\)\);",
+                sql,
+            )
+            assert widened is not None
+            reasons = re.findall(r"'([^']+)'", widened[1])
+            return reasons
+
+        reasons = allowed(self.sql)
+        self.assertEqual(reasons, [*allowed(previous_sql), "split", "members"])
+        self.assertLessEqual(upload.ROW_FAILURE_REASONS, set(reasons))
+
+    def test_rerunnable_links_and_manifest(self) -> None:
+        table = self.sql.split("CREATE OR REPLACE FUNCTION", 1)[0]
+        for clause in (
+            "CREATE TABLE IF NOT EXISTS document_members (",
+            "container text NOT NULL REFERENCES public.documents(doc_id)",
+            "position integer NOT NULL CHECK (position >= 0)",
+            "member text REFERENCES public.documents(doc_id)",
+            "path_start integer, path_end integer",
+            "PRIMARY KEY (container, position)",
+            "CHECK ((member IS NULL) <> (reason IS NULL))",
+            "CREATE INDEX IF NOT EXISTS document_members_member_idx ON public.document_members (member);",
+            "ALTER TABLE documents ADD COLUMN IF NOT EXISTS manifest_sha256 text "
+            "CHECK (manifest_sha256 ~ '^[0-9a-f]{64}$');",
+        ):
+            self.assertIn(clause, table)
+        reasons = re.search(r"reason text CHECK \(reason IN \(([^)]+)\)\)", table)
+        assert reasons is not None
+        self.assertCountEqual(re.findall(r"'([^']+)'", reasons[1]), MEMBER_REASONS)
+
+    def test_definer_functions_and_worker_only_grants(self) -> None:
+        signatures = {
+            "member_put": "text, bigint, integer, text, text, integer",
+            "member_seal": "text, bigint, integer, text, text",
+            "member_close_start": "text, bigint, text, integer",
+            "member_close_finish": "text, bigint, integer[], integer[]",
+        }
+        self.assertEqual(self.functions.keys(), signatures.keys())
+        grants = [f"GRANT SELECT ON TABLE public.document_members TO {worker.WORKER_ROLE};"]
+        for name, arguments in signatures.items():
+            self.assertIn(
+                "LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp",
+                self.functions[name],
+            )
+            function = f"public.{name}({arguments})"
+            self.assertIn(f"ALTER FUNCTION {function} OWNER TO gideon;", self.sql)
+            self.assertIn(f"REVOKE ALL ON FUNCTION {function} FROM PUBLIC;", self.sql)
+            grants.append(f"GRANT EXECUTE ON FUNCTION {function} TO {worker.WORKER_ROLE};")
+        self.assertEqual(re.findall(r"GRANT [^;]+;", self.sql), grants)
+
+    def test_only_current_processing_attempt_locks_the_container(self) -> None:
+        for name in ("member_put", "member_seal", "member_close_start"):
+            function = self.functions[name]
+            with self.subTest(name=name):
+                self.assertIn(
+                    "FROM public.documents AS d WHERE d.doc_id = p_container AND d.profile = 'matter' "
+                    "AND d.status = 'processing' AND d.job_id = p_job_id FOR UPDATE; IF NOT FOUND THEN",
+                    function.split("END IF;", 1)[0],
+                )
+                self.assertIn("'skip'", function.split("END IF;", 1)[0])
+
+    def test_reopening_reasons_match_upload_open(self) -> None:
+        previous = MIGRATIONS[f"{ROOT}/migrations/0076_pdf_pages.sql"]
+        sql = " ".join(re.sub(r"--[^\n]*", "", previous).split())
+        opened = re.search(r"CREATE OR REPLACE FUNCTION public\.upload_open\(.*?\$function\$;", sql)
+        assert opened is not None
+        condition = r"v_document\.failure_reason NOT IN \(([^)]+)\)"
+        original = re.search(condition, opened[0])
+        member = re.search(condition, self.functions["member_put"])
+        assert original is not None and member is not None
+        self.assertCountEqual(re.findall(r"'([^']+)'", member[1]), re.findall(r"'([^']+)'", original[1]))
+
+    def test_member_open_or_join_precedes_link_replacement(self) -> None:
+        put = self.functions["member_put"]
+        self.assertIn("IF p_reason IS NOT NULL THEN state := 'failed'; failure_reason := p_reason; ELSE", put)
+        self.assertIn(r"v_doc_id := encode(sha256(convert_to(E'matter\n' || p_sha256, 'UTF8')), 'hex');", put)
+        self.assertIn("LOOP SELECT d.* INTO v_document FROM public.documents AS d "
+                      "WHERE d.doc_id = v_doc_id FOR UPDATE;", put)
+        self.assertIn("state := v_document.status; failure_reason := v_document.failure_reason;", put)
+        self.assertIn(
+            "IF v_room.valid_until > clock_timestamp() AND public.room_left(v_room) <= 0 THEN "
+            "v_doc_id := NULL; state := 'failed'; failure_reason := 'room'; v_reason := 'room'; "
+            "EXIT; END IF; IF NOT v_exists THEN INSERT INTO public.documents",
+            put,
+        )
+        self.assertIn("ON CONFLICT ON CONSTRAINT documents_pkey DO NOTHING; CONTINUE WHEN NOT FOUND;", put)
+        self.assertIn(
+            "ROW('upload', 'gideon.worker.tasks.upload', 1, v_doc_id, NULL, "
+            "jsonb_build_object('doc_id', v_doc_id, 'sha256', p_sha256, 'depth', p_depth), NULL)",
+            put,
+        )
+        self.assertIn("job_id = v_job_id, deadline_at = v_deadline", put)
+        self.assertIn(
+            "INSERT INTO public.document_members (container, position, member, reason) "
+            "VALUES (p_container, p_position, v_doc_id, v_reason) ON CONFLICT (container, position) "
+            "DO UPDATE SET member = EXCLUDED.member, reason = EXCLUDED.reason, path_start = NULL, path_end = NULL;",
+            put,
+        )
+
+    def test_seal_requires_full_prefix_and_queues_one_close_per_attempt(self) -> None:
+        seal = self.functions["member_seal"]
+        self.assertIn(
+            "SELECT count(*) FROM public.document_members AS m WHERE m.container = p_container "
+            "AND m.position < p_count ) <> p_count THEN RAISE EXCEPTION",
+            seal,
+        )
+        self.assertIn(
+            "DELETE FROM public.document_members AS m WHERE m.container = p_container AND m.position >= p_count; "
+            "UPDATE public.documents AS d SET manifest_sha256 = p_manifest_sha256 WHERE d.doc_id = p_container;",
+            seal,
+        )
+        self.assertIn(
+            "v_args := jsonb_build_object('doc_id', p_container, 'sha256', p_sha256, 'attempt', p_job_id); "
+            "IF NOT EXISTS ( SELECT 1 FROM public.procrastinate_jobs AS j "
+            "WHERE j.status = 'todo' AND j.task_name = 'gideon.worker.tasks.upload' "
+            "AND j.args @> jsonb_build_object('doc_id', p_container, 'attempt', p_job_id) ) THEN",
+            seal,
+        )
+        self.assertIn("ROW('upload', 'gideon.worker.tasks.upload', 1, p_container, NULL, v_args, NULL)", seal)
+
+
+    def test_close_orders_transient_failures_and_waits_for_processing_members(self) -> None:
+        start = self.functions["member_close_start"]
+        self.assertIn("IF v_deadline <= clock_timestamp() THEN v_reason := 'deadline';", start)
+        self.assertIn(
+            "SELECT bool_or(d.status = 'processing'), CASE "
+            "WHEN bool_or(m.reason = 'room' OR (d.status = 'failed' AND d.failure_reason = 'room')) THEN 'room' "
+            "WHEN bool_or(d.status = 'failed' AND d.failure_reason = 'deadline') THEN 'deadline' "
+            "WHEN bool_or(d.status = 'failed' AND d.failure_reason = 'interrupted') THEN 'interrupted'",
+            start,
+        )
+        self.assertIn(
+            "FROM public.document_members AS m LEFT JOIN public.documents AS d ON d.doc_id = m.member "
+            "WHERE m.container = p_container; IF v_wait THEN", start,
+        )
+        self.assertIn(
+            "ROW('upload', 'gideon.worker.tasks.upload', 1, p_container, NULL, "
+            "jsonb_build_object('doc_id', p_container, 'sha256', p_sha256, 'attempt', p_job_id), "
+            "clock_timestamp() + make_interval(secs => p_wait_seconds))", start,
+        )
+        self.assertIn("IF v_job_id IS NULL THEN RAISE EXCEPTION", start)
+        self.assertLess(start.index("RETURN 'wait'"), start.index("RETURN 'run'"))
+        self.assertIn("IF NOT public.upload_finish_failed(p_container, p_job_id, v_reason, p_sha256)", start)
+        self.assertIn("RETURN v_reason;", start)
+
+    def test_close_requires_ready_attempt_and_one_offset_pair_per_link(self) -> None:
+        finish = self.functions["member_close_finish"]
+        self.assertIn(
+            "FROM public.documents AS d WHERE d.doc_id = p_container AND d.profile = 'matter' "
+            "AND d.status = 'ready' AND d.job_id = p_job_id AND d.manifest_sha256 IS NOT NULL "
+            "FOR UPDATE; IF NOT FOUND THEN RAISE EXCEPTION", finish,
+        )
+        self.assertIn(
+            "SELECT count(*) INTO v_count FROM public.document_members AS m WHERE m.container = p_container; "
+            "IF cardinality(p_starts) IS DISTINCT FROM v_count OR cardinality(p_ends) IS DISTINCT FROM v_count "
+            "THEN RAISE EXCEPTION", finish,
+        )
+        self.assertIn(
+            "UPDATE public.document_members AS m SET path_start = offsets.first_char, path_end = offsets.last_char "
+            "FROM unnest(p_starts, p_ends) WITH ORDINALITY AS offsets(first_char, last_char, ordinal) "
+            "WHERE m.container = p_container AND m.position = offsets.ordinal - 1; "
+            "UPDATE public.documents AS d SET manifest_sha256 = NULL WHERE d.doc_id = p_container;", finish,
+        )
+
+
+class Migration0078(unittest.TestCase):
+    def setUp(self) -> None:
+        text = MIGRATIONS[f"{ROOT}/migrations/0078_binding_reopen.sql"]
+        self.sql = " ".join(re.sub(r"--[^\n]*", "", text).split())
+        self.functions = dict(re.findall(
+            r"CREATE OR REPLACE FUNCTION public\.(\w+)\((.*?)\$function\$;", self.sql,
+        ))
+
+    def test_worker_only_definers_validate_and_lock_the_pair(self) -> None:
+        self.assertEqual(set(self.functions), {"binding_reopen", "binding_ask"})
+        previous = MIGRATIONS[f"{ROOT}/migrations/0073_binding_learned.sql"]
+        validation = previous[previous.index("IF p_kb_id IS NULL"):previous.index("IF p_added_by IS NULL")]
+        grants = []
+        for name, body in self.functions.items():
+            signature = f"public.{name}(text, text)"
+            self.assertTrue(body.startswith(
+                "p_kb_id text, p_doc_id text) RETURNS text LANGUAGE plpgsql SECURITY DEFINER "
+                "SET search_path = pg_catalog, public, pg_temp AS $function$",
+            ))
+            self.assertIn(f"ALTER FUNCTION {signature} OWNER TO gideon;", self.sql)
+            self.assertIn(f"REVOKE ALL ON FUNCTION {signature} FROM PUBLIC;", self.sql)
+            grants.append(f"GRANT EXECUTE ON FUNCTION {signature} TO {worker.WORKER_ROLE};")
+            self.assertIn(" ".join(validation.split()), body)
+            self.assertIn(
+                "SELECT b.state INTO v_state FROM public.kb_documents AS b "
+                "WHERE b.kb_id = p_kb_id AND b.doc_id = p_doc_id FOR UPDATE; "
+                "IF NOT FOUND THEN RETURN 'absent';", body,
+            )
+        self.assertCountEqual(re.findall(r"GRANT [^;]+;", self.sql), grants)
+
+    def test_reopen_marks_only_and_ask_defers_only(self) -> None:
+        pending, indexed, removing = worker.BINDING_STATES
+        reopen = self.functions["binding_reopen"]
+        self.assertIn(f"IF v_state <> '{indexed}' THEN RETURN v_state;", reopen)
+        self.assertIn(f"SET state = '{pending}', indexed_at = NULL WHERE", reopen)
+        self.assertNotIn("procrastinate", reopen)
+        ask = self.functions["binding_ask"]
+        self.assertNotIn("UPDATE public.", ask)
+        self.assertNotIn("binding_close", ask)
+        self.assertIn("WHERE collection = 'matters' AND state = 'live'", ask)
+        self.assertIn(f"WHEN '{pending}' THEN '{worker.BIND_TASK}'", ask)
+        self.assertIn(f"WHEN '{removing}' THEN '{worker.UNBIND_TASK}'", ask)
+        self.assertIn("WHERE j.status = 'todo' AND j.task_name = v_task AND j.args = v_args", ask)
+        self.assertIn(
+            "v_job_id := (public.procrastinate_defer_jobs_v1(ARRAY[ "
+            f"ROW('{worker.BINDING_QUEUE}', v_task, {worker.BINDING_PRIORITY}, p_doc_id, NULL, v_args, NULL) "
+            "]::public.procrastinate_job_to_defer_v1[]))[1]; IF v_job_id IS NULL THEN RAISE EXCEPTION", ask,
+        )
+
+
+class Migration0079(unittest.TestCase):
+    def test_only_the_keeper_receives_grants(self) -> None:
+        sql = MIGRATIONS[f"{ROOT}/migrations/0079_keeping_switches.sql"]
+        self.assertEqual(re.findall(r"^\s*(GRANT\b[^;]+;)", sql, re.M | re.I), [
+            "GRANT USAGE ON SCHEMA public TO gideon_keeper;",
+            "GRANT SELECT, INSERT ON TABLE keeping_switches TO gideon_keeper;",
+        ])

@@ -123,6 +123,9 @@ from gideon.host.render.owui import GENERAL_MODEL_ID, OWUI_COLLECTION_NAMES
 from gideon.host.render.parse import PARSE_SHM_BYTES, parse_service_names
 from gideon.host.render.pgbackrest import (
     PGDATA,
+    REPOSITORY_CIPHER,
+    REPOSITORY_PASSPHRASE_ENV,
+    REPOSITORY_PASSPHRASE_NAME,
     REPOSITORY_PATH,
     STANZA,
     PgBackRestConfArtifact,
@@ -330,6 +333,7 @@ def inputs(site_path: Path = EXAMPLE, **overrides: object) -> RenderInputs:
             "embed_api_key": "embed-api-key",
             "gideon_api_key": "gideon-api-key",
             EXTRACTION_SECRET_NAME: FIXED_SECRETS[EXTRACTION_SECRET_NAME],
+            REPOSITORY_PASSPHRASE_NAME: FIXED_SECRETS[REPOSITORY_PASSPHRASE_NAME],
             "searxng_secret_key": "searxng-secret-key",
             "qdrant_api_key": "qdrant-api-key",
             "qdrant_read_only_api_key": "qdrant-read-only-api-key",
@@ -504,6 +508,7 @@ class Registry(unittest.TestCase):
                 "grafana/dashboards/retention.json",
                 "loki/config.yaml",
                 "postgres/pgbackrest.conf",
+                "postgres/env",
                 "caddy/Caddyfile",
                 "open-webui/env",
                 "open-webui/manifest.yaml",
@@ -573,37 +578,40 @@ class Registry(unittest.TestCase):
         self.assertEqual(ARTIFACTS[18].owners, ("grafana",))
         self.assertEqual(ARTIFACTS[19].owners, ("loki",))
         self.assertEqual(ARTIFACTS[20].owners, ("postgres",))
-        self.assertEqual(ARTIFACTS[21].owners, ("caddy",))
-        self.assertEqual(ARTIFACTS[22].owners, ("open-webui",))
-        self.assertTrue(ARTIFACTS[22].secret)
-        self.assertEqual(ARTIFACTS[22].mode, 0o600)
-        self.assertEqual(ARTIFACTS[23].owners, ())
-        self.assertEqual(ARTIFACTS[24].owners, (API_SERVICE_NAME,))
-        self.assertEqual(ARTIFACTS[24].mode, 0o644)
-        self.assertFalse(ARTIFACTS[24].secret)
+        self.assertEqual(ARTIFACTS[21].owners, ("postgres",))
+        self.assertTrue(ARTIFACTS[21].secret)
+        self.assertEqual(ARTIFACTS[21].mode, 0o600)
+        self.assertEqual(ARTIFACTS[22].owners, ("caddy",))
+        self.assertEqual(ARTIFACTS[23].owners, ("open-webui",))
+        self.assertTrue(ARTIFACTS[23].secret)
+        self.assertEqual(ARTIFACTS[23].mode, 0o600)
+        self.assertEqual(ARTIFACTS[24].owners, ())
         self.assertEqual(ARTIFACTS[25].owners, (API_SERVICE_NAME,))
         self.assertEqual(ARTIFACTS[25].mode, 0o644)
         self.assertFalse(ARTIFACTS[25].secret)
+        self.assertEqual(ARTIFACTS[26].owners, (API_SERVICE_NAME,))
+        self.assertEqual(ARTIFACTS[26].mode, 0o644)
+        self.assertFalse(ARTIFACTS[26].secret)
         self.assertEqual(
-            ARTIFACTS[26].owners,
+            ARTIFACTS[27].owners,
             tuple(member.service_name for member in MODEL_SERVERS),
         )
-        self.assertEqual(ARTIFACTS[26].mode, 0o644)
-        self.assertEqual(ARTIFACTS[27].owners, (RERANK.service_name,))
         self.assertEqual(ARTIFACTS[27].mode, 0o644)
-        self.assertEqual(ARTIFACTS[28].owners, ("searxng",))
+        self.assertEqual(ARTIFACTS[28].owners, (RERANK.service_name,))
         self.assertEqual(ARTIFACTS[28].mode, 0o644)
         self.assertEqual(ARTIFACTS[29].owners, ("searxng",))
-        self.assertTrue(ARTIFACTS[29].secret)
-        self.assertEqual(ARTIFACTS[29].mode, 0o600)
-        self.assertEqual(ARTIFACTS[30].relative_path, "gideon-egress/env")
-        self.assertEqual(ARTIFACTS[30].owners, ("gideon-egress",))
+        self.assertEqual(ARTIFACTS[29].mode, 0o644)
+        self.assertEqual(ARTIFACTS[30].owners, ("searxng",))
         self.assertTrue(ARTIFACTS[30].secret)
         self.assertEqual(ARTIFACTS[30].mode, 0o600)
-        self.assertEqual(ARTIFACTS[31].relative_path, "searxng/logging.json")
-        self.assertEqual(ARTIFACTS[31].owners, ("searxng",))
-        self.assertFalse(ARTIFACTS[31].secret)
-        self.assertEqual(ARTIFACTS[31].mode, 0o644)
+        self.assertEqual(ARTIFACTS[31].relative_path, "gideon-egress/env")
+        self.assertEqual(ARTIFACTS[31].owners, ("gideon-egress",))
+        self.assertTrue(ARTIFACTS[31].secret)
+        self.assertEqual(ARTIFACTS[31].mode, 0o600)
+        self.assertEqual(ARTIFACTS[32].relative_path, "searxng/logging.json")
+        self.assertEqual(ARTIFACTS[32].owners, ("searxng",))
+        self.assertFalse(ARTIFACTS[32].secret)
+        self.assertEqual(ARTIFACTS[32].mode, 0o644)
         self.assertEqual(ARTIFACTS[-1].owners, ("dcgm-exporter",))
         self.assertEqual(ARTIFACTS[-1].mode, 0o644)
         self.assertTrue(
@@ -611,7 +619,7 @@ class Registry(unittest.TestCase):
                 artifact.mode == 0o644
                 for artifact in ARTIFACTS
                 if artifact.relative_path
-                not in {"grafana/ldap.toml", "open-webui/env", "searxng/env", "gideon-egress/env"}
+                not in {"postgres/env", "grafana/ldap.toml", "open-webui/env", "searxng/env", "gideon-egress/env"}
             )
         )
 
@@ -1219,6 +1227,10 @@ class Engine(unittest.TestCase):
                 text = PgBackRestConfArtifact().emit(inputs(site_path))
                 self.assertIn("[global]", text)
                 self.assertIn(f"repo1-path={REPOSITORY_PATH}", text)
+                self.assertIn(f"repo1-cipher-type={REPOSITORY_CIPHER}", text)
+                for line in text.splitlines():
+                    if line.startswith("log-level-"):
+                        self.assertIn(line.split("=", 1)[1], {"off", "error", "warn", "info", "detail"})
                 self.assertIn("repo1-retention-full-type=time", text)
                 self.assertIn(f"repo1-retention-full={config.backup.local_days}", text)
                 self.assertIn("start-fast=y", text)
@@ -2264,6 +2276,7 @@ class Core(unittest.TestCase):
                 "grafana/dashboards/retention.json",
                 "loki/config.yaml",
                 "postgres/pgbackrest.conf",
+                "postgres/env",
                 "caddy/Caddyfile",
                 "open-webui/env",
                 "open-webui/manifest.yaml",
@@ -2451,6 +2464,7 @@ def checkout_files() -> dict[str, str]:
         "/etc/gideon/secrets/embed_api_key": "embed-api-key",
         "/etc/gideon/secrets/gideon_api_key": "gideon-api-key",
         str(secrets.secret_path(EXTRACTION_SECRET_NAME)): FIXED_SECRETS[EXTRACTION_SECRET_NAME],
+        str(secrets.secret_path(REPOSITORY_PASSPHRASE_NAME)): FIXED_SECRETS[REPOSITORY_PASSPHRASE_NAME],
         "/etc/gideon/secrets/searxng_secret_key": "searxng-secret-key",
         "/etc/gideon/secrets/qdrant_api_key": "qdrant-api-key",
         "/etc/gideon/secrets/qdrant_read_only_api_key": "qdrant-read-only-api-key",
@@ -2477,6 +2491,55 @@ def render(host: DirHost, *, diff: bool = False) -> tuple[int, str, str]:
 
 
 class RenderCommand(unittest.TestCase):
+    def test_repository_passphrase_is_carried_by_postgres_env_alone(self) -> None:
+        path = str(secrets.secret_path(REPOSITORY_PASSPHRASE_NAME))
+        env_path = f"{RENDERED}/postgres/env"
+        for _, site_path, no_gpu, build_box in FIXTURE_CASES:
+            with self.subTest(site=site_path.name, no_gpu=no_gpu, build_box=build_box):
+                files = checkout_files()
+                files[SITE] = site_path.read_text()
+                if no_gpu:
+                    files[os.fspath(nogpu.NO_GPU_PATH)] = "declared\n"
+                if build_box:
+                    files[os.fspath(nogpu.BUILD_BOX_PATH)] = "declared\n"
+                if site(site_path).alerts.smtp.user:
+                    files[str(secrets.secret_path("smtp_password"))] = "fixture-smtp"
+                host = DirHost(files)
+                code, out, err = render(host)
+                self.assertEqual((code, err), (0, ""))
+                value = files[path]
+                self.assertIn(path, host.reads)
+                self.assertEqual(host.files[env_path], f"{REPOSITORY_PASSPHRASE_ENV}={value}\n")
+                self.assertEqual(host.modes[env_path], 0o600)
+                postgres = yaml.safe_load(host.files[f"{RENDERED}/compose.yaml"])["services"]["postgres"]
+                self.assertEqual(postgres["env_file"], [{"path": env_path, "format": "raw"}])
+                self.assertEqual(
+                    [name for name, content in host.files.items() if name.startswith(RENDERED + "/") and value in content],
+                    [env_path],
+                )
+                self.assertNotIn(value, out + err)
+                updated = "fictitious-replacement-passphrase"
+                host.files[path] = updated
+                code, out, err = render(host, diff=True)
+                self.assertEqual((code, err), (0, ""))
+                self.assertIn("postgres/env: changed (secret; contents not shown)", out)
+                self.assertNotIn(value, out + err)
+                self.assertNotIn(updated, out + err)
+                self.assertEqual(host.files[env_path], f"{REPOSITORY_PASSPHRASE_ENV}={value}\n")
+
+    def test_empty_or_whitespace_repository_passphrase_refuses_render(self) -> None:
+        path = str(secrets.secret_path(REPOSITORY_PASSPHRASE_NAME))
+        for value in ("", " \t", "fictitious passphrase"):
+            with self.subTest(value=value):
+                host = DirHost({**checkout_files(), path: value})
+                code, out, err = render(host)
+                self.assertEqual(code, 1, out)
+                self.assertIn("empty or holds whitespace", err)
+                self.assertIn(path, err)
+                self.assertIn("docs/runbooks/backup-restore.md §5", err)
+                self.assertIn("re-run apply", err)
+                self.assertNotIn(f"{RENDERED}/postgres/env", host.files)
+
     def test_production_render_loads_the_extraction_key_on_every_host_kind(self) -> None:
         path = str(secrets.secret_path(EXTRACTION_SECRET_NAME))
         for _, site_path, no_gpu, build_box in FIXTURE_CASES:

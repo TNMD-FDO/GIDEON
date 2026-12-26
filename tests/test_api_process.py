@@ -43,7 +43,7 @@ from gideon.host.render.api import (
 from gideon.host.report import Problem
 from gideon.host.sysio import RealHost, StreamingBytesHost, StreamingReadBytesHost
 from gideon.parse import allowlist
-from gideon.parse.limits import BOUND_REASONS
+from gideon.parse.limits import BOUND_REASONS, MEMBER_SIZE_BYTES, PAGES
 from gideon.turn.generation import Connect
 from gideon.worker import room
 from gideon.worker.upload import ROW_FAILURE_REASONS, document_id
@@ -305,6 +305,9 @@ class Process(unittest.TestCase):
         reader.assert_called_once()
         self.assert_staging_empty()
 
+    def test_member_and_upload_size_limits_agree(self) -> None:
+        self.assertEqual(MEMBER_SIZE_BYTES, process.SIZE_LIMIT_BYTES)
+
     def test_byte_limit_refuses_even_with_no_or_understated_length(self) -> None:
         expected_text = f"This file is larger than GIDEON accepts ({process.SIZE_LIMIT_BYTES // (1024 * 1024)} MB)."
         for length in (None, "1"):
@@ -414,8 +417,15 @@ class Process(unittest.TestCase):
             ("undecodable", 422, "GIDEON could not read this file as text."),
             ("empty", 422, "This file holds no text."),
             ("unparseable", 422, "GIDEON could not read this file."),
+            ("pages", 422, f"This file has more pages than GIDEON reads in one file ({PAGES:,}). "
+             "Split it into smaller files and upload them."),
+            ("damaged", 422, "This file is damaged, so GIDEON cannot read it. "
+             "It may be an incomplete copy of the original."),
+            ("split", 422, "This is one part of a zip archive that was split into parts. "
+             "Join the parts with the program that made them, then upload the whole archive."),
+            ("members", 422, "This zip archive holds more files than GIDEON reads from one archive."),
             *((reason, 422, "This file is too large or too complex for GIDEON to read.")
-              for reason in sorted(BOUND_REASONS)),
+              for reason in sorted(BOUND_REASONS - {"pages", "members"})),
             ("media", 422, f"This is an audio or video file, which GIDEON does not read. {sentence}"),
             ("case-file", 422, f"This is a phone extraction report, which GIDEON does not read in this release. {sentence}"),
             ("database", 422, f"This is a database file, which GIDEON does not read. {sentence}"),
@@ -432,12 +442,18 @@ class Process(unittest.TestCase):
             ("interrupted", 500, "GIDEON could not finish reading this file. Upload it again to retry."),
             ("fictitious-reason", 500, "GIDEON could not finish reading this file. Upload it again to retry."),
         )
+        self.assertEqual(process.PAGES, PAGES)
         self.assertEqual(process.BOUND_REASONS, BOUND_REASONS)
         self.assertEqual(process.TYPE_REFUSAL_TEXTS.keys(), allowlist.REFUSAL_REASONS - {"empty"})
         self.assertLessEqual(ROW_FAILURE_REASONS, {reason for reason, _, _ in cases})
+        migration = (Path(__file__).resolve().parents[1] / "migrations/0077_document_members.sql").read_text()
+        check = re.search(r"ADD CONSTRAINT documents_failure_reason_check CHECK \(failure_reason IN \(([^)]+)\)", migration)
+        assert check is not None
+        # The generic server error also handles unknown words, so only named refusals pin the constraint.
+        self.assertLessEqual({reason for reason, status, _ in cases if status != 500}, set(re.findall(r"'([^']+)'", check[1])))
         for reason, status, text in cases:
             with self.subTest(reason=reason), patch.object(cas, "get_stream") as get:
-                steps = [self.open_row("failed", reason=reason)] if reason not in {"interrupted", "media"} else [
+                steps = [self.open_row("failed", reason=reason)] if reason not in {"interrupted", "media", "damaged"} else [
                     self.open_row("opened", deadline=NOW + timedelta(seconds=process.DEADLINE_SECONDS)),
                     (process.STATE_SQL, self.clock.state("failed", reason=reason)),
                 ]
@@ -447,7 +463,7 @@ class Process(unittest.TestCase):
                 self.assertEqual(record.closed, 1)
 
     def test_room_refusal_after_wait_uses_the_reason_shared_by_the_record_and_worker(self) -> None:
-        migration = (Path(__file__).resolve().parents[1] / "migrations/0067_search_room.sql").read_text()
+        migration = (Path(__file__).resolve().parents[1] / "migrations/0076_pdf_pages.sql").read_text()
         reasons = re.search(r"ADD CONSTRAINT documents_failure_reason_check CHECK \(failure_reason IN \(([^)]+)\)", migration)
         assert reasons is not None
         self.assertIn(room.ROOM_REASON, re.findall(r"'([^']+)'", reasons[1]))
@@ -553,10 +569,10 @@ class Process(unittest.TestCase):
             self.assertEqual(ready.calls, [(process.OPEN_FILE_SQL, (SHA256, process.DEADLINE_SECONDS, FILE_ID))])
             self.assert_ready(answer)
             self.assertIn(TEXT_MARKER, answer.json()["page_content"])
-            marked_upload = b"%PDF-" + TEXT_MARKER.encode()
+            marked_upload = b"7z\xbc\xaf\x27\x1c" + TEXT_MARKER.encode()
             marked_sha256 = hashlib.sha256(marked_upload).hexdigest()
             marked_doc_id = document_id(marked_sha256)
-            reason = allowlist.FORMAT_VERDICTS["pdf"]
+            reason = allowlist.FORMAT_VERDICTS["7z"]
             assert isinstance(reason, str)
             type_refused = Record([
                 (process.OPEN_FILE_SQL, (marked_doc_id, "opened", None, None,

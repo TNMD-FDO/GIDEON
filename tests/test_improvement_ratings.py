@@ -34,8 +34,8 @@ NOW = 4_073_558_400.5
 
 class RatingsRule(unittest.TestCase):
     def test_off_matches_the_site_default_and_first_allowed_value(self) -> None:
-        self.assertEqual(ratings._OFF, KEPT_TURNS_FIELD.default)
-        self.assertEqual(ratings._OFF, KEPT_TURNS_FIELD.allowed_values[0])
+        self.assertEqual(site.KEPT_TURNS_OFF, KEPT_TURNS_FIELD.default)
+        self.assertEqual(site.KEPT_TURNS_OFF, KEPT_TURNS_FIELD.allowed_values[0])
 
     def test_off_limits_the_listed_window_to_chat_retention_at_every_value(self) -> None:
         for chats in CHATS_FIELD.allowed_values:

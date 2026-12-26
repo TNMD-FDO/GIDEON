@@ -31,6 +31,7 @@ from gideon.parse.child import CHILD_STATUS, OUTPUT_FILE
 from gideon.parse.client import ParseFailure, parse
 from gideon.parse.limits import (
     BOUND_REASONS,
+    READER_LIMIT_REASONS,
     READER_REFUSAL_REASONS,
     REASON_CODES,
     WATCH_SECONDS,
@@ -121,7 +122,7 @@ class ReaderRefusals(unittest.TestCase):
             "cancelled", "pages", "nesting", "invalid", "reader", "local",
             "undecodable", "empty",
             "media", "case-file", "database", "disk-image", "program",
-            "encrypted", "zeros", "unlisted",
+            "encrypted", "zeros", "unlisted", "damaged", "split", "members",
         )
         self.assertEqual(
             dict(REASON_CODES), dict(zip(reasons, range(1, len(reasons) + 1), strict=True))
@@ -133,12 +134,14 @@ class ReaderRefusals(unittest.TestCase):
                 "local": 84, "undecodable": 85, "empty": 86,
                 "media": 87, "case-file": 88, "database": 89, "disk-image": 90,
                 "program": 91, "encrypted": 92, "zeros": 93, "unlisted": 94,
+                "damaged": 95, "split": 96, "members": 97,
             },
         )
         self.assertEqual(
             BOUND_REASONS,
-            {"memory", "cpu", "wall", "written", "scratch", "processes", "pages", "nesting"},
+            {"memory", "cpu", "wall", "written", "scratch", "processes", "pages", "nesting", "members"},
         )
+        self.assertEqual(READER_LIMIT_REASONS, {"pages", "nesting", "written", "members"})
         for code, reason in enumerate(reasons, 1):
             with self.subTest(reason=reason):
                 answer = protocol.encode_answer(reason)
@@ -150,7 +153,7 @@ class ReaderRefusals(unittest.TestCase):
                 self.assertEqual(protocol.decode_response(frame), response)
 
     def test_refusal_exception_accepts_only_reader_refusal_reasons(self) -> None:
-        self.assertEqual(READER_REFUSAL_REASONS, allowlist.REFUSAL_REASONS | {"undecodable"})
+        self.assertEqual(READER_REFUSAL_REASONS, allowlist.REFUSAL_REASONS | {"undecodable", "damaged", "split"})
         for reason in READER_REFUSAL_REASONS:
             with self.subTest(reason=reason):
                 refusal = ReaderRefusal(reason)
@@ -639,6 +642,19 @@ class ParseService(unittest.TestCase):
                 self._bound(
                     "refusal", TEST_LIMITS, reason, payload=reason.encode("ascii")
                 )
+
+    def test_damaged_refusal_from_a_child_reaches_the_client_without_an_output(self) -> None:
+        with running_server() as root:
+            destination = root / "results" / "output"
+            with self.assertRaises(ParseFailure) as failure:
+                parse(
+                    root / "spool" / "parse.sock", root / "private", "refusal",
+                    io.BytesIO(b"damaged"), destination,
+                )
+            self.assertEqual(failure.exception.reason, "damaged")
+            self.assertTrue(failure.exception.admitted)
+            self.assertFalse(destination.exists())
+            self.assertEqual(list((root / "scratch").iterdir()), [])
 
     def test_filetype_reader_crosses_the_wire_from_a_real_child(self) -> None:
         from parse_type_cases import TYPE_CASES
@@ -1213,11 +1229,15 @@ class ParseHealth(unittest.TestCase):
 
 
 class StandardLibraryBoundary(unittest.TestCase):
-    THIRD_PARTY = {"converter.py": {"docling"}}
+    THIRD_PARTY = {
+        "converter.py": {"docling"},
+        "pdf.py": {"docling_parse", "pypdfium2"},
+    }
 
     def test_parse_imports_only_standard_library_and_its_own_modules(self) -> None:
         package = ROOT / "gideon" / "parse"
         sources = sorted(package.rglob("*.py"))
+        self.assertLessEqual({package / "members.py", package / "archive.py"}, set(sources))
         external_by_module: dict[str, set[str]] = {}
         for source in sources:
             with self.subTest(source=source.name):

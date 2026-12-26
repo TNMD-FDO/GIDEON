@@ -66,6 +66,38 @@ class WalkResult:
     refused: int
 
 
+def report_context(
+    host: candidatesfile.CandidatesHost,
+    *,
+    checkout_root: Path,
+    rendered_dir: Path,
+    registry: triggers.TriggerRegistry,
+    build_box: bool,
+    site_path: PathLike,
+    candidates_path: PathLike,
+    client_factory: Callable[..., owui.Client] | None,
+    now: Callable[[], float],
+) -> Context:
+    """Bind the report's per-statement query and once-per-run readers."""
+
+    def query(sql: str) -> tuple[str, ...] | Problem:
+        return read_rows(host, rendered_dir, sql)
+
+    return Context(
+        host=host,
+        checkout_root=checkout_root,
+        rendered_dir=rendered_dir,
+        registry=registry,
+        build_box=build_box,
+        query=query,
+        feedback=once(ratings.source(host, site_path, query, now, client_factory).read),
+        candidates=once(candidateswait.source(host, candidates_path, site_path, now).read),
+        # Deferred, so a walk whose sections never read the setting never binds its reader.
+        kept_turns=once(lambda: ratings.keeping(host, site_path)()),
+        now=now,
+    )
+
+
 def walk_sections(context: Context, registered: Sequence[Section]) -> WalkResult:
     """Evaluate each section once and retain the outcomes for print and tally."""
 
@@ -170,25 +202,21 @@ def run_proposals(
 
     build_box = nogpu.is_build_box(io)
 
-    def query(sql: str) -> tuple[str, ...] | Problem:
-        return read_rows(io, rendered, sql)
-
     # One instant per run, so every section and reader cuts a window's edge on the same side.
     instant = time.time()
 
     def now() -> float:
         return instant
 
-    context = Context(
-        host=io,
+    context = report_context(
+        io,
         checkout_root=checkout,
         rendered_dir=rendered,
         registry=loaded.registry,
         build_box=build_box,
-        query=query,
-        feedback=once(ratings.source(io, site_path, query, now, client_factory).read),
-        candidates=once(candidateswait.source(io, candidates_path, site_path, now).read),
-        kept_turns=once(ratings.keeping(io, site_path)),
+        site_path=site_path,
+        candidates_path=candidates_path,
+        client_factory=client_factory,
         now=now,
     )
     registered = SECTIONS if sections is None else tuple(sections)

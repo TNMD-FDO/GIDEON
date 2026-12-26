@@ -6,7 +6,7 @@ from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from types import MappingProxyType
-from typing import Literal
+from typing import Literal, Protocol
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,6 +29,19 @@ class PinnedHit:
     object: int
 
 
+class MatterSeatHit(Protocol):
+    """The part of a dealt matter seat that enters the pool."""
+
+    @property
+    def chunk_id(self) -> str: ...
+
+    @property
+    def matter_rank(self) -> int: ...
+
+    @property
+    def dupe_cluster(self) -> str: ...
+
+
 @dataclass(frozen=True, slots=True)
 class PoolEntry:
     """One chunk in the fused pool and the leg ranks that contributed to it."""
@@ -47,9 +60,12 @@ class PoolEntry:
     stage2_score: float | None = None
     carried: bool = False
     appended: bool = False  # Placed past the pool's tail by the amendment search.
+    matter_rank: int | None = None
 
     @property
-    def reserved(self) -> Literal["controlling", "carried", "amendment"] | None:
+    def reserved(self) -> Literal["controlling", "carried", "amendment", "matter"] | None:
+        if self.matter_rank is not None:
+            return "matter"
         if self.carried:
             return "carried"
         if self.appended:
@@ -71,6 +87,7 @@ class PoolEntry:
             "object": self.object,
             "reserved": self.reserved,
             "controlling_rank": self.controlling_rank,
+            "matter_rank": self.matter_rank,
         }
 
 
@@ -89,15 +106,18 @@ def _cut_priority(entry: PoolEntry) -> tuple[int, int]:
         return (0, 0)
     if entry.controlling_rank is not None:
         return (1, entry.controlling_rank)
-    return (2, 0)
+    if entry.matter_rank is not None:
+        return (2, entry.matter_rank)
+    return (3, 0)
 
 
 def fuse(
     legs: Mapping[str, Sequence[LegHit]], *, tier_for: Callable[[LegHit], str], rrf_k: int, boilerplate_weight: float,
     collapse: bool, pool_cap: int, pins: Sequence[PinnedHit] = (), reservation: int = 0,
     controlling_hits: Sequence[LegHit] = (), controlling_reservation: int = 0,
+    matter_seats: Sequence[MatterSeatHit] = (), matter_reservation: int = 0,
 ) -> FusionResult:
-    """Rank voting hits, then seat pins and controlling hits before collapse and cut."""
+    """Rank voting hits, then seat pins, controlling hits and matters before collapse and cut."""
 
     chunks: dict[str, dict[str, LegHit]] = {}
     for leg, hits in legs.items():
@@ -145,21 +165,35 @@ def fuse(
             continue
         combined[hit.chunk_id] = replace(entry, controlling_rank=hit.rank)
 
+    dealt = matter_seats[:matter_reservation]
+    apart = 0
+    for seat in dealt:
+        if seat.chunk_id in combined:
+            apart += 1
+            continue
+        combined[seat.chunk_id] = PoolEntry(
+            seat.chunk_id, 0, 0.0, (), seat.dupe_cluster, False, "matter", matter_rank=seat.matter_rank,
+        )
+
     union = len(combined)
     ranked = list(combined.values())
-    promoted = inherited = 0
+    promoted = inherited = matter_collapsed = 0
     if collapse:
-        clusters: dict[str, PoolEntry] = {}
+        # Upload content hashes and corpus clusters have independent identities.
+        clusters: dict[tuple[bool, str], PoolEntry] = {}
         for entry in ranked:
-            survivor = clusters.get(entry.dupe_cluster)
+            key = (entry.matter_rank is not None, entry.dupe_cluster)
+            survivor = clusters.get(key)
             if survivor is None:
-                clusters[entry.dupe_cluster] = entry
+                clusters[key] = entry
+            elif entry.matter_rank is not None:
+                matter_collapsed += 1
             elif entry.controlling_rank is not None and not survivor.pinned and survivor.controlling_rank is None:
                 if survivor.authority_tier == "persuasive":
-                    clusters[entry.dupe_cluster] = entry
+                    clusters[key] = entry
                     promoted += 1
                 else:
-                    clusters[entry.dupe_cluster] = replace(survivor, controlling_rank=entry.controlling_rank)
+                    clusters[key] = replace(survivor, controlling_rank=entry.controlling_rank)
                     inherited += 1
         ranked = list(clusters.values())
 
@@ -170,7 +204,7 @@ def fuse(
     cut = [entry for entry in ranked if entry.chunk_id not in kept_ids]
     pinned_seated = sum(entry.pinned for entry in entries)
     reserved = [entry for entry in entries if entry.controlling_rank is not None]
-    counts = MappingProxyType({
+    counts = {
         "union": union,
         "after_collapse": len(ranked),
         "weighted": weighted,
@@ -182,5 +216,12 @@ def fuse(
         "reserved_promoted": promoted,
         "reserved_inherited": inherited,
         "reserved_cut": sum(entry.controlling_rank is not None for entry in cut),
-    })
-    return FusionResult(entries, counts)
+    }
+    if dealt:
+        counts.update(
+            matter_kept=sum(entry.matter_rank is not None for entry in entries),
+            matter_cut=sum(entry.matter_rank is not None for entry in cut),
+            matter_collapsed=matter_collapsed,
+            matter_apart=apart,
+        )
+    return FusionResult(entries, MappingProxyType(counts))

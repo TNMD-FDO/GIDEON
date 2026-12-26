@@ -18,3 +18,15 @@ class Passage:
     doc_id: str
     section_id: str
     token_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class MatterPassage:
+    """One ranked upload chunk and its text from the tenant-filtered read."""
+
+    chunk_id: str
+    pool_rank: int
+    section_type: str = field(repr=False)
+    text: str = field(repr=False)
+    doc_id: str
+    token_count: int

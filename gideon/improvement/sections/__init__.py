@@ -3,12 +3,11 @@
 Sections have ``product`` scope, printed only on a build box, or ``office``
 scope, printed everywhere. Rows contain only ids, section numbers, register
 tags, figure names, and numbers. Sections never read the build-box marker, and
-this module's query seam is the report's only path to Postgres. Two sections
-share Legal's ratings from the kept turns or the frontend through ``once``.
-The context also shares lazy reads of release tags and the kept-turns setting.
-Section reports carry named integer counts for recorders beside their printed rows.
-The row states, the window with its cutoff and UTC format, and the metrics-row
-parse loop live here so that no section imports another section module.
+this module's query seam is the report's only path to Postgres. Sections
+share Legal's ratings, candidate counts, release tags, and the kept-turns setting
+through ``once``. Section reports carry named integer counts for recorders beside
+their printed rows. This module holds row states, turn-log vocabulary, window
+and UTC helpers, and row parsers that count unreadable lines or refuse the read.
 """
 
 import subprocess
@@ -55,20 +54,6 @@ class SectionReport:
     counts: Mapping[str, int] = field(default_factory=dict)
 
 
-def _unbound_candidates() -> Problem:
-    return Problem(
-        "the candidates reading is not bound",
-        "Bind the candidates reader in the report context, then retry.",
-    )
-
-
-def _unbound_kept_turns() -> Problem:
-    return Problem(
-        "the kept-turns reading is not bound",
-        "Bind the kept-turns reader in the report context, then retry.",
-    )
-
-
 @dataclass(frozen=True, slots=True)
 class Context:
     """Read-only inputs shared with every improvement section.
@@ -89,12 +74,8 @@ class Context:
     query: Callable[[str], tuple[str, ...] | Problem]
     feedback: Callable[[], SectionRatings | Problem]
     now: Callable[[], float]
-    candidates: Callable[[], Mapping[str, tuple[int | float, ...]] | Problem] = field(
-        default=_unbound_candidates, kw_only=True,
-    )
-    kept_turns: Callable[[], str | Problem] = field(
-        default=_unbound_kept_turns, kw_only=True,
-    )
+    candidates: Callable[[], Mapping[str, tuple[int | float, ...]] | Problem] = field(kw_only=True)
+    kept_turns: Callable[[], str | Problem] = field(kw_only=True)
     release_tags: Callable[[], Mapping[str, str] | Problem] = field(
         init=False, repr=False, compare=False,
     )
@@ -170,19 +151,29 @@ def read_rows(
 
 
 RATED_STATE: Final[RowState] = "rated"
+COUNTED_STATE: Final[RowState] = "counted"
 FEEDBACK_WINDOW_DAYS: Final[int] = 30
 RATINGS_SOURCE_WORDS: Final[Mapping[RatingsSource, str]] = {
     "kept": "kept turns",
     "listed": "frontend rows",
 }
 TIME_FORMAT: Final[str] = "%Y-%m-%dT%H:%M:%SZ"
-_SECONDS_PER_DAY: Final[int] = 24 * 60 * 60
+SECONDS_PER_DAY: Final[int] = 24 * 60 * 60
+
+
+# Tests hold these three values equal to the turn writer's. Never import
+# them here, since that would load the turn package into the report.
+TURN_LOG_TABLE: Final[str] = "turn_log"
+ROUTES: Final[tuple[str, ...]] = ("lookup", "doctrinal", "standard", "existence")
+SUPPORT_LEVELS: Final[tuple[str, ...]] = ("none", "thin", "ok")
+# The report's own word for a missing route.
+UNROUTED: Final[str] = "unrouted"
 
 
 def window_cutoff(now: float, days: int = FEEDBACK_WINDOW_DAYS) -> float:
     """Return the window's cutoff in epoch seconds."""
 
-    return now - days * _SECONDS_PER_DAY
+    return now - days * SECONDS_PER_DAY
 
 
 def utc_time(seconds: float) -> str:
@@ -191,19 +182,31 @@ def utc_time(seconds: float) -> str:
     return datetime.fromtimestamp(seconds, UTC).strftime(TIME_FORMAT)
 
 
-def parse_lines[T](
-    lines: tuple[str, ...], read: Callable[[str], T | None], problem: str
-) -> tuple[T, ...] | Problem:
-    """Read metrics rows in order and report unreadable rows by count."""
+def parse_lenient[T](
+    lines: tuple[str, ...],
+    read: Callable[[str], T | None],
+    *,
+    count_unreadable: Callable[[str], bool] | None = None,
+) -> tuple[tuple[T, ...], int]:
+    """Return readable rows in order and count unreadable lines that pass the optional test."""
 
     parsed: list[T] = []
     unreadable = 0
     for line in lines:
         row = read(line)
-        if row is None:
-            unreadable += 1
-        else:
+        if row is not None:
             parsed.append(row)
+        elif count_unreadable is None or count_unreadable(line):
+            unreadable += 1
+    return tuple(parsed), unreadable
+
+
+def parse_lines[T](
+    lines: tuple[str, ...], read: Callable[[str], T | None], problem: str
+) -> tuple[T, ...] | Problem:
+    """Read metrics rows in order and report unreadable rows by count."""
+
+    parsed, unreadable = parse_lenient(lines, read)
     if unreadable:
         return Problem(problem.format(count=unreadable), read_fix())
-    return tuple(parsed)
+    return parsed

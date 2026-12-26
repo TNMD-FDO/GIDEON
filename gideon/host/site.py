@@ -94,6 +94,7 @@ def _field(
 
 
 _SHORT_RETENTION_INTERVALS: Final = ("1d", "7d", "30d")
+KEPT_TURNS_OFF: Final = "off"
 _KEPT_TURN_INTERVALS: Final = ("60d", "90d", "180d", "1y")
 _RETENTION_VALUES: Final = (*_SHORT_RETENTION_INTERVALS, *_KEPT_TURN_INTERVALS)
 _DRILL_INTERVAL_VALUES: Final = ("1w", "2w", "1m", "3m", "6m", "1y")
@@ -443,8 +444,8 @@ FIELD_REGISTRY: Final[tuple[FieldSpec, ...]] = (
     _field(
         "retention.kept_turns",
         kind="enum",
-        default="off",
-        allowed_values=("off", *_KEPT_TURN_INTERVALS),
+        default=KEPT_TURNS_OFF,
+        allowed_values=(KEPT_TURNS_OFF, *_KEPT_TURN_INTERVALS),
         enum_floor=(_KEPT_TURN_INTERVALS[0], _SHORT_RETENTION_INTERVALS),
         description=(
             "Rated Legal turns kept from the rating's last update; off keeps none and drops "
@@ -463,6 +464,10 @@ FIELD_REGISTRY: Final[tuple[FieldSpec, ...]] = (
         ),
     ),
 )
+
+
+def kept_turns_off(value: str) -> bool:
+    return value == KEPT_TURNS_OFF
 
 
 def _spec(path: str) -> FieldSpec:

@@ -8,7 +8,8 @@ import httpx
 
 from gideon.guardrail.writer import EVAL_SOURCE
 from gideon.turn import frontend
-from gideon.turn.generation import TURN_COLLECTION
+from gideon.turn.generation import MATTERS_COLLECTION, TURN_COLLECTION
+from gideon.turn.matterquery import Tenants
 from gideon.turn.states import FailureWord, State, TurnFailure
 
 # exempt: a starting bound, corrected by the M1 reading.
@@ -32,6 +33,11 @@ class Floor:
 
     collections: frozenset[str]
     granted: frozenset[str]
+
+    @property
+    def tenants(self) -> Tenants | None:
+        """Only the grants verified for this turn may supply a matter filter."""
+        return Tenants.of(self.granted) if self.granted else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,4 +152,5 @@ async def admit_caller(
     if failures:
         raise _refusal(_knowledge_denial_reason(failures), named, user_id=user_id, failures=failures)
     # The claim names the kind; the session gates a knowledge base for the eval identity too.
-    return Caller("eval" if claim == EVAL_SOURCE else "user", user_id, Floor(_COLLECTIONS, frozenset(named)))
+    collections = _COLLECTIONS | {MATTERS_COLLECTION} if named else _COLLECTIONS
+    return Caller("eval" if claim == EVAL_SOURCE else "user", user_id, Floor(collections, frozenset(named)))

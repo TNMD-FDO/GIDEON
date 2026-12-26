@@ -23,6 +23,7 @@ from gideon.host.sysio import RealHost
 
 from . import (
     anchors,
+    captionnames,
     chunker,
     citations,
     documents,
@@ -108,6 +109,7 @@ PRESENT_SQL: Final = (
     "o.case_name IS NOT NULL AS named, o.per_curiam IS NOT NULL AS flagged, "
     "o.author IS NOT NULL AS authored, o.en_banc IS NOT NULL AS en_banc_read, "
     "o.citation_count IS NOT NULL AS citation_count_read, "
+    "o.caption_family_names IS NOT NULL AS caption_family_names_read, "
     "EXISTS (SELECT 1 FROM sections AS s WHERE s.doc_id = d.doc_id AND s.pipeline = %s "
     "AND s.typed_by IN ('row', 'line') AND s.section_type IN ('concurrence', 'dissent', 'concurrence_dissent') "
     "AND NOT EXISTS (SELECT 1 FROM section_authors AS sa "
@@ -123,14 +125,17 @@ PRESENT_SQL: Final = (
 BEGIN_OPINION_SQL: Final = (
     "INSERT INTO opinions (opinion_id, doc_id, court, cluster_id, docket, decided_date, "
     "decided_date_is_approximate, precedential, precedential_raw, reporter_cites, "
-    "opinion_type, case_name, per_curiam, author, en_banc, citation_count) "
-    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+    "opinion_type, case_name, per_curiam, author, en_banc, citation_count, caption_family_names) "
+    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
 )
 NAME_SQL: Final = "UPDATE opinions SET case_name = %s WHERE doc_id = %s"
 FLAG_SQL: Final = "UPDATE opinions SET per_curiam = %s WHERE doc_id = %s"
 AUTHOR_SQL: Final = "UPDATE opinions SET author = %s WHERE doc_id = %s"
 EN_BANC_SQL: Final = "UPDATE opinions SET en_banc = %s WHERE doc_id = %s"
 CITATION_COUNT_SQL: Final = "UPDATE opinions SET citation_count = %s WHERE doc_id = %s AND citation_count IS NULL"
+CAPTION_FAMILY_NAMES_SQL: Final = (
+    "UPDATE opinions SET caption_family_names = %s WHERE doc_id = %s AND caption_family_names IS NULL"
+)
 PRECEDENTIAL_SQL: Final = "UPDATE opinions SET precedential = %s WHERE doc_id = %s"
 READ_COURT_AUTHORS_SQL: Final = "SELECT DISTINCT author FROM opinions WHERE court = %s AND author <> ''"
 READ_VOLUME_DATES_SQL: Final = (
@@ -234,6 +239,7 @@ class PresentRow:
     section_authors_missing: bool
     section_forms_missing: bool
     precedential: str
+    caption_family_names_read: bool = field(default=False, repr=False)
 
     def treated_at(self, pipeline: str) -> bool:
         """Whether the current pattern set completed under this pipeline."""
@@ -262,6 +268,7 @@ class NewOpinion:
     author: str | None = field(repr=False)
     en_banc: bool | None = field(repr=False)
     citation_count: int | None = None
+    caption_family_names: tuple[str | None, str | None] | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -298,6 +305,9 @@ class IngestCounts:
     citation_count_positive: int
     citation_count_zero: int
     citation_count_blank: int
+    caption_family_names_backfilled: int
+    caption_family_names_read: int
+    caption_family_names_none: int
     date_contradiction_rows_written: int
     date_contradicted_by_reporter: Mapping[volumedates.Reporter, int]
 
@@ -314,6 +324,7 @@ class DocumentRecord(Protocol):
     def write_author(self, doc_id: str, author: str) -> None: ...
     def write_en_banc(self, doc_id: str, en_banc: bool) -> None: ...
     def write_citation_count(self, doc_id: str, citation_count: int) -> None: ...
+    def write_caption_family_names(self, doc_id: str, caption_family_names: tuple[str | None, str | None]) -> None: ...
     def write_precedential(self, doc_id: str, precedential: str) -> None: ...
     def read_court_authors(self, court: str) -> tuple[str, ...]: ...
     def read_authored_section_ids(self, doc_id: str, pipeline: str) -> frozenset[str]: ...
@@ -411,11 +422,13 @@ class PsycopgRecord(documents.PsycopgDocumentRecord):
                 str(treated_pipeline) if treated_pipeline is not None else None,
                 bool(chunked), bool(named), bool(flagged), bool(authored), bool(en_banc_read),
                 bool(citation_count_read), bool(section_authors_missing), bool(section_forms_missing), str(precedential),
+                caption_family_names_read=bool(caption_family_names_read),
             )
             for opinion_id, doc_id, status, attempts, text_source, sha256,
             canonical_sha256, sectioned, anchored, cited, treated_under,
             treated_pipeline, chunked, named, flagged, authored, en_banc_read,
-            citation_count_read, section_authors_missing, section_forms_missing, precedential in rows
+            citation_count_read, caption_family_names_read, section_authors_missing,
+            section_forms_missing, precedential in rows
         }
 
     def begin(self, document: NewDocument, opinion: NewOpinion) -> None:
@@ -428,6 +441,7 @@ class PsycopgRecord(documents.PsycopgDocumentRecord):
                 opinion.precedential, opinion.precedential_raw,
                 list(opinion.reporter_cites), opinion.opinion_type, opinion.case_name,
                 opinion.per_curiam, opinion.author, opinion.en_banc, opinion.citation_count,
+                list(opinion.caption_family_names) if opinion.caption_family_names is not None else None,
             )),
         ))
 
@@ -455,6 +469,11 @@ class PsycopgRecord(documents.PsycopgDocumentRecord):
         """Fill the cluster's citation count for an existing opinion."""
 
         self._run(((CITATION_COUNT_SQL, (citation_count, doc_id)),))
+
+    def write_caption_family_names(self, doc_id: str, caption_family_names: tuple[str | None, str | None]) -> None:
+        """Fill the cluster's family names for an existing opinion."""
+
+        self._run(((CAPTION_FAMILY_NAMES_SQL, (list(caption_family_names), doc_id)),))
 
     def write_precedential(self, doc_id: str, precedential: str) -> None:
         """Commit the opinion's computed precedential status."""
@@ -637,6 +656,7 @@ class _Cluster:
     en_banc: bool
     en_banc_rule: enbanc.RuleName | None
     citation_count: int | None
+    caption_family_names: tuple[str | None, str | None] | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -690,6 +710,9 @@ class _Progress:
     citation_count_positive: int = 0
     citation_count_zero: int = 0
     citation_count_blank: int = 0
+    caption_family_names_backfilled: int = 0
+    caption_family_names_read: int = 0
+    caption_family_names_none: int = 0
     date_contradiction_rows_written: int = 0
     date_contradicted_by_reporter: Mapping[volumedates.Reporter, int] = field(default_factory=dict)
 
@@ -709,6 +732,7 @@ class _Progress:
             self.section_formed, self.section_forms_kept, self.section_form_mismatched, self.precedential_rewritten,
             self.citation_count_backfilled, self.citation_count_positive,
             self.citation_count_zero, self.citation_count_blank,
+            self.caption_family_names_backfilled, self.caption_family_names_read, self.caption_family_names_none,
             self.date_contradiction_rows_written, dict(self.date_contradicted_by_reporter),
         )
 
@@ -732,6 +756,8 @@ def _log(progress: _Progress, action: str) -> None:
         "section_formed=%d section_forms_kept=%d section_form_mismatched=%d form_rule=%d "
         "precedential_rewritten=%d en_banc_true=%d en_banc_by_rule=%s%s en_banc_rule=%d "
         "citation_count_backfilled=%d citation_count_positive=%d citation_count_zero=%d citation_count_blank=%d "
+        "caption_family_names_backfilled=%d caption_family_names_read=%d caption_family_names_none=%d "
+        "caption_names_rule=%d "
         "ambiguous=%d seconds=%.3f error=%s",
         action, progress.job, progress.label, progress.court, progress.seen,
         progress.present, progress.ready, progress.failed, progress.retried,
@@ -745,7 +771,9 @@ def _log(progress: _Progress, action: str) -> None:
         ",".join(f"{rule}={count}" for rule, count in sorted(progress.en_banc_by_rule.items())) or "-",
         volume_dates, enbanc.EN_BANC_RULE,
         progress.citation_count_backfilled, progress.citation_count_positive,
-        progress.citation_count_zero, progress.citation_count_blank, progress.ambiguous,
+        progress.citation_count_zero, progress.citation_count_blank,
+        progress.caption_family_names_backfilled, progress.caption_family_names_read,
+        progress.caption_family_names_none, captionnames.CAPTION_NAMES_RULE, progress.ambiguous,
         max(0.0, progress.monotonic() - progress.started),
         progress.error,
     )
@@ -880,11 +908,13 @@ def _load_clusters(court_dir: Path, court: str, level: str, progress: _Progress)
                 )
                 rule = enbanc.admitting_rule(court, reading)
             citation_count = _citation_count(fields[columns["citation_count"]], table)
+            caption_family_names = captionnames.read_cluster(fields[columns["headmatter"]], case_name)
             clusters[cluster_id] = _Cluster(
                 _positive_integer(fields[columns["docket_id"]], table),
                 _date(fields[columns["date_filed"]], table),
                 approximate == "t", fields[columns["precedential_status"]],
                 fields[columns["source"]], case_name, rule is not None, rule, citation_count,
+                caption_family_names=caption_family_names,
             )
             if citation_count is None:
                 progress.citation_count_blank += 1
@@ -892,6 +922,10 @@ def _load_clusters(court_dir: Path, court: str, level: str, progress: _Progress)
                 progress.citation_count_zero += 1
             else:
                 progress.citation_count_positive += 1
+            if caption_family_names is None:
+                progress.caption_family_names_none += 1
+            else:
+                progress.caption_family_names_read += 1
     return clusters
 
 
@@ -1411,6 +1445,12 @@ def ingest(
                             if cluster.citation_count is not None:
                                 record.write_citation_count(previous.doc_id, cluster.citation_count)
                                 progress.citation_count_backfilled += 1
+                        if previous is not None and not previous.caption_family_names_read:
+                            if cluster is None:
+                                raise CaselawFailure("stage-mismatch", table="opinions")
+                            if cluster.caption_family_names is not None:
+                                record.write_caption_family_names(previous.doc_id, cluster.caption_family_names)
+                                progress.caption_family_names_backfilled += 1
                         appendix_only = cluster_id in appendix_only_clusters
                         if previous is not None and previous.status == "ready" and not previous.named:
                             if cluster is None:
@@ -1501,6 +1541,7 @@ def ingest(
                                         tuple(reporter_cites.get(cluster_id, ())),
                                         opinion_type, cluster.case_name, per_curiam, author=author,
                                         en_banc=cluster.en_banc, citation_count=cluster.citation_count,
+                                        caption_family_names=cluster.caption_family_names,
                                     ),
                                 )
                                 active_doc = doc_id

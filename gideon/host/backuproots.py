@@ -14,6 +14,11 @@ from dataclasses import dataclass, field
 from typing import Final
 
 from gideon.host import backupset, cas, pgbackrest, report, sshtarget
+from gideon.host.render.pgbackrest import (
+    CIPHER_REPOSITORY_ROOT,
+    PLAIN_REPOSITORY_PATH,
+    PLAIN_REPOSITORY_ROOT,
+)
 from gideon.host.report import Problem, command_detail
 from gideon.host.stages import run_stage
 from gideon.host.sysio import CompletedText, Host, PathLike
@@ -434,6 +439,27 @@ class _TakingRepository(TakingRoot):
 
     def complete(self) -> Completed | Problem:
         return Completed(False, 0, "")
+
+    def prune(self, remaining: Sequence[backupset.SetRef]) -> Pruned | Problem:
+        if self.name != CIPHER_REPOSITORY_ROOT or any(
+            PLAIN_REPOSITORY_ROOT in ref.manifest.inventory
+            if ref.manifest is not None
+            else not ref.label.endswith((backupset.PARTIAL_SUFFIX, backupset.REMOVING_SUFFIX))
+            for ref in remaining
+        ):
+            return Pruned(0, "")
+        path = os.path.join(os.path.dirname(self.source), PLAIN_REPOSITORY_ROOT)
+        if path != PLAIN_REPOSITORY_PATH:
+            return Problem(f"refusing plaintext repository removal outside {PLAIN_REPOSITORY_PATH}: {path}", "")
+        try:
+            if not self.io.exists(path):
+                return Pruned(0, "")
+        except OSError as exc:
+            return Problem(f"cannot inspect plaintext repository {path}: {exc}", "")
+        removed = _checked(self.io, ["rm", "-rf", "--", path], "plaintext repository removal")
+        if isinstance(removed, Problem):
+            return removed
+        return Pruned(1, f"{PLAIN_REPOSITORY_ROOT}: removed the plaintext repository")
 
 
 @dataclass(frozen=True, slots=True)
@@ -1281,7 +1307,10 @@ class _HeldRepository(HeldRoot):
             self.io,
             pgbackrest.verify_argv(rendered_dir, repository=repository),
         )
-        return Problem(problem, "") if problem is not None else None
+        if problem is None:
+            return None
+        found = pgbackrest.info(self.io, rendered_dir, running=False, repository=repository)
+        return Problem(problem, pgbackrest.restore_passphrase_fix() if found.unreadable else "")
 
     def put_back(self, host_ids: backupset.AccountIds) -> PutBack | Problem:
         return PutBack((), (), Claims())

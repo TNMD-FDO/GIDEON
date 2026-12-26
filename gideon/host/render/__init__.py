@@ -209,7 +209,10 @@ def _registered_artifacts() -> tuple[Artifact, ...]:
         ApplyManifestArtifact,
         OwuiEnvArtifact,
     )
-    from gideon.host.render.pgbackrest import PgBackRestConfArtifact
+    from gideon.host.render.pgbackrest import (
+        PgBackRestConfArtifact,
+        PgBackRestEnvArtifact,
+    )
     from gideon.host.render.prometheus import (
         BlackboxConfigArtifact,
         DcgmCountersArtifact,
@@ -271,6 +274,7 @@ def _registered_artifacts() -> tuple[Artifact, ...]:
         GrafanaRetentionArtifact,
         LokiConfigArtifact(),
         PgBackRestConfArtifact(),
+        PgBackRestEnvArtifact(),
         CaddyfileArtifact(),
         OwuiEnvArtifact(),
         ApplyManifestArtifact(),

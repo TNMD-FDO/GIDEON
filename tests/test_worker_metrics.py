@@ -289,9 +289,10 @@ class WorkerMetrics(unittest.TestCase):
         zero_body = metrics.format_metrics([], None, self.settings.concurrency, self.measures.snapshot(), self.reconciles.snapshot())
         for outcome, value in (("success", edge_ms), ("local", edge_ms + 1), ("written", over_ms)):
             self.measures.observe(reader, outcome, Usage(wall_ms=value))
-        self.measures.observe(reader, "busy", None)
+        for outcome in ("busy", "split", "damaged", "members"):
+            self.measures.observe(reader, outcome, None)
         body = metrics.format_metrics([], None, self.settings.concurrency, self.measures.snapshot(), self.reconciles.snapshot())
-        for outcome in ("success", "local", "written", "busy"):
+        for outcome in ("success", "local", "written", "busy", "split", "damaged", "members"):
             self.assertIn(f'gideon_worker_parse_total{{reader="{reader}",outcome="{outcome}"}} 1\n', body)
         name = "gideon_worker_parse_wall_seconds"
         counts = (1, *(2,) * (len(edges) - 1), 3)

@@ -33,6 +33,7 @@ from test_announcements import site_with_kept_turns, window_query_argv
 from test_imagestore import image_listing
 from test_index_record import row_for
 from test_owui import banner_row, live_model_actions
+from test_pgbackrest import info_json
 from test_render import artifact_source_files, declared_source_files, inputs
 from test_secrets import answer_pair_command
 from test_servedpins import (
@@ -54,6 +55,7 @@ from gideon.host import (
     egress,
     grafana,
     imagestore,
+    keptturns,
     nogpu,
     owui,
     pgbackrest,
@@ -120,6 +122,12 @@ from gideon.host.render.owui import (
     LEGAL_COPY_ID,
     LEGAL_PIPE_ID,
 )
+from gideon.host.render.pgbackrest import (
+    REPOSITORY_CIPHER,
+    REPOSITORY_PASSPHRASE_ENV,
+    REPOSITORY_PASSPHRASE_NAME,
+    REPOSITORY_PATH,
+)
 from gideon.host.render.services import all_service_names, store_services
 from gideon.host.render.stackroots import PRODUCTION_STACK
 from gideon.host.site import SiteConfig, load_site
@@ -175,11 +183,17 @@ PSQL_GIDEON_QUERY = tuple(exec_argv(RENDERED, "postgres", "psql", "-U", "gideon"
 PSQL_GIDEON_STATEMENT = tuple(exec_argv(RENDERED, "postgres", "psql", "-U", "gideon", "-d", "gideon", "-v", "ON_ERROR_STOP=1", "-f", "-"))
 PSQL_MIGRATION = tuple(exec_argv(RENDERED, "postgres", "psql", "-U", "gideon", "-d", "gideon", "-v", "ON_ERROR_STOP=1", "--single-transaction", "-f", "-"))
 PSQL_WINDOW_QUERY = window_query_argv(RENDERED)
+PSQL_KEEPING = tuple(keptturns.psql_argv(
+    RENDERED, keptturns.KEEPER_ROLE, keptturns.KEEPER_DATABASE, "--single-transaction",
+))
+SYNC_EVENTS = [("take", backuplock.ANNOUNCEMENTS_SYNC_LOCK.path), ("release", backuplock.ANNOUNCEMENTS_SYNC_LOCK.path)]
 PSQL_CORPUS_QUERY = tuple(worker.psql_argv(RENDERED))
 PG_UID = tuple(exec_argv(RENDERED, "postgres", "id", "-u", "postgres"))
 PG_GID = tuple(exec_argv(RENDERED, "postgres", "id", "-g", "postgres"))
 PG_STANZA_CREATE = tuple(pgbackrest.exec_argv(RENDERED, "stanza-create"))
 PG_CHECK = tuple(pgbackrest.exec_argv(RENDERED, "check"))
+PG_ARCHIVE_HISTORY = tuple(pgbackrest.archive_history_argv(RENDERED))
+PG_INFO = tuple(pgbackrest.exec_argv(RENDERED, "info", "--output=json"))
 SYSTEMCTL_RELOAD = ("systemctl", "daemon-reload")
 SYSTEMCTL_LINK_SERVICE = ("systemctl", "link", f"{RENDERED}/systemd/gideon-users-reconcile.service")
 SYSTEMCTL_ENABLE = ("systemctl", "enable", "--now", f"{RENDERED}/systemd/gideon-users-reconcile.timer")
@@ -517,6 +531,8 @@ class ApplyHost:
         self.files = dict(files)
         self.euid = euid
         self.calls: list[tuple[tuple[str, ...], Mapping[str, str] | None]] = []
+        self.keeping_writes: list[str] = []
+        self.keeping_rows: list[str] = []
         self.run_errors: set[tuple[str, ...]] = set()
         self.inputs: list[tuple[tuple[str, ...], str | None]] = []
         self.timeouts: list[tuple[tuple[str, ...], float | None]] = []
@@ -544,6 +560,15 @@ class ApplyHost:
         self.calls.append((command, env))
         self.inputs.append((command, input))
         self.timeouts.append((command, timeout))
+        if command == PSQL_KEEPING and command not in self.commands and command not in self.run_errors:
+            state = "on" if "SELECT 'on'," in (input or "") else "off"
+            self.keeping_writes.append(state)
+            change = "unchanged"
+            if self.keeping_rows[-1:] != [state]:
+                self.keeping_rows.append(state)
+                change = "written"
+            stamp = "1234\n" if state == "on" else ""
+            return done(command, stdout=f"{change}\n{stamp}")
         if command in self.run_errors:
             raise OSError("fixture Docker read failure")
         if command and command[0] in {"openssl", "mv"}:
@@ -713,6 +738,8 @@ def healthy_commands(
         PG_GID: done(PG_GID, stdout="2345\n"),
         PG_STANZA_CREATE: done(PG_STANZA_CREATE),
         PG_CHECK: done(PG_CHECK),
+        PG_ARCHIVE_HISTORY: done(PG_ARCHIVE_HISTORY),
+        PG_INFO: done(PG_INFO, stdout=info_json()),
         SYSTEMCTL_LINK_BACKUP: done(SYSTEMCTL_LINK_BACKUP),
         SYSTEMCTL_ENABLE_BACKUP: done(SYSTEMCTL_ENABLE_BACKUP),
         SYSTEMCTL_ACTIVE_BACKUP: done(SYSTEMCTL_ACTIVE_BACKUP, stdout="active\n"),
@@ -1014,9 +1041,12 @@ class HappyPath(unittest.TestCase):
             [
                 ("take", backuplock.ENGINE_LOCK.path),
                 ("take", backuplock.UNAVAILABLE_LOCK.path),
+                *SYNC_EVENTS,
                 ("take", backuplock.MODEL_RECORDS_LOCK.path),
                 ("release", backuplock.MODEL_RECORDS_LOCK.path),
+                *SYNC_EVENTS,
                 ("release", backuplock.UNAVAILABLE_LOCK.path),
+                *SYNC_EVENTS,
                 ("release", backuplock.ENGINE_LOCK.path),
             ],
         )
@@ -1055,9 +1085,12 @@ class HappyPath(unittest.TestCase):
         self.assertEqual(host.lock_log, [
             ("take", backuplock.ENGINE_LOCK.path),
             ("take", backuplock.UNAVAILABLE_LOCK.path),
+            *SYNC_EVENTS,
             ("take", backuplock.MODEL_RECORDS_LOCK.path),
             ("release", backuplock.MODEL_RECORDS_LOCK.path),
+            *SYNC_EVENTS,
             ("release", backuplock.UNAVAILABLE_LOCK.path),
+            *SYNC_EVENTS,
         ])
         self.assertIn(backuplock.ENGINE_LOCK.path, host.locks)
 
@@ -1082,8 +1115,8 @@ class HappyPath(unittest.TestCase):
         self.assertEqual((code, err), (1, ""))
         self.assertIn("models: refuse — fixture pull failure", out)
         self.assertEqual(stages(out)[-2:], ["models", "clear"])
-        self.assertEqual(host.lock_log[-2:], [
-            ("release", backuplock.UNAVAILABLE_LOCK.path), ("release", backuplock.ENGINE_LOCK.path),
+        self.assertEqual(host.lock_log[-4:], [
+            ("release", backuplock.UNAVAILABLE_LOCK.path), *SYNC_EVENTS, ("release", backuplock.ENGINE_LOCK.path),
         ])
         self.assertEqual(host.locks, {})
 
@@ -1533,6 +1566,57 @@ class CommandAnnouncements(unittest.TestCase):
         self.assertEqual(banner["type"], "warning")
         self.assertIs(banner["dismissible"], False)
 
+    def test_failed_switch_on_refuses_apply_manifest_after_the_notice_is_verified(self) -> None:
+        host = self._applied_host()
+        host.files[SITE] = site_with_kept_turns(host.files[SITE], "90d")
+        notice = announcements.kept_turn_announcement("90d")
+        assert isinstance(notice, announcements.Announcement)
+        diagnostic = "Fictitious message from a paper observatory."
+        host.commands[PSQL_KEEPING] = done(PSQL_KEEPING, rc=2, stderr=diagnostic)
+
+        code, out, err = apply(host, now=START)
+
+        self.assertEqual((code, err), (1, ""), out)
+        self.assertIn("apply-manifest: refuse — keeping record failed", out)
+        self.assertEqual(host.keeping_rows, ["off"])
+        self.assertIn("logs postgres", out)
+        self.assertNotIn("verify", stages(out))
+        self.assertIn(notice.id, [banner["id"] for banner in host.frontend.banners])
+        self.assertNotIn(diagnostic, out + err)
+        self.assertNotIn(notice.text, out + err)
+
+    def test_clear_keeps_the_timers_first_switch_when_policy_changes_during_apply(self) -> None:
+        host = self._generator_swap_host()
+        host.keeping_writes.clear()
+        print_stage = apply_module.print_stage
+        notice = announcements.kept_turn_announcement("90d")
+        assert isinstance(notice, announcements.Announcement)
+
+        def fire_after_manifest(row: report.StageResult) -> None:
+            print_stage(row)
+            if row.name != "apply-manifest":
+                return
+            self.assertTrue(row.ok, row)
+            self.assertEqual(host.keeping_writes, ["off", "off"])
+            host.files[SITE] = site_with_kept_turns(host.files[SITE], "90d")
+            config = _EXAMPLE_INPUTS.site
+            result = announcesync.sync(
+                host, RENDERED, hostname=config.hostname, timezone=ZoneInfo(config.office.timezone),
+                site_path=SITE, now=START, client_factory=lambda **credentials: FakeClient(host.frontend, **credentials),
+            )
+            assert isinstance(result, announcesync.SyncResult)
+            self.assertIn(notice.id, result.ids)
+            self.assertEqual(host.keeping_rows, ["off", "on"])
+
+        with patch.object(apply_module, "print_stage", side_effect=fire_after_manifest):
+            code, out, err = apply(host, now=START)
+
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn("clear: ok — cleared", out)
+        self.assertEqual(host.keeping_writes, ["off", "off", "on", "on"])
+        self.assertEqual(host.keeping_rows, ["off", "on"])
+        self.assertEqual(host.frontend.banners[-1], banner_row(notice))
+
     def test_disruptive_apply_preserves_the_site_kept_turn_policy_through_all_three_syncs(self) -> None:
         host = self._generator_swap_host()
         host.files[SITE] = site_with_kept_turns(host.files[SITE], "90d")
@@ -1554,7 +1638,7 @@ class CommandAnnouncements(unittest.TestCase):
             code, out, err = apply(host, now=START)
 
         self.assertEqual((code, err), (0, ""), out)
-        self.assertEqual([call.kwargs["kept_turns"] for call in synced.call_args_list], ["90d"] * 3)
+        self.assertEqual([call.kwargs["site_path"] for call in synced.call_args_list], [SITE] * 3)
         self.assertEqual([call.kwargs.get("timeout") for call in synced.call_args_list], [
             announcesync._HOOK_TIMEOUT, None, announcesync._HOOK_TIMEOUT,
         ])
@@ -1668,6 +1752,7 @@ class CommandAnnouncements(unittest.TestCase):
                         ("take", backuplock.ENGINE_LOCK.path),
                         ("take", backuplock.MODEL_RECORDS_LOCK.path),
                         ("release", backuplock.MODEL_RECORDS_LOCK.path),
+                        *SYNC_EVENTS,
                         ("release", backuplock.ENGINE_LOCK.path),
                     ])
                 self.assertEqual(host.frontend.banners, [])
@@ -1713,9 +1798,12 @@ class CommandAnnouncements(unittest.TestCase):
             ("take", backuplock.ENGINE_LOCK.path),
             ("take", backuplock.UNAVAILABLE_LOCK.path),
             ("take", backuplock.UNAVAILABLE_NESTED_LOCK.path),
+            *SYNC_EVENTS,
             ("take", backuplock.MODEL_RECORDS_LOCK.path),
             ("release", backuplock.MODEL_RECORDS_LOCK.path),
+            *SYNC_EVENTS,
             ("release", backuplock.UNAVAILABLE_NESTED_LOCK.path),
+            *SYNC_EVENTS,
             ("release", backuplock.ENGINE_LOCK.path),
         ])
         identifier = announcements.command_announcement(parent, None, START, UTC).id
@@ -1739,8 +1827,8 @@ class CommandAnnouncements(unittest.TestCase):
             apply(host, now=START)
 
         self.assertEqual([call.args[0].name for call in printed.call_args_list][-2:], ["announce", "clear"])
-        self.assertEqual(host.lock_log[-2:], [
-            ("release", backuplock.UNAVAILABLE_LOCK.path), ("release", backuplock.ENGINE_LOCK.path),
+        self.assertEqual(host.lock_log[-4:], [
+            ("release", backuplock.UNAVAILABLE_LOCK.path), *SYNC_EVENTS, ("release", backuplock.ENGINE_LOCK.path),
         ])
         self.assertEqual(host.locks, {})
         self.assertEqual(host.frontend.banners, [])
@@ -1759,8 +1847,8 @@ class CommandAnnouncements(unittest.TestCase):
 
         self.assertEqual((code, err), (0, ""), out)
         self.assertIn("clear: ok — lock released, banner left to the next announcements sync firing", out)
-        self.assertEqual(host.lock_log[-2:], [
-            ("release", backuplock.UNAVAILABLE_LOCK.path), ("release", backuplock.ENGINE_LOCK.path),
+        self.assertEqual(host.lock_log[-4:], [
+            ("release", backuplock.UNAVAILABLE_LOCK.path), *SYNC_EVENTS, ("release", backuplock.ENGINE_LOCK.path),
         ])
 
 
@@ -1790,7 +1878,7 @@ class NetworkChanges(unittest.TestCase):
         self.assertIn("Announce the change", out)
         self.assertIn("wait until they have left gideon_integration", out)
         self.assertIn(f"re-run {report.command('apply')}", out)
-        self.assertEqual(argv_calls(host)[-2:], [INTEGRATION_READ, PSQL_WINDOW_QUERY])
+        self.assertEqual(argv_calls(host)[-3:], [INTEGRATION_READ, PSQL_KEEPING, PSQL_WINDOW_QUERY])
         self.assertFalse(any(call[:2] == ("docker", "manifest") for call in argv_calls(host)))
         self.assertNotIn(PULL, argv_calls(host))
         self.assertNotIn(INTEGRATION_STOP, argv_calls(host))
@@ -2775,9 +2863,14 @@ class NewStages(unittest.TestCase):
         self.assertIn(PG_GID, calls)
         self.assertIn(PG_STANZA_CREATE, calls)
         self.assertIn(PG_CHECK, calls)
+        self.assertIn(PG_INFO, calls)
         self.assertLess(calls.index(PG_UID), calls.index(PG_STANZA_CREATE))
         self.assertLess(calls.index(PG_STANZA_CREATE), calls.index(PG_CHECK))
+        self.assertLess(calls.index(PG_CHECK), calls.index(PG_ARCHIVE_HISTORY))
+        self.assertLess(calls.index(PG_ARCHIVE_HISTORY), calls.index(PG_INFO))
         self.assertIn("pgBackRest stanza gideon current; archiving verified", out)
+        self.assertIn(f"repository cipher {REPOSITORY_CIPHER}", out)
+        self.assertNotIn(report.next_step("backup run --full"), out)
         space = _EXAMPLE_INPUTS.profile.embedding_space
         assert space is not None
         name = matters.generation_name(space.id)
@@ -2793,8 +2886,63 @@ class NewStages(unittest.TestCase):
         # the repository is the stores stage's one chown.
         self.assertEqual(
             [call for call in host.chown_calls if not call[0].startswith("/etc/gideon/secrets/")],
-            [("/data/backup-staging/pgbackrest", 1234, 2345)],
+            [(REPOSITORY_PATH, 1234, 2345)],
         )
+
+    def test_first_apply_mints_and_renders_passphrase_and_names_the_full_backup(self) -> None:
+        files = base_files()
+        path = str(secrets.secret_path(REPOSITORY_PASSPHRASE_NAME))
+        self.assertNotIn(path, files)
+        commands = healthy_commands()
+        commands[PG_INFO] = done(PG_INFO, stdout=info_json(2))
+        host = ApplyHost(commands, files)
+        code, out, err = apply(host)
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn(f"repository cipher {REPOSITORY_CIPHER}; repository holds no backup", out)
+        self.assertEqual(out.splitlines()[-1], report.next_step("backup run --full"))
+        passphrase = host.files[path].strip()
+        self.assertRegex(passphrase, r"^[A-Za-z0-9_-]{43}$")
+        self.assertEqual(host.write_modes[path], 0o440)
+        self.assertEqual(host.files[f"{RENDERED}/postgres/env"], f"{REPOSITORY_PASSPHRASE_ENV}={passphrase}\n")
+        self.assertNotIn(passphrase, out + err)
+        self.assertNotIn(passphrase, str(argv_calls(host)))
+
+    def test_stores_refuses_a_failed_history_archive_before_info(self) -> None:
+        commands = healthy_commands()
+        commands[PG_ARCHIVE_HISTORY] = done(PG_ARCHIVE_HISTORY, 1, stderr="fictitious history archive failure")
+        host = ApplyHost(commands, base_files())
+        code, out, _ = apply(host)
+        self.assertEqual(code, 1, out)
+        self.assertIn("stores: refuse — pgBackRest timeline history archive failed", out)
+        self.assertIn("fictitious history archive failure", out)
+        self.assertIn(report.command("logs postgres"), out)
+        calls = argv_calls(host)
+        self.assertEqual(calls[calls.index(PG_CHECK) + 1], PG_ARCHIVE_HISTORY)
+        self.assertNotIn(PG_INFO, calls)
+        self.assertNotIn(UP, calls)
+
+    def test_stores_refuses_unreadable_or_plain_repository(self) -> None:
+        for reading, fix in ((info_json(99), str(secrets.secret_path(REPOSITORY_PASSPHRASE_NAME))), (info_json(cipher="none"), report.apply_fix())):
+            with self.subTest(reading=reading):
+                commands = healthy_commands()
+                commands[PG_INFO] = done(PG_INFO, stdout=reading)
+                host = ApplyHost(commands, base_files())
+                code, out, _ = apply(host)
+                self.assertEqual(code, 1, out)
+                self.assertIn("stores: refuse", out)
+                self.assertIn(fix, out)
+                self.assertNotIn(UP, argv_calls(host))
+                self.assertNotIn(report.next_step("backup run --full"), out)
+
+    def test_empty_repository_does_not_print_next_step_if_a_later_stage_fails(self) -> None:
+        commands = healthy_commands()
+        commands[PG_INFO] = done(PG_INFO, stdout=info_json(2))
+        commands[UP] = done(UP, 1, stderr="fictitious start failure")
+        code, out, _ = apply(ApplyHost(commands, base_files()))
+        self.assertEqual(code, 1, out)
+        self.assertIn("repository holds no backup", out)
+        self.assertIn("start: refuse", out)
+        self.assertNotIn(report.next_step("backup run --full"), out)
 
     def test_matters_refusal_stops_the_stores_stage_before_start(self) -> None:
         host = ApplyHost(healthy_commands(), base_files())
@@ -2813,6 +2961,55 @@ class NewStages(unittest.TestCase):
         self.assertEqual({row.state for row in host.matters_rows.values()}, {"building"})
         self.assertNotIn("record make live", host.matters_stores.events)
 
+    def test_failed_points_check_starts_every_service_refuses_at_verify_and_rechecks_on_retry(self) -> None:
+        for installed in (True, False):
+            with self.subTest(installed=installed), command_form(installed):
+                host = ApplyHost(healthy_commands(), base_files())
+                host.matters_stores.points = [{"kb_id": "invented-matter", "doc_id": "a" * 64}]
+                host.matters_stores.ignored_deletes["qdrant"] = 2
+                code, out, err = apply(host)
+                self.assertEqual((code, err), (1, ""), out)
+                name, = host.matters_rows
+                self.assertEqual(host.matters_rows[name].state, "building")
+                self.assertIn("stores: ok", out)
+                self.assertIn(f"matters {name}: held, points unchecked", out)
+                self.assertIn(UP, argv_calls(host))
+                started = ", ".join(service for service in service_names(_EXAMPLE_INPUTS) if service not in store_services())
+                self.assertIn(f"start: ok — recreated {started}: first apply", out)
+                self.assertIn("apply-manifest: ok", out)
+                self.assertIn(f"verify: refuse — matters {name}: held, points unchecked", out)
+                self.assertIn("still have points after two deletes", out)
+                self.assertIn(
+                    f"Fix: Run {report.command('index level --repair')}, then run {report.command('apply')} again.", out,
+                )
+                self.assertNotIn("timers:", out)
+                self.assertNotIn("record:", out)
+                self.assertNotIn(f"{RENDERED}/applied.yaml", host.files)
+                self.assertNotIn(f"{RENDERED}/applied.yaml", host.writes)
+                self.assertNotIn("record make live", host.matters_stores.events)
+                self.assertNotIn("record ask", host.matters_stores.events)
+
+                code, out, err = apply(host)
+                self.assertEqual((code, err), (0, ""), out)
+                self.assertIn(f"matters {name}: made live; points:", out)
+                self.assertEqual(host.matters_stores.events.count("record bindings"), 2)
+                self.assertEqual(host.matters_stores.events.count("record ask"), 1)
+                self.assertEqual(host.matters_rows[name].state, "live")
+                self.assertEqual(host.matters_stores.points, [])
+                self.assertEqual(host.files[f"{RENDERED}/applied.yaml"], host.files[f"{RENDERED}/manifest.yaml"])
+
+    def test_verify_reports_its_own_failure_before_the_held_generation(self) -> None:
+        host = ApplyHost(healthy_commands(), base_files())
+        host.turn_reader_authorized = False
+        host.matters_stores.points = [{"kb_id": "invented-matter", "doc_id": "a" * 64}]
+        host.matters_stores.ignored_deletes["qdrant"] = 2
+        code, out, _ = apply(host)
+        self.assertEqual(code, 1, out)
+        self.assertIn("held, points unchecked", out)
+        self.assertIn("verify: refuse — the lexical store's turn reader cannot sign in", out)
+        self.assertNotIn("--repair", out)
+        self.assertNotIn(f"{RENDERED}/applied.yaml", host.files)
+
     def test_stanza_mismatch_refuses_before_the_frontend_starts(self) -> None:
         commands = healthy_commands()
         commands[PG_STANZA_CREATE] = done(
@@ -2825,7 +3022,7 @@ class NewStages(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("stores: refuse", out)
         self.assertIn("sudo python3 -m gideon restore --from staging", out)
-        self.assertIn("move /data/backup-staging/pgbackrest aside", out)
+        self.assertIn(f"move {REPOSITORY_PATH} aside", out)
         self.assertNotIn(RECREATE_OPEN_WEBUI, argv_calls(host))
 
     def test_break_glass_password_prints_once_on_the_run_that_generates_it(self) -> None:
@@ -3084,7 +3281,9 @@ class NewStages(unittest.TestCase):
             code, out, err = apply(host)
 
         self.assertEqual((code, err), (0, ""), out)
-        waited.assert_called_once()
+        self.assertEqual([call.kwargs["lock"].path for call in waited.call_args_list], [
+            model_lock, backuplock.ANNOUNCEMENTS_SYNC_LOCK.path,
+        ])
         synced.assert_called_once()
         manifest = yaml.safe_load(host.files[str(manifest_path)])
         fixed = next(model["meta"] for model in manifest["models"] if model["id"] == LEGAL_PIPE_ID)

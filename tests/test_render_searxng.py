@@ -36,6 +36,7 @@ from gideon.host.render.compose import (
 )
 from gideon.host.render.facts import HostFacts
 from gideon.host.render.grafana import PUBLIC_REPOSITORY_URL
+from gideon.host.render.pgbackrest import REPOSITORY_PASSPHRASE_NAME
 from gideon.host.render.searxng import (
     SEARCH_HOP_HOST,
     SEARCH_HOP_PORT,
@@ -76,6 +77,7 @@ SECRETS = {
     "embed_api_key": "embed-api-key",
     "gideon_api_key": "gideon-api-key",
     EXTRACTION_SECRET_NAME: FIXED_SECRETS[EXTRACTION_SECRET_NAME],
+    REPOSITORY_PASSPHRASE_NAME: FIXED_SECRETS[REPOSITORY_PASSPHRASE_NAME],
     SEARXNG_SECRET_NAME: "searxng-secret-key",
     "qdrant_api_key": "qdrant-api-key",
     "qdrant_read_only_api_key": "qdrant-read-only-api-key",

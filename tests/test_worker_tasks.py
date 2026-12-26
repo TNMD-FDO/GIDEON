@@ -455,25 +455,33 @@ class RecoveryTask(unittest.TestCase):
             )
             with (
                 patch.object(settings, "load_settings", return_value=configuration),
-                patch.object(upload, "PsycopgUploadRecord") as record,
+                patch.object(gideon.worker.upload, "PsycopgContainerRecord") as record,
                 patch.object(upload, "ingest") as ingest,
             ):
                 def through_fake(
                     root: Path, sockets: tuple[Path, ...], client_directory: Path,
-                    document: str, digest: str, job: int, writer: object,
+                    document: str, digest: str, job: int, writer: object, *, depth: int,
+                    attempt: int | None,
                 ) -> None:
                     self.assertIsNot(threading.current_thread(), threading.main_thread())
                     self.assertEqual((root, document, digest), (configuration.upload_store_root, doc_id, sha256))
                     self.assertIs(writer, record.return_value)
+                    self.assertEqual((depth, attempt), (expected_depth, expected_attempt))
                     self.assertEqual(job, job_id)
                     self.assertEqual(sockets, configuration.parse_sockets)
                     self.assertEqual(client_directory, configuration.parse_client_directory)
 
                 ingest.side_effect = through_fake
                 with ThreadPoolExecutor(max_workers=1) as pool:
+                    expected_depth, expected_attempt = 1, None
                     pool.submit(tasks.upload, context, doc_id, sha256).result(timeout=5)
-                record.assert_called_once_with(worker_settings=configuration)
-                ingest.assert_called_once()
+                    expected_depth = 2
+                    pool.submit(tasks.upload, context, doc_id, sha256, depth=expected_depth).result(timeout=5)
+                    expected_depth, expected_attempt = 1, job_id + 1
+                    pool.submit(tasks.upload, context, doc_id, sha256, attempt=expected_attempt).result(timeout=5)
+                self.assertEqual(record.call_count, 3)
+                record.assert_called_with(worker_settings=configuration)
+                self.assertEqual(ingest.call_count, 3)
 
                 ingest.side_effect = upload.UploadFailure("database")
                 with self.assertRaises(upload.UploadFailure) as raised:
@@ -495,7 +503,7 @@ class RecoveryTask(unittest.TestCase):
                     upload_store_root=Path("/fictitious/cas"),
                     parse_sockets=sockets, parse_client_directory=directory,
                 )),
-                patch.object(upload, "PsycopgUploadRecord") as record,
+                patch.object(gideon.worker.upload, "PsycopgContainerRecord") as record,
                 patch.object(upload, "ingest") as ingest,
                 self.assertRaises(upload.UploadFailure) as raised,
             ):
@@ -516,7 +524,7 @@ class RecoveryTask(unittest.TestCase):
             with (
                 self.subTest(job_id=job_id, doc_id=doc_id),
                 patch.object(settings, "load_settings") as load,
-                patch.object(upload, "PsycopgUploadRecord") as record,
+                patch.object(gideon.worker.upload, "PsycopgContainerRecord") as record,
                 self.assertRaises(upload.UploadFailure) as raised,
             ):
                 tasks.upload(context, doc_id, sha256)

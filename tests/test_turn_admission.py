@@ -159,13 +159,16 @@ class Admission(unittest.TestCase):
             ({**body, "stop_after": "retrieve", "evidence": []}, "invalid_request", "evidence"),
             ({**body, "evidence": []}, "invalid_request", "evidence"),
             (body, "kb_ids_not_built", "kb_ids"),
-            ({**body, "stop_after": "retrieve"}, "kb_ids_not_built", "kb_ids"),
         ):
             with self.subTest(request_fields=request_fields):
                 request = _request(request_fields)
                 self.assertEqual(claim(request, (IDENTITY,), IDENTITY), "eval")
                 with self.assert_refused(state, word):
                     settle(read_evidence(request), reranker=True)
+
+        request = _request({**body, "stop_after": "retrieve"})
+        self.assertEqual(claim(request, (IDENTITY,), IDENTITY), "eval")
+        self.assertEqual(settle(read_evidence(request), reranker=True).retrieval_config, RETRIEVAL_CONFIG)
 
     def test_eval_request_without_a_stop_stage_settles_to_the_release_config(self) -> None:
         request = _request(MESSAGE)

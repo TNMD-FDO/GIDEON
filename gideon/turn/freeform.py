@@ -31,7 +31,9 @@ from gideon.turn.plan import case_name_occurrences
 from gideon.turn.quotes import QuotationEntry
 
 # exempt: a version; the acceptances it versions are E54's.
-FREEFORM_RULE: Final = 2
+FREEFORM_RULE: Final = 3
+# E54: bare types a tagged passage may support by number.
+EASED_TYPES: Final[tuple[ObjectType, ...]] = ("bare_section", "bare_rule")
 # exempt: bounds one in-frame read.
 READ_CHAR_LIMIT: Final = 8192
 
@@ -44,6 +46,10 @@ NestedCitationReason = Literal["nested_case"]
 type _Span = tuple[int, int]
 type _UserForm = str | tuple[str, str]
 type _PassageObject = tuple[ObjectType, str]
+type _Family = Literal["section", "rule"]
+type _AuthorityNumber = tuple[_Family, str]
+
+_BARE_FAMILIES: Final[dict[ObjectType, _Family]] = {"bare_section": "section", "bare_rule": "rule"}
 
 _OPAQUE_TAG = "\0"
 _RENDERED_LINE = re.compile(re.escape(UNPINCITEABLE_LINE))
@@ -74,6 +80,18 @@ _NON_PIN_SUFFIX = re.compile(
     r"hundred|thousand|million|billion|trillion|usd|gbp|eur|cad|km|cm|mm|kg|mg|lb|lbs|oz|ft))\b)",
     re.IGNORECASE,
 )
+# Each joined number consumes its separator and digits once. A long list without
+# a unit must not backtrack through all its possible prefixes.
+# The last number may be hyphenated to its unit, as in 120 to 150-month sentences.
+_JOINED_NON_PIN_SUFFIX = re.compile(
+    r"(?:\s*(?:,(?:\s*(?:and\b|or\b|&))?|and\b|or\b|&|to\b|through\b|[-‐‑‒–—−])\s*[0-9]++)++[-‐‑‒–−]?"
+    + _NON_PIN_SUFFIX.pattern,
+    _NON_PIN_SUFFIX.flags,
+)
+# The grammar ends a number at these hyphens, so neither side of one is a whole number, as in 2000e‑5.
+_RUNS_ON = re.compile(r"[‐‑‒−]\w")
+_RUNS_IN = re.compile(r"(?<=[‐‑‒−])")
+_BARE_MARK = re.compile(r"^(?:§{1,2}|sections?|secs?\.|(?:habeas\s+)?rule)\s*", re.IGNORECASE)
 
 
 class FinderResult(CitationFinding, Protocol):
@@ -96,10 +114,11 @@ class CitedCase:
 
 @dataclass(frozen=True, slots=True)
 class PassageEvidence:
-    """A passage's section keys, unkeyed object texts, and folded text."""
+    """A passage's keys, unkeyed object texts, folded text, and authority numbers."""
 
     objects: frozenset[_PassageObject] = field(repr=False)
     text: str = field(repr=False)
+    numbers: frozenset[_AuthorityNumber] = field(default=frozenset(), repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,6 +172,7 @@ class _Candidate:
     user_form: _UserForm | None = field(default=None, repr=False)
     ambiguous_suffix: bool = False
     exact: ExactObject | None = field(default=None, repr=False)
+    number: _AuthorityNumber | None = field(default=None, repr=False)
 
 
 def _fold(text: str) -> str:
@@ -252,28 +272,77 @@ def citation_spans(text: str, findings: Sequence[FinderResult]) -> tuple[_Span, 
 def _authority_candidates(
     text: str, spans: Sequence[FinderResult], case_spans: Sequence[_Span],
 ) -> Iterable[_Candidate]:
+    extraction = extract(text)
+    numbered = tuple((obj, _authority_number(text, extraction, index)) for index, obj in enumerate(extraction))
     # A number inside a case citation is its volume or page, never a bare section.
     objects = tuple(
-        obj for obj in extract(text)
+        (obj, number) for obj, number in numbered
         if _OPAQUE_TAG not in obj.text and not any(start <= obj.start and obj.end <= end for start, end in case_spans)
     )
     superseded: set[ExactObject] = set()
     for found in spans:
         if found.form != "full" or found.kind not in ("law", "journal"):
             continue
-        overlaps = [obj for obj in objects if obj.start < found.end and found.start < obj.end]
+        overlaps = [obj for obj, _ in objects if obj.start < found.end and found.start < obj.end]
         if any(obj.start <= found.start and found.end <= obj.end for obj in overlaps):
             continue
         # A wider finding keeps the code or journal name that a bare section or number leaves out.
         superseded.update(overlaps)
         yield _Candidate("other_cite", found.start, found.end, fold_detail(text[found.start:found.end]))
-    for obj in objects:
+    for obj, number in objects:
         if obj not in superseded:
-            yield _Candidate("exact_object", obj.start, obj.end, exact=obj)
+            yield _Candidate("exact_object", obj.start, obj.end, exact=obj, number=number)
 
 
 def _passage_object(obj: ExactObject) -> _PassageObject:
     return obj.type, obj.key.casefold() if obj.key is not None else fold_detail(obj.text)
+
+
+def _authority_number(text: str, objects: Sequence[ExactObject], index: int) -> _AuthorityNumber | None:
+    """Read one section or rule number in the context of its full extraction."""
+
+    obj = objects[index]
+    family = _BARE_FAMILIES.get(obj.type)
+    if family is not None:
+        number = _BARE_MARK.sub("", obj.text.partition("(")[0])
+    else:
+        if obj.key is None:
+            return None
+        _, separator, segment = obj.key.rpartition("/")
+        if not separator:
+            return None
+        if obj.type in ("statute", "appendix_statute"):
+            family = "section"
+            match = re.fullmatch(r"s([0-9]+[A-Za-z]{0,2}(?:[-–][0-9]+[A-Za-z]{0,2})?)", segment)
+        elif obj.type == "regulation":
+            family = "section"
+            match = re.fullmatch(r"([0-9]+\.[0-9]+(?:[A-Za-z]{1,2}(?:[-–][0-9]+)?)?)", segment)
+        elif obj.type in ("court_rule", "habeas_rule"):
+            family = "rule"
+            match = re.fullmatch(r"rule([0-9]+(?:\.[0-9]+)?)", segment)
+        elif obj.type == "scotus_rule":
+            family = "rule"
+            match = re.fullmatch(r"rule([0-9]+)", segment)
+        else:
+            return None
+        if match is None:
+            return None
+        number = match[1]
+
+    number = number.casefold().replace("–", "-")
+    number_only = obj.text.casefold().replace("–", "-") == number
+    if number_only and obj.type in _BARE_FAMILIES:
+        if not index or objects[index - 1].type != "bare_section":
+            return None
+        previous = objects[index - 1]
+        if previous.end != obj.start - 1 or text[previous.end:obj.start] not in ("-", "–"):
+            return None
+    if (
+        _NON_PIN_SUFFIX.match(text, obj.end) or _RUNS_ON.match(text, obj.end) or _RUNS_IN.match(text, obj.start)
+        or (number_only and _JOINED_NON_PIN_SUFFIX.match(text, obj.end))
+    ):
+        return None
+    return family, number
 
 
 def _messages_hold_name(name: str, user_details: UserDetails) -> bool:
@@ -307,6 +376,7 @@ def build_citation_evidence(
     messages: Iterable[tuple[str, Sequence[FinderResult]]], user_details: UserDetails,
     *, hits: Sequence[tuple[CitationHit, Sequence[CitedCase]]] = (),
     passage_findings: Mapping[int, Sequence[FinderResult]] | None = None,
+    eased_types: tuple[ObjectType, ...] = EASED_TYPES,
 ) -> CitationEvidence:
     """Read citation evidence and the figures outside citations in each source."""
 
@@ -320,6 +390,7 @@ def build_citation_evidence(
         message_sources.append((text, excluded))
 
     findings_by_hit = passage_findings or {}
+    families = {_BARE_FAMILIES[bare_type] for bare_type in eased_types}
     passages = {}
     passage_sources = {}
     record_sources = {}
@@ -333,7 +404,11 @@ def build_citation_evidence(
             continue
         text = hit.span.text
         objects = extract(text)
-        passages[hit.number] = PassageEvidence(frozenset(map(_passage_object, objects)), fold_detail(text))
+        numbers = frozenset(
+            number for index in range(len(objects))
+            if (number := _authority_number(text, objects, index)) is not None and number[0] in families
+        )
+        passages[hit.number] = PassageEvidence(frozenset(map(_passage_object, objects)), fold_detail(text), numbers)
         excluded = (*citation_spans(text, findings_by_hit.get(hit.number, ())), *((obj.start, obj.end) for obj in objects))
         passage_sources[hit.number] = (text, excluded)
 
@@ -379,7 +454,12 @@ def _user_holds(candidate: _Candidate, evidence: CitationEvidence) -> bool:
 def _passages_hold(candidate: _Candidate, passages: Sequence[PassageEvidence]) -> bool:
     if candidate.exact is not None:
         exact = _passage_object(candidate.exact)
-        return any(exact in passage.objects for passage in passages)
+        if any(exact in passage.objects for passage in passages):
+            return True
+        return (
+            candidate.exact.type in _BARE_FAMILIES and candidate.number is not None
+            and any(candidate.number in passage.numbers for passage in passages)
+        )
     if candidate.reason == "other_cite" and isinstance(candidate.user_form, str):
         return any(_holds_whole(candidate.user_form, passage.text) for passage in passages)
     return False

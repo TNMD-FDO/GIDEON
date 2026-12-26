@@ -2,6 +2,7 @@
 
 import ast
 import unittest
+from dataclasses import MISSING, fields
 from datetime import UTC, datetime, timedelta
 from importlib import import_module
 from importlib.util import resolve_name
@@ -9,15 +10,18 @@ from pathlib import Path
 from unittest.mock import Mock, call
 
 from gideon.host.report import Problem
-from gideon.improvement import proposals
+from gideon.improvement import proposals, sections
 from gideon.improvement.sections import (
     FEEDBACK_WINDOW_DAYS,
     TIME_FORMAT,
+    Context,
+    parse_lenient,
     parse_lines,
     read_fix,
     utc_time,
     window_cutoff,
 )
+from gideon.turn import finalset, plan, turnlog
 
 ROOT = Path(__file__).resolve().parent.parent
 IMPROVEMENT = ROOT / "gideon" / "improvement"
@@ -42,6 +46,14 @@ def _imported_names(node: ast.Import | ast.ImportFrom, package: str) -> tuple[st
 
 
 class SharedSectionHelpers(unittest.TestCase):
+    def test_context_readers_have_no_defaults(self) -> None:
+        bound = [field for field in fields(Context) if field.init]
+        self.assertTrue({"query", "feedback", "candidates", "kept_turns"} <= {f.name for f in bound})
+        for field in bound:
+            with self.subTest(reader=field.name):
+                self.assertIs(field.default, MISSING)
+                self.assertIs(field.default_factory, MISSING)
+
     def test_window_cutoff_uses_default_and_explicit_days(self) -> None:
         self.assertEqual(window_cutoff(NOW), NOW - FEEDBACK_WINDOW_DAYS * 24 * 60 * 60)
         days = 90
@@ -58,6 +70,14 @@ class SharedSectionHelpers(unittest.TestCase):
     def test_formatted_cutoff_matches_datetime_subtraction(self) -> None:
         cutoff = datetime.fromtimestamp(NOW, UTC) - timedelta(days=FEEDBACK_WINDOW_DAYS)
         self.assertEqual(utc_time(window_cutoff(NOW)), cutoff.strftime(TIME_FORMAT))
+
+    def test_lenient_read_keeps_order_and_filters_only_unreadable_counts(self) -> None:
+        values = {"fictional-first": 2, "fictional-second": 0}
+        lines = ("fictional-old", "fictional-first", "fictional-recent", "fictional-second")
+        self.assertEqual(parse_lenient(lines, values.get), ((2, 0), 2))
+        count = Mock(side_effect=lambda line: line != "fictional-old")
+        self.assertEqual(parse_lenient(lines, values.get, count_unreadable=count), ((2, 0), 1))
+        self.assertEqual(count.call_args_list, [call("fictional-old"), call("fictional-recent")])
 
     def test_parse_lines_returns_readable_rows_in_input_order(self) -> None:
         values = {"fictional-row-a": 0, "fictional-row-b": 2}
@@ -90,6 +110,24 @@ class SharedSectionHelpers(unittest.TestCase):
 
 
 class SectionPackage(unittest.TestCase):
+    def test_turn_log_words_match_the_writer(self) -> None:
+        self.assertEqual(sections.TURN_LOG_TABLE, turnlog.TURN_LOG_TABLE)
+        self.assertEqual(sections.ROUTES, plan.PLAN_INTENTS)
+        self.assertEqual(sections.SUPPORT_LEVELS, finalset.SUPPORT_LEVELS)
+
+    def test_shared_constants_are_defined_only_in_the_package_home(self) -> None:
+        names = {"COUNTED_STATE", "SECONDS_PER_DAY", "TURN_LOG_TABLE", "ROUTES", "SUPPORT_LEVELS", "UNROUTED"}
+        definitions: dict[str, list[Path]] = {name: [] for name in names}
+        for path in (*sorted(SECTIONS.rglob("*.py")), IMPROVEMENT / "keptfeedback.py"):
+            for node in ast.walk(_source_tree(path)):
+                if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+                    if node.id in names:
+                        definitions[node.id].append(path)
+                    self.assertNotEqual(node.id, "_SECONDS_PER_DAY")
+        for name, paths in definitions.items():
+            with self.subTest(name=name):
+                self.assertEqual(paths, [SECTIONS / "__init__.py"])
+
     def test_utc_format_literal_is_written_in_the_package_home(self) -> None:
         paths = {
             path

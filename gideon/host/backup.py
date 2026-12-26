@@ -292,8 +292,9 @@ def _preconditions(
         return None
 
     info = pgbackrest.info(io, rendered_dir)
-    if not info.ok:
-        _refuse(info.problem or "pgBackRest info failed.", _apply_fix())
+    cipher_problem = pgbackrest.require_cipher(info)
+    if cipher_problem is not None:
+        _refuse(cipher_problem.problem, cipher_problem.fix)
         return None
 
     audit_problem = audit.probe(io, rendered_dir)
@@ -507,10 +508,14 @@ def _complete_stage(roots: tuple[backuproots.TakingRoot, ...]) -> StageResult:
 
 def _secrets_stage(
     io: Host,
+    rendered_dir: PathLike,
     *,
     recipients: Sequence[str],
     partial: str,
 ) -> tuple[StageResult, _SecretsStage | None]:
+    problem = pgbackrest.prove_passphrase(io, rendered_dir)
+    if problem is not None:
+        return StageResult("secrets", False, problem.problem, problem.fix), None
     tarball = os.path.join(partial, backupset.TARBALL_NAME)
     recipient_args = " ".join(
         f"-r {shlex.quote(recipient)}" for recipient in recipients
@@ -924,7 +929,7 @@ def _prune_stage(
         if removed.returncode != 0:
             return _run_failure("prune", f"prune failed for {candidate}", removed, _PRUNE_FIX), 0
     try:
-        remaining = tuple(ref for ref in backupset.list_sets(io, backupset.STAGING) if ref.complete)
+        remaining = backupset.list_sets(io, backupset.STAGING)
     except OSError as exc:
         return StageResult("prune", False, f"cannot list backup sets: {exc}", _PRUNE_FIX), 0
     clauses: list[str] = []
@@ -1138,7 +1143,7 @@ def _backup_run_body(
     report.start_stage("secrets")
     with _timed(stage_seconds, "secrets", measured=measured, clock=clock):
         secrets_result, secrets_stage = _secrets_stage(
-            io, recipients=recipients, partial=partial
+            io, rendered_dir, recipients=recipients, partial=partial
         )
     print_stage(secrets_result)
     if not secrets_result.ok or secrets_stage is None:
@@ -1357,6 +1362,15 @@ def _push_record_stage(
                 False,
                 f"local set {local_set.label} has no parsed manifest",
                 _push_set_fix(),
+            ),
+            None,
+            None,
+        )
+    if backupset.predates_cipher(manifest):
+        return (
+            StageResult(
+                "record", False, backupset.predates_cipher_detail(manifest),
+                backupset.predates_cipher_fix(new_set=True),
             ),
             None,
             None,

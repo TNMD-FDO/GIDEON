@@ -87,6 +87,11 @@ REVIEW_LOCK = Lock(
     "feedback review",
     "Wait for the review sitting or candidates intake to finish, then retry.",
 )
+ANNOUNCEMENTS_SYNC_LOCK = Lock(
+    f"{LOCK_DIR}/announcements-sync.lock",
+    "announcements sync",
+    "Wait for the running announcements sync or retention capture to finish; the next timer firing retries.",
+)
 UNAVAILABLE_LOCK = Lock(
     f"{LOCK_DIR}/unavailable.lock",
     "unavailability announcement",

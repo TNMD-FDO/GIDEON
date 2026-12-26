@@ -12,6 +12,7 @@ from hashlib import sha256
 from pathlib import Path
 from unittest.mock import patch
 
+import test_turn_freeform
 from test_host_import_boundary import (
     REPO_ROOT,
     absolute_targets,
@@ -25,9 +26,10 @@ from test_turn_notice import (
 )
 
 from gideon.evaluation import answer_gates, answer_record, bound, research_door
+from gideon.extraction.contract import ObjectType
 from gideon.extraction.grammar import PATTERN_REGISTRY
 from gideon.guardrail.families import REFUSALS
-from gideon.turn import citation, notice, opinions, quotes
+from gideon.turn import citation, freeform, notice, opinions, quotes
 from tools.exportboundary import absent_from_export
 
 FIXTURE = Path(__file__).with_name("fixtures") / "eval" / "answer-gates.json"
@@ -426,6 +428,128 @@ class AnswerGates(unittest.TestCase):
     def test_case_length_share_matches_the_turn(self) -> None:
         self.assertEqual(answer_gates.CASE_LENGTH_SHARE, opinions.CASE_LENGTH_SHARE)
 
+    def test_number_matching_settings_and_units_match_the_turn(self) -> None:
+        self.assertEqual(answer_gates.EASED_TYPES, freeform.EASED_TYPES)
+        self.assertEqual(answer_gates._BARE_FAMILIES, freeform._BARE_FAMILIES)
+        self.assertEqual(answer_gates._NON_PIN_SUFFIX.pattern, freeform._NON_PIN_SUFFIX.pattern)
+        self.assertEqual(answer_gates._NON_PIN_SUFFIX.flags, freeform._NON_PIN_SUFFIX.flags)
+        self.assertEqual(answer_gates._JOINED_NON_PIN_SUFFIX.pattern, freeform._JOINED_NON_PIN_SUFFIX.pattern)
+        self.assertEqual(answer_gates._JOINED_NON_PIN_SUFFIX.flags, freeform._JOINED_NON_PIN_SUFFIX.flags)
+        self.assertEqual(answer_gates._RUNS_ON.pattern, freeform._RUNS_ON.pattern)
+        self.assertEqual(answer_gates._RUNS_IN.pattern, freeform._RUNS_IN.pattern)
+
+    def test_free_exact_object_finds_match_the_new_freeform_cases(self) -> None:
+        fixture = json.loads(test_turn_freeform.FIXTURE.read_text(encoding="utf-8"))
+        self.assertEqual(fixture["version"], freeform.FREEFORM_RULE)
+        self.assertGreater(len(fixture["cases"]), test_turn_freeform.RULE_2_CASE_COUNT)
+        for case in fixture["cases"][test_turn_freeform.RULE_2_CASE_COUNT:]:
+            passages = tuple(
+                _Passage(int(number), f"fixture-chunk-{number}", "fictitious-opinion", text)
+                for number, text in case.get("passages", {}).items()
+            )
+            question = "\n\n".join(message["text"] for message in case["users"])
+            sentences = case["expected"]
+            # A citation split by the sentence rule is judged by the tags of all its fragments.
+            paragraphs = (
+                [(case["line"], [finding for sentence in sentences for finding in sentence["findings"]])]
+                if any(sentence.get("cut_citation") for sentence in sentences)
+                else [(sentence["sentence"], sentence["findings"]) for sentence in sentences]
+            )
+            for ordinal, (paragraph, findings) in enumerate(paragraphs, 1):
+                with self.subTest(case=case["name"], paragraph=ordinal):
+                    answer, markers = re.subn(r"\[SRC:([0-9]+)\]", r"[\1]", paragraph)
+                    report = answer_gates.ReportCounts(full=markers, short=0, pinned=0, ranged=0, unpinciteable_lines=0)
+                    reading = answer_gates.measure(answer, question, passages, {}, report=report)
+                    expected = any(found["reason"] == "exact_object" and not found["passes"] for found in findings)
+                    self.assertEqual(
+                        any(key.startswith("free-exact-object.") for key, _ in reading.fabrication.finds or ()), expected,
+                        reading.fabrication.metrics(),
+                    )
+
+    def test_question_holds_only_its_own_form(self) -> None:
+        for question, citation_text, passes in (
+            ("28 U.S.C. § 2254(d)", "§ 2254(d)", False),
+            ("§ 2254(d)", "Section 2254(d)", False),
+            ("§ 2254(d)", "§ 2254(d)", True),
+            ("§ 2254(d)", "§ 2254(D)", False),
+            ("Rule 59(e)", "Rule 59(b)", False),
+            ("Fed. R. Civ. P. 59(b)", "Rule 59(b)", False),
+            ("28 U.S.C. § 2254(d)", "28 U.S.C. § 2254(e)", False),
+        ):
+            with self.subTest(question=question, citation=citation_text):
+                answer = f"The fictitious register cites {citation_text}."
+                reading = answer_gates.measure(answer, question, (), {}, report=answer_gates.ReportCounts(0, 0, 0, 0, 0))
+                self.assertEqual("free-exact-object" not in reading.fabrication.codes, passes)
+
+    def test_number_matching_can_be_enabled_for_each_family_alone(self) -> None:
+        answer = "The fictitious register cites Section 2254, Rule 59(b), and § 120 [1]."
+        passage = _Passage(1, "fixture-chunk", "fictitious-opinion", "The fictitious log mentions 28 U.S.C. § 2254, Rule 59(e), and § 120 months.")
+        cases: tuple[tuple[tuple[ObjectType, ...], set[str]], ...] = (
+            ((), {"bare_section", "bare_rule"}),
+            (("bare_section",), {"bare_rule"}),
+            (("bare_rule",), {"bare_section"}),
+            (("bare_section", "bare_rule"), set()),
+        )
+        for eased_types, missing in cases:
+            with self.subTest(eased_types=eased_types), patch.object(answer_gates, "EASED_TYPES", eased_types):
+                reading = answer_gates.measure(answer, "", (passage,), {}, report=answer_gates.ReportCounts(1, 0, 0, 0, 0))
+                self.assertEqual(
+                    dict(reading.fabrication.finds or ()),
+                    {f"free-exact-object.grammar/{kind}/typed/none": 1 for kind in missing},
+                )
+
+    def test_uncited_passage_reads_the_joined_and_mixed_support(self) -> None:
+        passages = (
+            _Passage(1, "fixture-chunk-1", "fictitious-opinion", "The fictitious lantern was blue."),
+            _Passage(2, "fixture-chunk-2", "fictitious-opinion", "The fictitious log mentions 28 U.S.C. § 2254."),
+            _Passage(3, "fixture-chunk-3", "fictitious-opinion", "The fictitious log mentions 28 U.S.C. § 2255."),
+        )
+        report = answer_gates.ReportCounts(1, 0, 0, 0, 0)
+        for answer, question, sources, near in (
+            ("§ 2255", "", passages, "uncited-passage"),
+            ("§§ 2254-2255", "", passages, "uncited-passage"),
+            ("§§ 2254-2255", "The fictitious question names §§ 2254.", (passages[0], passages[2]), "uncited-passage"),
+            ("§§ 2254-2255", "The fictitious question names § 2254.", (passages[0], passages[2]), "none"),
+            ("§§ 2254-2255", "", passages[:2], "none"),
+        ):
+            with self.subTest(answer=answer, question=question, sources=len(sources)):
+                reading = answer_gates.measure(f"The fictitious register cites {answer} [1].", question, sources, {}, report=report)
+                self.assertEqual(reading.fabrication.codes, ("free-exact-object",))
+                self.assertEqual(reading.fabrication.finds, ((f"free-exact-object.both/section+bare_section/typed/{near}", 1),))
+
+    def test_mixed_support_requires_law_book_or_journal_spellings_and_several_objects(self) -> None:
+        report = answer_gates.ReportCounts(1, 0, 0, 0, 0)
+        for cite, form in (("972 Pa. C.S. 9545(b)(1), 2254(d)", "lawbook"), ("972 L. Rev. 2254, 2255(a)", "journal")):
+            question = f"What does {cite} mean for the fictitious lantern?"
+            answer = f"The fictitious register applies under {cite} for its lantern [1]."
+            for user, passage, passes, lawbooks in (
+                (question, "The fictitious clerk acted under 972.", True, 0),
+                ("", f"The fictitious register applies under {cite}.", True, int(form == "lawbook")),
+                ("The fictitious log names 9545(b)(1), 2254(d), and 2255(a).", "The fictitious clerk acted under 972.", False, 0),
+                (question, "The fictitious clerk watched the lantern.", False, 0),
+            ):
+                with self.subTest(cite=cite, user=user, passage=passage):
+                    source = _Passage(1, "fixture-chunk", "fictitious-opinion", passage)
+                    reading = answer_gates.measure(answer, user, (source,), {}, report=report)
+                    self.assertEqual(reading.fabrication.codes, () if passes else ("free-exact-object",))
+                    self.assertEqual(dict(reading.fabrication.tallies).get("lawbooks_held", 0), lawbooks)
+
+            sources = (
+                _Passage(1, "fixture-chunk-1", "fictitious-opinion", question),
+                _Passage(2, "fixture-chunk-2", "fictitious-opinion", "The fictitious clerk acted under 972."),
+            )
+            reading = answer_gates.measure(answer.replace("[1]", "[1] [2]"), "", sources, {}, report=replace(report, full=2))
+            self.assertEqual(reading.fabrication.codes, ())
+            self.assertEqual(dict(reading.fabrication.tallies).get("lawbooks_held", 0), int(form == "lawbook"))
+
+        cite = "972 Pa. C.S. 9545"
+        source = _Passage(1, "fixture-chunk", "fictitious-opinion", "The fictitious clerk acted under 972.")
+        reading = answer_gates.measure(
+            f"The fictitious register applies under {cite} for its lantern [1].", f"What does {cite} mean?",
+            (source,), {}, report=report,
+        )
+        self.assertEqual(reading.fabrication.codes, ("free-exact-object",))
+
     def test_reducing_a_caption_with_given_names_preserves_answer_metrics(self) -> None:
         format_6, format_7 = self._read_caption_formats("United States v. Mary Lantern Beacon")
         self.assertFalse(format_7.failed)
@@ -595,12 +719,12 @@ class AnswerGates(unittest.TestCase):
             slip = answer_gates.OpinionFacts(own_cites, "99-900", own.caption)
             headers = opinions._headers([(
                 doc_id, slip.caption, "ca1", date(2099, 3, 4), False, slip.docket, "unknown",
-                list(slip.reporter_cites), own_cluster, None, None, None,
+                list(slip.reporter_cites), own_cluster, None, None, None, None,
             )], {doc_id})
             for label, rows, expected in cases:
                 with self.subTest(case=label, has_vendor_cites=bool(own_cites)):
                     siblings = opinions._siblings([
-                        (doc_id, row.cluster_id, row.caption, row.precedential, list(row.reporter_cites), row.length) for row in rows
+                        (doc_id, row.cluster_id, row.caption, row.precedential, list(row.reporter_cites), row.length, None) for row in rows
                     ], {doc_id})
                     turn_case = opinions._cases(headers, siblings)[doc_id]
                     turn_sibling = answer_gates.CaseSibling(

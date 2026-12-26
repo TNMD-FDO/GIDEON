@@ -34,12 +34,28 @@ DEADLINE_SECONDS: Final = 30 * 60
 # E75 starting value: the maximum number of original bytes read per upload,
 # using the frontend's megabyte unit.
 SIZE_LIMIT_BYTES: Final = 200 * 1024 * 1024
+# E73 starting value: the parse service's page ceiling, named in the hook's reply.
+# Restated here because the hook does not import the parse limits; a test holds the two equal.
+PAGES: Final = 2_000
 # exempt: one database state read per second while the request waits.
 POLL_SECONDS: Final = 1.0
 
 TOO_LARGE_TEXT: Final = f"This file is larger than GIDEON accepts ({SIZE_LIMIT_BYTES // (1024 * 1024)} MB)."
 UNDECODABLE_TEXT: Final = "GIDEON could not read this file as text."
 EMPTY_TEXT: Final = "This file holds no text."
+PAGES_TEXT: Final = (
+    f"This file has more pages than GIDEON reads in one file ({PAGES:,}). "
+    "Split it into smaller files and upload them."
+)
+# A damaged PDF and a damaged zip share one reason, so the hook answers both with one text.
+DAMAGED_TEXT: Final = (
+    "This file is damaged, so GIDEON cannot read it. It may be an incomplete copy of the original."
+)
+SPLIT_TEXT: Final = (
+    "This is one part of a zip archive that was split into parts. "
+    "Join the parts with the program that made them, then upload the whole archive."
+)
+MEMBERS_TEXT: Final = "This zip archive holds more files than GIDEON reads from one archive."
 BOUND_TEXT: Final = "This file is too large or too complex for GIDEON to read."
 UNPARSEABLE_TEXT: Final = "GIDEON could not read this file."
 TYPE_REFUSAL_TEXTS: Final = MappingProxyType({
@@ -61,7 +77,7 @@ TYPE_REFUSAL_TEXTS: Final = MappingProxyType({
 # The parse limits module is outside the API's declared sources, so the hook carries
 # the same bound vocabulary here, held equal by test.
 BOUND_REASONS: Final = frozenset({
-    "memory", "cpu", "wall", "written", "scratch", "processes", "pages", "nesting",
+    "memory", "cpu", "wall", "written", "scratch", "processes", "pages", "nesting", "members",
 })
 DEADLINE_TEXT: Final = (
     f"GIDEON did not finish reading this file in {DEADLINE_SECONDS // 60} minutes. Upload it again to retry."
@@ -175,6 +191,14 @@ def _failed_response(reason: str | None) -> PlainTextResponse:
         return PlainTextResponse(EMPTY_TEXT, status_code=422)
     if reason is not None and reason in TYPE_REFUSAL_TEXTS:
         return PlainTextResponse(TYPE_REFUSAL_TEXTS[reason], status_code=422)
+    if reason == "pages":
+        return PlainTextResponse(PAGES_TEXT, status_code=422)
+    if reason == "damaged":
+        return PlainTextResponse(DAMAGED_TEXT, status_code=422)
+    if reason == "split":
+        return PlainTextResponse(SPLIT_TEXT, status_code=422)
+    if reason == "members":
+        return PlainTextResponse(MEMBERS_TEXT, status_code=422)
     if reason in BOUND_REASONS:
         return PlainTextResponse(BOUND_TEXT, status_code=422)
     if reason == "unparseable":

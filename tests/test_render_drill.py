@@ -47,6 +47,7 @@ from gideon.host.render.opensearch import (
     OPENSEARCH_DATA_MOUNT,
     OPENSEARCH_SNAPSHOTS_MOUNT,
 )
+from gideon.host.render.pgbackrest import REPOSITORY_PATH
 from gideon.host.render.qdrant import QDRANT_SNAPSHOTS_MOUNT, QDRANT_STORAGE_MOUNT
 from gideon.host.render.relay import (
     RELAY_CONTAINER_PATH,
@@ -75,6 +76,18 @@ def _production_secrets(services: Mapping[str, Mapping[str, object]]) -> dict[st
 
 
 class Compose(unittest.TestCase):
+    def test_postgres_inherits_env_file_and_mounts_repository_read_only(self) -> None:
+        for fixture, site_path, no_gpu, build_box in FIXTURE_CASES:
+            with self.subTest(fixture=fixture):
+                base = inputs(site_path, no_gpu=no_gpu, build_box=build_box)
+                target = parse_registry(base.site.registry)
+                assert target is not None
+                production = PostgresService().block(base, target)
+                services = cast(Mapping[str, Mapping[str, object]], drill_compose_document(base)["services"])
+                postgres = services[PostgresService.name]
+                self.assertEqual(postgres["env_file"], production["env_file"])
+                self.assertIn(f"{REPOSITORY_PATH}:{REPOSITORY_PATH}:ro", cast(list[str], postgres["volumes"]))
+
     def test_service_names_cover_the_rendered_services_in_both_directions(self) -> None:
         gpu = inputs()
         projection = drill_service_names()

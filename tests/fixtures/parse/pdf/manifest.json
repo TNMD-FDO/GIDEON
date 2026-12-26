@@ -1,0 +1,456 @@
+{
+  "invented-pages.pdf": {
+    "end": "success",
+    "encrypted": false,
+    "repaired": false,
+    "pages": [
+      {
+        "class": "typed",
+        "content": [
+          "Juniper",
+          "ledger"
+        ],
+        "annotation": [],
+        "ink": true,
+        "warned": false,
+        "cause": null
+      },
+      {
+        "class": "blank",
+        "content": [],
+        "annotation": [],
+        "ink": false,
+        "warned": false,
+        "cause": null
+      },
+      {
+        "class": "typed",
+        "content": [
+          "Cobalt",
+          "garden"
+        ],
+        "annotation": [],
+        "ink": true,
+        "warned": false,
+        "cause": null
+      },
+      {
+        "class": "typed",
+        "content": [
+          "Willow",
+          "lantern"
+        ],
+        "annotation": [],
+        "ink": true,
+        "warned": false,
+        "cause": null
+      },
+      {
+        "class": "typed",
+        "content": [
+          "Amber",
+          "meadow"
+        ],
+        "annotation": [],
+        "ink": true,
+        "warned": false,
+        "cause": null
+      }
+    ],
+    "log_pages": []
+  },
+  "invented-scans.pdf": {
+    "end": "success",
+    "encrypted": false,
+    "repaired": false,
+    "pages": [
+      {
+        "class": "typed-picture",
+        "content": [
+          "Orchid",
+          "atlas"
+        ],
+        "annotation": [],
+        "ink": true,
+        "warned": false,
+        "cause": null
+      },
+      {
+        "class": "scan-no-text-layer",
+        "content": [],
+        "annotation": [],
+        "ink": true,
+        "warned": false,
+        "cause": null
+      },
+      {
+        "class": "scan-text-layer",
+        "content": [
+          "Magnolia",
+          "compass",
+          "velvet",
+          "bridge",
+          "Hazel",
+          "quarry",
+          "crimson",
+          "ripple",
+          "Pinecone",
+          "harvest",
+          "silver",
+          "brook",
+          "Acorn",
+          "thunder",
+          "marble",
+          "fountain"
+        ],
+        "annotation": [],
+        "ink": true,
+        "warned": false,
+        "cause": null
+      },
+      {
+        "class": "scan-text-layer",
+        "content": [
+          "Copper",
+          "pencil",
+          "autumn",
+          "harbor",
+          "Birch",
+          "summit",
+          "violet",
+          "orchard",
+          "Maple",
+          "balloon",
+          "frozen",
+          "waterfall",
+          "Chestnut",
+          "quartz",
+          "scarlet",
+          "prairie"
+        ],
+        "annotation": [],
+        "ink": true,
+        "warned": false,
+        "cause": null
+      },
+      {
+        "class": "scan-no-text-layer",
+        "content": [
+          "Driftwood",
+          "clock",
+          "pebble"
+        ],
+        "annotation": [],
+        "ink": true,
+        "warned": false,
+        "cause": null
+      },
+      {
+        "class": "stamp-only",
+        "content": [
+          "Quartzite",
+          "seal"
+        ],
+        "annotation": [],
+        "ink": true,
+        "warned": false,
+        "cause": null
+      },
+      {
+        "class": "stamp-only",
+        "content": [],
+        "annotation": [
+          "Marigold",
+          "receipt"
+        ],
+        "annotation_rect": [
+          48,
+          360,
+          288,
+          400
+        ],
+        "ink": true,
+        "warned": false,
+        "cause": null
+      },
+      {
+        "class": "scan-no-text-layer",
+        "content": [],
+        "annotation": [],
+        "ink": true,
+        "warned": false,
+        "cause": null
+      },
+      {
+        "class": "scan-no-text-layer",
+        "content": [],
+        "annotation": [],
+        "ink": true,
+        "warned": false,
+        "cause": null
+      },
+      {
+        "class": "scan-no-text-layer",
+        "content": [],
+        "annotation": [],
+        "ink": false,
+        "warned": false,
+        "cause": null
+      }
+    ]
+  },
+  "empty-password.pdf": {
+    "end": "success",
+    "encrypted": true,
+    "repaired": false,
+    "pages": [
+      {
+        "class": "typed",
+        "content": [
+          "Apricot",
+          "harborlight"
+        ],
+        "annotation": [],
+        "ink": true,
+        "warned": false,
+        "cause": null
+      }
+    ]
+  },
+  "cropped.pdf": {
+    "end": "success",
+    "encrypted": false,
+    "repaired": false,
+    "pages": [
+      {
+        "class": "stamp-only",
+        "content": [
+          "Linden",
+          "furrow"
+        ],
+        "annotation": [],
+        "ink": true,
+        "warned": false,
+        "cause": null
+      }
+    ]
+  },
+  "rebuilt.pdf": {
+    "end": "success",
+    "encrypted": false,
+    "repaired": true,
+    "pages": [
+      {
+        "class": "typed",
+        "content": [
+          "Indigo",
+          "stream"
+        ],
+        "annotation": [],
+        "ink": true,
+        "warned": false,
+        "cause": null
+      },
+      {
+        "class": "unread",
+        "content": [],
+        "annotation": [],
+        "ink": false,
+        "warned": false,
+        "cause": "doubt"
+      },
+      {
+        "class": "typed",
+        "content": [
+          "Teal",
+          "glade"
+        ],
+        "annotation": [],
+        "ink": true,
+        "warned": false,
+        "cause": null
+      }
+    ]
+  },
+  "corrupt-flate.pdf": {
+    "end": "success",
+    "encrypted": false,
+    "repaired": false,
+    "pages": [
+      {
+        "class": "typed",
+        "content": [
+          "Linen",
+          "almanac"
+        ],
+        "annotation": [],
+        "ink": true,
+        "warned": false,
+        "cause": null
+      },
+      {
+        "class": "unread",
+        "content": [],
+        "annotation": [],
+        "ink": false,
+        "warned": true,
+        "cause": "doubt"
+      },
+      {
+        "class": "typed",
+        "content": [
+          "Aster",
+          "beacon"
+        ],
+        "annotation": [],
+        "ink": true,
+        "warned": false,
+        "cause": null
+      }
+    ],
+    "log_pages": [
+      2
+    ]
+  },
+  "lost-text.pdf": {
+    "end": "success",
+    "encrypted": false,
+    "repaired": false,
+    "pages": [
+      {
+        "class": "typed",
+        "content": [
+          "Chestnutwood",
+          "pavilion"
+        ],
+        "annotation": [],
+        "ink": true,
+        "warned": false,
+        "cause": null
+      },
+      {
+        "class": "unread",
+        "content": [],
+        "annotation": [],
+        "ink": true,
+        "warned": true,
+        "cause": "doubt"
+      },
+      {
+        "class": "typed",
+        "content": [
+          "Basil",
+          "wren"
+        ],
+        "annotation": [],
+        "ink": true,
+        "warned": false,
+        "cause": null
+      }
+    ]
+  },
+  "missing-content.pdf": {
+    "end": "success",
+    "encrypted": false,
+    "repaired": false,
+    "pages": [
+      {
+        "class": "typed",
+        "content": [
+          "Mint",
+          "canyon"
+        ],
+        "annotation": [],
+        "ink": true,
+        "warned": false,
+        "cause": null
+      },
+      {
+        "class": "unread",
+        "content": [],
+        "annotation": [],
+        "ink": false,
+        "warned": true,
+        "cause": "doubt"
+      },
+      {
+        "class": "typed",
+        "content": [
+          "Silverleaf",
+          "pond"
+        ],
+        "annotation": [],
+        "ink": true,
+        "warned": false,
+        "cause": null
+      }
+    ]
+  },
+  "missing-image.pdf": {
+    "end": "success",
+    "encrypted": false,
+    "repaired": false,
+    "pages": [
+      {
+        "class": "typed",
+        "content": [
+          "Sparrow",
+          "calendar"
+        ],
+        "annotation": [],
+        "ink": true,
+        "warned": false,
+        "cause": null
+      },
+      {
+        "class": "unread",
+        "content": [],
+        "annotation": [],
+        "ink": false,
+        "warned": true,
+        "cause": "decode"
+      },
+      {
+        "class": "typed",
+        "content": [
+          "Dahlia",
+          "violetglass"
+        ],
+        "annotation": [],
+        "ink": true,
+        "warned": false,
+        "cause": null
+      }
+    ]
+  },
+  "password.pdf": {
+    "end": "encrypted"
+  },
+  "before-xref.pdf": {
+    "end": "damaged"
+  },
+  "half.pdf": {
+    "end": "damaged"
+  },
+  "after-dictionaries.pdf": {
+    "end": "damaged"
+  },
+  "non-pdf.pdf": {
+    "end": "damaged"
+  },
+  "broken-page.pdf": {
+    "end": "damaged"
+  },
+  "count-high.pdf": {
+    "end": "damaged"
+  },
+  "count-low.pdf": {
+    "end": "damaged"
+  },
+  "images-only.pdf": {
+    "end": "empty"
+  },
+  "lost-text-alone.pdf": {
+    "end": "damaged"
+  }
+}

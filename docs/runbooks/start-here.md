@@ -12,6 +12,7 @@ Each item gives a command, when there is one, and the runbook section with its s
 - `Upstream watch notice` pages only the maintaining office. Run `gideon proposals` to see what to cut. Receiving offices owe nothing. The release ships the lockfile. [docs/runbooks/release-files.md §10](release-files.md)
 - Planned restore or driver move: `window set --silence` per rule it trips; backup-target windows: by hand. [docs/runbooks/observability.md §5](observability.md)
 - `Proposals waiting`: fired `gideon proposals` rows go to the developer for a ruling; rated answers to `gideon feedback review --reviewer <role-id>`. [docs/runbooks/observability.md §10](observability.md); [docs/runbooks/release-files.md §7](release-files.md); [docs/runbooks/feedback-review.md §2](feedback-review.md)
+- A user's problem email: take IDs and no text; the maintaining office tells the developer urgent kinds that business day. [docs/runbooks/feedback-review.md §9](feedback-review.md)
 
 ## 3. Once a week
 
@@ -36,7 +37,7 @@ Each item gives a command, when there is one, and the runbook section with its s
 ## 6. Something looks wrong
 
 - Start with `gideon status` and follow the reported rule; it also names any recorded maintenance window. Use `gideon logs <service>` for a service's lines. [docs/runbooks/observability.md §4](observability.md)
-- After a site-file edit, run `gideon apply` to update the stack; network lists need `gideon host provision --only firewall`; after an `alerts.*` change, also run `gideon alerts test`. For a renewed certificate, run `gideon tls reload`. [docs/runbooks/install-upgrade.md §4](install-upgrade.md); [docs/runbooks/office-services-setup.md §4](office-services-setup.md)
+- [docs/runbooks/settings.md §1](settings.md) lists each setting's follow-ups. For network lists run `gideon host provision --only firewall` first. Run `gideon apply` after edits, then `gideon alerts test` for `alerts.*`. For a renewed certificate, run `gideon tls reload`. [docs/runbooks/install-upgrade.md §4](install-upgrade.md); [docs/runbooks/office-services-setup.md §4](office-services-setup.md)
 - For backups by hand, run `gideon backup run`, `gideon backup push`, or `gideon backup drill`; read their rows. [docs/runbooks/backup-restore.md §3](backup-restore.md)
 - To go back in time, run `gideon restore --from staging` or `gideon restore --from target`; for a cluster that does not answer, run `gideon restore --from staging --archive-end`. [docs/runbooks/backup-restore.md §4](backup-restore.md)
 - The table gives a failure's cost in work lost and time to an answered turn. [docs/runbooks/backup-restore.md §7](backup-restore.md)

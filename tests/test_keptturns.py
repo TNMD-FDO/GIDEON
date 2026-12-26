@@ -26,12 +26,15 @@ CLOCK, UP, DOWN, BOOLEAN, MARKER, ABSENT, ORPHAN, RECENT = (
 )
 BOUNDARY = UP["updated_at"]
 READ_SECOND = CLOCK[owuifeedbackshapes.READ_SECOND_KEY]
+RELEASE_BEFORE = READ_SECOND - keptturns.UNREADABLE_HOLD_SECONDS
+OLD_MARKER = dict(MARKER, id="fictional-old-marker", updated_at=RELEASE_BEFORE - 1)
 RENDERED = Path("/fictional/rendered")
 DIAGNOSTIC = f"{UP['question']}\n{UP['answer']}"
 
 
-def read_lines(*rows: object) -> str:
-    return "".join(f"{json.dumps(row)}\n" for row in (CLOCK, *rows))
+def read_lines(*rows: object, read_second: int = READ_SECOND) -> str:
+    clock = {owuifeedbackshapes.READ_SECOND_KEY: read_second}
+    return "".join(f"{json.dumps(row)}\n" for row in (clock, *rows))
 
 
 class CaptureHost(FakeHost):
@@ -119,6 +122,7 @@ class Capture(unittest.TestCase):
         uncopied = frozenset(row["id"] for row in (BOOLEAN, ABSENT))
         self.assertEqual(result, keptturns.CaptureResult(
             read=7, new=4, unreadable=1, uncopied=len(uncopied), uncopied_ids=uncopied,
+            released=0, released_stamps={},
             confirmed={row["id"]: row["updated_at"] for row in (UP, DOWN, BOOLEAN, ABSENT, ORPHAN)},
             seen=frozenset(row["id"] for row in (UP, DOWN, BOOLEAN, MARKER, ABSENT, ORPHAN, RECENT)),
             unrated=frozenset({BOOLEAN["id"]}), complete=True, swept_chats=frozenset({ORPHAN["chat_id"]}),
@@ -166,7 +170,7 @@ class Capture(unittest.TestCase):
         unrated = dict(BOOLEAN, updated_at=confirm_before)
         absent = dict(ABSENT, updated_at=confirm_before)
         without_id = {key: value for key, value in MARKER.items() if key != owuifeedbackshapes.ID_KEY}
-        host = CaptureHost(read_lines(UP, unrated, absent, MARKER, without_id))
+        host = CaptureHost(read_lines(UP, unrated, absent, OLD_MARKER, without_id))
 
         result = _capture(host)
 
@@ -174,7 +178,8 @@ class Capture(unittest.TestCase):
         self.assertEqual(result, keptturns.CaptureResult(
             read=5, new=1, unreadable=2, uncopied=len(uncopied_ids), uncopied_ids=uncopied_ids,
             confirmed={UP["id"]: UP["updated_at"]}, complete=False,
-            seen=frozenset(row["id"] for row in (UP, unrated, absent, MARKER)),
+            seen=frozenset(row["id"] for row in (UP, unrated, absent, OLD_MARKER)),
+            released=1, released_stamps={OLD_MARKER["id"]: OLD_MARKER["updated_at"]},
             unrated=frozenset({unrated["id"]}), problem=result.problem,
         ))
         assert result.problem is not None
@@ -241,6 +246,28 @@ class Capture(unittest.TestCase):
             row["id"]: row["updated_at"] for row in (inside, edge, outside)
         })
 
+    def test_switch_excludes_earlier_ratings_and_accepts_a_flip_on_the_same_copy(self) -> None:
+        switch = READ_SECOND - keptturns.CONFIRMATION_MARGIN_SECONDS - 3
+        before = dict(UP, id="fictional-before-notice", updated_at=switch - 1)
+        edge = dict(UP, id="fictional-at-notice", updated_at=switch)
+        later = dict(UP, id="fictional-after-notice", updated_at=switch + 1)
+        host = CaptureHost(read_lines(before, edge, later))
+
+        first = _capture(host, boundary=switch)
+
+        self.assertEqual(first.uncopied_ids, {before["id"]})
+        self.assertEqual(first.new, 2)
+        self.assertEqual(host.rows.keys(), {edge["id"], later["id"]})
+        self.assertEqual(host.rows[later["id"]]["thumb"], "up")
+
+        host.source = read_lines(before, edge, dict(later, rating=-1, updated_at=switch + 2))
+        second = _capture(host, boundary=switch)
+
+        self.assertEqual((second.changed, second.unchanged, second.new), (1, 1, 0))
+        self.assertEqual(host.rows.keys(), {edge["id"], later["id"]})
+        self.assertEqual(host.rows[later["id"]]["thumb"], "down")
+        self.assertEqual(host.rows[later["id"]]["updated_at"], switch + 2)
+
     def test_ratings_past_the_boundary_are_uncopied_and_only_confirmed_when_settled(self) -> None:
         confirm_before = READ_SECOND - keptturns.CONFIRMATION_MARGIN_SECONDS
         boundary = confirm_before + 1
@@ -276,6 +303,61 @@ class Capture(unittest.TestCase):
         self.assertEqual(copied["question"], newest["question"])
         self.assertEqual(copied["updated_at"], newest["updated_at"])
 
+    def test_rating_readable_the_next_night_is_copied_and_confirmed(self) -> None:
+        host = CaptureHost(read_lines(dict(MARKER, id=UP["id"], updated_at=UP["updated_at"])))
+        seen = frozenset({UP["id"]})
+        self.assertEqual(_capture(host), keptturns.CaptureResult(
+            read=1, unreadable=1, seen=seen, complete=True,
+        ))
+        self.assertEqual(host.rows, {})
+
+        host.source = read_lines(UP, read_second=READ_SECOND + 24 * 60 * 60)
+        self.assertEqual(_capture(host), keptturns.CaptureResult(
+            read=1, new=1, confirmed={UP["id"]: UP["updated_at"]}, seen=seen, complete=True,
+        ))
+        self.assertEqual(host.rows[UP["id"]]["answer"], UP["answer"])
+
+    def test_only_stamps_strictly_older_than_the_hold_are_released(self) -> None:
+        """The hold runs from the rating's last change to the database clock, its edge held."""
+        inside = dict(MARKER, id="fictional-inside-hold", updated_at=RELEASE_BEFORE + 1)
+        edge = dict(MARKER, id="fictional-at-hold", updated_at=RELEASE_BEFORE)
+        stampless = dict(MARKER, id="fictional-stampless")
+        del stampless["updated_at"]
+        question = dict(UP, updated_at=RELEASE_BEFORE - 2, question=["An invented question?"])
+        other = dict(DOWN, updated_at=RELEASE_BEFORE - 3, model_id="fictional-other-model")
+        rows = (inside, edge, OLD_MARKER, stampless, question, other)
+        host = CaptureHost(read_lines(*rows))
+
+        self.assertEqual(_capture(host), keptturns.CaptureResult(
+            read=len(rows), unreadable=len(rows), seen=frozenset(row["id"] for row in rows), complete=True,
+            released=2, released_stamps={row["id"]: row["updated_at"] for row in (OLD_MARKER, question)},
+        ))
+        self.assertEqual(host.scripts, [])
+
+    def test_unreadable_answer_waits_for_its_absent_chats_sweep_record(self) -> None:
+        """A rating on an absent chat waits for the swept-chat answer before its release."""
+        row = dict(ORPHAN, updated_at=RELEASE_BEFORE - 1, answer=3)
+        host = CaptureHost(read_lines(row, OLD_MARKER))
+        chats = frozenset({row["chat_id"]})
+        seen = frozenset({row["id"], OLD_MARKER["id"]})
+        problem = Problem("fictitious swept-chat read failed", "Check the fictitious audit log.")
+        lookups: list[frozenset[str]] = []
+
+        def read_swept_chats(chat_ids: frozenset[str]) -> frozenset[str] | Problem:
+            lookups.append(chat_ids)
+            return problem if len(lookups) == 1 else chat_ids
+
+        self.assertEqual(_capture(host, read_swept_chats=read_swept_chats), keptturns.CaptureResult(
+            read=2, unreadable=2, seen=seen, complete=True, problem=problem,
+            released=1, released_stamps={OLD_MARKER["id"]: OLD_MARKER["updated_at"]},
+        ))
+        self.assertEqual(_capture(host, read_swept_chats=read_swept_chats), keptturns.CaptureResult(
+            read=2, unreadable=2, seen=seen, complete=True, swept_chats=chats,
+            released=2, released_stamps={item["id"]: item["updated_at"] for item in (row, OLD_MARKER)},
+        ))
+        self.assertEqual(lookups, [chats, chats])
+        self.assertEqual(host.scripts, [])
+
     def test_unreadable_lines_never_reach_the_writer(self) -> None:
         without_id = UP.copy()
         del without_id["id"]
@@ -302,7 +384,7 @@ class Capture(unittest.TestCase):
                 result = _capture(host)
                 self.assertEqual(result, keptturns.CaptureResult(
                     read=1, unreadable=1, seen=seen, complete=identifier is not None,
-                    problem=result.problem,
+                    released=0, released_stamps={}, problem=result.problem,
                 ))
                 self.assertEqual(len(host.calls), 1)
                 # A line with no rating id leaves the read partial, and the run says so.
@@ -319,13 +401,15 @@ class Capture(unittest.TestCase):
             (7, "kept turn read failed with exit code 7"),
         ):
             with self.subTest(action=message):
-                host = CaptureHost()
+                host = CaptureHost(read_lines(UP, OLD_MARKER))
                 host.read_failure = failure
                 stdout, stderr = io.StringIO(), io.StringIO()
                 with redirect_stdout(stdout), redirect_stderr(stderr):
                     result = _capture(host)
                 self.assert_problem(result, message)
                 self.assertEqual(result.read, 0)
+                self.assertEqual(result.released, 0)
+                self.assertEqual(result.released_stamps, {})
                 self.assertFalse(result.complete)
                 self.assertEqual(len(host.calls), 1)
                 self.assertEqual((stdout.getvalue(), stderr.getvalue()), ("", ""))
@@ -333,7 +417,7 @@ class Capture(unittest.TestCase):
                     self.assertNotIn(UP[key], repr(result))
 
     def test_missing_or_malformed_clock_refuses_the_read(self) -> None:
-        row = json.dumps(UP)
+        row = json.dumps(OLD_MARKER)
         sources = (
             "", f"{row}\n", f"{{invented\n{row}\n", f'{{"read_second": "later"}}\n{row}\n',
             f'{{"read_second": true}}\n{row}\n',
@@ -344,11 +428,13 @@ class Capture(unittest.TestCase):
                 result = _capture(host)
                 self.assert_problem(result, "kept turn read returned no valid database clock")
                 self.assertEqual(result.read, 0)
+                self.assertEqual(result.released, 0)
+                self.assertEqual(result.released_stamps, {})
                 self.assertFalse(result.complete)
                 self.assertEqual(len(host.calls), 1)
 
     def test_failed_second_batch_keeps_the_first_confirmed(self) -> None:
-        host = CaptureHost(read_lines(UP, DOWN, RECENT))
+        host = CaptureHost(read_lines(UP, DOWN, RECENT, OLD_MARKER))
         host.write_replies[2] = (9, f"{DOWN['id']}|new\n", DIAGNOSTIC)
         stdout, stderr = io.StringIO(), io.StringIO()
         with patch.object(keptturns, "BATCH_SIZE", 1), redirect_stdout(stdout), redirect_stderr(stderr):
@@ -356,9 +442,15 @@ class Capture(unittest.TestCase):
 
         self.assert_problem(result, "kept turn write failed with exit code 9")
         self.assertEqual(result, keptturns.CaptureResult(
-            read=3, new=1, confirmed={UP["id"]: UP["updated_at"]}, problem=result.problem,
-            seen=frozenset(row["id"] for row in (UP, DOWN, RECENT)), complete=True,
+            read=4, new=1, unreadable=1, confirmed={UP["id"]: UP["updated_at"]}, problem=result.problem,
+            released=1, released_stamps={OLD_MARKER["id"]: OLD_MARKER["updated_at"]},
+            seen=frozenset(row["id"] for row in (UP, DOWN, RECENT, OLD_MARKER)), complete=True,
         ))
+        assert result.problem is not None
+        for value in (OLD_MARKER["id"], str(OLD_MARKER["updated_at"])):
+            self.assertNotIn(value, repr(result))
+            self.assertNotIn(value, result.problem.problem)
+            self.assertNotIn(value, result.problem.fix)
         self.assertEqual(host.rows.keys(), {UP["id"]})
         self.assertEqual(len(host.scripts), 2)
         self.assertEqual((stdout.getvalue(), stderr.getvalue()), ("", ""))
@@ -456,6 +548,24 @@ class Capture(unittest.TestCase):
 
 
 class Statements(unittest.TestCase):
+    def test_bind_quotes_compact_ascii_json_after_one_line_feed(self) -> None:
+        statement = "SELECT $1::jsonb"
+        payload = {"text": "Fictional O'Brien\\café"}
+        expected = "SELECT $1::jsonb\n" r"""\bind '{"text":"Fictional O''Brien\\\\caf\\u00e9"}'""" "\n\\g\n"
+        for suffix in ("", "\n"):
+            with self.subTest(suffix=suffix):
+                self.assertEqual(keptturns.bind_script(statement + suffix, payload), expected)
+
+    def test_only_keptturns_writes_the_bind_line(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        writers = {
+            path.relative_to(root)
+            for directory in ("gideon", "tools")
+            for path in (root / directory).rglob("*.py")
+            if r"\bind" in path.read_text(encoding="utf-8")
+        }
+        self.assertEqual(writers, {Path("gideon/host/keptturns.py")})
+
     def test_capture_rejects_a_model_id_that_cannot_be_a_literal(self) -> None:
         for model_id in ("", "fictional chat", "fictional.chat", "fictional'chat", "fictional\nchat"):
             with self.subTest(model_id=model_id), self.assertRaisesRegex(ValueError, "model_id must be id-shaped"):
@@ -485,13 +595,15 @@ class Statements(unittest.TestCase):
         self.assertIn("'answer', rated_message->'content',", read)
         self.assertIn("'question', messages->(rated_message->>'parentId')->'content'", read)
         self.assertIn("CASE WHEN readable THEN (", read)
-        self.assertIn("ELSE json_build_object('id', id, 'unreadable', true)", read)
+        recorded = " ".join(read.split())
+        arm = recorded.partition("CASE WHEN readable THEN (")[2].partition(" ELSE ")[2].partition(" END ")[0]
+        self.assertEqual(arm, "json_build_object('id', id, 'unreadable', true, 'updated_at', updated_at)")
+        self.assertNotRegex(arm, r"\b(data|meta|snapshot)\b")
         self.assertIn("WHERE readable IS NOT NULL", read)
         self.assertIn("extract(epoch FROM statement_timestamp())", read)
         chat_key = owuifeedbackshapes.CHAT_ID_KEY
         present_key = owuifeedbackshapes.CHAT_PRESENT_KEY
         table = owuifeedbackshapes.CHAT_TABLE
-        recorded = " ".join(read.split())
         self.assertIn(f"meta->>'{chat_key}' AS {chat_key}", recorded)
         self.assertIn(
             f"'{chat_key}', {chat_key}, '{present_key}', CASE WHEN {chat_key} IS NOT NULL THEN EXISTS ( "

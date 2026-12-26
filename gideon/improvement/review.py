@@ -13,7 +13,7 @@ from typing import Final, Protocol, TextIO
 from gideon.host import agentsession, backuplock, report, site
 from gideon.host.report import Problem
 from gideon.host.sysio import LockingHost, PathLike, RealHost
-from gideon.improvement import candidatesfile, keptreview, turnjoin
+from gideon.improvement import candidatesfile, keptreview, sections, turnjoin
 
 COMMAND_PATH: Final = "feedback review"
 _TERMINAL_FIX: Final = "Run the review at a terminal on the box, outside any agent session."
@@ -81,7 +81,7 @@ class _Sitting:
     def _display(
         self, turn: keptreview.WaitingTurn, position: int, total: int, record: turnjoin.TurnRecord | None,
     ) -> None:
-        rated_at = datetime.fromtimestamp(turn.created_at, UTC).isoformat().replace("+00:00", "Z")
+        rated_at = sections.utc_time(turn.created_at)
         reason = candidatesfile.display_text(turn.reason) if turn.thumb == "down" and turn.reason else "none"
         print(
             f"Turn {position} of {total} | {turn.thumb} | down reason {reason} | {rated_at} | {turn.rating_id}",

@@ -12,7 +12,16 @@ from unittest.mock import AsyncMock, MagicMock
 from psycopg import OperationalError
 
 from gideon.api.settings import RecordCoordinates
-from gideon.turn.generation import TURN_COLLECTION, read_generation
+from gideon.host.index import matters, matterslayout
+from gideon.host.index.generations import UPLOAD_COLLECTIONS
+from gideon.turn.generation import (
+    MATTERS_COLLECTION,
+    MATTERS_LAYOUT,
+    TURN_COLLECTION,
+    matters_generation_name,
+    read_generation,
+    read_matters_generation,
+)
 from gideon.turn.states import TurnFailure
 
 type LiveRow = tuple[str, str, str, list[str], str]
@@ -34,6 +43,52 @@ class Generation(unittest.TestCase):
         password.write_text("fixture-record-password", encoding="utf-8")
         self.record = RecordCoordinates("record.example.invalid", 5432, "fixture-db", "fixture-reader", password)
         self.pipeline = "83.74.65"
+
+    def test_matters_identity_matches_the_host_and_upload_registry(self) -> None:
+        self.assertIn(MATTERS_COLLECTION, {collection.name for collection in UPLOAD_COLLECTIONS})
+        self.assertEqual(MATTERS_COLLECTION, matterslayout.COLLECTION_NAME)
+        self.assertEqual(MATTERS_LAYOUT, matterslayout.LAYOUT_NUMBER)
+        for space in ("fixture-space", "other-fixture-42"):
+            self.assertEqual(matters_generation_name(space), matters.generation_name(space))
+
+    def test_matters_pins_both_stores_to_the_live_generation(self) -> None:
+        space = "fixture-space"
+        name = matters.generation_name(space)
+        connection, cursor = record_with_rows([(name, MATTERS_COLLECTION, space, [], None)])
+        pinned = asyncio.run(read_matters_generation(self.record, connect=AsyncMock(return_value=connection)))
+        self.assertEqual((pinned.gen_id, pinned.embedding_space), (name, space))
+        self.assertEqual((pinned.stores.lexical_index, pinned.stores.dense_collection), (name, name))
+        cursor.execute.assert_awaited_once_with(
+            "SELECT gen_id, collection, embedding_space, lockfiles, pipeline "
+            "FROM public.index_generations WHERE collection = %s AND state = 'live'",
+            (MATTERS_COLLECTION,),
+        )
+        connection.close.assert_awaited_once()
+
+    def test_matters_refusals_distinguish_record_shape_from_release_identity(self) -> None:
+        space = "fixture-space"
+        name = matters.generation_name(space)
+        live: tuple[object, ...] = (name, MATTERS_COLLECTION, space, [], None)
+        other = (matters.generation_name("fixture-other"), *live[1:])
+        cases: list[tuple[Sequence[tuple[object, ...]], str]] = [
+            ([], "no_live_generation"),
+            ([other], "no_live_generation"),
+            ([(f"{MATTERS_COLLECTION}__m{MATTERS_LAYOUT + 1}__{space}", *live[1:])], "no_live_generation"),
+            ([live, other], "ambiguous_generation"),
+            ([(name, TURN_COLLECTION, space, [], None)], "record_unavailable"),
+            ([(name, MATTERS_COLLECTION, "", [], None)], "record_unavailable"),
+            ([(name, MATTERS_COLLECTION, space, ["fixture-lock"], None)], "record_unavailable"),
+            ([(name, MATTERS_COLLECTION, space, None, None)], "record_unavailable"),
+            ([(name, MATTERS_COLLECTION, space, [], self.pipeline)], "record_unavailable"),
+            ([(None, *live[1:])], "record_unavailable"),
+        ]
+        for rows, state in cases:
+            with self.subTest(rows=rows):
+                connection, _ = record_with_rows(rows)
+                with self.assertRaises(TurnFailure) as raised:
+                    asyncio.run(read_matters_generation(self.record, connect=AsyncMock(return_value=connection)))
+                self.assertEqual(raised.exception.state, state)
+                connection.close.assert_awaited_once()
 
     def test_absent_and_ambiguous_live_rows_are_distinct_refusals(self) -> None:
         rows = [
@@ -148,13 +203,13 @@ class Generation(unittest.TestCase):
             finally:
                 cancelled.append(connection.close.await_count == 1)
 
-        for name in (None, "fixture-named-generation"):
-            with self.subTest(name=name):
+        for reader in (read_generation, partial(read_generation, name="fixture-named-generation"), read_matters_generation):
+            with self.subTest(reader=reader):
                 connection, cursor = record_with_rows([])
                 cancelled: list[bool] = []
                 cursor.execute.side_effect = partial(stalled_statement, connection, cancelled)
                 with self.assertRaises(TurnFailure) as raised:
-                    asyncio.run(read_generation(self.record, name=name, connect=AsyncMock(return_value=connection), timeout=0))
+                    asyncio.run(reader(self.record, connect=AsyncMock(return_value=connection), timeout=0))
                 self.assertEqual((raised.exception.state, raised.exception.word), ("retrieval_timeout", "record"))
                 connection.close.assert_awaited_once()
                 self.assertEqual(cancelled, [True])

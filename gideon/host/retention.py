@@ -4,8 +4,12 @@ The site's kept-turn policy controls capture and exits. The partitions and
 archives stages expire operational records after capture and before sign-in. Exits run after
 selection and before frontend deletion. Each owner's chats go before their
 uploads, with surviving chats and knowledge bases protecting shared files.
+The sweep finds ratings omitted from the listing through the ids route and reads them by id.
 Feedback goes by age, with a swept chat, as a confirmed Legal orphan, or
 when its chat is in no account's listing and a read by id finds it gone.
+With keeping on, a Legal rating goes only once confirmed, once it has stood
+unreadable past a bounded hold, or when it predates the switch to keeping and
+no copy of it remains.
 Audit writes carry identifiers, counts, ages, and outcome words.
 """
 
@@ -24,6 +28,7 @@ from gideon.host import (
     audit,
     auditarchives,
     backuplock,
+    keepingrecord,
     keptexits,
     keptturns,
     owui,
@@ -49,6 +54,8 @@ _SITE_PATH: Final[str] = "/etc/gideon/site.yaml"
 _RENDERED_DIR: Final[str] = "/etc/gideon/rendered"
 # Exempt operational constant: the reboot catch-up wait, in attempts of 5 s.
 _READY_ATTEMPTS: Final[int] = 12
+# exempt: an operational bound, deciding no answer. A sync holds its lock for seconds.
+_SYNC_LOCK_WAIT_SECONDS: Final = 60
 # The admin chat listing's fixed page size.
 _CHAT_PAGE_SIZE: Final[int] = 60
 _DAY_SECONDS: Final = 24 * 60 * 60
@@ -82,6 +89,7 @@ class SweepReport:
     files_kept: int = 0
     files_failed: int = 0
     feedback_read: int = 0
+    feedback_unlisted: int = 0
     feedback_by_age: int = 0
     feedback_with_chat: int = 0
     feedback_orphaned: int = 0
@@ -203,7 +211,7 @@ class _ChatRecord:
 def _chat_record(client: owui.Client, chat_id: str, boundary: int) -> _ChatRecord | None:
     """A chat's own expiry and file ids, read by id; None once it is gone."""
 
-    response = client.request("GET", f"/api/v1/chats/{quote(chat_id, safe='')}")
+    response = client.request("GET", owuifeedbackshapes.chat_path(chat_id))
     if response.status in owuiturn.NOT_FOUND_STATUSES:
         return None
     body = _body(response)
@@ -254,7 +262,7 @@ class _Sweep:
     def __init__(
         self, client: owui.Client, io: Host, rendered_dir: PathLike, boundary: int,
         *, start_second: int, run_id: str, keeping: bool, capture: keptturns.CaptureResult,
-        summary: SweepReport,
+        summary: SweepReport, since: int | None,
     ) -> None:
         self.client = client
         self.io = io
@@ -263,6 +271,7 @@ class _Sweep:
         self.start_second = start_second
         self.run_id = run_id
         self.keeping = keeping
+        self.since = since
         self.capture = capture
         self.kept_ids: frozenset[str] | None = None
         self.summary = summary
@@ -330,20 +339,58 @@ class _Sweep:
             for item in items:
                 listed = owuifeedbackshapes.read_listed_item(item)
                 identifier = _identifier(listed.id)
-                chat_id = listed.chat_id
-                model_id = listed.model_id
-                updated_at = _updated_at(listed.updated_at)
-                feedback[identifier] = _Feedback(
-                    feedback_id=identifier,
-                    user_id=_identifier(listed.user_id),
-                    chat_id=chat_id if isinstance(chat_id, str) else None,
-                    model_id=model_id if isinstance(model_id, str) else None,
-                    updated_at=updated_at,
-                    expired=updated_at < self.boundary,
+                feedback[identifier] = self._feedback_row(
+                    identifier, _identifier(listed.user_id), _updated_at(listed.updated_at), listed,
                 )
             self.feedback = tuple(feedback.values())
         except (owui.OwuiError, OSError):
             self.fail("feedback", "Open WebUI feedback listing could not be read.")
+        else:
+            self.read_unlisted_feedback()
+
+    def _feedback_row(
+        self, identifier: str, user_id: str, updated_at: int, record: owuifeedbackshapes.ListedItem,
+    ) -> _Feedback:
+        return _Feedback(
+            feedback_id=identifier,
+            user_id=user_id,
+            chat_id=record.chat_id if isinstance(record.chat_id, str) else None,
+            model_id=record.model_id if isinstance(record.model_id, str) else None,
+            updated_at=updated_at,
+            expired=updated_at < self.boundary,
+        )
+
+    def read_unlisted_feedback(self) -> None:
+        try:
+            response = self.client.request("GET", owuifeedbackshapes.FEEDBACK_IDS_ROUTE)
+            rows = owuifeedbackshapes.read_ids(_body(response))
+            if rows is None:
+                raise _invalid()
+            listed = {item.feedback_id for item in self.feedback}
+            missing: dict[str, tuple[str, int]] = {}
+            for row in rows:
+                item = owuifeedbackshapes.read_listed_item(row)
+                identifier = _identifier(item.id)
+                owner = _identifier(item.user_id)
+                updated_at = _updated_at(item.updated_at)
+                if identifier not in listed:
+                    missing.setdefault(identifier, (owner, updated_at))
+
+            unlisted: list[_Feedback] = []
+            for identifier, (owner, updated_at) in missing.items():
+                response = self.client.request("GET", owuifeedbackshapes.delete_path(identifier))
+                if response.status == 404:
+                    self.summary = replace(self.summary, feedback_gone=self.summary.feedback_gone + 1)
+                    continue
+                record = owuifeedbackshapes.read_listed_item(_body(response))
+                if record.id != identifier:
+                    raise _invalid()
+                unlisted.append(self._feedback_row(identifier, owner, updated_at, record))
+        except (owui.OwuiError, OSError):
+            self.fail("feedback", "Open WebUI unlisted feedback could not be read.")
+            return
+        self.feedback += tuple(unlisted)
+        self.summary = replace(self.summary, feedback_unlisted=len(unlisted))
 
     def list_chats(self, user_id: str) -> tuple[_ListedChat, ...]:
         chats: dict[str, _ListedChat] = {}
@@ -455,6 +502,7 @@ class _Sweep:
             "chats_read": self.summary.chats_read,
             "candidates": self.summary.candidates,
             "feedback_read": self.summary.feedback_read,
+            "feedback_unlisted": self.summary.feedback_unlisted,
             "feedback_candidates": feedback_candidates,
             "feedback_unconfirmed": sum(self._feedback_unconfirmed(item) for item in self.feedback),
             "idle_bands": _idle_bands(ages),
@@ -591,6 +639,14 @@ class _Sweep:
         if not self.keeping or item.model_id != LEGAL_PIPE_ID:
             return False
         rating_id = item.feedback_id
+        if self.capture.released_stamps.get(rating_id) == item.updated_at:
+            return False
+        # A pre-notice rating needs no confirmation once its last copy is gone.
+        if (
+            self.since is not None and item.updated_at < self.since
+            and self.kept_ids is not None and rating_id not in self.kept_ids
+        ):
+            return False
         return (
             self.capture.confirmed.get(rating_id) != item.updated_at
             or (
@@ -681,16 +737,21 @@ def _print_counted_stage(name: str, problem: Problem | None, counts: str) -> Non
 
 
 def _capture(
-    io: Host, rendered_dir: PathLike, run_id: str, *, boundary: int | None,
+    io: Host, rendered_dir: PathLike, run_id: str, *, boundary: int | None, switch: int | None | Problem,
 ) -> tuple[keptturns.CaptureResult, SweepReport]:
     def read_swept_chats(chat_ids: frozenset[str]) -> frozenset[str] | Problem:
         swept = keptexits.read_swept(io, rendered_dir, rating_ids=frozenset(), chat_ids=chat_ids)
         return swept if isinstance(swept, Problem) else frozenset(swept.chats)
 
-    capture = (
-        keptturns.CaptureResult() if boundary is None
-        else keptturns.capture(io, rendered_dir, boundary=boundary, read_swept_chats=read_swept_chats)
-    )
+    since = switch if isinstance(switch, int) else None
+    if boundary is None:
+        capture = keptturns.CaptureResult()
+    elif since is None:
+        reason = switch.problem if isinstance(switch, Problem) else "No switch to keeping is recorded."
+        fix = f"Run {report.command('announcements sync')}, then retry."
+        capture = keptturns.CaptureResult(problem=Problem(reason, fix))
+    else:
+        capture = keptturns.capture(io, rendered_dir, boundary=boundary, read_swept_chats=read_swept_chats)
     counts = {
         "read": capture.read,
         "new": capture.new,
@@ -699,8 +760,10 @@ def _capture(
         "stale": capture.stale,
         "unreadable": capture.unreadable,
         "uncopied": capture.uncopied,
+        "released": capture.released,
+        "since": since,
     }
-    counts_text = ", ".join(f"{key}={count}" for key, count in counts.items())
+    counts_text = ", ".join(f"{key}={count if count is not None else 'null'}" for key, count in counts.items())
     outcome = "failed" if capture.problem is not None else "ok"
     if boundary is None:
         counts_text = f"off, {counts_text}"
@@ -728,7 +791,8 @@ def _print_report(summary: SweepReport) -> int:
             f"kept={summary.files_kept}, failed={summary.files_failed}"
         )),
         ("feedback", summary.feedback_problem, (
-            f"read={summary.feedback_read}, swept-by-age={summary.feedback_by_age}, "
+            f"read={summary.feedback_read}, unlisted={summary.feedback_unlisted}, "
+            f"swept-by-age={summary.feedback_by_age}, "
             f"swept-with-chat={summary.feedback_with_chat}, swept-orphaned={summary.feedback_orphaned}, "
             f"swept-chat-deleted={summary.feedback_chat_deleted}, held={summary.feedback_held}, "
             f"gone={summary.feedback_gone}, failed={summary.feedback_failed}"
@@ -754,6 +818,7 @@ def run_retention_sweep(
     """Sweep expired partitions, archives, chats, uploads, feedback, and kept turns.
 
     The partitions and archives stages run after capture and before sign-in.
+    The sweep finds omitted ratings through the ids route and reads them by id.
     Feedback also goes with a swept chat, as a confirmed Legal orphan, or when
     its user deleted its chat: no listing names it and a read by id finds it gone.
     """
@@ -771,7 +836,7 @@ def run_retention_sweep(
         start_second = int(started)
         boundary = cutoff(start_second, config.retention.chats)
         kept_boundary = (
-            None if kept_interval == "off"
+            None if site.kept_turns_off(kept_interval)
             else cutoff(start_second, kept_interval, key="retention.kept_turns")
         )
     except ValueError as exc:
@@ -812,7 +877,28 @@ def run_retention_sweep(
         return 1
     try:
         run_id = str(uuid.uuid4())
-        capture, summary = _capture(io, rendered_dir, run_id, boundary=kept_boundary)
+        sync_lock = backuplock.ANNOUNCEMENTS_SYNC_LOCK
+        sync_claim: backuplock.Claim | None = None
+        switch: int | None | Problem = None
+        if keeping:
+            # No switch is recorded while the capture reads, so a rating given
+            # after the notice came down is never copied under the earlier switch.
+            sync_claim = backuplock.claim(
+                io, command=report.command_name("retention sweep"), now=datetime.fromtimestamp(clock(), UTC),
+                lock=sync_lock, wait_seconds=_SYNC_LOCK_WAIT_SECONDS, sleep=sleep,
+            )
+            switch = (
+                keepingrecord.read(io, rendered_dir) if sync_claim.refusal is None
+                else Problem(sync_claim.refusal.detail, sync_lock.wait_fix)
+            )
+        try:
+            since = switch if isinstance(switch, int) else None
+            if kept_boundary is not None and since is not None:
+                kept_boundary = max(kept_boundary, since)
+            capture, summary = _capture(io, rendered_dir, run_id, boundary=kept_boundary, switch=switch)
+        finally:
+            if sync_claim is not None:
+                backuplock.release_claim(io, sync_claim, lock=sync_lock)
         partitions = partitiondrops.run(io, rendered_dir, run_id=run_id, start_second=start_second)
         _print_counted_stage("partitions", partitions.problem, partitiondrops.counts_text(partitions))
         summary = replace(
@@ -836,7 +922,7 @@ def run_retention_sweep(
         report.print_stage(StageResult("signin", True, "signed in as the break-glass administrator", ""))
         sweep = _Sweep(
             client, io, rendered_dir, boundary, start_second=start_second, run_id=run_id, keeping=keeping,
-            capture=capture, summary=summary,
+            capture=capture, summary=summary, since=since,
         )
         sweep.select()
         exits = sweep.exits(kept_interval, kept_boundary)

@@ -18,7 +18,7 @@ from gideon.turn.caller import (
     _knowledge_denial_reason,
     admit_caller,
 )
-from gideon.turn.generation import TURN_COLLECTION
+from gideon.turn.generation import MATTERS_COLLECTION, TURN_COLLECTION
 from gideon.turn.states import State
 
 TOKEN = "fixture.session.secret"
@@ -38,7 +38,7 @@ class CallerRule(unittest.IsolatedAsyncioTestCase):
     async def test_claim_token_and_named_ids_decide_admission(self) -> None:
         collections = frozenset({TURN_COLLECTION})
         empty_floor = Floor(collections, frozenset())
-        named_floor = Floor(collections, frozenset(KB_IDS))
+        named_floor = Floor(collections | {MATTERS_COLLECTION}, frozenset(KB_IDS))
         eval_caller = Caller("eval", None, empty_floor)
         verified_user = Caller("user", USER_ID, empty_floor)
         user_with_grant = Caller("user", USER_ID, named_floor)
@@ -69,6 +69,12 @@ class CallerRule(unittest.IsolatedAsyncioTestCase):
                 if isinstance(expected, Caller):
                     result = await admit_caller(claim, token, named, self.client)
                     self.assertEqual(result, expected)
+                    if named:
+                        tenants = result.floor.tenants
+                        assert tenants is not None
+                        self.assertEqual(tenants.ids, named)
+                    else:
+                        self.assertIsNone(result.floor.tenants)
                 else:
                     with self.assertRaises(CallerRefusal) as raised:
                         await admit_caller(claim, token, named, self.client)
@@ -227,7 +233,10 @@ class CallerRule(unittest.IsolatedAsyncioTestCase):
     async def test_admission_values_keep_grants_and_leave_the_token_out_of_reprs(self) -> None:
         named = (*KB_IDS, "fixture-second-kb")
         result = await admit_caller("user", TOKEN, named, self.client)
-        self.assertEqual(result.floor.collections, frozenset({TURN_COLLECTION}))
+        self.assertEqual(result.floor.collections, frozenset({TURN_COLLECTION, MATTERS_COLLECTION}))
+        tenants = result.floor.tenants
+        assert tenants is not None
+        self.assertEqual(tenants.ids, tuple(sorted(named)))
         self.assertEqual(result.floor.granted, frozenset(named))
 
         self.knowledge.return_value = (False, 401)

@@ -35,6 +35,7 @@ from gideon.turn import (
 from gideon.turn.carry import Thread, provenance_entry
 from gideon.turn.finalset import SUPPORT_LEVELS, FinalHit, SupportLevel
 from gideon.turn.fusion import PoolEntry
+from gideon.turn.generation import MATTERS_COLLECTION, TURN_COLLECTION
 from gideon.turn.heading import HEADING_RULE
 from gideon.turn.provenance import plan_provenance
 from gideon.turn.research import (
@@ -223,7 +224,7 @@ class TurnLog(unittest.TestCase):
             "chunk_id": "fixture-chunk", "pool_rank": 1, "score": 0.25, "leg_ranks": {"dense_1": 1, "lexical_2": 2},
             "dupe_cluster": "fixture-cluster", "boilerplate": False, "pinned": True, "object": 0,
             "authority_tier": "circuit_published",
-            "reserved": "controlling", "controlling_rank": 2,
+            "reserved": "controlling", "controlling_rank": 2, "matter_rank": None,
             "rank": 2, "stage2_score": 0.0,
         }
         self.turn.pool = [
@@ -767,6 +768,7 @@ class TurnLog(unittest.TestCase):
             ("controlling", 1, 3, "controlling", 1, 3),
             ("amendment", 0.9, 3, "amendment", 0.9, 3),
             ("score", None, 1, "score", None, 1),
+            ("matter", None, 1, "matter", None, 1),
             ("fixture-seat", 1.1, -1, None, None, None),
             (True, True, True, None, None, None),
             ("pin", -0.1, 2.0, "pin", None, None),
@@ -782,6 +784,27 @@ class TurnLog(unittest.TestCase):
         self.assertEqual([(item["seat"], item["stage2_score"], item["tokens"]) for item in evidence], [
             (seat, score, tokens) for _, _, _, seat, score, tokens in cases
         ])
+
+    def test_matter_pool_word_rank_timing_and_counts_survive_the_row_projection(self) -> None:
+        entry = PoolEntry("fixture-upload", 4, 0.0, (), "fixture-cluster", False, "matter", rank=4, matter_rank=2)
+        self.turn.pool = [entry.to_wire(), {**entry.to_wire(), "matter_rank": True, "reserved": SENTINEL}]
+        self.turn.timings_ms = {"matters": 187.5}
+        self.turn.provenance = {
+            "filters": {"floor": {"collections": sorted([MATTERS_COLLECTION, TURN_COLLECTION]), "kb_ids": ["fixture-kb"]}},
+            "matters": {
+                "gen_id": "fixture-upload-generation", "reservation": 7,
+                "by_kb": {"fixture-kb": {"dense": 3, "lexical": 2, "pool_seats": 1, "final_hits": 1}},
+            },
+        }
+        turnlog.record_turn(self.turn, elapsed_ms=lambda: 17.0)
+        self.dispatch.assert_called_once()
+        _, _, columns, values = self.dispatch.call_args.args
+        row = dict(zip(columns, values, strict=True))
+        kept, invalid = json.loads(row["pool"])
+        self.assertEqual((kept["reserved"], kept["matter_rank"]), ("matter", entry.matter_rank))
+        self.assertEqual(invalid, {**entry.to_wire(), "matter_rank": None, "reserved": None})
+        self.assertEqual(json.loads(row["provenance"]), self.turn.provenance)
+        self.assertEqual(json.loads(row["timings_ms"])["matters"], self.turn.timings_ms["matters"])
 
     def test_controlling_rank_requires_a_positive_integer(self) -> None:
         values = (None, 0, -1, True, 2.0, "2", 2)

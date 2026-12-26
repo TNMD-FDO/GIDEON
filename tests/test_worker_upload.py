@@ -19,20 +19,21 @@ from typing import Any, BinaryIO
 from unittest.mock import Mock, patch
 
 import openpyxl
-from parse_type_cases import TYPE_CASES
+from parse_type_cases import TYPE_CASES, WORKBOOK_TYPE_CASES
 from test_parse_service import TEST_LIMITS, running_server
 
 from gideon.host import cas
 from gideon.host.report import Problem
 from gideon.host.sysio import RealHost
-from gideon.parse import allowlist, limits, table
+from gideon.parse import allowlist, limits, pagewire, table
 from gideon.parse.client import ParseFailure
-from gideon.parse.limits import BOUND_REASONS, REASON_CODES
+from gideon.parse.limits import BOUND_REASONS, READER_REFUSAL_REASONS, REASON_CODES
 from gideon.parse.protocol import Usage
 from gideon.worker import (
     dense,
     documents,
     logs,
+    members,
     parsing,
     pipeline,
     room,
@@ -50,7 +51,7 @@ ORIGINAL = codecs.BOM_UTF8 + f"Cafe\u0301\r\n{MARKER}\fEnd.".encode()
 CANONICAL = f"Caf\u00e9\n{MARKER}\nEnd."
 
 
-class FakeRecord(upload.PsycopgUploadRecord):
+class FakeRecord(upload.PsycopgContainerRecord):
     """Capture the real writer's grouped statements and simulate its replies."""
 
     def __init__(self, start: str = "run", failed: bool = True) -> None:
@@ -88,12 +89,124 @@ class FakeRecord(upload.PsycopgUploadRecord):
         self.closed = True
 
 
+# All archive paths, payloads and job identities are invented.
+def _archive(files: dict[str, bytes], *, encrypted: str | None = None) -> bytes:
+    stream = io.BytesIO()
+    with zipfile.ZipFile(stream, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for path, data in files.items():
+            archive.writestr(path, data)
+    wire = bytearray(stream.getvalue())
+    if encrypted is not None:
+        # The reader refuses the flag before it opens the member.
+        directory = wire.index(b"PK\x01\x02")
+        name = wire.index(encrypted.encode(), directory)
+        # The fixed directory header puts the flag byte at offset 8 and the name at 46.
+        wire[name - 46 + 8] |= 1
+    return bytes(wire)
+
+
+class ContainerRecord(FakeRecord):
+    """An invented upload queue and document rows shared across separate job calls."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.statuses: dict[str, str] = {}
+        self.links: dict[str, dict[int, tuple[str | None, str | None]]] = {}
+        self.jobs: list[tuple[str, str, int]] = []
+        self.sealed: dict[str, tuple[str, int]] = {}
+        self.manifests: dict[str, str] = {}
+        self.canonical: dict[str, str] = {}
+        self.offsets: dict[tuple[str, int], tuple[int | None, int | None]] = {}
+        self.ready: list[str] = []
+
+    def _run(
+        self, statements: tuple[tuple[str, tuple[object, ...]], ...], *, read: bool = False,
+    ) -> list[tuple[Any, ...]]:
+        rows = super()._run(statements, read=read)
+        query, args = statements[0]
+        container = str(args[0])
+        if query == members.MEMBER_PUT_SQL:
+            _, _, position, digest, reason, depth = args
+            assert isinstance(position, int) and isinstance(depth, int)
+            assert reason is None or isinstance(reason, str)
+            child = None
+            state = "failed"
+            if isinstance(digest, str):
+                child = upload.document_id(digest)
+                if child in self.statuses:
+                    state = self.statuses[child]
+                else:
+                    self.jobs.append((child, digest, depth))
+                    self.statuses[child] = "processing"
+                    state = "opened"
+            self.links.setdefault(container, {})[position] = (child, reason)
+            return [(child, state, reason, None, None)]
+        if query == members.MEMBER_SEAL_SQL:
+            _, attempt, count, manifest, original = args
+            assert isinstance(attempt, int) and isinstance(count, int)
+            assert isinstance(manifest, str) and isinstance(original, str)
+            assert set(self.links[container]) == set(range(count))
+            self.manifests[container] = manifest
+            self.sealed[container] = (original, attempt)
+            return [("sealed",)]
+        if query == members.MEMBER_CLOSE_START_SQL:
+            assert self.sealed[container] == (args[2], args[1])
+            if any(self.statuses[child] == "processing" for child, _ in self.links[container].values() if child):
+                return [("wait",)]
+            return [("run",)]
+        if query == members.MEMBER_READ_SQL:
+            return [
+                (i, reason, self.statuses[child] if child else None, None, self.manifests[container], None, None)
+                for i, (child, reason) in sorted(self.links[container].items())
+            ]
+        if query == upload.FINISH_READY_SQL:
+            self.statuses[container] = "ready"
+            self.ready.append(container)
+            self.canonical[container] = str(args[3])
+            if container in self.manifests:
+                assert statements[-2] == (upload.SETTLE_SQL, args[:2])
+                close, values = statements[-1]
+                assert close == members.MEMBER_CLOSE_FINISH_SQL and values[:2] == args[:2]
+                starts, ends = values[2:]
+                assert isinstance(starts, list) and isinstance(ends, list)
+                for position, pair in enumerate(zip(starts, ends, strict=True)):
+                    self.offsets[container, position] = pair
+                del self.manifests[container]
+        return rows
+
+
 class UploadIdentity(unittest.TestCase):
     def test_output_builders_cover_the_accepted_reader_keys(self) -> None:
-        self.assertEqual(set(upload.OUTPUT_BUILDERS), {entry.reader_key for entry in allowlist.ACCEPTED_TYPES.values()})
+        entries = allowlist.ACCEPTED_TYPES.values()
+        containers = {entry.reader_key for entry in entries if entry.container}
+        self.assertTrue(containers.isdisjoint(upload.OUTPUT_BUILDERS))
+        self.assertEqual(containers | upload.OUTPUT_BUILDERS.keys(), {entry.reader_key for entry in entries})
+
+    def test_depth_is_a_bounded_integer(self) -> None:
+        digest = hashlib.sha256(ORIGINAL).hexdigest()
+        doc_id = upload.document_id(digest)
+        upload.validate_arguments(doc_id, digest, JOB_ID)
+        for depth in range(1, limits.NESTING_DEPTH + 1):
+            upload.validate_arguments(doc_id, digest, JOB_ID, depth)
+        invalid_depths: tuple[Any, ...] = (True, False, 0, -1, limits.NESTING_DEPTH + 1, 1.0, "1", None)
+        for invalid in invalid_depths:
+            with self.subTest(depth=invalid), self.assertRaises(upload.UploadFailure) as raised:
+                upload.validate_arguments(doc_id, digest, JOB_ID, invalid)
+            self.assertEqual(raised.exception.reason, "invalid")
+
+    def test_optional_attempt_is_a_positive_integer(self) -> None:
+        digest = hashlib.sha256(ORIGINAL).hexdigest()
+        doc_id = upload.document_id(digest)
+        for valid in (None, 1, JOB_ID):
+            upload.validate_arguments(doc_id, digest, JOB_ID, attempt=valid)
+        invalid_attempts: tuple[Any, ...] = (True, False, 0, -1, 1.0, "1")
+        for invalid in invalid_attempts:
+            with self.subTest(attempt=invalid), self.assertRaises(upload.UploadFailure) as failure:
+                upload.validate_arguments(doc_id, digest, JOB_ID, attempt=invalid)
+            self.assertEqual(failure.exception.reason, "invalid")
 
     def test_job_identity_matches_the_migration(self) -> None:
-        sql = (ROOT / "migrations/0067_search_room.sql").read_text()
+        sql = (ROOT / "migrations/0076_pdf_pages.sql").read_text()
         defer = re.search(r"ROW\('([^']+)', '([^']+)', (\d+), v_doc_id, NULL,", sql)
         prefix = re.search(r"sha256\(convert_to\(E'([^']+)' \|\| p_sha256, 'UTF8'\)\)", sql)
         grammar = re.search(r"p_sha256 !~ '([^']+)'", sql)
@@ -137,6 +250,7 @@ class UploadJob(unittest.TestCase):
         self.parse_outputs = {
             "filetype": accepted.key.encode("ascii"), accepted.reader_key: CANONICAL.encode(),
         }
+        self.parse_exceptions: list[ParseFailure] = []
         self.parse_failures: dict[str, ParseFailure] = {}
         self.original = ORIGINAL
         self.parse_call = Mock(side_effect=self.fake_parse)
@@ -488,6 +602,162 @@ class UploadJob(unittest.TestCase):
         self.parse_call.assert_not_called()
         self.counter.assert_not_called()
 
+    def observe_parse(
+        self, sockets: tuple[Path, ...], client_directory: Path, reader: str,
+        source: BinaryIO, destination: Path, *, deadline: float, clock: Callable[[], float],
+    ) -> Usage:
+        try:
+            return parsing.parse_file(
+                sockets, client_directory, reader, source, destination,
+                deadline=deadline, clock=clock, measures=self.measures,
+            )
+        except ParseFailure as failure:
+            self.parse_exceptions.append(failure)
+            raise
+
+    def server_job(
+        self, spool: Path, record: ContainerRecord,
+        doc_id: str, sha256: str, job_id: int, *, depth: int = 1, attempt: int | None = None,
+    ) -> None:
+        upload.ingest(
+            self.root, (spool / "spool" / "parse.sock",), spool / "private",
+            doc_id, sha256, job_id, record,
+            parse_call=self.observe_parse,
+            counter_loader=self.counter, clock=lambda: NOW, depth=depth, attempt=attempt,
+        )
+
+    def read_archive(self, spool: Path, data: bytes) -> tuple[ContainerRecord, str]:
+        digest, container = self.store(data)
+        record = ContainerRecord()
+        record.statuses[container] = "processing"
+        run = partial(self.server_job, spool, record)
+        run(container, digest, JOB_ID)
+        self.assertEqual(record.statuses[container], "processing")
+        # Each pass can enqueue another level. Its close follows all of those jobs.
+        for index, (child, name, depth) in enumerate(record.jobs, 1):
+            run(child, name, JOB_ID + index, depth=depth)
+            self.assertEqual(record.statuses[container], "processing")
+            self.assertIn(record.statuses[child], {"processing", "ready"})
+        for index, (parent, (name, attempt)) in enumerate(reversed(record.sealed.items()), len(record.jobs) + 1):
+            run(parent, name, JOB_ID + index, attempt=attempt)
+            self.assertEqual(record.statuses[parent], "ready")
+        self.assertEqual(record.ready[-1], container)
+        self.assertFalse(record.manifests)
+        return record, container
+
+    def test_real_server_depth_refuses_the_last_archive_without_storing_it(self) -> None:
+        inner = _archive({"fictitious.txt": b"An invented note."})
+        data = inner
+        for depth in range(limits.NESTING_DEPTH - 1, 0, -1):
+            data = _archive({f"level-{depth}.zip": data})
+        with running_server() as spool:
+            record, container = self.read_archive(spool, data)
+        parent = container
+        self.assertEqual([depth for _, _, depth in record.jobs], list(range(2, limits.NESTING_DEPTH)))
+        for child, _, _ in record.jobs:
+            self.assertEqual(record.links[parent], {0: (child, None)})
+            parent = child
+        self.assertEqual(record.links[parent], {0: (None, "nesting")})
+        self.assertEqual(record.ready, [child for child, _, _ in reversed(record.jobs)] + [container])
+        self.assertFalse(cas.object_path(hashlib.sha256(inner).hexdigest(), root=self.root).exists())
+
+    def test_real_server_member_refusals_leave_only_the_container_ready(self) -> None:
+        # A small ratio floor lets the invented repetitive member fit the server's scratch space.
+        bounds = replace(TEST_LIMITS, member_ratio_floor_bytes=1)
+        with running_server(bounds) as spool:
+            for reason, data in (
+                ("ratio", _archive({"long.txt": b"A" * (bounds.member_ratio * 64)})),
+                ("encrypted", _archive({"locked": b"Invented secret."}, encrypted="locked")),
+                ("path", _archive({"../outside": b"Invented path."})),
+                ("zeros", _archive({"blank": bytes(64)})),
+            ):
+                with self.subTest(reason=reason):
+                    record, container = self.read_archive(spool, data)
+                    self.assertEqual(record.links[container], {0: (None, reason)})
+                    self.assertEqual(record.jobs, [])
+                    self.assertEqual(record.ready, [container])
+
+    def test_real_server_mixed_archive_finishes_after_the_accepted_files(self) -> None:
+        files = {
+            "invented/first.txt": b"A leaf from an invented tree.",
+            "other/second.txt": b"Another invented leaf.",
+            "counts.csv": next(case.data for case in TYPE_CASES if case.format_key == "delimited"),
+            "nothing": b"", "blank": bytes(64),
+            "audio": next(case.data for case in TYPE_CASES if case.format_key == "wav"),
+            "locked": b"An invented secret.", "../outside": b"Invented path.",
+        }
+        with running_server() as spool:
+            record, container = self.read_archive(spool, _archive(files, encrypted="locked"))
+        accepted = [upload.document_id(hashlib.sha256(files[path]).hexdigest()) for path in list(files)[:3]]
+        self.assertEqual(record.ready, [*accepted, container])
+        self.assertEqual(set(record.statuses), {*accepted, container})
+        links = record.links[container]
+        self.assertEqual([links[i] for i in range(len(accepted))], [(child, None) for child in accepted])
+        reasons = ["empty", "zeros", "media", "encrypted", "path"]
+        self.assertEqual([links[i] for i in range(len(accepted), len(files))], [(None, reason) for reason in reasons])
+        self.assertEqual(Counter(reason for _, reason in links.values() if reason), Counter(reasons))
+
+    def test_real_server_word_package_alone_and_in_an_archive_stays_unlisted(self) -> None:
+        word = next(case.data for case in WORKBOOK_TYPE_CASES if case.name == "invented-word.txt")
+        digest, doc_id = self.store(word)
+        with running_server() as spool:
+            single = ContainerRecord()
+            self.server_job(spool, single, doc_id, digest, JOB_ID)
+            self.assert_failed(single, doc_id, digest, "unlisted")
+            self.assertFalse(single.links)
+            record, container = self.read_archive(spool, _archive({"invented.docx": word}))
+        self.assertEqual(record.links, {container: {0: (None, "unlisted")}})
+        self.assertEqual(record.jobs, [])
+        self.assertEqual(record.ready, [container])
+
+    def test_real_parse_server_three_text_members_finish_before_their_container(self) -> None:
+        # The names, text and job numbers belong to an invented upload.
+        files = {
+            "zeta.txt": "A note about an invented harbor.",
+            "invented/café.txt": "A second note about the fictional pier.",
+            "alpha.txt": "The invented boat came home.",
+        }
+        digest, container = self.store(_archive({path: body.encode() for path, body in files.items()}))
+        record = ContainerRecord()
+        record.statuses[container] = "processing"
+        with running_server() as spool:
+            run = partial(self.server_job, spool, record)
+
+            run(container, digest, JOB_ID)
+            self.assertEqual(record.statuses[container], "processing")
+            self.assertEqual(record.ready, [])
+            self.assertEqual(len(record.jobs), len(files))
+            expected = []
+            for body in files.values():
+                name = hashlib.sha256(body.encode()).hexdigest()
+                expected.append((upload.document_id(name), name, 2))
+            self.assertEqual(record.jobs, expected)
+            self.assertEqual(record.links[container], {i: (item[0], None) for i, item in enumerate(expected)})
+            self.assertEqual(record.sealed[container], (digest, JOB_ID))
+            for index, (child, name, depth) in enumerate(record.jobs, 1):
+                run(child, name, JOB_ID + index, depth=depth)
+                self.assertEqual(record.statuses[child], "ready")
+                self.assertEqual(record.statuses[container], "processing")
+                if index == len(files) - 1:
+                    run(container, digest, JOB_ID + len(files) + 1, attempt=JOB_ID)
+                    self.assertEqual(record.statuses[container], "processing")
+                    self.assertIn(container, record.manifests)
+                    self.assertNotIn(container, record.canonical)
+            run(container, digest, JOB_ID + len(files) + 2, attempt=JOB_ID)
+        self.assertEqual(record.ready, [child for child, _, _ in expected] + [container])
+        self.assertEqual(record.statuses[container], "ready")
+        self.assertNotIn(container, record.manifests)
+        text = cas.get(RealHost(), record.canonical[container], root=self.root)
+        assert isinstance(text, bytes)
+        listing = text.decode()
+        self.assertEqual(listing, "\n".join((
+            "This zip archive holds 3 files. GIDEON read 3 and did not read 0.", *files,
+        )))
+        for position, path in enumerate(files):
+            start, end = record.offsets[container, position]
+            self.assertEqual(listing[start:end], path)
+        self.assertEqual(list(self.staging.iterdir()), [])
+
     def test_real_parse_server_produces_the_canonical_object(self) -> None:
         record = FakeRecord()
         with running_server() as spool:
@@ -524,10 +794,21 @@ class UploadJob(unittest.TestCase):
                         counter_loader=self.counter, clock=lambda: NOW,
                     )
                     self.assertTrue(record.closed)
-                    self.assertEqual(len(record.transactions), 4 if isinstance(case.verdict, allowlist.AcceptedType) else 3)
                     self.assertEqual(list((spool / "scratch").iterdir()), [])
                     self.assertEqual(list(self.staging.iterdir()), [])
-                    if isinstance(case.verdict, allowlist.AcceptedType):
+                    # The invented PDF has only a signature. The dev child has no PDF libraries.
+                    if case.format_key == "pdf":
+                        self.assertEqual(len(record.transactions), 3)
+                        self.assert_failed(record, doc_id, sha256, upload.PARSE_ROW_REASONS["reader"])
+                        continue
+                    document = isinstance(case.verdict, allowlist.AcceptedType) and not case.verdict.container
+                    self.assertEqual(len(record.transactions), 4 if document else 3)
+                    if isinstance(case.verdict, str):
+                        self.assert_failed(record, doc_id, sha256, case.verdict)
+                    elif case.verdict.container:
+                        # The fixture has a zip signature alone, so the reader cannot open it.
+                        self.assert_failed(record, doc_id, sha256, upload.PARSE_ROW_REASONS["damaged"])
+                    else:
                         expected_rows = (
                             (1, "Invented\tCount"), (3, "FICTITIOUS_SHEET_CELL_SENTINEL\nnote\t007"),
                         ) if case.format_key == "delimited" else ()
@@ -558,8 +839,6 @@ class UploadJob(unittest.TestCase):
                         self.assertNotIn("FICTITIOUS_SHEET_CELL_SENTINEL", log)
                         self.assertNotIn("FICTITIOUS_SHEET_CELL_SENTINEL", repr(finished))
                         self.assertNotIn(case.name, log)
-                    else:
-                        self.assert_failed(record, doc_id, sha256, case.verdict)
         finished_ids = [
             parameters[0]
             for record in records for transaction in record.transactions
@@ -569,12 +848,21 @@ class UploadJob(unittest.TestCase):
         self.assertCountEqual(finished_ids, [
             upload.document_id(hashlib.sha256(case.data).hexdigest()) for case in TYPE_CASES
         ])
-        accepted = [case.verdict for case in TYPE_CASES if isinstance(case.verdict, allowlist.AcceptedType)]
-        self.assertEqual(self.counter.call_count, len(accepted))
         expected_counts = Counter(
             ("filetype", case.verdict if isinstance(case.verdict, str) else "success") for case in TYPE_CASES
         )
-        expected_counts.update((entry.reader_key, "success") for entry in accepted)
+        ready = 0
+        for case in TYPE_CASES:
+            if isinstance(case.verdict, allowlist.AcceptedType):
+                if case.format_key == "pdf":
+                    outcome = "reader"
+                elif case.verdict.container:
+                    outcome = "damaged"
+                else:
+                    outcome = "success"
+                expected_counts[case.verdict.reader_key, outcome] += 1
+                ready += int(outcome == "success")
+        self.assertEqual(self.counter.call_count, ready)
         counts = self.measures.snapshot().counts
         self.assertEqual({key: count for key, count in counts.items() if count}, dict(expected_counts))
 
@@ -636,6 +924,47 @@ class UploadJob(unittest.TestCase):
         self.counter.assert_not_called()
         self.assertTrue(record.closed)
 
+    def test_archive_paths_and_text_stay_out_of_logs_failures_and_record_arguments(self) -> None:
+        path_marker = "FICTITIOUS_MEMBER_PATH_SENTINEL"
+        path = f"folder/{path_marker}.txt"
+        data = _archive({path: MARKER.encode()})
+        # A joined copy reaches the same reader and gives the client an exception to report.
+        digest, damaged_id = self.store(data + data)
+        damaged = ContainerRecord()
+        worker_output = io.StringIO()
+        server_logs: list[str] = []
+        root_logger = logging.getLogger()
+        handlers, level = root_logger.handlers[:], root_logger.level
+        try:
+            logs.install_handler(worker_output)
+            with running_server(logs=server_logs) as spool:
+                record, container = self.read_archive(spool, data)
+                self.server_job(spool, damaged, damaged_id, digest, JOB_ID)
+        finally:
+            root_logger.handlers[:] = handlers
+            root_logger.setLevel(level)
+
+        self.assert_failed(damaged, damaged_id, digest, upload.PARSE_ROW_REASONS["damaged"])
+        self.assertEqual([error.reason for error in self.parse_exceptions], ["damaged"])
+        self.assertIn("reader=zip", "\n".join(server_logs))
+        self.assertIn(f"doc_id={container}", worker_output.getvalue())
+        self.assertEqual(len(record.jobs), 1)
+        child = record.jobs[0][0]
+        self.assertEqual(cas.get(RealHost(), record.canonical[child], root=self.root), MARKER.encode())
+        listing = cas.get(RealHost(), record.canonical[container], root=self.root)
+        assert isinstance(listing, bytes)
+        self.assertIn(path, listing.decode().splitlines())
+        self.assertNotIn(MARKER.encode(), listing)
+        for query in (members.MEMBER_PUT_SQL, members.MEMBER_SEAL_SQL):
+            self.assertEqual(sum(sql == query for transaction in record.transactions for sql, _ in transaction), 1)
+        for surface in (
+            worker_output.getvalue(), *server_logs, repr(record.jobs), repr(record.sealed),
+            repr(record.transactions), repr(damaged.transactions),
+            *(value for error in self.parse_exceptions for value in (error.reason, str(error), repr(error))),
+        ):
+            self.assertNotIn(path_marker, surface)
+            self.assertNotIn(MARKER, surface)
+
     def test_content_is_absent_from_both_services_on_success_and_refusal(self) -> None:
         """The job receives no file name by construction."""
 
@@ -647,21 +976,6 @@ class UploadJob(unittest.TestCase):
         marked.write_bytes(media.data + MARKER.encode())
         marked_sha256, marked_doc_id = self.store(marked.read_bytes())
         ready, refused, marked_refused = FakeRecord(), FakeRecord(), FakeRecord()
-        failures: list[ParseFailure] = []
-
-        def observe_parse(
-            sockets: tuple[Path, ...], client_directory: Path, reader: str,
-            source: BinaryIO, destination: Path, *, deadline: float, clock: Callable[[], float],
-        ) -> Usage:
-            try:
-                return parsing.parse_file(
-                    sockets, client_directory, reader, source, destination,
-                    deadline=deadline, clock=clock, measures=self.measures,
-                )
-            except ParseFailure as failure:
-                failures.append(failure)
-                raise
-
         worker_output = io.StringIO()
         server_logs: list[str] = []
         root_logger = logging.getLogger()
@@ -676,7 +990,7 @@ class UploadJob(unittest.TestCase):
                 ):
                     upload.ingest(
                         self.root, (spool / "spool" / "parse.sock",), spool / "private",
-                        doc_id, sha256, JOB_ID, record, parse_call=observe_parse,
+                        doc_id, sha256, JOB_ID, record, parse_call=self.observe_parse,
                         counter_loader=self.counter, clock=lambda: NOW,
                     )
                     self.assertTrue(record.closed)
@@ -697,7 +1011,7 @@ class UploadJob(unittest.TestCase):
         self.assert_failed(marked_refused, marked_doc_id, marked_sha256, media.verdict)
         self.assertEqual(len(refused.transactions), 3)
         self.assertEqual(len(marked_refused.transactions), 3)
-        self.assertEqual([failure.reason for failure in failures], [reason, media.verdict])
+        self.assertEqual([failure.reason for failure in self.parse_exceptions], [reason, media.verdict])
         worker_log = worker_output.getvalue()
         server_log = "\n".join(server_logs)
         self.assertIn(f"doc_id={self.doc_id} state=ready", worker_log)
@@ -709,7 +1023,7 @@ class UploadJob(unittest.TestCase):
         self.assertIn(f"reader=filetype reason={media.verdict}", server_log)
         for surface in (
             worker_log, server_log,
-            *(surface for failure in failures for surface in (failure.reason, str(failure), repr(failure))),
+            *(surface for failure in self.parse_exceptions for surface in (failure.reason, str(failure), repr(failure))),
             repr(ready.transactions), repr(refused.transactions), repr(marked_refused.transactions),
         ):
             self.assertNotIn(MARKER, surface)
@@ -740,21 +1054,6 @@ class UploadJob(unittest.TestCase):
         sha256, doc_id = self.store(original.getvalue())
         refused_sha256, refused_doc_id = self.store(corrupt.getvalue())
         ready, refused = FakeRecord(), FakeRecord()
-        failures: list[ParseFailure] = []
-
-        def observe_parse(
-            sockets: tuple[Path, ...], client_directory: Path, reader: str,
-            source: BinaryIO, destination: Path, *, deadline: float, clock: Callable[[], float],
-        ) -> Usage:
-            try:
-                return parsing.parse_file(
-                    sockets, client_directory, reader, source, destination,
-                    deadline=deadline, clock=clock, measures=self.measures,
-                )
-            except ParseFailure as failure:
-                failures.append(failure)
-                raise
-
         worker_output = io.StringIO()
         server_logs: list[str] = []
         root_logger = logging.getLogger()
@@ -767,7 +1066,7 @@ class UploadJob(unittest.TestCase):
                 ):
                     upload.ingest(
                         self.root, (spool / "spool" / "parse.sock",), spool / "private",
-                        identifier, digest, JOB_ID, record, parse_call=observe_parse,
+                        identifier, digest, JOB_ID, record, parse_call=self.observe_parse,
                         counter_loader=self.counter, clock=lambda: NOW,
                     )
                     self.assertTrue(record.closed)
@@ -795,7 +1094,7 @@ class UploadJob(unittest.TestCase):
 
         self.assert_failed(refused, refused_doc_id, refused_sha256, "unparseable")
         self.assertEqual(len(refused.transactions), 3)
-        self.assertEqual([failure.reason for failure in failures], ["reader"])
+        self.assertEqual([failure.reason for failure in self.parse_exceptions], ["reader"])
         worker_log = worker_output.getvalue()
         server_log = "\n".join(server_logs)
         accepted = allowlist.ACCEPTED_TYPES["sheet"]
@@ -807,7 +1106,7 @@ class UploadJob(unittest.TestCase):
         self.assertIn(f"reader={accepted.reader_key} reason=reader", server_log)
         for surface in (
             worker_log, server_log,
-            *(surface for failure in failures for surface in (failure.reason, str(failure), repr(failure))),
+            *(surface for failure in self.parse_exceptions for surface in (failure.reason, str(failure), repr(failure))),
             repr(ready.transactions), repr(refused.transactions), json.dumps(attrs),
         ):
             for mark in (sheet_marker, cell_marker, formula_marker):
@@ -859,11 +1158,12 @@ class UploadJob(unittest.TestCase):
 
     def test_every_parse_reason_ends_the_row_by_its_mapped_reason(self) -> None:
         expected = {
-            **{reason: reason for reason in BOUND_REASONS | allowlist.REFUSAL_REASONS | {"undecodable"}},
+            **{reason: reason for reason in BOUND_REASONS | READER_REFUSAL_REASONS},
             "reader": "unparseable", "busy": "deadline",
             "cancelled": "interrupted", "invalid": "interrupted", "local": "interrupted",
         }
         self.assertEqual(expected.keys(), REASON_CODES.keys())
+        self.assertEqual(upload.PARSE_ROW_REASONS, expected)
         for reason, row_reason in expected.items():
             with self.subTest(reason=reason), self.assertLogs(upload.__name__, level="INFO") as output:
                 self.parse_failures = {"filetype": ParseFailure(reason)}
@@ -900,6 +1200,70 @@ class UploadJob(unittest.TestCase):
         self.run_job(record)
         self.assert_failed(record, self.doc_id, self.sha256, "interrupted")
         self.counter.assert_called_once_with(pipeline.PIPELINES[pipeline.PIPELINE_VERSION].tokenizer, upload.MODELS_ROOT)
+
+    def pdf_wire(self) -> bytes:
+        accepted = allowlist.ACCEPTED_TYPES["pdf"]
+        wire = io.BytesIO()
+        writer = pagewire.PageWriter(wire, limits.PDF_OUTPUT_BYTES)
+        for item in (
+            pagewire.Header(2, encrypted=True, repaired=False),
+            pagewire.Page(1, pagewire.Signals(len(MARKER), 0, 0, 0, 0, 0, 0), False, text=MARKER),
+            pagewire.Page(2, pagewire.Signals(0, 0, 0, 0, 0, 0, 0), True, cause="decode"),
+            pagewire.Closing(2, 1, len(MARKER) + 2),
+        ):
+            writer.write(item)
+        self.parse_outputs = {"filetype": accepted.key.encode("ascii"), accepted.reader_key: wire.getvalue()}
+        return wire.getvalue()
+
+    def test_pdf_ready_stores_the_text_section_and_file_page_anchors(self) -> None:
+        self.pdf_wire()
+        record = FakeRecord()
+        with self.assertLogs(upload.__name__, level="INFO") as logged:
+            self.run_job(record)
+        text = MARKER + "\n\n"
+        digest = hashlib.sha256(text.encode()).hexdigest()
+        self.assertEqual(cas.get(RealHost(), digest, root=self.root), text.encode())
+        finished = record.transactions[-1]
+        self.assertEqual(finished[0], (
+            upload.FINISH_READY_SQL, (self.doc_id, JOB_ID, self.sha256, digest, NOW),
+        ))
+        section, = [row for sql, row in finished if sql == documents.SECTION_SQL]
+        self.assertEqual(section[4:], ("unknown", "none", 0, len(text), None, None, None))
+        anchors = [row for sql, row in finished if sql == documents.ANCHOR_SQL]
+        ranges = ((0, len(text) - 1), (len(text) - 1, len(text)))
+        for number, (row, (start, end)) in enumerate(zip(anchors, ranges, strict=True), 1):
+            expected_id = documents.anchor_id(
+                self.doc_id, pipeline.PIPELINE_VERSION, "pdf_page", "file", start, end,
+            )
+            self.assertEqual(row[:7], (
+                expected_id, self.doc_id, pipeline.PIPELINE_VERSION, "pdf_page", str(number), start, end,
+            ))
+            payload = row[7]
+            assert isinstance(payload, str)
+            self.assertEqual(json.loads(payload)["scheme"], "file")
+        log = "\n".join(logged.output)
+        self.assertIn(f"state=ready type={allowlist.ACCEPTED_TYPES['pdf'].key}", log)
+        self.assertIn(
+            "anchors=2 pages=2 unread=1 class_typed=1 class_typed-picture=0 "
+            "class_scan-text-layer=0 class_scan-no-text-layer=0 class_stamp-only=0 "
+            "class_blank=0 class_unread=1 encrypted=1 repaired=0 seconds=", log,
+        )
+        self.assertNotIn(MARKER, log)
+        self.assertNotIn(MARKER, repr(finished))
+
+    def test_refused_page_wire_interrupts_before_reserve(self) -> None:
+        wire = self.pdf_wire()
+        for data, ceiling in ((wire[:-1], limits.PDF_OUTPUT_BYTES), (wire, len(wire) - 1)):
+            with self.subTest(ceiling=ceiling), patch.object(limits, "PDF_OUTPUT_BYTES", ceiling):
+                self.parse_outputs[allowlist.ACCEPTED_TYPES["pdf"].reader_key] = data
+                record = FakeRecord()
+                with self.assertLogs(upload.__name__, level="INFO") as logged:
+                    self.run_job(record)
+                self.assert_failed(record, self.doc_id, self.sha256, "interrupted")
+                self.assertEqual(len(record.transactions), 3)
+                self.assertNotIn(MARKER, "\n".join(logged.output))
+                self.assertEqual([path for path in self.root.rglob("*") if path.is_file()],
+                                 [cas.object_path(self.sha256, self.root)])
 
     def test_sheet_wire_refusals_end_the_attempt_and_remove_the_output(self) -> None:
         accepted = allowlist.ACCEPTED_TYPES["sheet"]

@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Final
 
-ALLOWLIST_VERSION: Final = 2
+ALLOWLIST_VERSION: Final = 4
 
 
 @dataclass(frozen=True)
@@ -13,6 +13,7 @@ class AcceptedType:
     key: str
     reader_key: str
     words: str
+    container: bool = False
 
 
 Verdict = AcceptedType | str
@@ -21,6 +22,8 @@ ACCEPTED_TYPES: Final[Mapping[str, AcceptedType]] = MappingProxyType(
     {
         "text": AcceptedType("text", "text", "plain text files"),
         "sheet": AcceptedType("sheet", "sheet", "Excel (.xlsx) and CSV spreadsheets"),
+        "pdf": AcceptedType("pdf", "pdf", "PDF files"),
+        "zip": AcceptedType("zip", "zip", "zip archives", container=True),
     }
 )
 
@@ -36,6 +39,7 @@ FORMAT_VERDICTS: Final[Mapping[str, Verdict]] = MappingProxyType(
         "text": ACCEPTED_TYPES["text"],
         "delimited": ACCEPTED_TYPES["sheet"],
         "ooxml-sheet": ACCEPTED_TYPES["sheet"],
+        "pdf": ACCEPTED_TYPES["pdf"],
         "empty": "empty",
         "zeros": "zeros",
         "avi": "media",
@@ -94,8 +98,9 @@ FORMAT_VERDICTS: Final[Mapping[str, Verdict]] = MappingProxyType(
         "pgp": "encrypted",
         "age": "encrypted",
         "openssl-salted": "encrypted",
-        "pdf": "unlisted",
-        "zip": "unlisted",
+        "ooxml-package": "unlisted",
+        "opendocument": "unlisted",
+        "zip": ACCEPTED_TYPES["zip"],
         "7z": "unlisted",
         "rar": "unlisted",
         "gzip": "unlisted",

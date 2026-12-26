@@ -21,6 +21,8 @@ from gideon.turn.citation import (
     NAMED_SECTIONS,
     SECTION_FORMS,
     SECTION_LABELS,
+    FamilyNames,
+    read_family_names,
     select_reporter_cite,
 )
 from gideon.turn.generation import Connect
@@ -36,12 +38,13 @@ TYPED_BY: Final = ("row", "flag", "element", "line", "markup", "none")
 SECTION_READ_TYPES: Final = frozenset({"footnote", *NAMED_SECTIONS})
 _OPINIONS_SQL: Final = (
     "SELECT doc_id, case_name, court, decided_date, decided_date_is_approximate, docket, precedential, "
-    "reporter_cites, cluster_id, author, en_banc, decided_date_contradicted "
+    "reporter_cites, cluster_id, author, en_banc, decided_date_contradicted, caption_family_names "
     "FROM public.opinions WHERE doc_id = ANY(%s)"
 )
 _SIBLINGS_SQL: Final = (
     "SELECT o.doc_id, s.cluster_id, s.case_name, s.precedential, s.reporter_cites, "
-    "(SELECT max(c.char_end) FROM public.chunks AS c WHERE c.doc_id = s.doc_id AND c.pipeline = %s) "
+    "(SELECT max(c.char_end) FROM public.chunks AS c WHERE c.doc_id = s.doc_id AND c.pipeline = %s), "
+    "s.caption_family_names "
     "FROM public.opinions AS o "
     "JOIN public.documents AS d ON d.doc_id = o.doc_id "
     "JOIN public.opinions AS s ON s.court = o.court AND s.docket = o.docket AND s.decided_date = o.decided_date "
@@ -77,6 +80,7 @@ class OpinionHeader:
     cluster_id: int
     author: str | None = field(repr=False)
     en_banc: bool | None = field(repr=False)
+    family_names: FamilyNames | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,6 +93,7 @@ class CaseFacts:
     precedential: str
     reporter_cites: tuple[str, ...] = field(repr=False)
     borrowed: bool
+    family_names: FamilyNames | None = field(default=None, repr=False)
 
 
 type _Sibling = tuple[CaseFacts, int | None]
@@ -136,11 +141,11 @@ class EvidenceRecord:
 def _headers(rows: Sequence[tuple[object, ...]], requested: set[str]) -> dict[str, OpinionHeader]:
     headers: dict[str, OpinionHeader] = {}
     for row in rows:
-        if not isinstance(row, tuple) or len(row) != 12:
+        if not isinstance(row, tuple) or len(row) != 13:
             raise TurnFailure(State.RECORD_REPLY_INVALID, "opinions")
         (
             doc_id, case_name, court_id, decided_date, approximate, docket,
-            precedential, reporter_cites, cluster_id, author, en_banc, contradicted,
+            precedential, reporter_cites, cluster_id, author, en_banc, contradicted, family_names,
         ) = row
         if not (
             isinstance(doc_id, str) and doc_id in requested and doc_id not in headers
@@ -159,12 +164,17 @@ def _headers(rows: Sequence[tuple[object, ...]], requested: set[str]) -> dict[st
         ):
             raise TurnFailure(State.RECORD_REPLY_INVALID, "opinions")
         omit_date = approximate or contradicted
+        try:
+            names = read_family_names(family_names)
+        except ValueError as exc:
+            raise TurnFailure(State.RECORD_REPLY_INVALID, "opinions") from exc
         headers[doc_id] = OpinionHeader(
             case_name=case_name or None, court_id=court_id, year=None if omit_date else decided_date.year,
             docket=docket, precedential=precedential, reporter_cites=tuple(reporter_cites),
             decided_date=None if omit_date else decided_date, cluster_id=cluster_id,
             author=author if author and author.strip() else None,
             en_banc=en_banc,
+            family_names=names,
         )
     if headers.keys() != requested:
         raise TurnFailure(State.RECORD_REPLY_INVALID, "opinions")
@@ -174,9 +184,9 @@ def _headers(rows: Sequence[tuple[object, ...]], requested: set[str]) -> dict[st
 def _siblings(rows: Sequence[tuple[object, ...]], requested: set[str]) -> dict[str, list[_Sibling]]:
     siblings: dict[str, list[_Sibling]] = defaultdict(list)
     for row in rows:
-        if not isinstance(row, tuple) or len(row) != 6:
+        if not isinstance(row, tuple) or len(row) != 7:
             raise TurnFailure(State.RECORD_REPLY_INVALID, "opinions")
-        doc_id, cluster_id, case_name, precedential, reporter_cites, length = row
+        doc_id, cluster_id, case_name, precedential, reporter_cites, length, family_names = row
         if not (
             isinstance(doc_id, str) and doc_id in requested
             and type(cluster_id) is int
@@ -187,7 +197,11 @@ def _siblings(rows: Sequence[tuple[object, ...]], requested: set[str]) -> dict[s
             and (length is None or (type(length) is int and length > 0))
         ):
             raise TurnFailure(State.RECORD_REPLY_INVALID, "opinions")
-        facts = CaseFacts(str(cluster_id), cluster_id, case_name or None, precedential, tuple(reporter_cites), True)
+        try:
+            names = read_family_names(family_names)
+        except ValueError as exc:
+            raise TurnFailure(State.RECORD_REPLY_INVALID, "opinions") from exc
+        facts = CaseFacts(str(cluster_id), cluster_id, case_name or None, precedential, tuple(reporter_cites), True, names)
         siblings[doc_id].append((facts, length))
     return siblings
 
@@ -196,6 +210,7 @@ def _cases(headers: Mapping[str, OpinionHeader], siblings: Mapping[str, list[_Si
     cases = {
         doc_id: CaseFacts(
             str(header.cluster_id), header.cluster_id, header.case_name, header.precedential, header.reporter_cites, False,
+            header.family_names,
         )
         for doc_id, header in headers.items()
     }

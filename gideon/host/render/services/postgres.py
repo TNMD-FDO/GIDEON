@@ -8,6 +8,7 @@ from gideon.host.render import RenderInputs
 from gideon.host.render.pgbackrest import (
     PG_BACKREST_CONF_PATH,
     PGDATA,
+    POSTGRES_ENV_FILE,
     REPOSITORY_PATH,
     STANZA,
 )
@@ -82,6 +83,7 @@ class PostgresService(ServiceDefinition):
         return {
             "image": reference(target, image_pin(inputs, "postgres")),
             "restart": "unless-stopped",
+            "env_file": [dict(entry) for entry in POSTGRES_ENV_FILE],
             "environment": {
                 "POSTGRES_PASSWORD_FILE": "/run/secrets/postgres_superuser_password",
                 "PGDATA": PGDATA,

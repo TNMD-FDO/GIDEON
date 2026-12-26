@@ -100,6 +100,17 @@ class Comparison(unittest.TestCase):
         self.assertEqual(result.dropped, ("extraction-004",))
         self.assertTrue(result.stale)
 
+    def test_a_new_failing_candidate_makes_the_reference_stale_without_a_regression(self) -> None:
+        existing, candidate = "research-qa-801", "research-qa-802"
+        previous = replace(_file(cases={existing: "pass"}), slice="research-qa-retrieval")
+        result = reference.compare_reference(
+            reference.SliceReference((previous,)), {existing: "pass", candidate: "fail"}, VERSION,
+        )
+        self.assertEqual(result.new, (candidate,))
+        self.assertEqual(result.outcome, "stale")
+        self.assertTrue(result.stale)
+        self.assertEqual(result.regressed, ())
+
     def test_left_out_ids_are_on_no_comparison_list(self) -> None:
         kept, omitted, missing, added = LISTS["cases"]
         previous = reference.SliceReference((_file(cases={kept: "pass", omitted: "fail", missing: "pass"}),))
@@ -463,6 +474,27 @@ class Reader(unittest.TestCase):
         self.assertIsNone(result.reference)
         self.assertTrue(any("hardware_profile disagrees" in finding.rule for finding in result.findings))
         self.assertTrue(any(finding.file.endswith("other.json") for finding in result.findings))
+
+    def test_a_candidate_list_requires_its_own_file_beside_an_existing_reference(self) -> None:
+        name = "research-qa-retrieval"
+        existing = replace(_file(cases={"research-qa-801": "pass"}), slice=name)
+        candidate = replace(_file("candidates", cases={"research-qa-802": "pass"}), slice=name)
+        lists = {entry.list: tuple(entry.cases) for entry in (existing, candidate)}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _write(root, existing)
+            partial = reference.read_reference(root, name, lists, VERSION)
+            path = _write(root, candidate)
+            complete = reference.read_reference(root, name, lists, VERSION)
+
+        self.assertIsNone(partial.reference)
+        self.assertEqual(
+            [(finding.file, finding.rule) for finding in partial.findings],
+            [(path.relative_to(root).as_posix(), "id list has no reference file (partial reference)")],
+        )
+        self.assertEqual(complete.findings, ())
+        assert complete.reference is not None
+        self.assertCountEqual(complete.reference.files, (existing, candidate))
 
     def test_partial_reference_is_malformed_not_absent(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

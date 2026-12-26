@@ -25,6 +25,9 @@ OUTCOMES: Final = ("new", "changed", "unchanged", "stale")
 BATCH_SIZE: Final = 100
 # exempt: a safety margin over the frontend whole-second stamp, deciding no answer.
 CONFIRMATION_MARGIN_SECONDS: Final = 5
+# exempt: an operational starting value covering a weekly look at the counts, deciding no answer.
+UNREADABLE_HOLD_NIGHTS: Final = 7
+UNREADABLE_HOLD_SECONDS: Final = UNREADABLE_HOLD_NIGHTS * 24 * 60 * 60
 
 _UNSAFE_TEXT: Final = re.compile(r"[\x00\ud800-\udfff]")
 # PostgreSQL bigint is a signed 64-bit integer.
@@ -106,6 +109,7 @@ class CaptureResult:
     stale: int = 0
     unreadable: int = 0
     uncopied: int = 0
+    released: int = 0
     confirmed: Mapping[str, int] = field(default_factory=lambda: MappingProxyType({}), repr=False)
     uncopied_ids: frozenset[str] = field(default_factory=frozenset, repr=False)
     seen: frozenset[str] = field(default_factory=frozenset, repr=False)
@@ -113,15 +117,17 @@ class CaptureResult:
     complete: bool = field(default=False, repr=False)
     swept_chats: frozenset[str] = field(default_factory=frozenset, repr=False)
     problem: Problem | None = field(default=None, repr=False)
+    released_stamps: Mapping[str, int] = field(default_factory=lambda: MappingProxyType({}), repr=False)
 
 
 @dataclass(frozen=True, slots=True, repr=False)
 class _Rating:
-    """A readable rating with an optional turn and its absent chat, if any."""
+    """A stamped rating with an optional turn and its absent chat, if known."""
 
     updated_at: int
     absent_chat_id: str | None
     turn: KeptTurn | None
+    readable: bool = True
 
 
 def _json_object(line: str) -> Mapping[str, object] | None:
@@ -145,23 +151,23 @@ def _valid_text(value: object) -> TypeGuard[str | None]:
 
 
 def _decode_rating(row: Mapping[str, object], rating_id: str) -> _Rating | None:
-    if (
-        owuifeedbackshapes.UNREADABLE_KEY in row
-        or row.get(owuifeedbackshapes.MODEL_ID_KEY) != owui.LEGAL_PIPE_ID
-    ):
-        return None
     updated_at = row.get(owuifeedbackshapes.UPDATED_AT_KEY)
+    if not _is_epoch_second(updated_at):
+        return None
+    if owuifeedbackshapes.UNREADABLE_KEY in row:
+        return _Rating(updated_at, None, None, readable=False)
+    if row.get(owuifeedbackshapes.MODEL_ID_KEY) != owui.LEGAL_PIPE_ID:
+        return None
     raw_chat_id = row.get(owuifeedbackshapes.CHAT_ID_KEY)
     chat_id = _id(raw_chat_id)
     chat_present = row.get(owuifeedbackshapes.CHAT_PRESENT_KEY)
     if (
-        not _is_epoch_second(updated_at)
-        or owuifeedbackshapes.CHAT_PRESENT_KEY not in row
+        owuifeedbackshapes.CHAT_PRESENT_KEY not in row
         or (chat_present is not None and not isinstance(chat_present, bool))
         or (raw_chat_id is None) != (chat_present is None)
         or (chat_present is False and chat_id is None)
     ):
-        return None
+        return _Rating(updated_at, None, None, readable=False)
 
     absent_chat_id = chat_id if chat_present is False else None
     thumb = owuifeedbackshapes.decode_rating(row.get(owuifeedbackshapes.RATING_KEY))
@@ -172,7 +178,7 @@ def _decode_rating(row: Mapping[str, object], rating_id: str) -> _Rating | None:
     question = row.get(owuifeedbackshapes.QUESTION_KEY)
     answer = row.get(owuifeedbackshapes.ANSWER_KEY)
     if not _is_epoch_second(created_at) or not _valid_text(question) or not _valid_text(answer):
-        return None
+        return _Rating(updated_at, absent_chat_id, None, readable=False)
     turn = KeptTurn(
         rating_id=rating_id,
         chat_id=chat_id,
@@ -227,11 +233,16 @@ def run_psql(host: Host, argv: Sequence[str], sql: str, action: str, fix: str) -
     return result.stdout
 
 
-def _write_script(batch: Sequence[KeptTurn]) -> str:
-    payload = json.dumps([asdict(turn) for turn in batch], ensure_ascii=True, separators=(",", ":"))
+def bind_script(statement: str, payload: object) -> str:
+    encoded = json.dumps(payload, ensure_ascii=True, separators=(",", ":"))
     # psql unescapes each quoted argument before binding it to the statement.
-    argument = payload.replace("\\", "\\\\").replace("'", "''")
-    return f"{_WRITE_STATEMENT}\n\\bind '{argument}'\n\\g\n"
+    argument = encoded.replace("\\", "\\\\").replace("'", "''")
+    statement = statement.removesuffix("\n")
+    return f"{statement}\n\\bind '{argument}'\n\\g\n"
+
+
+def _write_script(batch: Sequence[KeptTurn]) -> str:
+    return bind_script(_WRITE_STATEMENT, [asdict(turn) for turn in batch])
 
 
 def _write_outcomes(stdout: str, expected: Mapping[str, int]) -> dict[str, str] | None:
@@ -251,7 +262,10 @@ def capture(
     boundary: int,
     read_swept_chats: Callable[[frozenset[str]], frozenset[str] | Problem],
 ) -> CaptureResult:
-    """Copy Legal ratings within the interval and confirm settled ratings."""
+    """Copy Legal ratings and confirm settled ratings.
+
+    The copy boundary is the later of the interval cutoff and the switch.
+    """
 
     fix = f"Run {stack.logs_fix(rendered_dir, POSTGRES_SERVICE)}, then retry."
     read_argv = psql_argv(rendered_dir, SUPERUSER, FRONTEND_DATABASE)
@@ -269,8 +283,11 @@ def capture(
     if not _is_epoch_second(read_second):
         return CaptureResult(problem=Problem("kept turn read returned no valid database clock", fix))
     confirm_before = read_second - CONFIRMATION_MARGIN_SECONDS
+    release_before = read_second - UNREADABLE_HOLD_SECONDS
     ratings, seen, complete = _decode_ratings(rows)
-    unrated = frozenset(rating_id for rating_id, rating in ratings.items() if rating.turn is None)
+    unrated = frozenset(
+        rating_id for rating_id, rating in ratings.items() if rating.readable and rating.turn is None
+    )
     absent_chats = frozenset(
         rating.absent_chat_id for rating in ratings.values() if rating.absent_chat_id is not None
     )
@@ -285,12 +302,19 @@ def capture(
         swept_chats = absent_chats & swept
 
     confirmed: dict[str, int] = {}
+    released: dict[str, int] = {}
     uncopied_ids: set[str] = set()
     to_copy: list[KeptTurn] = []
     for rating_id, rating in ratings.items():
         absent_chat = rating.absent_chat_id
         # Without the swept-chat answer, a rating whose chat is gone waits for the next night.
         if absent_chat is not None and isinstance(swept, Problem):
+            continue
+        # An unreadable rating is never confirmed; once its stamp is past the hold,
+        # the sweep's own rules decide it, so its row cannot outlive retention.
+        if not rating.readable:
+            if rating.updated_at < release_before:
+                released[rating_id] = rating.updated_at
             continue
         turn = rating.turn
         if (
@@ -325,7 +349,8 @@ def capture(
 
     return CaptureResult(
         read=len(rows), new=counts["new"], changed=counts["changed"], unchanged=counts["unchanged"],
-        stale=counts["stale"], unreadable=len(rows) - len(ratings), uncopied=len(uncopied_ids),
-        confirmed=MappingProxyType(confirmed), uncopied_ids=frozenset(uncopied_ids),
-        seen=seen, unrated=unrated, complete=complete, swept_chats=swept_chats, problem=problem,
+        stale=counts["stale"], unreadable=len(rows) - sum(rating.readable for rating in ratings.values()),
+        uncopied=len(uncopied_ids), released=len(released), confirmed=MappingProxyType(confirmed),
+        uncopied_ids=frozenset(uncopied_ids), seen=seen, unrated=unrated, complete=complete,
+        swept_chats=swept_chats, problem=problem, released_stamps=MappingProxyType(released),
     )

@@ -192,7 +192,7 @@ def _signature_format(source: BinaryIO, rows: tuple[Signature, ...]) -> str | No
 
 
 def _zip_format(source: BinaryIO) -> str:
-    """Identify phone reports and workbooks using the archive's member names alone."""
+    """Distinguish reports, workbooks and other document packages by member names alone."""
     try:
         with zipfile.ZipFile(source) as archive:
             names = archive.namelist()
@@ -207,6 +207,10 @@ def _zip_format(source: BinaryIO) -> str:
         return "phone-report"
     if "[Content_Types].xml" in names and "xl/workbook.xml" in names:
         return "ooxml-sheet"
+    if "[Content_Types].xml" in names:
+        return "ooxml-package"
+    if "mimetype" in names and "META-INF/manifest.xml" in names:
+        return "opendocument"
     return "zip"
 
 

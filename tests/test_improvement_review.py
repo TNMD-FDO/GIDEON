@@ -382,7 +382,7 @@ class ReviewCases(unittest.TestCase):
     def test_only_the_oldest_turn_is_shown_until_the_reviewer_advances(self) -> None:
         self.host = ReviewFake(*TURNS)
         output = self.success("q\n")
-        rated_at = datetime.fromtimestamp(OLDEST["created_at"], UTC).isoformat().replace("+00:00", "Z")
+        rated_at = sections.utc_time(OLDEST["created_at"])
         self.assertIn(f"Turn 1 of {len(TURNS)} | {OLDEST['thumb']} | down reason {OLDEST['reason']} | {rated_at} | {RATING}", output)
         self.assertIn(OLDEST["question"], output)
         self.assertIn(OLDEST["answer"], output)
@@ -941,6 +941,7 @@ class TurnJoinCases(unittest.TestCase):
         outcomes = get_args(Outcome)
         self.assertIn(turnjoin.TRIPPED_OUTCOME, outcomes)
         self.assertNotIn(turnjoin.UNNAMED_FAMILY, REFUSAL_BY_FAMILY)
+        self.assertNotIn(turnjoin.UNLISTED_FAMILY, REFUSAL_BY_FAMILY)
         self.assertEqual(turnjoin.read_refusal(None), turnjoin.RefusalReading(False, None))
 
         message, chat = OLDEST["message_id"], OLDEST["chat_id"]
@@ -953,6 +954,23 @@ class TurnJoinCases(unittest.TestCase):
 
         no_family = turnjoin.TurnRecord(message, chat, turnjoin.TRIPPED_OUTCOME, None, ())
         self.assertEqual(turnjoin.read_refusal(no_family), turnjoin.RefusalReading(True, "unnamed"))
+
+    def test_unlisted_family_is_replaced_even_when_the_turn_did_not_trip(self) -> None:
+        family = "fictitiousfamily"
+        self.assertNotIn(family, REFUSAL_BY_FAMILY)
+        message = OLDEST["message_id"]
+        for outcome in get_args(Outcome):
+            with self.subTest(outcome=outcome):
+                host = ReviewFake()
+                host.turn_log.append(dict(logged_turn(OLDEST, []), outcome=outcome, trip_family=family))
+                host.lock_host.locks[LOCK.path] = "fictitious reader lock"
+                records = turnjoin.read_records(host, RENDERED, [message])
+                assert not isinstance(records, report.Problem)
+                record = records[message]
+                self.assertEqual(record.trip_family, "unlisted")
+                self.assertNotIn(family, repr(record))
+                expected = "unlisted" if outcome == turnjoin.TRIPPED_OUTCOME else None
+                self.assertEqual(turnjoin.read_refusal(record), turnjoin.RefusalReading(True, expected))
 
     def test_batches_ids_in_one_call_and_retains_tripped_outcome_and_family(self) -> None:
         host = ReviewFake()
@@ -1019,7 +1037,7 @@ class ReviewPreconditions(unittest.TestCase):
                 self.refuses(ReviewFake(OLDEST), "outside any agent session", reads=[], terminals=terminals)
 
     def test_both_agent_harnesses_refuse_through_sudo_before_the_site(self) -> None:
-        for harness in ("claude", "codex"):
+        for harness in sorted(agentsession.HARNESS_NAMES):
             with self.subTest(harness=harness):
                 host = ReviewFake(OLDEST)
                 host.files[GRANDPARENT_STAT] = f"701 ({harness}) S 1 0 0\n"

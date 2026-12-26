@@ -273,6 +273,12 @@ class CiWorkflowTests(unittest.TestCase):
     def test_checked_in_workflow_follows_runner_contract(self) -> None:
         self.assertEqual(workflow_findings(self.workflow), [])
 
+    def test_pdf_page_contract_follows_the_built_image_contract(self) -> None:
+        steps = self.workflow["jobs"]["mirror-images"]["steps"]
+        commands = [step.get("run") for step in steps]
+        built = commands.index("python3 -m unittest tests/contract/built_images.py")
+        self.assertEqual(commands[built + 1], "python3 -m unittest tests/contract/pdf_pages.py")
+
     def test_frontend_contract_runs_the_three_modules_in_order(self) -> None:
         steps = self.workflow["jobs"]["frontend-contract"]["steps"]
         self.assertEqual([step["run"] for step in steps if "run" in step], [

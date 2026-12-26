@@ -41,6 +41,10 @@ Render produces the release's configuration, with `--diff` showing the changes b
 
 Apply brings the running stack into agreement with the site file and the release: it converges the stack, generates absent secrets, fetches the profile's models and the unserved ones, and verifies the services. A CSA runs it after editing `/etc/gideon/site.yaml`. It needs root, and it refuses while an evaluation holds the engine lock. An apply that recreates or finds down a service a user's turn passes through tells users that GIDEON is unavailable before it changes anything, and takes the announcement down when it exits. It also ends the Legal chat's description with its coverage line, the courts and case-law date of the installed corpus, or leaves the fixed description when no corpus is installed on the profile's line. Its stores step creates the empty search index and vector collection that uploaded documents will fill and serves them when none is served yet; it refuses rather than replace one that exists with a different layout. Its verify step checks that the turn's readers can read every served generation in both stores, and names `gideon index reseed` when the lexical store's reader cannot.
 
+Apply checks both stores against the restored document record before making a held `matters` generation live, and a failed check stops apply at `verify` while corpus research and General remain available.
+
+The stores step also checks Postgres archiving and requires the backup repository's `aes-256-cbc` cipher. When the repository holds no backup, a successful apply prints `Next: gideon backup run --full` because the backup chain needs a full set. On a rebuilt server, place the repository passphrase before the first apply (docs/runbooks/backup-restore.md §5).
+
 **Command.** `gideon apply`.\
 **Steps.** [docs/runbooks/install-upgrade.md §4](runbooks/install-upgrade.md).
 
@@ -82,6 +86,13 @@ Check the current maintenance window, including its times, whether it has starte
 
 Bring the frontend's banner list into agreement with the current maintenance window, any running command's unavailability announcement, any model under test, and, while `retention.kept_turns` names an interval, the kept-turn announcement telling users that rating a Legal answer keeps it. A timer runs the command every minute. Run it by hand to refresh the list immediately after a change or restart.
 
+The `keeping` row reports when copying can begin. The command records `on` only after it verifies the kept-turn notice in the frontend. It records `off` before it can remove the notice, so a failed write leaves the notice in place.
+
+- `on since <UTC time>` gives the first whole second from which ratings qualify under the current notice. Changing the interval keeps that time.
+- `off` means copying is off.
+- `no record yet` means copying is off and the database table has yet to be created.
+- `keeping: refuse` means banner verification succeeded but the command could not record the start of keeping. It exits 1 and prints a fix. The timer retries on its next firing.
+
 **Command.** `gideon announcements sync`.\
 **Steps.** [docs/runbooks/observability.md §1](runbooks/observability.md).
 
@@ -89,12 +100,14 @@ Bring the frontend's banner list into agreement with the current maintenance win
 
 Upgrade takes a mandatory full backup before checking out the release and running the new tree's commands. A CSA runs it against a clean install checkout; git runs as the checkout's owner. It tells users that GIDEON is unavailable before the checkout and takes the announcement down when it exits.
 
+The first upgrade to encrypted database backups creates a new repository. Run `gideon backup run --full` after it succeeds to establish the new backup chain (docs/runbooks/backup-restore.md §9).
+
 **Command.** `gideon upgrade <tag>`.\
 **Steps.** [docs/runbooks/install-upgrade.md §2](runbooks/install-upgrade.md).
 
 ### gideon upgrade --rollback
 
-Rollback restores the pre-upgrade backup and applies the previous release. A CSA runs it to return the data and product to their saved state. It tells users that GIDEON is unavailable before it stops the stack and takes the announcement down when it exits.
+Rollback restores the pre-upgrade backup and applies the previous release. A CSA runs it to return the data and product to their saved state. It tells users that GIDEON is unavailable before it stops the stack and takes the announcement down when it exits. Before a pending restore, its `render` stage writes the previous release's files so the repository path and cipher match the set. An interrupted rollback after checkout and before restore needs that render before the retry (docs/runbooks/backup-restore.md §6).
 
 **Command.** `gideon upgrade --rollback [<tag>]`.\
 **Steps.** [docs/runbooks/install-upgrade.md §3](runbooks/install-upgrade.md).
@@ -134,6 +147,8 @@ While `https_address` is set, the certificate must carry that address or the com
 
 The command rotates a supported generated secret and converges its consumers. A CSA runs it with root access when a secret needs replacing. It takes the engine lock, except for `grafana_admin_password`, which recreates nothing.
 
+It refuses `pgbackrest_repository_passphrase` because pgBackRest cannot re-key its repository. Changing that value requires a new repository and a full backup (docs/runbooks/backup-restore.md §9).
+
 **Command.** `gideon secrets rotate <name>`.\
 **Steps.** [docs/runbooks/install-upgrade.md §1](runbooks/install-upgrade.md).
 
@@ -146,7 +161,15 @@ Users reconcile reports directory membership changes to frontend roles, applying
 
 ### gideon retention sweep
 
-Retention sweep deletes chats idle past `retention.chats`, their named uploads, and feedback rows expired or left on swept chats through the frontend. If a user deletes a chat, its feedback rows go at the next sweep. When the site file's `retention.kept_turns` names an interval (`60d`, `90d`, `180d`, or `1y`), it first copies each rated Legal turn, meaning the question, the answer, the thumb, and the down reason but not the person who rated it, into a table in GIDEON's own database that no read-only role can open. Before it deletes chats, uploads, or feedback, it drops a copy whose user removed the rating or deleted the chat, and a copy older than that interval; a rating or chat the sweep itself deleted keeps its copy. It deletes no Legal rating whose copy that same run did not confirm, so a rating the copy missed waits for the next night instead of being lost. At `off`, the default, it copies nothing and drops every copy.
+Retention sweep deletes chats idle past `retention.chats`, their named uploads, and feedback rows expired or left on swept chats through the frontend. If a user deletes a chat, its feedback rows go at the next sweep, and the feedback rows an account gave on its own chats go the same way when an administrator deletes the account, because deleting the account deletes its chats.
+
+When the site file's `retention.kept_turns` names an interval (`60d`, `90d`, `180d`, or `1y`), the sweep starts with `capture`. Its row and the `kept_turns_capture` audit detail show `since`, the first eligible UTC epoch second after the kept-turn notice was verified, or `null` when keeping is off or the switch is unknown. The capture boundary is the later of the interval cutoff and `since`. The sweep copies a rated Legal turn only if the rating's last update (`updated_at`) falls on or after that boundary. This keeps earlier ratings out even when they fall inside the interval.
+
+If the switch is missing or unreadable while keeping is enabled, capture fails and directs the operator to `gideon announcements sync`. The sweep copies nothing, holds Legal ratings, expires existing copies by the interval, and still drops a copy whose chat its user deleted.
+
+The copy in GIDEON's database contains the question, answer, thumb and down reason. It omits the rater's identity. No read-only role can open the question or answer. The metrics role can read only ids, thumbs, reasons, times and review verdicts.
+
+Before deleting chats, uploads or feedback, the sweep drops copies older than the capture boundary and copies whose users removed the rating or deleted the chat. A rating or chat deleted by the sweep itself keeps its copy. The sweep holds a Legal rating it could not confirm that night to avoid losing a missed copy. A Legal rating the copy cannot read is held only until it is more than seven days past its last change: the first sweep that reads it after that releases it to the sweep's own rules and counts it under `released` on the `capture` row. A rating last updated before `since` follows ordinary chat and feedback deletion rules once the sweep verifies that no copy remains. At `off`, the default, the sweep copies nothing and drops every copy. See [docs/runbooks/feedback-review.md §1](runbooks/feedback-review.md#1-what-is-kept-and-who-reads-it).
 
 After `capture` and before `signin`, the `partitions` stage drops each whole month of operational records that ended at least 365 days before the run. It writes a `partition_drop` intent row when it selects months, and each drop writes its own `partition_dropped` row. A busy partition waits for the next sweep. The `archives` stage follows and removes rotated frontend audit files last written more than 365 days ago. When it selects files, it writes `audit_archives_sweep` and `audit_archives_swept` rows before and after the removal attempts. Both stages run even when the sign-in fails. A failed stage makes the command exit 1 even when the other stages succeed. A timer runs it nightly at 02:00 office time, and one run holds a lock so a second run started beside it refuses. Running it by hand needs root and a converged stack.
 
@@ -237,7 +260,9 @@ Use `--retry` to queue the scheduled drill if its last run was refused on the en
 
 ### gideon restore --from staging|target
 
-The restore command restores a local backup set or fetches and verifies a snapshot from the backup target before touching live state; a CSA runs it for recovery. Use `--at` for an instant, `--set` for a local label, or `--archive-end` for the archive's end.
+The restore command restores a local backup set or fetches and verifies a snapshot from the backup target before touching live state; a CSA runs it for recovery. Use `--at` for an instant, `--set` for a local label, or `--archive-end` for the archive's end. Restore holds the live `matters` generation in `building` until apply checks the search points against the restored record of uploads and removals, and a restore that stops partway leaves the same check for the next apply.
+
+A set made before the repository cipher must be restored from the release its manifest records (docs/runbooks/backup-restore.md §9). For a ciphered set on a rebuilt server, the matching passphrase must be in place before the first apply so restore can open the repository (docs/runbooks/backup-restore.md §5).
 
 **Command.** `gideon restore --from staging|target [--at <ISO-time> | --set <label> | --archive-end]`.\
 **Steps.** [docs/runbooks/backup-restore.md §4](runbooks/backup-restore.md); for a rebuilt server, [docs/runbooks/backup-restore.md §5](runbooks/backup-restore.md).
@@ -272,7 +297,7 @@ Archive push copies and checks pinned source snapshots, corpus lockfiles, and ca
 
 ### gideon index build caselaw
 
-Index build runs corpus install's indexing work directly: it clusters near-duplicate chunks, builds lexical indexes and vectors, materializes cited cases' risk states, and records the generation's build report. A CSA runs it; production needs a passing smoke run over the sibling's sample first. Use `--sample` to build the evaluation sample on the `gideon-ci` sibling, copying its selected documents' missing canonical case-law texts from production into the sibling's own case-law store before the indexing jobs.
+Index build runs corpus install's indexing work directly: it clusters near-duplicate chunks, builds lexical indexes and vectors, materializes cited cases' risk states, and records the generation's build report. A CSA runs it; production needs a passing smoke run over the sibling's sample first. Use `--sample` to build the evaluation sample on the `gideon-ci` sibling, copying its selected documents' missing canonical case-law texts from production into the sibling's own case-law store before the indexing jobs. Once the guard admits a build, the build holds its projected room until it is built, fails, or is retired, and uploads count that room; a refusal names the generations and matters holding the room and what frees each.
 
 **Command.** `gideon index build caselaw [--sample]`.\
 **Steps.** [docs/runbooks/install-upgrade.md §1](runbooks/install-upgrade.md).
@@ -293,7 +318,7 @@ Index promote runs the build gates as a recorded evaluation and serves the gener
 
 ### gideon index retire <generation>
 
-Index retire marks a building, built, or failed generation as retired by name, leaving its stores for garbage collection; a CSA runs it when the generation is unwanted. It refuses a `matters` generation, which `gideon apply` manages.
+Index retire marks a building, built, or failed generation as retired by name, leaving its stores for garbage collection; a CSA runs it when the generation is unwanted. Retiring a building or failed generation frees the room its build held. It refuses a `matters` generation, which `gideon apply` manages.
 
 **Command.** `gideon index retire <generation>`.\
 **Steps.** [docs/runbooks/release-files.md §10](runbooks/release-files.md).
@@ -304,6 +329,19 @@ Index gc keeps retired generations' records while dropping their indexes and vec
 
 **Command.** `gideon index gc [--stack ci]`.\
 **Steps.** [docs/runbooks/release-files.md §10](runbooks/release-files.md).
+
+### gideon index level
+
+Index level checks the search points in OpenSearch and Qdrant against the documents recorded for each matter. A point is a searchable passage from a document. The command reads without writing or taking a lock. If the counts disagree, it reads again and reports differences that persist across both reads, so a job that finishes during the check can settle the difference.
+
+On a server in use, schedule `--repair` for the [quiet window](#gideon-eval-run) because matter search is unavailable during repair. The command tries the backup lock and then the engine lock once each and releases them in reverse order. If either is busy, it refuses before changing the generation.
+
+The repair holds the generation in `building` while it checks the points. It deletes points for removed documents from both stores and checks that none remain. If either store has too many points for a document, the repair clears that document's points from both stores. It marks these documents and those with missing points for indexing again. Once the generation is live, it requests the outstanding indexing and removal jobs. If interrupted, run the repair again to finish.
+
+Both forms require root. The check exits 0 on agreement and 1 on a confirmed difference. A successful repair exits 0. Both forms exit 0 if the record has no generation to check, 1 if a step fails and 2 if run without root.
+
+**Command.** `gideon index level [--repair]`.\
+**Steps.** [docs/runbooks/backup-restore.md §4](runbooks/backup-restore.md).
 
 ### gideon index reseed
 
@@ -432,7 +470,7 @@ Use `--rehearsal` to grade without recording. A rehearsal can use an unrecorded 
 
 ### gideon proposals
 
-Proposals reads waiting proposals, trigger measurements, Legal's rating counts with down ratings counted by reason, and as guardrail refusals by family or as unjoined from each rated turn's own record, Legal's guardrail trips, the rated turns' up and down counts by route, support level, abstention, sentences removed, and citations, upstream notices, the Legal chat's counts of what users asked for that the corpus lacks, and the build box's challenger pairs. Open upstream notices fire on the maintaining office's box and appear as information elsewhere. The ratings come from the kept turns over thirty days while `retention.kept_turns` names an interval, and otherwise from the frontend's remaining rows over the days `retention.chats` keeps, up to thirty. Each rating header names its source and days. The `review` section counts the kept turns waiting for review, gives the oldest waiting turn's age, and counts those reviewed in the last thirty days. A CSA runs it when reviewing proposals, and the feedback read needs root. The daily tally uses `--record`, while an ordinary report writes nothing and exits 1 only when a section cannot be read.
+Proposals reads waiting proposals, trigger measurements, Legal's rating counts with down ratings counted by reason, and as guardrail refusals by family or as unjoined from each rated turn's own record, Legal's guardrail trips, the rated turns' up and down counts by route, support level, abstention, sentences removed, and citations, upstream notices, the Legal chat's counts of what users asked for that the corpus lacks, and the build box's challenger pairs. The report counts a refusal as `unlisted` if this release does not list the recorded family and as `unnamed` if the record names no family. Open upstream notices fire on the maintaining office's box and appear as information elsewhere. The ratings come from the kept turns over thirty days while `retention.kept_turns` names an interval, and otherwise from the frontend's remaining rows over the days `retention.chats` keeps, up to thirty. Each rating header names its source and days. The `review` section counts the kept turns waiting for review, gives the oldest waiting turn's age, and counts those reviewed in the last thirty days. A CSA runs it when reviewing proposals, and the feedback read needs root. The daily tally uses `--record`, while an ordinary report writes nothing and exits 1 only when a section cannot be read.
 
 The trigger measures are `eval-set`, `omission`, `span-grounding`, `panel`, `candidates`, `demand-map`, and `ratings`. The `span-grounding` measure gives the share of source claims judged unsupported across the answerable Research QA categories for each complete release reading. The `panel` measure gives, for each release, the percentage of its latest recorded panel sitting's randomly sampled items on which the attorney panel and the judge disagree, because a judge that the panel keeps overruling is the signal to try a different judge model. The `demand-map` measure counts, for each 30-day window, the case citations in users' Legal questions that the corpus lacks and that postdate its case-law snapshot, because that demand is the signal to build the slip path. The `ratings` measure gives, for each kind of turn the turn-shape section counts and each 30-day window the ratings' source still holds whole, how many turns users rated and the whole-number percentage they rated down, because a kind of turn users keep rating down is the signal to reopen the setting behind it.
 
@@ -468,9 +506,9 @@ This tool builds, checks, pushes, and records one of GIDEON's four images, `post
 
 ### The clean-VM acceptance
 
-The maintaining office's CSA runs this harness on the build box at minor releases to prove the receiving-office sequence in a clean environment. It creates a throwaway virtual machine from the pinned image and drives that sequence through it, with forms that also cover full restore and applications sharing the host.
+The maintaining office's CSA runs this harness on the build box at minor releases to prove the receiving-office sequence in a clean environment. It creates a throwaway virtual machine from the pinned image and drives that sequence through it, with forms that also cover full restore and applications sharing the host. With `--synthetic-site` the default form's virtual machine takes a site of the harness's own values and a directory the harness runs for that run alone, so it holds no office value, office certificate, or office secret; the other forms refuse the flag because they prove the sequence against the office's own directory.
 
-**Command.** `sudo python3 -m tools.acceptance <ref> [--full-restore | --cotenant before|after | --pair before|after]`.\
+**Command.** `sudo python3 -m tools.acceptance <ref> [--full-restore | --cotenant before|after | --pair before|after] [--synthetic-site]`.\
 **Steps.** [docs/runbooks/install-upgrade.md §6](runbooks/install-upgrade.md).
 
 ### The pin watch

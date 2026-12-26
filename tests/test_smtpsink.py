@@ -23,6 +23,37 @@ ROOT = Path(__file__).resolve().parent.parent
 REDACT_SITE = ROOT / "tests/fixtures/site/redact-office.yaml"
 
 
+def mint_certificate(root: Path) -> tuple[Path, Path]:
+    certfile = root / "sink.crt"
+    keyfile = root / "sink.key"
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-new",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-nodes",
+            "-keyout",
+            str(keyfile),
+            "-out",
+            str(certfile),
+            "-days",
+            "2",
+            "-subj",
+            "/CN=localhost",
+            "-addext",
+            "subjectAltName=DNS:localhost,IP:127.0.0.1",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    return certfile, keyfile
+
+
 class SmtpSinkTests(unittest.TestCase):
     USER = "acceptance-user"
     PASSWORD = "acceptance-password"
@@ -35,33 +66,7 @@ class SmtpSinkTests(unittest.TestCase):
             raise unittest.SkipTest("openssl is required for the SMTP sink test")
         cls._temporary = tempfile.TemporaryDirectory()
         root = Path(cls._temporary.name)
-        certfile = root / "sink.crt"
-        keyfile = root / "sink.key"
-        subprocess.run(
-            [
-                "openssl",
-                "req",
-                "-x509",
-                "-new",
-                "-newkey",
-                "ec",
-                "-pkeyopt",
-                "ec_paramgen_curve:prime256v1",
-                "-nodes",
-                "-keyout",
-                str(keyfile),
-                "-out",
-                str(certfile),
-                "-days",
-                "2",
-                "-subj",
-                "/CN=localhost",
-                "-addext",
-                "subjectAltName=DNS:localhost,IP:127.0.0.1",
-            ],
-            check=True,
-            capture_output=True,
-        )
+        certfile, keyfile = mint_certificate(root)
         cls.sink = SmtpSink(
             address="127.0.0.1",
             port=0,

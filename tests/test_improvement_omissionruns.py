@@ -61,6 +61,8 @@ def reader_context(host: ReadOnlyHost, registry: triggers.TriggerRegistry | None
         build_box=True,
         query=lambda sql: read_rows(io, RENDERED, sql),
         feedback=lambda: SectionRatings((), 0, 0, "listed", FEEDBACK_WINDOW_DAYS),
+        candidates=dict,
+        kept_turns=lambda: "off",
         now=NOW.timestamp,
     )
 

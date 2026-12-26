@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 FIXED_SECRETS = {
+    "pgbackrest_repository_passphrase": "fictitious-repository-passphrase",
     "ldap_bind_password": "bind-$-'\"#password",
     "postgres_openwebui_password": "postgres-openwebui-password",
     "gideon_admin_password": "gideon-admin-password",

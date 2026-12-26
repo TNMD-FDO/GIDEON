@@ -191,6 +191,7 @@ class HoldingContracts(unittest.TestCase):
         for lock, filename in (
             (backuplock.ENGINE_LOCK, "engine.lock"),
             (backuplock.RETENTION_LOCK, "retention.lock"),
+            (backuplock.ANNOUNCEMENTS_SYNC_LOCK, "announcements-sync.lock"),
             (backuplock.UNAVAILABLE_LOCK, "unavailable.lock"),
             (backuplock.UNAVAILABLE_NESTED_LOCK, "unavailable-nested.lock"),
         ):
@@ -346,6 +347,7 @@ class LockContracts(unittest.TestCase):
         )
 
     def test_lock_values_and_engine_refusal(self) -> None:
+        self.assertEqual(backuplock.ANNOUNCEMENTS_SYNC_LOCK.noun, "announcements sync")
         self.assertEqual(
             backuplock.BACKUP_LOCK,
             backuplock.Lock(

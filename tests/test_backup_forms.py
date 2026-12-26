@@ -33,6 +33,7 @@ from gideon.host import (
     report,
     restore,
 )
+from gideon.host.render.pgbackrest import CIPHER_REPOSITORY_ROOT, REPOSITORY_PATH
 from gideon.host.render.qdrant import QDRANT_SECRET_NAME
 from gideon.host.render.stackroots import PRODUCTION_STACK
 from gideon.host.report import Problem
@@ -105,7 +106,7 @@ class BackupForms(test_restore.RenderedRestoreCase):
             ("derived provision", derivedstores._provision_fix, "Run sudo python3 -m gideon host provision --only disk-layout, then retry."),
             ("derived apply", derived_missing_secret_fix, "Run sudo python3 -m gideon apply, then retry."),
             ("box identity", age_identity_fix, "Delete /etc/gideon/backup_age_identity, keeping no copy under /etc/gideon (only that exact path is excluded from a backup set), and run sudo python3 -m gideon host provision --only age-identity to mint a new one; every earlier set then opens on this box with the office identity alone."),
-            ("stanza mismatch", pgbackrest._stanza_mismatch_fix, "Run sudo python3 -m gideon restore --from staging to restore the cluster this repository belongs to, or move /data/backup-staging/pgbackrest aside, then re-run apply."),
+            ("stanza mismatch", pgbackrest._stanza_mismatch_fix, f"Run sudo python3 -m gideon restore --from staging to restore the cluster this repository belongs to, or move {REPOSITORY_PATH} aside, then re-run apply."),
         )
         for installed in (False, True):
             report.set_installed_form(installed)
@@ -249,7 +250,7 @@ class BackupForms(test_restore.RenderedRestoreCase):
                 )
 
             with self.subTest(installed=installed, row="push off-box check"):
-                push_host = test_backup_push.host(check_output="pgbackrest/file: FAILED\n")
+                push_host = test_backup_push.host(check_output=f"{CIPHER_REPOSITORY_ROOT}/file: FAILED\n")
                 out = io.StringIO()
                 with contextlib.redirect_stdout(out):
                     code = backup.run_backup_push(

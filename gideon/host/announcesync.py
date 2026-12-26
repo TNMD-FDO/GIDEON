@@ -4,7 +4,7 @@ import os
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, tzinfo
+from datetime import UTC, datetime, tzinfo
 from pathlib import Path
 from typing import Final
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from gideon.host import (
     announcements,
     backuplock,
+    keepingrecord,
     owui,
     report,
     secrets,
@@ -31,6 +32,8 @@ _SITE_PATH: Final = "/etc/gideon/site.yaml"
 _HOOK_TIMEOUT: Final = 2.0
 # exempt: operational starting value. Allow a changed holder or competing write to settle.
 _SYNC_ROUNDS: Final = 3
+# exempt: an operational bound, deciding no answer. Leave time for the next minute's firing.
+_SYNC_WAIT_SECONDS: Final = 30
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,6 +43,7 @@ class SyncResult:
     ids: tuple[str, ...]
     holder: backuplock.Holding
     changes: owui.BannerSync
+    keeping: keepingrecord.Recording | Problem
 
     @property
     def detail(self) -> str:
@@ -57,6 +61,13 @@ class _BannerProblem(Problem):
     """Sync failed after reading a standing set the command can report."""
 
     ids: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class KeepingProblem(Problem):
+    """The banners were verified but the switch could not be recorded."""
+
+    verified: SyncResult
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,12 +117,12 @@ def _sync_round(
 
 
 def sync(
-    io: Host,
+    io: LockingHost,
     rendered_dir: PathLike,
     *,
     hostname: str,
     timezone: tzinfo,
-    kept_turns: str,
+    site_path: PathLike,
     now: datetime,
     client_factory: Callable[..., owui.Client] | None = None,
     timeout: float | None = None,
@@ -119,6 +130,63 @@ def sync(
 ) -> SyncResult | Problem:
     """Reconcile window, command, model, and kept-turn banners and verify the holder after read-back."""
 
+    lock = backuplock.ANNOUNCEMENTS_SYNC_LOCK
+    claim = backuplock.claim(
+        io, lock=lock, command=report.command_name(_COMMAND), now=now,
+        wait_seconds=_SYNC_WAIT_SECONDS if timeout is None else timeout,
+    )
+    if claim.refusal is not None:
+        return Problem(claim.refusal.detail, lock.wait_fix if claim.held else claim.refusal.fix)
+    try:
+        loaded = site.load_site(Path(site_path), host=io)
+        if loaded.errors or loaded.config is None:
+            return Problem(
+                f"could not load {site_path}.",
+                f"Correct {site_path}, then run {report.command(_COMMAND)}.",
+            )
+        policy = loaded.config.retention.kept_turns
+        notice = announcements.kept_turn_announcement(policy)
+        if isinstance(notice, Problem):
+            return notice
+        if notice is None:
+            keeping = keepingrecord.record(io, rendered_dir, "off", timeout=timeout)
+            if isinstance(keeping, Problem):
+                return keeping
+
+        result = _reconcile(
+            io, rendered_dir, hostname=hostname, timezone=timezone, kept_turns=policy, now=now,
+            client_factory=client_factory, timeout=timeout, install_home=install_home,
+        )
+        if isinstance(result, Problem):
+            return result
+        ids, holder, changes = result
+        if notice is not None:
+            # Keeping starts only once the notice is verified on the frontend.
+            if notice.id not in ids:
+                keeping = Problem(
+                    "the kept-turn notice is not standing, so keeping was not recorded.",
+                    f"Run {report.command(_COMMAND)}.",
+                )
+            else:
+                keeping = keepingrecord.record(io, rendered_dir, "on", timeout=timeout)
+            if isinstance(keeping, keepingrecord.Recording) and keeping.outcome == "absent":
+                keeping = Problem(
+                    "the keeping record table is absent.",
+                    f"Run {report.command('apply')}, then {report.command(_COMMAND)}.",
+                )
+        verified = SyncResult(ids, holder, changes, keeping)
+        if isinstance(keeping, Problem):
+            return KeepingProblem(keeping.problem, keeping.fix, verified)
+        return verified
+    finally:
+        backuplock.release_claim(io, claim, lock=lock)
+
+
+def _reconcile(
+    io: Host, rendered_dir: PathLike, *, hostname: str, timezone: tzinfo, kept_turns: str,
+    now: datetime, client_factory: Callable[..., owui.Client] | None, timeout: float | None,
+    install_home: PathLike,
+) -> tuple[tuple[str, ...], backuplock.Holding, owui.BannerSync] | Problem:
     make_client = client_factory
     if make_client is None:
         if timeout is None:
@@ -143,7 +211,7 @@ def sync(
         if isinstance(current, Problem):
             return current
         if changes is not None and current == holder:
-            return SyncResult(ids, current, changes)
+            return ids, current, changes
 
     return _BannerProblem(
         f"the banner list did not converge after {_SYNC_ROUNDS} rounds.",
@@ -159,7 +227,7 @@ def raise_announcement(
     command: str,
     hostname: str,
     timezone: tzinfo,
-    kept_turns: str,
+    site_path: PathLike,
     now: datetime,
     client_factory: Callable[..., owui.Client] | None = None,
 ) -> tuple[RaiseHandle, StageResult]:
@@ -182,16 +250,18 @@ def raise_announcement(
     try:
         result = sync(
             io, rendered_dir, hostname=hostname, timezone=timezone, now=now,
-            kept_turns=kept_turns, client_factory=client_factory, timeout=_HOOK_TIMEOUT,
+            site_path=site_path, client_factory=client_factory, timeout=_HOOK_TIMEOUT,
         )
     except BaseException:
         # An interrupt after the post leaves no handle with the caller, so the
         # raise takes its own banner down before it lets the interrupt go on.
         clear_announcement(
             io, rendered_dir, handle, hostname=hostname, timezone=timezone, now=now,
-            kept_turns=kept_turns, client_factory=client_factory,
+            site_path=site_path, client_factory=client_factory,
         )
         raise
+    if isinstance(result, KeepingProblem):
+        result = result.verified
     if isinstance(result, Problem):
         detail = f"lock held, announcement not shown yet: {result.problem}"
     elif identifier in result.ids:
@@ -210,7 +280,7 @@ def clear_announcement(
     *,
     hostname: str,
     timezone: tzinfo,
-    kept_turns: str,
+    site_path: PathLike,
     now: datetime,
     client_factory: Callable[..., owui.Client] | None = None,
 ) -> StageResult | None:
@@ -226,8 +296,10 @@ def clear_announcement(
         )
     result = sync(
         io, rendered_dir, hostname=hostname, timezone=timezone, now=now,
-        kept_turns=kept_turns, client_factory=client_factory, timeout=_HOOK_TIMEOUT,
+        site_path=site_path, client_factory=client_factory, timeout=_HOOK_TIMEOUT,
     )
+    if isinstance(result, KeepingProblem):
+        result = result.verified
     if isinstance(result, Problem):
         detail = f"lock released, banner left to the next announcements sync firing: {result.problem}"
     elif result.holder.record is not None:
@@ -255,7 +327,7 @@ def release_announcement(
 def run_announcements_sync(
     args: object,
     *,
-    host: Host | None = None,
+    host: LockingHost | None = None,
     rendered_dir: PathLike = _RENDERED_DIR,
     site_path: PathLike = _SITE_PATH,
     install_home: PathLike = servedpins.INSTALL_HOME,
@@ -287,8 +359,10 @@ def run_announcements_sync(
 
     result = sync(
         io, rendered_dir, hostname=config.hostname, timezone=timezone, now=instant, client_factory=client_factory,
-        kept_turns=config.retention.kept_turns, install_home=install_home,
+        site_path=site_path, install_home=install_home,
     )
+    if isinstance(result, KeepingProblem):
+        result = result.verified
     if isinstance(result, Problem) and not isinstance(result, _BannerProblem):
         report.print_stage(StageResult("standing", False, result.problem, result.fix))
         return 1
@@ -298,4 +372,14 @@ def run_announcements_sync(
         report.print_stage(StageResult("banners", False, result.problem, result.fix))
         return 1
     report.print_stage(StageResult("banners", True, result.detail, ""))
+    keeping = result.keeping
+    if isinstance(keeping, Problem):
+        report.print_stage(StageResult("keeping", False, keeping.problem, keeping.fix))
+        return 1
+    if keeping.since is not None:
+        stamp = datetime.fromtimestamp(keeping.since, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        detail = f"on since {stamp}"
+    else:
+        detail = "no record yet" if keeping.outcome == "absent" else "off"
+    report.print_stage(StageResult("keeping", True, detail, ""))
     return 0

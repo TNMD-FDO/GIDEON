@@ -18,7 +18,7 @@ GIDEON is a public-domain work of the United States government, so any office ma
 
 ## Status
 
-GIDEON is pre-release and runs at its first office, where staff can use the general-purpose assistant and can research Supreme Court and Sixth Circuit opinions in a second chat, whose citations and quotations code checks before they are shown. Case documents cannot be added yet, the collection holds no statutes, Sentencing Guidelines, or court rules, and another office cannot install until `v1.0.0` publishes the release images, while this tree is `v0.5.7`. [`CHANGELOG.md`](CHANGELOG.md) records what each release changed.
+GIDEON is pre-release and runs at its first office, where staff can use the general-purpose assistant and can research Supreme Court and Sixth Circuit opinions in a second chat, whose citations and quotations code checks before they are shown. Case documents cannot be added yet, the collection holds no statutes, Sentencing Guidelines, or court rules, and another office cannot install until `v1.0.0` publishes the release images, while this tree is `v0.5.8`. [`CHANGELOG.md`](CHANGELOG.md) records what each release changed.
 
 ## Install
 
@@ -104,6 +104,7 @@ An upgrade, run with `upgrade.sh`, moves the server to a newer release after tak
 | What | Where |
 |---|---|
 | Where to start | [`docs/runbooks/start-here.md`](docs/runbooks/start-here.md) |
+| Office settings and commands to run after an edit | [`docs/runbooks/settings.md`](docs/runbooks/settings.md) |
 | Command reference | [`docs/commands.md`](docs/commands.md) |
 | Changelog index | [`CHANGELOG.md`](CHANGELOG.md) |
 | Release notes | [`docs/release-notes/`](docs/release-notes/) |

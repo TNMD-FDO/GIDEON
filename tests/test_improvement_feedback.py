@@ -5,15 +5,17 @@ import json
 import re
 import subprocess
 import unittest
+from collections.abc import Iterable
 from dataclasses import FrozenInstanceError, asdict, fields, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast, get_args
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from gideon.evaluation.record import METRICS_ROLE, reader_logs_fix
+from gideon.guardrail.families import REFUSAL_BY_FAMILY
 from gideon.host import owui, owuifeedbackshapes, retention, secrets
-from gideon.host.owuifeedbackshapes import FEEDBACK_LIST_ROUTE
+from gideon.host.owuifeedbackshapes import FEEDBACK_IDS_ROUTE, FEEDBACK_LIST_ROUTE
 from gideon.host.render.owui import ALLOWED_ENDPOINTS, GENERAL_MODEL_ID, LEGAL_PIPE_ID
 from gideon.host.report import Problem
 from gideon.host.sysio import Command, Host, PathLike
@@ -150,6 +152,9 @@ class FeedbackShapes(unittest.TestCase):
         }
         self.assertEqual(modules, {"gideon/host/owuifeedbackshapes.py"})
 
+    def test_chat_path_quotes_the_id_as_one_segment(self) -> None:
+        self.assertEqual(owuifeedbackshapes.chat_path("fictional/chat%2F"), "/api/v1/chats/fictional%2Fchat%252F")
+
     def test_page_path_and_envelope(self) -> None:
         self.assertEqual(owuifeedbackshapes.page_path(7), f"{FEEDBACK_LIST_ROUTE}?page=7")
         page = _page()
@@ -160,6 +165,22 @@ class FeedbackShapes(unittest.TestCase):
         for body in invalid_bodies:
             with self.subTest(body=body):
                 self.assertIsNone(owuifeedbackshapes.read_envelope(body))
+
+    def test_feedback_ids_route_and_rows(self) -> None:
+        self.assertEqual(FEEDBACK_IDS_ROUTE, "/api/v1/evaluations/feedbacks/all/ids")
+        self.assertFalse(any(_admitted(FEEDBACK_IDS_ROUTE, endpoint) for endpoint in ALLOWED_ENDPOINTS))
+        row = {"id": "fictional-rating", "user_id": "fictional-user", "created_at": 10, "updated_at": 12}
+        self.assertEqual(owuifeedbackshapes.read_ids([row]), [row])
+        self.assertEqual(owuifeedbackshapes.read_ids([]), [])
+        for body in (None, False, 1, 1.5, "fictional", row, (row,)):
+            with self.subTest(body=body):
+                self.assertIsNone(owuifeedbackshapes.read_ids(body))
+        self.assertEqual(owuifeedbackshapes.read_listed_item(row), owuifeedbackshapes.ListedItem(**row))
+        record = {**row, "meta": {"chat_id": "fictional-chat"}, "data": {"model_id": "fictional-model"}}
+        self.assertEqual(
+            owuifeedbackshapes.read_listed_item(record),
+            owuifeedbackshapes.ListedItem(**row, chat_id="fictional-chat", model_id="fictional-model"),
+        )
 
     def test_listed_item_reads_raw_fields_without_exposing_them_in_repr(self) -> None:
         items = _page()["items"]
@@ -533,25 +554,43 @@ class FeedbackSectionCase(unittest.TestCase):
 
     def test_refusals_join_down_ratings_from_both_sources_using_only_logged_fields(self) -> None:
         now = 2_000_000_000
+        first, second = sorted(REFUSAL_BY_FAMILY)[:2]
+        invented = "fictionalfamily"
+        self.assertNotIn(invented, REFUSAL_BY_FAMILY)
         base = FeedbackRecord("down", "fictional-chat", "message-z", LEGAL_PIPE_ID, now, "other")
         down_records = (base, *(
-            replace(base, message_id=f"message-{name}") for name in ("a", "absent", "mismatch", "no-family", "complete")
+            replace(base, message_id=f"message-{name}")
+            for name in ("a", "absent", "mismatch", "no-family", "complete", "unlisted")
         ))
         up = replace(base, rating="up", message_id="message-up", reason=None)
         old = replace(base, message_id="message-old", created_at=now - (FEEDBACK_WINDOW_DAYS + 1) * 86_400)
         tripped = turnjoin.TRIPPED_OUTCOME
-        turn_records = {
-            message_id: turnjoin.TurnRecord(message_id, chat_id, outcome, family, ())
+        turn_rows: dict[str, dict[str, object]] = {
+            message_id: {
+                "message_id": message_id, "chat_id": chat_id, "outcome": outcome, "trip_family": family,
+                "chunk_ids": [], "answer": SENTINEL,
+            }
             for message_id, chat_id, outcome, family in (
-                ("message-z", base.chat_id, tripped, "z-fictional"),
-                ("message-a", base.chat_id, tripped, "a-fictional"),
-                ("message-mismatch", "fictional-other-chat", tripped, "z-fictional"),
+                ("message-z", base.chat_id, tripped, second),
+                ("message-a", base.chat_id, tripped, first),
+                ("message-mismatch", "fictional-other-chat", tripped, second),
                 ("message-no-family", base.chat_id, tripped, None),
-                ("message-complete", base.chat_id, "complete", "z-fictional"),
-                (up.message_id, base.chat_id, tripped, "z-fictional"),
-                (old.message_id, base.chat_id, tripped, "z-fictional"),
+                ("message-unlisted", base.chat_id, tripped, invented),
+                ("message-complete", base.chat_id, "complete", second),
+                (up.message_id, base.chat_id, tripped, second),
+                (old.message_id, base.chat_id, tripped, second),
             )
         }
+        read_records = turnjoin.read_records
+        turn_records: dict[str, turnjoin.TurnRecord] | Problem
+
+        def capture_records(
+            host: Host, rendered_dir: PathLike, message_ids: Iterable[str],
+        ) -> dict[str, turnjoin.TurnRecord] | Problem:
+            nonlocal turn_records
+            turn_records = read_records(host, rendered_dir, message_ids)
+            return turn_records
+
         for kept in (False, True):
             with self.subTest(kept=kept):
                 host = FakeHost()
@@ -565,8 +604,7 @@ class FeedbackSectionCase(unittest.TestCase):
                     for r in records
                 )
                 host.turn_log_stdout = "\n".join(
-                    json.dumps({**asdict(turn_records[r.message_id]), "answer": SENTINEL})
-                    for r in down_records if r.message_id in turn_records
+                    json.dumps(turn_rows[r.message_id]) for r in down_records if r.message_id in turn_rows
                 )
                 items = [
                     {
@@ -587,16 +625,20 @@ class FeedbackSectionCase(unittest.TestCase):
                 reading = read()
                 assert not isinstance(reading, Problem)
                 self.assertEqual(reading.source, "kept" if kept else "listed")
-                report = feedback.FEEDBACK_SECTION.render(replace(context, feedback=read))
+                turn_records = {}
+                with patch.object(turnjoin, "read_records", capture_records):
+                    report = feedback.FEEDBACK_SECTION.render(replace(context, feedback=read))
                 assert not isinstance(report, Problem)
+                assert not isinstance(turn_records, Problem)
                 summary = feedback.summarise(reading, turn_records, now)[LEGAL_PIPE_ID]
-                downs, unjoined = (6, 2) if kept else (7, 3)
+                downs, unjoined = (7, 2) if kept else (8, 3)
                 self.assertEqual((summary.up, summary.down, summary.unjoined), (1, downs, unjoined))
-                self.assertEqual(summary.refused_by_family, (("a-fictional", 1), ("z-fictional", 1), ("unnamed", 1)))
+                self.assertEqual(summary.refused_by_family, ((first, 1), (second, 1), ("unnamed", 1), ("unlisted", 1)))
                 (row,) = report.rows
+                self.assertNotIn(invented, row.detail)
                 self.assertEqual(
                     row.detail,
-                    f"up 1, down {downs} [other {downs}; refused 3 (a-fictional 1, z-fictional 1, unnamed 1), "
+                    f"up 1, down {downs} [other {downs}; refused 4 ({first} 1, {second} 1, unnamed 1, unlisted 1), "
                     f"unjoined {unjoined}], newest 2033-05-18T03:33:20Z",
                 )
                 self.assertEqual(len(host.run_calls), 2 if kept else 1)
@@ -713,6 +755,8 @@ def _context(reading: SectionRatings | Problem, now: float, host: FakeHost | Non
         build_box=False,
         query=lambda sql: read_rows(seam, rendered_dir, sql),
         feedback=lambda: reading,
+        candidates=dict,
+        kept_turns=lambda: "off",
         now=lambda: now,
     )
 

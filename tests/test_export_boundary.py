@@ -35,6 +35,7 @@ from tools.exportboundary import (
     KEPT_NOTE_PATTERNS,
     OMITTED_NOTE_PATTERNS,
     absent_from_export,
+    candidate_paths,
     excluded_modules,
     in_export_tree,
     is_excluded,
@@ -326,13 +327,15 @@ def rule_intake_files(root: Path) -> list[Finding]:
     """Find candidates, judgments queries, and sign-offs files the export keeps."""
 
     findings: list[Finding] = []
-    for version in sorted((root / evalset.SET_ROOT.parent).glob("eval-v*")):
-        for filename, label in (
-            ("research-qa/candidates.jsonl", "candidates case file"),
-            ("judgments/queries.jsonl", "judgments queries file"),
-            ("research-qa/signoffs.jsonl", "sign-offs file"),
-        ):
-            path = version / filename
+    case, queries, ids, reference = candidate_paths("eval-v*", ("*",), ("*",))
+    for pattern, label in (
+        (case, "candidates case file"),
+        (queries, "judgments queries file"),
+        (ids, "candidate slice list"),
+        (reference, "candidate reference"),
+        ("eval/sets/eval-v*/research-qa/signoffs.jsonl", "sign-offs file"),
+    ):
+        for path in sorted(root.glob(pattern)):
             relative = path.relative_to(root).as_posix()
             if not path.is_file() or is_excluded(relative):
                 continue
@@ -800,9 +803,12 @@ class SeededTrees(unittest.TestCase):
             for filename, problem in (
                 ("research-qa/candidates.jsonl", "candidates case file is kept in the export"),
                 ("judgments/queries.jsonl", "judgments queries file is kept in the export"),
+                ("slices/fictitious-slice/candidates.ids", "candidate slice list is kept in the export"),
                 ("research-qa/signoffs.jsonl", "sign-offs file is kept in the export"),
             )
         }
+        for name in ("fictitious-slice", "another-slice"):
+            intake_files[Path("eval/reference") / name / "candidates.json"] = "candidate reference is kept in the export"
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             for relative in intake_files:

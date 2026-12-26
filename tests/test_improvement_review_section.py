@@ -45,6 +45,7 @@ def _context(host: FakeHost) -> Context:
         registry=TriggerRegistry(version=1, triggers=(), by_id={}, watching=()),
         build_box=False, query=partial(read_rows, io, RENDERED),
         feedback=Mock(side_effect=AssertionError("review unexpectedly read ratings")),
+        candidates=dict,
         now=lambda: NOW, kept_turns=ratings.keeping(io, SITE_PATH),
     )
 

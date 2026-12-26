@@ -251,6 +251,8 @@ def _context(host: MeasureHost) -> Context:
         build_box=False,
         query=lambda _sql: (),
         feedback=lambda: SectionRatings((), 0, 0, "listed", FEEDBACK_WINDOW_DAYS),
+        candidates=dict,
+        kept_turns=lambda: "off",
         now=lambda: 0.0,
     )
 

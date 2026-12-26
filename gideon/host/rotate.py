@@ -160,6 +160,12 @@ def _pre_run_refusal(name: str) -> int | None:
             f"{name} also lives in the frontend account {login}.",
             _account_fix(name, login),
         )
+    if entry.rotation == "repository":
+        return _refuse(
+            f"{name} also lives in the pgBackRest repository, which pgBackRest cannot re-key.",
+            "To change the passphrase, create a new repository by hand per "
+            "docs/runbooks/backup-restore.md §9.",
+        )
     return None
 
 

@@ -107,7 +107,7 @@ class FinalSet(unittest.TestCase):
         cleared = emptied_by_scope(result)
         self.assertEqual((cleared.hits, cleared.appended_entries, cleared.support_level), ((), (), "none"))
         self.assertEqual(cleared.counts, {**result.counts, "size": 0, "pinned": 0, "object_seats": {0: 0},
-                                         "controlling_seated": 0, "by_tier": {}, "tokens": 0, "budget_dropped": 0,
+                                         "controlling_seated": 0, "matter_seated": 0, "by_tier": {}, "tokens": 0, "budget_dropped": 0,
                                          "objects_unseated": [], "scope_dropped": 4, "amendment_seated": 0, "own_hits": 0})
 
     def test_amendment_seats_follow_pool_order_with_stage_off(self) -> None:
@@ -216,7 +216,7 @@ class FinalSet(unittest.TestCase):
         self.assertEqual(emptied.support_level, "none")
         self.assertEqual(emptied.floor_dropped, result.floor_dropped)
         self.assertEqual(emptied.counts, {
-            **original_counts, "size": 0, "pinned": 0, "object_seats": {0: 0, 2: 0}, "controlling_seated": 0,
+            **original_counts, "size": 0, "pinned": 0, "object_seats": {0: 0, 2: 0}, "controlling_seated": 0, "matter_seated": 0,
             "by_tier": {}, "tokens": 0, "budget_dropped": 0, "objects_unseated": [], "scope_dropped": len(result.hits),
         })
         self.assertEqual(result.counts, original_counts)
@@ -241,7 +241,7 @@ class FinalSet(unittest.TestCase):
             "candidates": len(entries), "size": limit, "pinned": 0, "by_tier": {"persuasive": limit},
             "pins_past_share": 0, "object_seats": {},
             "tokens": sum(passages[item.chunk_id].token_count for item in expected),
-            "controlling_seated": 0, "document_capped": 0, "document_cap_exemption": "cite", "exempt_documents": 0,
+            "controlling_seated": 0, "matter_seated": 0, "document_capped": 0, "document_cap_exemption": "cite", "exempt_documents": 0,
             "budget_dropped": 0, "scope_dropped": 0, "objects_unseated": [],
             "floor": floor, "floor_dropped": 0, "best_under_floor": None,
         })
@@ -268,7 +268,7 @@ class FinalSet(unittest.TestCase):
         ])
         self.assertEqual(result.floor_dropped, (tied.chunk_id, home.chunk_id, weakest.chunk_id))
         self.assertEqual(result.counts, {
-            "candidates": len(entries), "size": 2, "pinned": 0, "controlling_seated": 0, "by_tier": {"persuasive": 2},
+            "candidates": len(entries), "size": 2, "pinned": 0, "controlling_seated": 0, "matter_seated": 0, "by_tier": {"persuasive": 2},
             "pins_past_share": 0, "object_seats": {},
             "tokens": config["context_budget_tokens"], "document_capped": 1, "document_cap_exemption": "cite",
             "exempt_documents": 0,
@@ -660,6 +660,99 @@ class FinalSet(unittest.TestCase):
         })
         self.assertEqual(result.counts["controlling_seated"], 2)
 
+    def test_matter_reserve_respects_the_floor_and_keeps_score_seats(self) -> None:
+        config = config_for({
+            "final_k": 3, "final_reserved_controlling": 0, "final_reserved_matter": 3, "abstention.floor": 0.4,
+        }, stage_scored=True)
+        entries = [
+            entry("direct", 1, 0.95, tier="matter"), entry("first", 2, 0.9), entry("last", 3, 0.8),
+            entry("below", 4, 0.3, tier="matter"), entry("eligible", 5, 0.4, tier="matter"),
+        ]
+        result = choose(entries, documents(entries), config, {}, {}, stage_scored=True)
+        self.assertEqual({hit.chunk_id: hit.seat for hit in result.hits}, {
+            "direct": "score", "first": "score", "eligible": "matter",
+        })
+        self.assertEqual(result.floor_dropped, ("below",))
+        self.assertEqual(result.counts["matter_seated"], 1)
+        empty = emptied_by_scope(result)
+        self.assertEqual(empty.hits, ())
+        self.assertEqual(empty.counts["matter_seated"], 0)
+        self.assertEqual(empty.counts["scope_dropped"], len(result.hits))
+
+    def test_matter_replacement_uses_the_freed_document_slot_and_skips_a_full_document(self) -> None:
+        config = config_for({
+            "final_k": 2, "final_reserved_controlling": 0, "final_reserved_matter": 1,
+            "per_document_cap": 1, "abstention.floor": 0,
+        }, stage_scored=True)
+        entries = [
+            entry("best", 1, 0.9), entry("victim", 2, 0.8), entry("later", 3, 0.4, tier="matter"),
+            entry("blocked", 4, 0.7, tier="matter"), entry("freed", 5, 0.6, tier="matter"),
+        ]
+        passages = documents(entries, {"best": "full", "blocked": "full", "victim": "shared", "freed": "shared"})
+        result = choose(entries, passages, config, {}, {}, stage_scored=True)
+        self.assertEqual({hit.chunk_id: hit.seat for hit in result.hits}, {"best": "score", "freed": "matter"})
+        self.assertEqual(result.counts["document_capped"], 1)
+
+    def test_controlling_and_matter_replacements_protect_each_others_needed_hits(self) -> None:
+        entries = [
+            entry("best", 1, 0.95), entry("second", 2, 0.9), entry("court", 3, 0.8, tier="scotus"),
+            entry("upload", 4, 0.7, tier="matter"), entry("other", 5, 0.6, tier="matter"),
+            entry("home", 6, 0.5, tier="state_home"),
+        ]
+        for mode in ("weighted", "lexicographic"):
+            with self.subTest(mode=mode):
+                config = config_for({
+                    "final_k": 3, "final_reserved_controlling": 2, "final_reserved_matter": 2,
+                    "hierarchy.mode": mode, "abstention.floor": 0,
+                }, stage_scored=True)
+                result = choose(entries, documents(entries), config, {}, {}, stage_scored=True)
+                self.assertEqual({hit.chunk_id: hit.seat for hit in result.hits}, {
+                    "court": "score", "home": "controlling", "upload": "matter",
+                })
+                self.assertEqual((result.counts["matter_seated"], result.counts["controlling_seated"]), (1, 1))
+
+    def test_only_the_best_chosen_hit_up_to_each_reserve_is_protected(self) -> None:
+        config = config_for({
+            "final_k": 3, "final_reserved_controlling": 1, "final_reserved_matter": 1,
+        }, stage_scored=False)
+        for held, incoming, seat in (("matter", "scotus", "controlling"), ("scotus", "matter", "matter")):
+            with self.subTest(held=held):
+                entries = [
+                    entry("first", 1, None), entry("needed", 2, None, tier=held),
+                    entry("extra", 3, None, tier=held), entry("incoming", 4, None, tier=incoming),
+                ]
+                result = choose(entries, documents(entries), config, {}, {}, stage_scored=False)
+                self.assertEqual([(hit.chunk_id, hit.seat) for hit in result.hits], [
+                    ("first", "score"), ("needed", "score"), ("incoming", seat),
+                ])
+
+    def test_pool_order_and_what_the_hierarchy_leaves_of_a_small_final_k(self) -> None:
+        size = 5
+        corpus = [entry(f"corpus-{i}", i, None, tier="scotus") for i in range(1, size + 1)]
+        uploads = [entry(f"upload-{i}", size + i, None, tier="matter") for i in range(1, size + 2)]
+        entries = [*corpus, *uploads]
+        for mode in ("weighted", "off"):
+            with self.subTest(mode=mode):
+                config = config_for({"final_k": size, "hierarchy.mode": mode}, stage_scored=False)
+                held = config["final_reserved_controlling"] if mode != "off" else 0
+                seats = min(config["final_reserved_matter"], size - held)
+                result = choose(entries, documents(entries), config, {}, {}, stage_scored=False)
+                self.assertEqual([(hit.chunk_id, hit.seat) for hit in result.hits], [
+                    *((item.chunk_id, "score") for item in corpus[:size - seats]),
+                    *((item.chunk_id, "matter") for item in uploads[:seats]),
+                ])
+                self.assertEqual(result.counts["matter_seated"], seats)
+                self.assertEqual(result.support_level, "thin" if size < config["abstention.thin_below"] else "ok")
+
+    def test_corpus_only_selection_is_independent_of_the_matter_reserve(self) -> None:
+        entries = [entry("first", 1, None), entry("last", 2, None), entry("court", 3, None, tier="scotus")]
+        config = config_for({"final_k": 2, "final_reserved_controlling": 1}, stage_scored=False)
+        passages = documents(entries)
+        result = choose(entries, passages, config, {}, {}, stage_scored=False)
+        disabled: RetrievalConfig = {**config, "final_reserved_matter": 0}
+        self.assertEqual(result, choose(entries, passages, disabled, {}, {}, stage_scored=False))
+        self.assertEqual(result.counts["matter_seated"], 0)
+
     def test_controlling_replacements_respect_the_cap_and_can_use_the_vacated_document_slot(self) -> None:
         best = entry("fixture-best", 1, 0.9)
         next_best = entry("fixture-next-best", 2, 0.8)
@@ -793,8 +886,8 @@ class FinalSet(unittest.TestCase):
         entries = [first, capped, matter, pin, state, circuit]
         passages = documents(entries, {first.chunk_id: "fixture-shared", capped.chunk_id: "fixture-shared"})
         for mode, expected in (
-            ("weighted", [(pin, "pin"), (first, "score"), (state, "controlling")]),
-            ("lexicographic", [(pin, "pin"), (first, "score"), (state, "controlling")]),
+            ("weighted", [(pin, "pin"), (matter, "score"), (state, "controlling")]),
+            ("lexicographic", [(pin, "pin"), (matter, "score"), (state, "controlling")]),
             ("off", [(pin, "pin"), (first, "score"), (matter, "score")]),
         ):
             with self.subTest(mode=mode):
@@ -830,7 +923,7 @@ class FinalSet(unittest.TestCase):
                     for number, item in enumerate(expected, start=1)
                 ])
                 self.assertEqual(result.counts, {
-                    "candidates": len(entries), "size": len(expected), "pinned": 0, "controlling_seated": seats,
+                    "candidates": len(entries), "size": len(expected), "pinned": 0, "controlling_seated": seats, "matter_seated": 0,
                     "pins_past_share": 0, "object_seats": {},
                     "by_tier": {tier: sum(item.authority_tier == tier for item in expected)
                                 for tier in {item.authority_tier for item in expected}},

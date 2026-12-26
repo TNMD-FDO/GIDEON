@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from parse_type_cases import TYPE_CASES, WORKBOOK_TYPE_CASES, zip_bytes
 
-from gideon.parse import allowlist, delimited, filetype, text
+from gideon.parse import allowlist, delimited, filetype, pdf, text
 from gideon.parse.limits import Limits, ReaderRefusal
 from gideon.parse.readers import READERS, load_reader
 
@@ -90,7 +90,7 @@ class FileTypes(unittest.TestCase):
         self.assertEqual(exercised, {row.format_key for row in rows} | returned)
         self.assertEqual(exercised, allowlist.FORMAT_VERDICTS.keys())
 
-    def test_zip_member_names_distinguish_phone_reports_and_workbooks(self) -> None:
+    def test_zip_member_names_order_reports_workbooks_and_other_packages(self) -> None:
         for expected, names in (
             ("phone-report", ("report.xml", "files/note.txt")),
             ("phone-report", ("report.xml", "DbData/database.db")),
@@ -98,13 +98,20 @@ class FileTypes(unittest.TestCase):
             ("phone-report", ("report.xml", "files/note.txt", "[Content_Types].xml", "xl/workbook.xml")),
             ("ooxml-sheet", ("[Content_Types].xml", "xl/workbook.xml")),
             ("ooxml-sheet", ("[Content_Types].xml", "xl/workbook.xml", "xl/vbaProject.bin")),
-            ("zip", ("[Content_Types].xml", "xl/workbook.bin")),
-            ("zip", ("[Content_Types].xml", "invented/workbook.xml")),
+            ("ooxml-package", ("[Content_Types].xml", "xl/workbook.bin")),
+            ("ooxml-package", ("[Content_Types].xml", "invented/workbook.xml")),
+            ("ooxml-sheet", ("[Content_Types].xml", "xl/workbook.xml", "mimetype", "META-INF/manifest.xml")),
+            ("ooxml-package", ("[Content_Types].xml", "mimetype", "META-INF/manifest.xml")),
+            ("opendocument", ("mimetype", "META-INF/manifest.xml")),
+            ("zip", ("mimetype",)),
+            ("zip", ("META-INF/manifest.xml",)),
+            ("zip", ("META-INF/MANIFEST.MF",)),
+            ("zip", ("parts/[Content_Types].xml",)),
             ("zip", ("xl/workbook.xml",)),
-            ("zip", ("[Content_Types].xml",)),
+            ("ooxml-package", ("[Content_Types].xml",)),
             ("zip", ("report.xml",)),
             ("zip", ("report.xml", "files/")),
-            ("zip", ("[Content_Types].xml", "_rels/.rels", "word/document.xml")),
+            ("ooxml-package", ("[Content_Types].xml", "_rels/.rels", "word/document.xml")),
             ("zip", ("note.txt", "files/item.txt")),
             ("zip", ("files/report.xml", "files/item.txt", "DbData/database.db")),
             ("zip", ("report.xml", "other/files/note.txt", "other/DbData/database.db")),
@@ -118,6 +125,8 @@ class FileTypes(unittest.TestCase):
                 patch.object(zipfile.ZipFile, "open", side_effect=AssertionError("member opened")) as opened,
             ):
                 self.assertEqual(self.format_of(data), expected)
+                if expected == "zip":
+                    self.assertIs(allowlist.verdict_for(expected), allowlist.ACCEPTED_TYPES["zip"])
                 read.assert_not_called()
                 opened.assert_not_called()
 
@@ -325,6 +334,7 @@ class FileTypes(unittest.TestCase):
                 self.assertEqual(self.format_of(data), "unrecognised")
 
     def test_cases_with_lying_names_reach_their_verdicts(self) -> None:
+        self.assertIs(load_reader(READERS[allowlist.ACCEPTED_TYPES["pdf"].reader_key]), pdf.read_path)
         reader = load_reader(READERS["filetype"])
         self.assertIs(reader, filetype.read_path)
         self.assertEqual(set(READERS), {"filetype", *(entry.reader_key for entry in allowlist.ACCEPTED_TYPES.values())})

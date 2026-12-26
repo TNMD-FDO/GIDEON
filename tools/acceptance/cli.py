@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import cast
 
 from gideon.host.sysio import Host, PathLike, RealHost
-from tools.acceptance import pair, smtpsink
+from tools.acceptance import ldapstandin, pair, smtpsink
 from tools.acceptance.context import (
     DEFAULT_COTENANT_VM_NAMES,
     DEFAULT_PAIR_VM_NAMES,
@@ -21,6 +21,7 @@ from tools.acceptance.context import (
     HARNESS_ROOT,
     RunSpec,
     SinkFactory,
+    StandInFactory,
 )
 from tools.acceptance.run import (
     COTENANT_AFTER_IDENTIFIERS,
@@ -56,6 +57,11 @@ def _parser() -> argparse.ArgumentParser:
         "--pair",
         choices=("before", "after"),
         help="run with Gideon Transcribe arriving before or after GIDEON",
+    )
+    parser.add_argument(
+        "--synthetic-site",
+        action="store_true",
+        help="give the VM a site built from harness values and a directory for this run",
     )
     parser.add_argument("--name", default=None, metavar="VM")
     parser.add_argument("--transcribe-tag", metavar="TAG")
@@ -104,6 +110,8 @@ def _plan(spec: RunSpec) -> None:
         form = f" (co-tenant {spec.cotenant})"
     elif spec.pair:
         form = f" (pair {spec.pair})"
+    elif spec.synthetic_site:
+        form = " (synthetic site)"
     else:
         form = ""
     print(f"Acceptance dry run{form}:")
@@ -125,10 +133,24 @@ def main(
     site_path: PathLike = DEFAULT_SITE_PATH,
     sleep: Callable[[float], None] = time.sleep,
     sink_factory: SinkFactory | None = None,
+    standin_factory: StandInFactory | None = None,
 ) -> int:
     """Parse and run the acceptance harness over injectable box seams."""
 
     options = _parser().parse_args(argv)
+    if options.synthetic_site:
+        for form, given in (
+            ("--full-restore", options.full_restore),
+            ("--cotenant", options.cotenant),
+            ("--pair", options.pair),
+        ):
+            if given:
+                print(
+                    f"tools.acceptance: --synthetic-site does not apply to {form}. "
+                    f"Fix: omit {form}, or omit --synthetic-site.",
+                    file=sys.stderr,
+                )
+                return 1
     if options.transcribe_tag is not None and options.pair is None:
         print(
             "tools.acceptance: --transcribe-tag requires --pair. "
@@ -224,6 +246,7 @@ def main(
         cotenant=options.cotenant or "",
         pair=options.pair or "",
         transcribe_tag=options.transcribe_tag or "",
+        synthetic_site=options.synthetic_site,
     )
     if options.pair:
         spec = replace(spec, vcpus=pair.PAIR_VCPUS, memory_mib=pair.PAIR_MEMORY_MIB)
@@ -242,5 +265,6 @@ def main(
         template_path=checkout / "tools/acceptance/domain.xml.tmpl",
         sleep=sleep,
         sink_factory=chosen_sink_factory,
+        standin_factory=standin_factory or ldapstandin.LdapStandIn,
         stages=form_stages(spec),
     )

@@ -43,6 +43,8 @@ def _context(query: Callable[[str], tuple[str, ...] | Problem]) -> Context:
         build_box=False,
         query=query,
         feedback=feedback,
+        candidates=dict,
+        kept_turns=lambda: "off",
         now=NOW.timestamp,
     )
 

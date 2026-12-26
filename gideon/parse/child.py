@@ -38,6 +38,9 @@ CHILD_STATUS: Final = MappingProxyType(
         "encrypted": 92,
         "zeros": 93,
         "unlisted": 94,
+        "damaged": 95,
+        "split": 96,
+        "members": 97,
     }
 )
 

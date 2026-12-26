@@ -10,20 +10,22 @@ from collections import Counter
 from dataclasses import dataclass
 from typing import Final
 
+from gideon.host import site
 from gideon.host.keptturns import KEPT_TURNS_TABLE
 from gideon.host.report import Problem
 from gideon.improvement.keptreview import VERDICTS
 from gideon.improvement.sections import (
+    COUNTED_STATE,
     FEEDBACK_WINDOW_DAYS,
+    SECONDS_PER_DAY,
     Context,
     Row,
-    RowState,
     Scope,
     SectionReport,
+    parse_lenient,
     window_cutoff,
 )
 
-COUNTED_STATE: Final[RowState] = "counted"
 REVIEW_STATEMENT: Final[str] = f"""SELECT kept.created_at, kept.review,
     floor(extract(epoch FROM kept.reviewed_at))::bigint,
     kept.content_changed_at IS DISTINCT FROM kept.reviewed_content_at
@@ -88,14 +90,11 @@ def summarise(lines: tuple[str, ...], now: float) -> Summary:
     """Count never-reviewed and changed turns, then the remaining recent verdicts."""
 
     cutoff = window_cutoff(now)
-    waiting = unreadable = 0
+    turns, unreadable = parse_lenient(lines, _parse_row)
+    waiting = 0
     oldest: int | None = None
     verdicts: Counter[str] = Counter()
-    for line in lines:
-        turn = _parse_row(line)
-        if turn is None:
-            unreadable += 1
-            continue
+    for turn in turns:
         if turn.reviewed_at is None or turn.content_changed:
             waiting += 1
             if turn.created_at is not None and (oldest is None or turn.created_at < oldest):
@@ -106,7 +105,7 @@ def summarise(lines: tuple[str, ...], now: float) -> Summary:
             else:
                 verdicts[turn.review] += 1
 
-    oldest_days = max(0, int(now) - oldest) // (24 * 60 * 60) if oldest is not None else None
+    oldest_days = max(0, int(now) - oldest) // SECONDS_PER_DAY if oldest is not None else None
     return Summary(
         len(lines), waiting, oldest_days, verdicts["accepted"], verdicts["edited"],
         verdicts["rejected"], unreadable,
@@ -149,7 +148,7 @@ class ReviewSection:
         )
         if result.unreadable:
             detail += ", " + PARSE_PROBLEM.format(count=result.unreadable)
-        if kept_turns == "off":
+        if site.kept_turns_off(kept_turns):
             detail += ", keeping is off"
         return SectionReport(detail, _rows(result), counts={"waiting": result.waiting})
 

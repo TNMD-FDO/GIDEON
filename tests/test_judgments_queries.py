@@ -1,4 +1,4 @@
-"""Contract tests for the harvest-derived judgments queries file."""
+"""Contract tests for the judgments queries and their pinned prefixes."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from types import ModuleType
 from typing import Final, cast
 from unittest import TestCase
 
+from gideon.evaluation import evalset
 from tools.exportboundary import absent_from_export
 
 ROOT: Final[Path] = Path(__file__).resolve().parents[1]
@@ -43,11 +44,6 @@ def _line_finding(line_number: int, record_id: str, field: str) -> str:
 def _record_id(line: ParsedLine) -> str:
     value = line.record.get("id")
     return value if isinstance(value, str) else f"line-{line.number}"
-
-
-def _origin(record: Mapping[str, object]) -> str | None:
-    labels = record.get("labels")
-    return labels[0] if isinstance(labels, list) and labels and isinstance(labels[0], str) else None
 
 
 def _parse_lines(data: bytes) -> tuple[tuple[ParsedLine, ...], list[str]]:
@@ -92,13 +88,18 @@ def _check_prefixes(
     return findings
 
 
-def _check_ids(lines: Sequence[ParsedLine]) -> list[str]:
+def _check_series(lines: Sequence[ParsedLine]) -> list[str]:
     findings: list[str] = []
     for ordinal, line in enumerate(lines, 1):
         record_id = line.record.get("id")
         expected = f"judgments-{ordinal:03d}"
         if record_id != expected:
             findings.append(_line_finding(line.number, _record_id(line), "id"))
+        if evalset.case_origin(line.record) == evalset.CANDIDATE_ORIGIN:
+            # The loader owns the twin's two labels and candidate seed grammar.
+            relative = QUERIES_PATH.relative_to(evalset.SET_ROOT).as_posix()
+            for finding in evalset.case_findings(line.record, relative, line.number):
+                findings.append(_line_finding(line.number, _record_id(line), finding.rule))
     return findings
 
 
@@ -106,7 +107,7 @@ def _check_harvest(
     lines: Sequence[ParsedLine], harvest: Mapping[str, Mapping[str, object]]
 ) -> list[str]:
     findings: list[str] = []
-    harvest_lines = [line for line in lines if _origin(line.record) == "harvest"]
+    harvest_lines = [line for line in lines if evalset.case_origin(line.record) == "harvest"]
     expected_seeds = [seed for seed in harvest if seed not in EXCLUDED_HARVEST_IDS]
     actual_seeds = [line.record.get("seed") for line in harvest_lines]
     if actual_seeds != expected_seeds:
@@ -138,10 +139,9 @@ def _check_harvest(
     return findings
 
 
-def _check_flagger(
-    lines: Sequence[ParsedLine],
-    find_flags: Callable[[str], Collection[Mapping[str, object]]],
-) -> list[str]:
+def _check_flagger(root: Path, lines: Sequence[ParsedLine]) -> list[str]:
+    module = _load_frozen_flagger(root / FLAGGER_PATH)
+    find_flags = cast(Callable[[str], Collection[Mapping[str, object]]], module.find_flags)
     findings: list[str] = []
     for line in lines:
         record = line.record
@@ -196,6 +196,24 @@ def _read_harvest(path: Path) -> tuple[dict[str, Mapping[str, object]], list[str
     return records, findings
 
 
+def query_findings(root: Path, prefixes: Sequence[tuple[int, str]]) -> list[str]:
+    """Run the committed queries checks on a checkout with its own prefix pins."""
+
+    data = (root / QUERIES_PATH).read_bytes()
+    lines, findings = _parse_lines(data)
+    if findings:
+        return findings
+    harvest, findings = _read_harvest(root / HARVEST_PATH)
+    if findings:
+        return findings
+    return (
+        _check_prefixes(data, lines, prefixes)
+        + _check_series(lines)
+        + _check_harvest(lines, harvest)
+        + _check_flagger(root, lines)
+    )
+
+
 class QueriesContract(TestCase):
     """The committed JSONL shape is checked without exposing question text."""
 
@@ -212,7 +230,7 @@ class QueriesContract(TestCase):
         self.assertTrue(not findings, f"findings: {findings}")
 
     def test_ids_are_the_contiguous_series(self) -> None:
-        findings = _check_ids(self.lines)
+        findings = _check_series(self.lines)
         self.assertTrue(not findings, f"findings: {findings}")
 
     def test_harvest_relationships(self) -> None:
@@ -226,7 +244,5 @@ class QueriesContract(TestCase):
     def test_flagger_relationships(self) -> None:
         if absent_from_export(FLAGGER_PATH, ROOT):
             self.skipTest("flagger is absent from this exported tree")
-        module = _load_frozen_flagger(ROOT / FLAGGER_PATH)
-        find_flags = cast(Callable[[str], Collection[Mapping[str, object]]], module.find_flags)
-        findings = _check_flagger(self.lines, find_flags)
+        findings = _check_flagger(ROOT, self.lines)
         self.assertTrue(not findings, f"findings: {findings}")

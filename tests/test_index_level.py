@@ -17,7 +17,7 @@ from test_index_record import LABEL, NAME, RENDERED, SPACE, row_for
 
 from gideon.host import derivedstores, report, secrets, stack, worker
 from gideon.host.corpus.record import database_fix
-from gideon.host.index import level, record
+from gideon.host.index import bindingcheck, level, record
 from gideon.host.index.generations import generation_name
 from gideon.host.render.opensearch import (
     OPENSEARCH_PASSWORD_SECRET_NAME,
@@ -80,9 +80,13 @@ class FakeHost(RealHost):
         assert env is None and input is not None
         command = tuple(argv)
         payload = None
+        hold = None
         if command == tuple(worker.psql_argv(RENDERED)):
             if "SELECT row_to_json(generation)" in input:
                 event = "record read"
+            elif "SELECT row_to_json(held)" in input:
+                hold = input.splitlines()[0].removeprefix("\\set v_name '").removesuffix("'")
+                event = "hold " + hold
             else:
                 assert "DO $demotion$" in input
                 payload = json.loads(input.split("\n", 1)[0].removeprefix("\\set v_payload '").removesuffix("'"))
@@ -105,6 +109,15 @@ class FakeHost(RealHost):
         if event == "record read":
             stdout = "".join(json.dumps(asdict(row)) + "\n" for row in self.rows)
             return subprocess.CompletedProcess(list(command), 0, stdout, "")
+        if hold is not None:
+            index = next(i for i, row in enumerate(self.rows) if row.gen_id == hold)
+            row = self.rows[index]
+            assert row.state == "live" and row.collection == "matters"
+            self.rows[index] = replace(
+                row, state="building", lexical_built_at=None, dense_built_at=None,
+                built_at=None, promoted_at=None, clustered_at=None,
+            )
+            return subprocess.CompletedProcess(list(command), 0, json.dumps(asdict(self.rows[index])), "")
         if payload is not None:
             index = next(i for i, row in enumerate(self.rows) if row.gen_id == payload["name"])
             row = self.rows[index]
@@ -216,32 +229,51 @@ class Levelling(unittest.TestCase):
                     host.counts["qdrant"][row.gen_id] = dense
                     result = self.checked(host)
                     expected = level.LevelOutcome(
-                        row.gen_id, row.collection, state, "aliased" if state == "live" else "whole",
-                        lexical, None, dense, None,
-                        f"{old} -> {row.gen_id}" if state == "live" else None,
-                        f"none -> {row.gen_id}" if state == "live" else None, None,
+                        row.gen_id, row.collection, state, "held" if state == "live" else "whole",
+                        lexical, None, dense, None, None, None, None,
                     )
                     self.assertEqual(result, level.LevelReport((expected,), (), ()))
-                    self.assertEqual(host.rows, [row])
-                    clause = (
-                        f"level {row.gen_id}: {state}, whole, present in both stores (opensearch {lexical}, qdrant {dense})"
-                    )
+                    self.assertEqual(host.aliases, {"opensearch": {"matters": (old,)}, "qdrant": {}})
+                    counts = f"(opensearch {lexical}, qdrant {dense})"
                     if state == "live":
-                        clause += f", alias lexical {old} -> {row.gen_id}, dense none -> {row.gen_id}"
-                        self.assertEqual(host.aliases, {store: {"matters": (row.gen_id,)} for store in host.counts})
+                        clause = f"level {row.gen_id}: live -> building, held {counts}, points checked at apply"
+                        self.assertEqual(host.rows, [replace(matters_generation(row.embedding_space), counts=recorded)])
+                        self.assertEqual(host.events[-1], f"hold {row.gen_id}")
                     else:
-                        self.assertEqual(host.aliases, {"opensearch": {"matters": (old,)}, "qdrant": {}})
+                        clause = f"level {row.gen_id}: built, whole, present in both stores {counts}"
+                        self.assertEqual(host.rows, [row])
                     self.assertEqual(level.level_clauses(result), (clause,))
                     self.assertEqual(level.next_commands(result), ())
                     before = len(host.events)
                     second = self.checked(host)
                     if state == "live":
-                        expected = replace(expected, lexical_alias="unchanged", dense_alias="unchanged")
-                    self.assertEqual(second.outcomes, (expected,))
-                    self.assertEqual(host.events[before:], [
-                        "record read", "opensearch GET /_alias/matters", "qdrant GET /aliases",
-                        f"opensearch GET /{row.gen_id}/_count", f"qdrant POST /collections/{row.gen_id}/points/count",
-                    ])
+                        self.assertEqual(second.outcomes[0].outcome, "left")
+                        self.assertEqual(host.events[before:], ["record read"])
+                    else:
+                        self.assertEqual(second, result)
+                        self.assertEqual(host.events[before:], [
+                            "record read", "opensearch GET /_alias/matters", "qdrant GET /aliases",
+                            f"opensearch GET /{row.gen_id}/_count", f"qdrant POST /collections/{row.gen_id}/points/count",
+                        ])
+
+    def test_drill_audits_only_counts_for_the_held_generation(self) -> None:
+        live = matters_generation("fictitious-live-space", "live")
+        built = matters_generation("fictitious-built-space", "built")
+        result = self.checked(FakeHost([generation("live"), built, live]))
+        tenant = "invented-tenant"
+        pair = bindingcheck.Pair(tenant, "a" * 64)
+        points = bindingcheck.summarize(bindingcheck.Judgement({pair: "short"}, 0, 1))
+        checked = level.with_points(result, points)
+        self.assertIsNone(result.points)
+        self.assertEqual(checked.points, points)
+        self.assertEqual(level.level_clauses(checked), level.level_clauses(result))
+        self.assertEqual(level.next_commands(checked), level.next_commands(result))
+        audit = json.loads(json.dumps(level.level_audit(result)))
+        self.assertNotIn("points", audit[live.gen_id])
+        audit[live.gen_id]["points"] = bindingcheck.binding_audit(points)
+        self.assertEqual(level.level_audit(checked), audit)
+        self.assertNotIn(tenant, json.dumps(level.level_audit(checked)))
+        self.assertNotIn(pair.doc_id, repr(checked))
 
     def test_absent_matters_half_demotes_only_the_missing_halves_and_needs_no_corpus_commands(self) -> None:
         for state in ("built", "live"):
@@ -393,21 +425,41 @@ class Levelling(unittest.TestCase):
         short = generation("built", label="corpus-2099-02-03")
         assert short.corpus_lockfile is not None
         other_short = generation("built", label=short.corpus_lockfile, space="fictitious-other-space")
-        rows = [live, short, other_short]
+        matter = matters_generation("fictitious-live-space", "live")
+        rows = [live, short, matter, other_short]
         host = FakeHost(rows)
         for row in (short, other_short):
             host.counts["qdrant"][row.gen_id] = 0
         result = self.checked(host)
         self.assertEqual(host.events, [
             "record read", "opensearch GET /_alias/caselaw", "qdrant GET /aliases",
+            "opensearch GET /_alias/matters", "qdrant GET /aliases",
             *(event for row in rows for event in (
                 f"opensearch GET /{row.gen_id}/_count", f"qdrant POST /collections/{row.gen_id}/points/count",
             )),
-            "demote " + short.gen_id, "demote " + other_short.gen_id,
+            "demote " + short.gen_id, "hold " + matter.gen_id, "demote " + other_short.gen_id,
             "opensearch POST /_aliases", "qdrant POST /collections/aliases",
         ])
         self.assertEqual(tuple(outcome.name for outcome in result.outcomes), tuple(row.gen_id for row in rows))
         self.assertEqual(result.next_builds, ((short.collection, short.corpus_lockfile),))
+
+    def test_a_late_read_failure_prevents_the_hold_and_a_failed_hold_prevents_alias_writes(self) -> None:
+        matter = matters_generation("fictitious-live-space", "live")
+        corpus = generation("live")
+        for event, fix in (
+            (f"qdrant POST /collections/{corpus.gen_id}/points/count", stack.logs_fix(RENDERED, "qdrant")),
+            (f"hold {matter.gen_id}", database_fix(RENDERED, "restore")),
+        ):
+            with self.subTest(event=event):
+                host = FakeHost([matter, corpus])
+                host.failures[event] = (3, "", "fictitious private diagnostic")
+                result = level.level_all(host, RENDERED, recovered=(), command_path="restore")
+                assert isinstance(result, report.Problem)
+                self.assertEqual(result.fix, fix)
+                self.assertEqual(host.rows, [matter, corpus])
+                self.assertEqual(host.events[-1], event)
+                self.assertFalse(any(item.startswith("hold ") for item in host.events[:-1]))
+                self.assertFalse(any("POST /_aliases" in item or "POST /collections/aliases" in item for item in host.events))
 
     def test_any_read_failure_refuses_before_writing_and_names_its_fix(self) -> None:
         first = generation("built")
@@ -542,13 +594,17 @@ class Levelling(unittest.TestCase):
         row = matters_generation("fictitious-matter-space", "live")
         host = FakeHost([row])
         present = level.level_clauses(self.checked(host))[0]
+        host = FakeHost([row])
         host.counts["qdrant"][row.gen_id] = None
         absent = level.level_clauses(self.checked(host))[0]
         for invalid in (
             present.replace("opensearch 0", "opensearch absent"),
             present.replace("qdrant 0", "qdrant -1"),
-            present.split(", alias lexical", 1)[0],
-            present.replace("live, whole", "built, whole"),
+            present.split(", points checked", 1)[0],
+            present.replace("live -> building", "built -> building"),
+            present + ", alias lexical unchanged, dense unchanged",
+            f"level {row.gen_id}: live, whole, present in both stores (opensearch 0, qdrant 0), "
+            "alias lexical unchanged, dense unchanged",
             absent.replace("qdrant absent", "qdrant 0"),
             absent.replace("live -> building", "retired -> building"),
             absent + "; unexpected",

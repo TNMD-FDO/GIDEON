@@ -1,9 +1,11 @@
 """Contract tests for the generated site-file JSON Schema."""
 
+import ast
 import json
 import unittest
 from pathlib import Path
 
+from gideon.host import site
 from gideon.host.site import FIELD_REGISTRY
 from gideon.host.site_schema import render_schema
 
@@ -19,6 +21,28 @@ def schema_at(schema: dict, path: str) -> dict:
 
 
 class SiteSchema(unittest.TestCase):
+    def test_kept_turns_default_and_intervals(self) -> None:
+        field = next(spec for spec in FIELD_REGISTRY if spec.path == "retention.kept_turns")
+        self.assertEqual(field.default, site.KEPT_TURNS_OFF)
+        self.assertEqual(field.allowed_values[0], site.KEPT_TURNS_OFF)
+        self.assertTrue(site.kept_turns_off(site.KEPT_TURNS_OFF))
+        for interval in field.allowed_values[1:]:
+            with self.subTest(interval=interval):
+                self.assertFalse(site.kept_turns_off(interval))
+
+    def test_only_site_compares_kept_turns_with_the_off_literal(self) -> None:
+        for path in (ROOT / "gideon").rglob("*.py"):
+            if path == ROOT / "gideon/host/site.py":
+                continue
+            source = path.read_text(encoding="utf-8")
+            if "kept_turns" not in source:
+                continue
+            for node in ast.walk(ast.parse(source, filename=str(path))):
+                if isinstance(node, ast.Compare):
+                    for operand in (node.left, *node.comparators):
+                        if isinstance(operand, ast.Constant):
+                            self.assertNotEqual(operand.value, "off", f"{path.relative_to(ROOT)}:{node.lineno}")
+
     def test_rendering_matches_committed_artifact(self) -> None:
         self.assertEqual(render_schema(), SCHEMA_FILE.read_text(encoding="utf-8"))
 

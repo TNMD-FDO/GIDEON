@@ -12,7 +12,7 @@ import subprocess
 import unittest
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -36,6 +36,10 @@ from gideon.host import install as host_install
 from gideon.host import restore as host_restore
 from gideon.host import site as host_site
 from gideon.host.apply import PRINT_ONCE_SUFFIX
+from gideon.host.checks import Severity
+from gideon.host.checks.network import NtpCheck
+from gideon.host.checks.services import LdapCheck
+from gideon.host.corpus.lockfile import read_lockfile_directory
 from gideon.host.index import level
 from gideon.host.lock import load_host_lock
 from gideon.host.render.engine import MODEL_SERVERS
@@ -47,12 +51,14 @@ from tools.acceptance import domain, fullrestore, image, rehearsal, seed, servic
 from tools.acceptance.cli import main
 from tools.acceptance.context import (
     DEFAULT_RESTORE_VM_NAME,
+    DEFAULT_VM_NAME,
     HARNESS_ROOT,
     HarnessContext,
     RunSpec,
     ServiceMaterial,
     SinkFactory,
     SinkLike,
+    StandInFactory,
 )
 from tools.acceptance.run import (
     FULL_RESTORE_IDENTIFIERS,
@@ -154,6 +160,34 @@ def fake_sink_factory(**kwargs: object) -> FakeSink:
     return FakeSink(**kwargs)
 
 
+class FakeStandIn:
+    def __init__(self, port: int) -> None:
+        self.port = port or 32636
+        self.binds_accepted = 0
+        self.binds_refused = 0
+        self.searches = 0
+        self.started = False
+        self.stopped = False
+
+    def start(self) -> None:
+        self.started = True
+
+    def stop(self) -> None:
+        self.stopped = True
+
+
+class FakeStandInFactory:
+    def __init__(self) -> None:
+        self.kwargs: dict[str, object] = {}
+        self.instances: list[FakeStandIn] = []
+
+    def __call__(self, **kwargs: object) -> FakeStandIn:
+        self.kwargs = kwargs
+        standin = FakeStandIn(cast(int, kwargs["port"]))
+        self.instances.append(standin)
+        return standin
+
+
 class FakeHost:
     """Record argv, file reads/writes, and ownership through the Host seam."""
 
@@ -173,6 +207,7 @@ class FakeHost:
         self.commands = dict(commands or {})
         self.files = dict(files or {})
         self.install_stdout = install_stdout
+        self.preflight: Callable[[], str] = lambda: "preflight: ok\n"
         self.calls: list[
             tuple[tuple[str, ...], Mapping[str, str] | None, str | None, PathLike | None]
         ] = []
@@ -245,7 +280,7 @@ class FakeHost:
             if script == fullrestore.TRUST_FORWARD_SCRIPT:
                 return completed(command, stdout="Docker names 127.0.0.1:5000 plain\n")
             if "sudo ./preflight.sh" in script:
-                return completed(command, stdout="preflight: ok\n")
+                return completed(command, stdout=self.preflight())
             if "sudo ./install.sh" in script:
                 output = self.install_stdout
                 if output is None:
@@ -452,6 +487,7 @@ def invoke(
     argv: list[str] | None = None,
     environ: Mapping[str, str] | None = None,
     sink_factory: SinkFactory | None = None,
+    standin_factory: StandInFactory | None = None,
 ) -> tuple[int, str, str, FakeFetcher]:
     output, errors = io.StringIO(), io.StringIO()
     transport = fetcher or FakeFetcher()
@@ -468,6 +504,7 @@ def invoke(
             site_path=SITE,
             sleep=lambda _seconds: None,
             sink_factory=cast(SinkFactory, sink_factory or fake_sink_factory),
+            standin_factory=standin_factory or FakeStandInFactory(),
         )
     return code, output.getvalue(), errors.getvalue(), transport
 
@@ -631,6 +668,25 @@ def vm_sql_argv(ctx: HarnessContext, database: str) -> tuple[str, ...]:
 
 
 class HarnessCli(unittest.TestCase):
+    def test_synthetic_site_dry_run_and_incompatible_forms(self) -> None:
+        host = FakeHost()
+        code, out, err, _ = invoke(host, argv=["HEAD", "--synthetic-site", "--dry-run"])
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("(synthetic site)", out.splitlines()[0])
+        for words in (("--full-restore",), ("--cotenant", "before"), ("--pair", "before")):
+            with self.subTest(form=words):
+                code, out, err, _ = invoke(host, argv=["HEAD", "--synthetic-site", *words])
+                self.assertEqual((code, out), (1, ""))
+                self.assertEqual(
+                    err,
+                    f"tools.acceptance: --synthetic-site does not apply to {words[0]}. "
+                    f"Fix: omit {words[0]}, or omit --synthetic-site.\n",
+                )
+        self.assertEqual(host.calls, [])
+        self.assertEqual(host.reads, [])
+        self.assertEqual(host.writes, [])
+        self.assertEqual(host.chowns, [])
+
     def test_dry_run_prints_the_complete_plan_without_host_io(self) -> None:
         host = FakeHost()
         code, out, err, _ = invoke(host, argv=["HEAD", "--dry-run"])
@@ -1908,6 +1964,266 @@ class FullRestoreContracts(unittest.TestCase):
         commands = [call[0] for call in host.calls]
         self.assertNotIn(("virsh", "destroy", "test-vm"), commands)
         self.assertNotIn(("virsh", "undefine", "test-vm", "--remove-all-storage"), commands)
+
+
+class SyntheticSiteContracts(unittest.TestCase):
+    def _prepared(
+        self, name: str = "test-vm", *, box: str | None = None
+    ) -> tuple[FakeHost, HarnessContext, FakeStandInFactory]:
+        host = FakeHost(files=base_files())
+        ctx = harness_context(host, name=name, stage="preflight")
+        ctx.spec = replace(ctx.spec, synthetic_site=True)
+        if box is not None:
+            loaded = host_site.load_site_text(box)
+            self.assertFalse(loaded.errors, loaded.errors)
+            assert loaded.config is not None
+            ctx.site = loaded.config
+        factory = FakeStandInFactory()
+        ctx.standin_factory = factory
+        ctx.sink_factory = cast(SinkFactory, fake_sink_factory)
+        result = services.prepare(ctx)
+        self.assertTrue(result.ok, result.detail)
+        self.assertEqual(len(factory.instances), 1)
+        self.assertTrue(factory.instances[0].started)
+        self.assertIs(ctx.standin, factory.instances[0])
+        return host, ctx, factory
+
+    def test_run_credentials_leaf_and_bound_listener_ports(self) -> None:
+        for name, requested in ((DEFAULT_VM_NAME, 2636), ("test-vm", 0)):
+            with self.subTest(name=name):
+                host, ctx, factory = self._prepared(name)
+                material = ctx.services
+                assert material is not None and ctx.sink is not None
+                self.assertNotIn(services.OFFICE_CA_PATH, host.reads)
+                self.assertNotIn(services.LDAP_BIND_PASSWORD_PATH, host.reads)
+                ca = ctx.spec.run_dir / services.CA_DIR_NAME
+                root = host.files[str(ca / "root.pem")]
+                self.assertEqual(material.ca_bundle_text, root)
+                self.assertEqual(host.files[str(ca / "bundle.pem")], root)
+                commands = [argv for argv, *_ in host.calls if argv[0] == "openssl"]
+                self.assertEqual(len(commands), 7)
+                self.assertIn(f"subjectAltName=IP:{services.ACCEPTANCE_BRIDGE_ADDRESS}", commands[5])
+                self.assertIn(str(ca / "standin.key"), commands[5])
+                self.assertIn(str(ca / "standin.csr"), commands[5])
+                self.assertIn(str(ca / "standin.csr"), commands[6])
+                self.assertEqual(
+                    [word for word in commands[5] if word.startswith("/CN=")],
+                    ["/CN=gideon-acceptance-standin"],
+                )
+                for extension in ("basicConstraints=", "keyUsage=", "extendedKeyUsage="):
+                    expected = next(word for word in commands[3] if word.startswith(extension))
+                    self.assertIn(expected, commands[5])
+                self.assertIn(str(ca / "standin.pem"), commands[6])
+                self.assertIn(str(ca / "root.pem"), commands[6])
+                self.assertTrue(material.ldap_bind_password)
+                self.assertNotEqual(material.ldap_bind_password, material.smtp_password)
+                self.assertEqual(factory.kwargs, {
+                    "address": services.ACCEPTANCE_BRIDGE_ADDRESS,
+                    "port": requested,
+                    "certfile": str(ca / "standin.pem"),
+                    "keyfile": str(ca / "standin.key"),
+                    "tree": services.SYNTHETIC_TREE,
+                    "password": material.ldap_bind_password,
+                })
+                loaded = host_site.load_site_text(material.site_text)
+                self.assertFalse(loaded.errors, loaded.errors)
+                site = loaded.config
+                assert site is not None
+                self.assertEqual(site, ctx.vm_site)
+                self.assertEqual(site.alerts.smtp.port, ctx.sink.port)
+                ldap = site.auth.ldap
+                self.assertEqual(ldap.host, services.ACCEPTANCE_BRIDGE_ADDRESS)
+                self.assertEqual(ldap.port, factory.instances[0].port)
+                tree = services.SYNTHETIC_TREE
+                self.assertEqual(ldap.search_base, tree.base)
+                self.assertEqual(ldap.bind_user, tree.bind_identity)
+                self.assertEqual(tree.groups[ldap.users_group_dn], tuple(u.dn for u in tree.users))
+                self.assertEqual(tree.groups[ldap.admins_group_dn], (tree.users[1].dn,))
+                (mirror,) = ldap.mirror_group_dns
+                self.assertEqual(tree.groups[mirror], (tree.users[2].dn,))
+                self.assertEqual(site.office.timezone, services.SYNTHETIC_TIMEZONE)
+                self.assertEqual(asdict(site.jurisdiction), services.SYNTHETIC_JURISDICTION)
+
+    def test_constants_follow_example_and_default_line_carries_the_circuit(self) -> None:
+        loaded = host_site.load_site_text(SITE.read_text())
+        self.assertFalse(loaded.errors, loaded.errors)
+        assert loaded.config is not None
+        self.assertEqual(services.SYNTHETIC_TIMEZONE, loaded.config.office.timezone)
+        self.assertEqual(services.SYNTHETIC_JURISDICTION, asdict(loaded.config.jurisdiction))
+        directory = read_lockfile_directory(ROOT / "corpus/lockfiles")
+        self.assertFalse(directory.errors, directory.errors)
+        newest = directory.newest_on(None)
+        assert newest is not None
+        self.assertIn(services.SYNTHETIC_JURISDICTION["circuit"], newest.courts)
+
+    def test_office_values_and_secrets_never_reach_the_vm(self) -> None:
+        box = yaml.load((ROOT / "tests/fixtures/site/second-office.yaml").read_text(), Loader=host_site.SiteLoader)
+        box["https_only_cidrs"] = ["192.0.2.0/27"]
+        box["ssh_only_cidrs"] = ["192.0.2.32/27"]
+        box["docker_address_pool"] = "198.18.0.0/20"
+        box["auth"]["ldap"].update(users_group="FixtureReaders", admins_group="FixtureAdmins")
+        host, ctx, _ = self._prepared(box=yaml.safe_dump(box))
+        assert ctx.site is not None and ctx.vm_site is not None and ctx.services is not None
+        self.assertNotIn(services.OFFICE_CA_PATH, host.reads)
+        self.assertNotIn(services.LDAP_BIND_PASSWORD_PATH, host.reads)
+        self.assertNotEqual(ctx.site.office, ctx.vm_site.office)
+        self.assertNotEqual(ctx.site.jurisdiction, ctx.vm_site.jurisdiction)
+        host.calls.clear()
+        result = services.install_site(ctx)
+        self.assertTrue(result.ok, result.detail)
+        sent = [ctx.services.site_text]
+        password = ctx.services.ldap_bind_password
+        self.assertNotIn(password, ctx.services.site_text)
+        self.assertNotIn(password, ctx.services.ca_bundle_text)
+        destinations = []
+        for command, env, stdin, _cwd in host.calls:
+            self.assertEqual(command[0], "ssh")
+            self.assertNotIn(password, shlex.join(command))
+            self.assertNotIn(password, str(env))
+            sent.extend(command)
+            if env:
+                sent.extend(env.values())
+            if stdin is not None:
+                sent.append(stdin)
+                if password in stdin:
+                    self.assertEqual(stdin, password)
+                    destinations.append(command[-1])
+        self.assertEqual(len(destinations), 1)
+        self.assertIn(Path(services.LDAP_BIND_PASSWORD_PATH).name, destinations[0])
+        rendered = "\n".join(sent)
+        for path in (services.OFFICE_CA_PATH, services.LDAP_BIND_PASSWORD_PATH):
+            self.assertNotIn(host.files[path].strip(), rendered)
+        for spec in host_site.FIELD_REGISTRY:
+            if not spec.office_value:
+                continue
+            value: object = ctx.site
+            for segment in spec.path.split("."):
+                value = getattr(value, "from_" if segment == "from" else segment)
+            self.assertTrue(value, f"the box fixture must exercise {spec.path}")
+            for leaf in value if isinstance(value, list) else [value]:
+                with self.subTest(path=spec.path):
+                    self.assertIsInstance(leaf, str)
+                    self.assertNotIn(str(leaf), rendered)
+
+    def test_preflight_judges_the_directory_row_before_redaction(self) -> None:
+        box = yaml.load((ROOT / "tests/fixtures/site/second-office.yaml").read_text(), Loader=host_site.SiteLoader)
+        box["auth"]["ldap"]["bind_user"] = LdapCheck.name
+        host, ctx, factory = self._prepared(box=yaml.safe_dump(box))
+        standin = factory.instances[0]
+        sink = cast(FakeSink, ctx.sink)
+        row = f"{LdapCheck.name}: {Severity.PASS.value} — groups resolved"
+        assert ctx.site is not None
+        self.assertNotEqual(vm.redact(row, ctx.site), row)
+
+        def preflight() -> str:
+            standin.binds_accepted += 1
+            sink.messages.append(FakeMessage(user=services.ACCEPTANCE_SINK_USER, tls=True))
+            return f"{row}\n"
+
+        host.preflight = preflight
+        stage = next(stage for stage in STAGES if stage.identifier == "preflight")
+        result = stage.callable(ctx)
+        self.assertTrue(result.ok, result.detail)
+        self.assertNotIn(row, host.files[str(ctx.transcripts[-1])])
+
+    def test_preflight_needs_a_fresh_bind_and_a_passing_directory_row(self) -> None:
+        for rise, severity, problem in (
+            (False, Severity.PASS, "bind"),
+            (True, Severity.WARN, "ldap"),
+            (True, Severity.PASS, ""),
+        ):
+            with self.subTest(rise=rise, severity=severity):
+                self._check_preflight(rise, severity, problem)
+
+    def _check_preflight(self, rise: bool, severity: Severity, problem: str) -> None:
+        stage = next(stage for stage in STAGES if stage.identifier == "preflight")
+        opening = f"{LdapCheck.name}: {Severity.PASS.value} — "
+        host, ctx, factory = self._prepared()
+        standin = factory.instances[0]
+        standin.binds_accepted = 4
+        sink = cast(FakeSink, ctx.sink)
+        assert ctx.vm_site is not None and ctx.services is not None
+        row = f"{LdapCheck.name}: {severity.value} — group {ctx.vm_site.auth.ldap.users_group_dn}"
+        if severity == Severity.PASS:
+            masked = vm.redact(row, ctx.vm_site)
+            self.assertTrue(masked.startswith(opening), masked)
+            self.assertNotIn(ctx.vm_site.auth.ldap.users_group_dn, masked)
+
+        def preflight() -> str:
+            if rise:
+                standin.binds_accepted += 1
+            sink.messages.append(FakeMessage(user=services.ACCEPTANCE_SINK_USER, tls=True))
+            return f"{NtpCheck.name}: {Severity.WARN.value} — no reply\n{row}\n"
+
+        host.preflight = preflight
+        result = stage.callable(ctx)
+        self.assertEqual(result.ok, not problem, result.detail)
+        if problem:
+            self.assertIn(problem, result.detail)
+            self.assertIn(str(ctx.transcripts[-1]), result.detail)
+        else:
+            self.assertIn(f"{standin.binds_accepted} accepted bind", result.detail)
+
+    def test_both_rules_and_directory_are_cleaned_up_on_every_exit(self) -> None:
+        for outcome in ("normal", "failure", "interrupt", "keep"):
+            with self.subTest(outcome=outcome):
+                responses = phase_b_commands()
+                # Let FakeHost return the XML recorded at define for the ownership guard.
+                responses.pop(("virsh", "dumpxml", "test-vm"))
+                host = FakeHost(commands=responses, files=base_files())
+                factory = FakeStandInFactory()
+                argv = ["HEAD", "--synthetic-site", "--name", "test-vm", "--until", "boot"]
+                if outcome == "keep":
+                    argv.append("--keep")
+                if outcome == "failure":
+                    start = ("virsh", "start", "test-vm")
+                    host.commands[start] = completed(start, returncode=1, stderr="boot failed")
+                if outcome == "interrupt":
+                    with (
+                        patch.object(domain, "start", side_effect=KeyboardInterrupt),
+                        self.assertRaises(KeyboardInterrupt),
+                    ):
+                        invoke(host, argv=argv, standin_factory=factory)
+                else:
+                    code, out, err, _ = invoke(host, argv=argv, standin_factory=factory)
+                    self.assertEqual(code, int(outcome == "failure"), out + err)
+                    if outcome == "failure":
+                        self.assertIn("boot: refuse", out)
+                    if outcome == "normal":
+                        self.assertIn("LDAP stand-in stopped", out)
+                        self.assertIn("binds accepted", out)
+                        self.assertIn("binds refused", out)
+                        self.assertIn("searches", out)
+                (standin,) = factory.instances
+                self.assertTrue(standin.started)
+                self.assertTrue(standin.stopped)
+                if outcome in ("normal", "keep"):
+                    self.assertIn(
+                        f"LDAP stand-in on {services.ACCEPTANCE_BRIDGE_ADDRESS}:{standin.port}", out
+                    )
+                commands = [call[0] for call in host.calls]
+                rules = [cmd for cmd in commands if cmd[:2] == ("ufw", "allow")]
+                self.assertEqual(len(rules), 2)
+                self.assertEqual(
+                    {int(rule[rule.index("port") + 1]) for rule in rules}, {3000, standin.port}
+                )
+                for rule in rules:
+                    self.assertEqual(rule[-2:], ("comment", services.ufw_comment("test-vm")))
+                    self.assertEqual(commands.count(("ufw", "delete", *rule[1:])), 1)
+
+    def test_sweep_removes_both_stale_rules_only_for_this_name(self) -> None:
+        host = FakeHost()
+        ctx = harness_context(host)
+        ours = [services.ufw_rule(ctx.spec.vm_name, port) for port in (31991, 31992)]
+        other = services.ufw_rule("another-vm", 31993)
+        listing = "".join(shlex.join(rule) + "\n" for rule in (*ours, other))
+        show = ("ufw", "show", "added")
+        host.commands[show] = completed(show, stdout=listing)
+        self.assertIsNone(services.sweep_ufw(ctx))
+        self.assertCountEqual(
+            [cmd for cmd, *_ in host.calls if cmd[:2] == ("ufw", "delete")],
+            [("ufw", "delete", *rule[1:]) for rule in ours],
+        )
 
 
 class ServicesContracts(unittest.TestCase):

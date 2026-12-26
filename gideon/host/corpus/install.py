@@ -9,7 +9,6 @@ the source's rows, which the next run compares.
 
 import argparse
 import sys
-import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -78,10 +77,6 @@ class CorpusHost(WritableBytesHost, LockingHost, Protocol):
 
 def _retry_fix(fix: str) -> str:
     return snapshots.retry_fix(fix, command_path=COMMAND_PATH)
-
-
-def _utc_now() -> datetime:
-    return datetime.now(UTC)
 
 
 def _refuse(name: str, detail: str, fix: str) -> int:
@@ -254,17 +249,14 @@ def _run_install_stages(
     court_map: CourtMap,
     inputs_by_collection: tuple[dense.DenseInputs, ...],
     chunk_guards: models.ChunkGuards,
-    clock: Callable[[], datetime],
-    sleep: Callable[[float], None],
-    monotonic: Callable[[], float],
-    active_stage: list[str],
+    stage_clock: build.StageClock,
     *,
     site_path: PathLike,
     client_factory: Callable[..., owui.Client] | None,
 ) -> int:
     """Run the worker stages, changed generation builds, installed move, and cleanup."""
 
-    active_stage[0] = "fetch"
+    stage_clock.stage = "fetch"
     fetched: dict[str, snapshots.FetchedSource] = {}
     for name, pin in lockfile.sources.items():
         if pin.captured:
@@ -280,7 +272,7 @@ def _run_install_stages(
             target = Path(snapshots_root) / fetch.snapshot_destination(name, pin.snapshot_date, entry.path)
             result = snapshots.seed_source(
                 host, snapshots_root, name, pin.snapshot_date, entry.path, data,
-                url=pin.base_url, now=clock(), command_path=COMMAND_PATH,
+                url=pin.base_url, now=stage_clock.clock(), command_path=COMMAND_PATH,
                 other_bytes_fix=snapshots.refetch_fix(target, command_path=COMMAND_PATH),
             )
         else:
@@ -288,13 +280,13 @@ def _run_install_stages(
             result = snapshots.fetch_source(
                 host, rendered_dir, snapshots_root, name, pin.snapshot_date,
                 tuple((entry.path, base + entry.path) for entry in pin.entries),
-                sleep=sleep, monotonic=monotonic, command_path=COMMAND_PATH,
+                sleep=stage_clock.sleep, monotonic=stage_clock.monotonic, command_path=COMMAND_PATH,
             )
         if isinstance(result, Problem):
             return _refuse("fetch", f"{name}: {result.problem}", result.fix)
         fetched[name] = result
         report.print_stage(StageResult("fetch", True, f"{name}: {result.summary()}", ""))
-    active_stage[0] = "verify"
+    stage_clock.stage = "verify"
     verified_count = 0
     for name, pin in lockfile.sources.items():
         entries, issue = snapshots.verify(
@@ -315,8 +307,8 @@ def _run_install_stages(
     report.print_stage(StageResult(
         "verify", True, f"{verified_count} files match fetch records and pinned sidecars", "",
     ))
-    active_stage[0] = "record"
-    verified_at = clock()
+    stage_clock.stage = "record"
+    verified_at = stage_clock.clock()
     if verified_at.tzinfo is None:
         return _refuse("record", "install clock has no timezone",
                        f"Use a UTC clock, then run {report.command(COMMAND_PATH)} again.")
@@ -346,41 +338,40 @@ def _run_install_stages(
     report.print_stage(StageResult("record", True, f"{row.label}: {row.state}", ""))
     installed = row.state == "installed"
     for name, run in (
-        ("stage", lambda: _stage(host, rendered_dir, work_root, lockfile, sleep, monotonic)),
-        ("ingest", lambda: _ingest(host, rendered_dir, work_root, lockfile, court_map, sleep, monotonic)),
-        ("overruled", lambda: _overruled(host, rendered_dir, work_root, lockfile, sleep, monotonic)),
-        ("agreement", lambda: _agreement(host, rendered_dir, work_root, lockfile, sleep, monotonic)),
+        ("stage", lambda: _stage(host, rendered_dir, work_root, lockfile, stage_clock.sleep, stage_clock.monotonic)),
+        ("ingest", lambda: _ingest(host, rendered_dir, work_root, lockfile, court_map, stage_clock.sleep, stage_clock.monotonic)),
+        ("overruled", lambda: _overruled(host, rendered_dir, work_root, lockfile, stage_clock.sleep, stage_clock.monotonic)),
+        ("agreement", lambda: _agreement(host, rendered_dir, work_root, lockfile, stage_clock.sleep, stage_clock.monotonic)),
     ):
-        active_stage[0] = name
+        stage_clock.stage = name
         if installed:
             report.print_stage(StageResult(name, True, f"{lockfile.label} is installed; nothing to do", ""))
         else:
             code = run()
             if code:
                 return code
-    active_stage[0] = "collections"
+    stage_clock.stage = "collections"
     names = _collections(
-        host, rendered_dir, checkout, work_root, lockfile, inputs_by_collection, chunk_guards, sleep,
-        monotonic, clock, active_stage,
+        host, rendered_dir, checkout, work_root, lockfile, inputs_by_collection, chunk_guards, stage_clock,
     )
     if isinstance(names, int):
         return names
-    active_stage[0] = "installed"
-    rows = _installed(host, rendered_dir, lockfile, names, clock, installed=installed)
+    stage_clock.stage = "installed"
+    rows = _installed(host, rendered_dir, lockfile, names, stage_clock.clock, installed=installed)
     if isinstance(rows, int):
         return rows
-    active_stage[0] = "clean"
+    stage_clock.stage = "clean"
     code = _clean(host, work_root, lockfile.label)
     if code:
         return code
-    active_stage[0] = "retain"
+    stage_clock.stage = "retain"
     code = _retain(host, rendered_dir, snapshots_root)
     if code:
         return code
-    active_stage[0] = "coverage"
+    stage_clock.stage = "coverage"
     try:
         coverage_row = _coverage_stage(
-            host, rendered_dir, checkout, site_path, lockfile.label, clock, sleep, client_factory,
+            host, rendered_dir, checkout, site_path, lockfile.label, stage_clock.clock, stage_clock.sleep, client_factory,
         )
     except KeyboardInterrupt:
         coverage_row = StageResult(
@@ -398,8 +389,7 @@ def _run_install_stages(
 def _collections(
     host: CorpusHost, rendered_dir: PathLike, checkout: Path, work_root: PathLike, lockfile: Lockfile,
     inputs_by_collection: tuple[dense.DenseInputs, ...], chunk_guards: models.ChunkGuards,
-    sleep: Callable[[float], None], monotonic: Callable[[], float],
-    clock: Callable[[], datetime], active_stage: list[str],
+    stage_clock: build.StageClock,
 ) -> tuple[str, ...] | int:
     """Report changed inputs, record each generation, and build or finish the changed ones."""
 
@@ -459,13 +449,13 @@ def _collections(
     names: list[str] = []
     for inputs, needs_build, unfinished in verdicts:
         if needs_build:
-            active_stage[0] = "smoke"
+            stage_clock.stage = "smoke"
             evidence = smoke.smoke_evidence(host, rendered_dir, checkout, inputs, COMMAND_PATH)
             if isinstance(evidence, Problem):
                 return _refuse("smoke", evidence.problem, evidence.fix)
             report.print_stage(StageResult("smoke", True, smoke.stage_detail(evidence), ""))
-        active_stage[0] = "generation"
-        started_at = monotonic()
+        stage_clock.stage = "generation"
+        stage_clock.mark_start()
         outcome = indexrecord.write_building(host, rendered_dir, inputs, command_path=COMMAND_PATH)
         if isinstance(outcome, Problem):
             return _refuse("generation", outcome.problem, outcome.fix)
@@ -476,8 +466,7 @@ def _collections(
         if needs_build:
             result = build.build_generation(
                 host, rendered_dir, replace(inputs, name=outcome.name), COMMAND_PATH,
-                created=outcome.outcome == "created", started_at=started_at, sleep=sleep,
-                monotonic=monotonic, clock=clock, active_stage=active_stage,
+                created=outcome.outcome == "created", stage_clock=stage_clock,
                 treatment_snapshot=build.treatment_snapshot(lockfile), chunk_guards=chunk_guards,
                 work_root=work_root,
             )
@@ -486,7 +475,7 @@ def _collections(
         elif unfinished:
             result = build.finish_generation(
                 host, rendered_dir, replace(inputs, name=outcome.name), COMMAND_PATH,
-                started_at=started_at, monotonic=monotonic, active_stage=active_stage,
+                stage_clock=stage_clock,
                 treatment_snapshot=build.treatment_snapshot(lockfile), work_root=work_root,
             )
             if result:
@@ -1338,20 +1327,20 @@ def run_corpus_install(
     site_path: PathLike = "/etc/gideon/site.yaml",
     snapshots_root: PathLike = SNAPSHOTS_ROOT,
     work_root: PathLike = WORK_ROOT,
-    clock: Callable[[], datetime] = _utc_now,
-    sleep: Callable[[float], None] = time.sleep,
-    monotonic: Callable[[], float] = time.monotonic,
+    stage_clock: build.StageClock | None = None,
     sources: Sequence[SourceDefinition] = SOURCES,
     client_factory: Callable[..., owui.Client] | None = None,
 ) -> int:
     """Install a lockfile, build changed generations, clean its work, and retain snapshots."""
     io = host if host is not None else RealHost()
     root = Path(checkout) if checkout is not None else Path(__file__).parents[3]
-    active_stage = ["preconditions"]
+    if stage_clock is None:
+        stage_clock = build.StageClock()
+    stage_clock.stage = "preconditions"
     lock_claim: backuplock.Claim | None = None
     try:
         stage, lockfile, court_map, inputs_by_collection, lock_claim = _preconditions(
-            args, io, rendered_dir, root, sources, clock, site_path,
+            args, io, rendered_dir, root, sources, stage_clock.clock, site_path,
         )
         if not stage.ok:
             return _refuse("preconditions", stage.detail, stage.fix)
@@ -1363,92 +1352,92 @@ def run_corpus_install(
         report.print_stage(stage)
         return _run_install_stages(
             io, rendered_dir, root, snapshots_root, work_root, lockfile, court_map,
-            inputs_by_collection, chunk_guards, clock, sleep, monotonic, active_stage,
+            inputs_by_collection, chunk_guards, stage_clock,
             site_path=site_path, client_factory=client_factory,
         )
     except KeyboardInterrupt:
-        if active_stage[0] == "fetch":
+        if stage_clock.stage == "fetch":
             return _refuse(
                 "fetch", "interrupted; downloads continue in the worker",
                 f"Run {report.command(COMMAND_PATH)} again to rejoin them.",
             )
-        if active_stage[0] == "stage":
+        if stage_clock.stage == "stage":
             return _refuse(
                 "stage", "interrupted; the stage continues in the worker",
                 f"Run {report.command(COMMAND_PATH)} again to rejoin it.",
             )
-        if active_stage[0] == "ingest":
+        if stage_clock.stage == "ingest":
             return _refuse(
                 "ingest", "interrupted; the ingest continues in the worker",
                 f"Run {report.command(COMMAND_PATH)} again to rejoin it.",
             )
-        if active_stage[0] == "overruled":
+        if stage_clock.stage == "overruled":
             return _refuse(
                 "overruled", "interrupted; the overruled job continues in the worker",
                 f"Run {report.command(COMMAND_PATH)} again to rejoin it.",
             )
-        if active_stage[0] == "agreement":
+        if stage_clock.stage == "agreement":
             return _refuse(
                 "agreement", "interrupted; agreement jobs continue in the worker",
                 f"Run {report.command(COMMAND_PATH)} again to rejoin them.",
             )
-        if active_stage[0] == "collections":
+        if stage_clock.stage == "collections":
             return _refuse(
                 "collections", "interrupted; the verdicts stand",
                 f"Run {report.command(COMMAND_PATH)} again.",
             )
-        if active_stage[0] in {"generation", "guard", "reserve", "counts", "built"}:
+        if stage_clock.stage in {"generation", "guard", "reserve", "counts", "built"}:
             return _refuse(
-                active_stage[0], "interrupted; the row stands",
+                stage_clock.stage, "interrupted; the row stands",
                 f"Run {report.command(COMMAND_PATH)} again.",
             )
-        if active_stage[0] == "cluster":
+        if stage_clock.stage == "cluster":
             return _refuse(
                 "cluster", "interrupted; the clustering continues in the worker",
                 f"Run {report.command(COMMAND_PATH)} again to rejoin it.",
             )
-        if active_stage[0] == "treatment":
+        if stage_clock.stage == "treatment":
             return _refuse(
                 "treatment", "interrupted; the generation's states are replaced whole by the next run",
                 f"Run {report.command(COMMAND_PATH)} again.",
             )
-        if active_stage[0] == "report":
+        if stage_clock.stage == "report":
             return _refuse(
                 "report", "interrupted; the report row may stand",
                 f"Run {report.command(COMMAND_PATH)} again.",
             )
-        if active_stage[0] == "build":
+        if stage_clock.stage == "build":
             return _refuse(
                 "build", "interrupted; the build continues in the worker",
                 f"Run {report.command(COMMAND_PATH)} again to rejoin it.",
             )
-        if active_stage[0] == "dense":
+        if stage_clock.stage == "dense":
             return _refuse(
                 "dense", "interrupted; the embed continues in the worker",
                 f"Run {report.command(COMMAND_PATH)} again to rejoin it.",
             )
-        if active_stage[0] == "installed":
+        if stage_clock.stage == "installed":
             return _refuse(
                 "installed", "interrupted; the installed move is one transaction",
                 f"Run {report.command(COMMAND_PATH)} again.",
             )
-        if active_stage[0] == "clean":
+        if stage_clock.stage == "clean":
             return _refuse(
                 "clean", "interrupted; a directory removed in part is removed whole by the next run",
                 f"Run {report.command(COMMAND_PATH)} again to finish cleanup.",
             )
-        if active_stage[0] == "retain":
+        if stage_clock.stage == "retain":
             return _refuse(
                 "retain", "interrupted; a directory removed in part is removed whole by the next run",
                 f"Run {report.command(COMMAND_PATH)} again to finish retention.",
             )
-        if active_stage[0] == "coverage":
+        if stage_clock.stage == "coverage":
             return _refuse(
                 "coverage", "interrupted; the label is installed and Legal's description may not be written",
                 _coverage_fix(args.label),
             )
         return _refuse(
-            active_stage[0], "interrupted; nothing was recorded",
+            stage_clock.stage, "interrupted; nothing was recorded",
             f"Run {report.command(COMMAND_PATH)} again to start again.",
         )
     finally:

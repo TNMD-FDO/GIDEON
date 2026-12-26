@@ -18,6 +18,8 @@ WRITTEN_BYTES: Final = 8 * 1024**3
 # E73 starting value: headroom for 100,000 eight-column rows; corrected by
 # measured matter sheet sizes and the worker's peak memory during assembly.
 SHEET_OUTPUT_BYTES: Final = 128 * 1024**2
+# E73 starting value: the sheet allowance for both the page wire and its assembled text.
+PDF_OUTPUT_BYTES: Final = 128 * 1024**2
 # E73 starting value: room for sequential OCR helpers and their parent.
 # Threads are counted separately.
 PROCESSES: Final = 8
@@ -25,6 +27,14 @@ PROCESSES: Final = 8
 PAGES: Final = 2_000
 # E73 starting value: an attachment in a message in a mailbox in an archive.
 NESTING_DEPTH: Final = 4
+# E75 starting value: each member meets the extraction hook's upload size limit.
+MEMBER_SIZE_BYTES: Final = 200 * 1024 * 1024
+# E73 starting value: bound the number of file links and upload jobs one archive can create.
+MEMBER_COUNT: Final = 10_000
+# E73 starting value: leave space for repetitive text while bounding expansion per member.
+MEMBER_RATIO: Final = 100
+# E73 starting value: small files can compress well while using little scratch space.
+MEMBER_RATIO_FLOOR_BYTES: Final = 1024**2
 
 # exempt: ten readings per second give the watchdog a bounded polling interval.
 WATCH_SECONDS: Final = 0.1
@@ -64,15 +74,18 @@ REASON_CODES: Final = MappingProxyType(
         "encrypted": 21,
         "zeros": 22,
         "unlisted": 23,
+        "damaged": 24,
+        "split": 25,
+        "members": 26,
     }
 )
-READER_LIMIT_REASONS: Final = frozenset({"pages", "nesting", "written"})
+READER_LIMIT_REASONS: Final = frozenset({"pages", "nesting", "written", "members"})
 READER_REFUSAL_REASONS: Final = frozenset(
     {"undecodable", "empty", "media", "case-file", "database", "disk-image",
-     "program", "encrypted", "zeros", "unlisted"}
+     "program", "encrypted", "zeros", "unlisted", "damaged", "split"}
 )
 BOUND_REASONS: Final = frozenset(
-    {"memory", "cpu", "wall", "written", "scratch", "processes", "pages", "nesting"}
+    {"memory", "cpu", "wall", "written", "scratch", "processes", "pages", "nesting", "members"}
 )
 
 
@@ -86,6 +99,9 @@ class Limits:
     processes: int = PROCESSES
     pages: int = PAGES
     nesting_depth: int = NESTING_DEPTH
+    member_count: int = MEMBER_COUNT
+    member_ratio: int = MEMBER_RATIO
+    member_ratio_floor_bytes: int = MEMBER_RATIO_FLOOR_BYTES
 
     def __post_init__(self) -> None:
         for value in (
@@ -95,6 +111,9 @@ class Limits:
             self.processes,
             self.pages,
             self.nesting_depth,
+            self.member_count,
+            self.member_ratio,
+            self.member_ratio_floor_bytes,
         ):
             if type(value) is not int or value < 0:
                 raise ValueError(

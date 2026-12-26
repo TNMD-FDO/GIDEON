@@ -25,6 +25,7 @@ from derivedstores_fake import (
 )
 from forms_harness import assert_logs_fix, command_form
 from test_index_level import generation
+from test_pgbackrest import repository_info
 
 from gideon.host import (
     apply,
@@ -34,6 +35,7 @@ from gideon.host import (
     cas,
     derivedstores,
     nogpu,
+    pgbackrest,
     protectedcopy,
     report,
     restore,
@@ -50,6 +52,12 @@ from gideon.host.index.record import DemotionOutcome
 from gideon.host.render import RenderedSet, RenderInputs
 from gideon.host.render.command import RenderOutcome
 from gideon.host.render.compose import STORE_SERVICES
+from gideon.host.render.pgbackrest import (
+    CIPHER_REPOSITORY_ROOT,
+    PLAIN_REPOSITORY_ROOT,
+    REPOSITORY_PASSPHRASE_NAME,
+    REPOSITORY_PATH,
+)
 from gideon.host.render.stackroots import PRODUCTION_STACK
 from gideon.host.steps.site_dirs import AGE_RECIPIENT_PATH
 from gideon.host.sysio import Command, Host, PathLike
@@ -143,7 +151,7 @@ def manifest(*, finished: datetime = NOW - timedelta(hours=1)) -> backupset.Mani
             "checkout": (entry("gideon/__init__.py"),),
             "data-registry": (entry("image.blob"),),
             "data-bulk-openwebui": (entry("uploads/data.bin"),),
-            "pgbackrest": (
+            CIPHER_REPOSITORY_ROOT: (
                 entry("backup/gideon/backup.info", mode=0o640),
                 entry("archive/gideon/archive.info", digest="b" * 64, mode=0o640),
                 entry(
@@ -206,6 +214,7 @@ class FakeHost:
         remote_records: Mapping[str, backupset.PushRecord] | None = None,
         fail_checksum: bool = False,
         fail_pgbackrest: bool = False,
+        repository_status: int | None = None,
         info_has_label: bool = True,
         archive_max: str | None = "00000002000000000000000A",
         history_files: Mapping[str, str] | None = None,
@@ -268,6 +277,7 @@ class FakeHost:
         } if index_counts is None else {store: dict(counts) for store, counts in index_counts.items()}
         self.index_aliases = {store: dict(targets) for store, targets in (index_aliases or {}).items()}
         self.generation_statements: list[str] = []
+        self.synced: list[str] = []
         self.generation_read_code = generation_read_code
         self.generation_demotion_code = generation_demotion_code
         self.level_store_code = level_store_code
@@ -285,6 +295,7 @@ class FakeHost:
         self.remote_records = dict(remote_records or {})
         self.fail_checksum = fail_checksum
         self.fail_pgbackrest = fail_pgbackrest
+        self.repository_status = repository_status
         self.archive_max = archive_max
         self.history_files = dict(history_files) if history_files is not None else {
             "00000002.history": "1\t0/4000000\tfictitious fork\n",
@@ -335,8 +346,8 @@ class FakeHost:
         for root in backupset.inventory_roots(self.manifest_value.checkout):
             if base == root.source:
                 return root.name
-        if base.endswith("/pgbackrest"):
-            return "pgbackrest"
+        if base.endswith(f"/{CIPHER_REPOSITORY_ROOT}"):
+            return CIPHER_REPOSITORY_ROOT
         return ""
 
     def run(
@@ -374,6 +385,15 @@ class FakeHost:
                     command, stdout="".join(json.dumps(row) + "\n" for row in self.generations),
                     returncode=self.generation_read_code,
                 )
+            if "SELECT row_to_json(held)" in input:
+                name = input.splitlines()[0].removeprefix("\\set v_name '").removesuffix("'")
+                held = next(row for row in self.generations if row["gen_id"] == name)
+                assert held["collection"] == "matters" and held["state"] in ("live", "building")
+                held.update(
+                    state="building", lexical_built_at=None, dense_built_at=None,
+                    built_at=None, promoted_at=None, clustered_at=None,
+                )
+                return completed(command, stdout=json.dumps(held) + "\n")
             assert "DO $demotion$" in input
             if self.generation_demotion_code != 0:
                 return completed(command, returncode=self.generation_demotion_code)
@@ -549,15 +569,16 @@ class FakeHost:
         if command and command[0] == "pgbackrest":
             return completed(command, returncode=int(self.fail_pgbackrest))
         if "pgbackrest" in command and "verify" in command:
-            return completed(command, returncode=int(self.fail_pgbackrest))
+            return completed(command, returncode=int(self.fail_pgbackrest), stdout="status: error\n" if self.fail_pgbackrest else "status: ok\n")
         if "pgbackrest" in command and "info" in command and "--output=json" in command:
             backups = [{
                 "label": label, "type": "full", "timestamp": {"stop": 100},
                 "archive": {"start": f"{timeline:08X}0000000000000005"},
                 "lsn": {"stop": lsn_stop},
             } for label, (timeline, lsn_stop) in self.backups.items()]
+            status = self.repository_status if self.repository_status is not None else (0 if backups else 2)
             return completed(command, stdout=json.dumps([{
-                "name": "gideon", "backup": backups,
+                "name": "gideon", "repo": [repository_info(status)], "backup": backups,
                 "archive": [{"database": {"id": 1}, "id": "1000-1", "max": self.archive_max}],
             }]))
         if "pgbackrest" in command and "repo-ls" in command and "--output=json" in command:
@@ -607,6 +628,9 @@ class FakeHost:
         if key not in self.files:
             raise FileNotFoundError(key)
         return self.files[key]
+
+    def sync_directory(self, path: PathLike) -> None:
+        self.synced.append(os.fspath(path))
 
     def write_text(
         self,
@@ -759,6 +783,108 @@ class RenderedRestoreCase(unittest.TestCase):
     def _assert_not_stopped(self, fake: FakeHost) -> None:
         self.assertFalse(any(argv[-1] == "down" for argv, _, _, _ in fake.calls))
         self.assertFalse(any("pgbackrest" in argv and "restore" in argv for argv, _, _, _ in fake.calls))
+
+
+class CipherSwitchRestore(RenderedRestoreCase):
+    def plain_manifest(self) -> backupset.Manifest:
+        value = manifest()
+        inventory = dict(value.inventory)
+        inventory[PLAIN_REPOSITORY_ROOT] = inventory.pop(CIPHER_REPOSITORY_ROOT)
+        return replace(value, inventory=inventory)
+
+    def test_staging_selection_refuses_plaintext_in_each_form(self) -> None:
+        value = self.plain_manifest()
+        for args in ({}, {"set": value.label}, {"at": value.finished.isoformat()}, {"archive_end": True}):
+            with self.subTest(args=args):
+                fake = make_host(manifest_value=value)
+                code, output, errors = self.run_restore(fake, **args)
+                self.assertEqual((code, errors), (1, ""), output)
+                row = self._row(output, "select")
+                self.assertIn("select: refuse", row)
+                self.assertIn(f"set {value.label} predates the repository cipher (made by release {value.release}).", row)
+                self.assertIn("Restore the set from the checkout of the release that made it.", row)
+                self.assertIn("docs/runbooks/backup-restore.md §9", row)
+                if "at" in args:
+                    self.assertIn(f"passed over: set {value.label}", row)
+                self.assertEqual(output.splitlines(), [row])
+                self.assertFalse(any("pgbackrest" in argv for argv, *_ in fake.calls))
+                self._assert_not_stopped(fake)
+
+    def test_at_names_a_plaintext_candidate_passed_over_for_a_ciphered_set(self) -> None:
+        older = manifest()
+        finished = NOW - timedelta(minutes=10)
+        newer = replace(
+            self.plain_manifest(), label=LATER_SET, started=finished - timedelta(minutes=10),
+            finished=finished, archive_through=finished, pgbackrest_label="fictitious-plaintext-backup",
+        )
+        fake = make_host(names=(newer.label, older.label), manifest_value=older)
+        fake.files[os.path.join(backupset.set_dir(newer.label), backupset.MANIFEST_NAME)] = newer.to_json()
+
+        row, selected = restore._select_staging(cast(Host, fake), RENDERED, finished)
+
+        self.assertTrue(row.ok, row.detail)
+        assert selected is not None and selected.set_ref is not None
+        self.assertEqual(selected.set_ref.label, older.label)
+        self.assertIn(
+            f"passed over: set {newer.label} predates the repository cipher (made by release {newer.release}).",
+            row.detail,
+        )
+
+    def test_target_at_refuses_the_selected_plaintext_set_before_reown_or_repository_read(self) -> None:
+        older = self.plain_manifest()
+        newer = replace(manifest(finished=NOW - timedelta(minutes=10)), label=LATER_SET)
+        fake = make_host(
+            source="target", remote_listing=f"{REMOTE_SNAPSHOT}\t1\n",
+            side_names=(newer.label, older.label), manifest_value=older,
+            remote_record=backupset.PushRecord(REMOTE_SNAPSHOT, NOW, newer.label, newer.archive_through),
+        )
+        fake.files[os.path.join(backupset.set_dir(newer.label), backupset.MANIFEST_NAME)] = newer.to_json()
+        fake.files[os.fspath(nogpu.BUILD_BOX_PATH)] = "declared\n"
+        fake.files[SITE_PATH] += "\nregistry: 127.0.0.1:5000\n"
+        fake.files[os.path.join(RENDERED, "compose.yaml")] = POSTGRES_COMPOSE
+
+        with (
+            patch.object(restore, "_seed_registry", wraps=restore._seed_registry) as seed,
+            patch.object(backuproots, "landed", wraps=backuproots.landed) as landed,
+            patch.object(backuproots, "fetched", wraps=backuproots.fetched) as fetched,
+        ):
+            code, output, errors = self.run_restore(fake, at=older.finished.isoformat())
+
+        self.assertEqual((code, errors), (1, ""), output)
+        self.assertIn(f"select: ok — source=target; snapshot={REMOTE_SNAPSHOT}", output)
+        row = self._row(output, "fetch")
+        self.assertIn(f"fetch: refuse — set {older.label} predates the repository cipher (made by release {older.release}).", row)
+        self.assertIn("docs/runbooks/backup-restore.md §9", row)
+        self.assertTrue(any(argv[0] == "rsync" and argv[-1].endswith(f".fetch-{REMOTE_SNAPSHOT}/") for argv, *_ in fake.calls))
+        seed.assert_not_called()
+        landed.assert_not_called()
+        fetched.assert_not_called()
+        self.assertFalse(any("pgbackrest" in argv or argv[0] == "chown" for argv, *_ in fake.calls))
+        self._assert_not_stopped(fake)
+
+    def test_files_stage_keeps_the_rendered_postgres_env(self) -> None:
+        fake = make_host()
+        path = os.path.join(RENDERED, "postgres/env")
+        content = "PGBACKREST_REPO1_CIPHER_PASS=fictitious-passphrase\n"
+        fake.files[path] = content
+        original_run = fake.run
+
+        def run(argv: Command, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if (
+                argv[0] == "rsync" and argv[-1] == "/etc/gideon/" and "--delete" in argv
+                and "--exclude=rendered/postgres/env" not in argv
+            ):
+                fake.files.pop(path, None)
+            return original_run(argv, **kwargs)
+
+        with patch.object(fake, "run", side_effect=run):
+            code, output, errors = self.run_restore(fake)
+        self.assertEqual((code, errors), (0, ""), output)
+        self.assertIn("files: ok", output)
+        etc_rsync = next(argv for argv, *_ in fake.calls if argv[0] == "rsync" and argv[-1] == "/etc/gideon/")
+        self.assertIn("--delete", etc_rsync)
+        self.assertIn("--exclude=rendered/postgres/env", etc_rsync)
+        self.assertEqual(fake.files[path], content)
 
 
 class RegistrySeed(RenderedRestoreCase):
@@ -1304,6 +1430,30 @@ class RestoreContracts(RenderedRestoreCase):
             request and '"indexes"' in request for _, request, _, _ in fake.calls
         ))
 
+    def test_refused_derived_recovery_leaves_a_live_matters_generation_held(self) -> None:
+        qdrant, _ = DERIVED_ROOTS
+        live = matters_generation("fictitious-live-space", "live")
+        fake = make_host(
+            manifest_value=manifest_with_snapshots(qdrant),
+            qdrant_files=("alpha/alpha-20260902t110000z.snapshot",),
+            qdrant_status=403,
+            generations=(asdict(live),),
+        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = restore.run_restore(
+                argparse.Namespace(source="staging", at=None), host=fake, now=NOW,
+            )
+
+        self.assertEqual(code, 1)
+        self.assertEqual(fake.generations, [asdict(matters_generation(live.embedding_space))])
+        # Written before Postgres is rewound, so apply checks even a restore that stopped earlier.
+        self.assertEqual(fake.files[str(backupset.UNCHECKED_MATTERS_MARKER)], "restore\n")
+        self.assertIn(str(backupset.UNCHECKED_MATTERS_MARKER.parent), fake.synced)
+        hold = next(i for i, (_, request, _, _) in enumerate(fake.calls)
+                    if request and "SELECT row_to_json(held)" in request)
+        self.assertFalse(any(request and "/snapshots/recover?" in request
+                             for _, request, _, _ in fake.calls[:hold]))
+
     def test_refused_derived_recovery_keeps_the_replaced_staging(self) -> None:
         qdrant, _ = DERIVED_ROOTS
         fake = make_host(
@@ -1404,7 +1554,7 @@ class RestoreContracts(RenderedRestoreCase):
         self.assertTrue(
             any(
                 call[0][:2]
-                == ("find", "/data/backup-staging.fetch-20260902T120000Z/pgbackrest")
+                == ("find", f"{backupset.STAGING}.fetch-20260902T120000Z/{CIPHER_REPOSITORY_ROOT}")
                 for call in fake.calls
             )
         )
@@ -2155,7 +2305,7 @@ class RestoreContracts(RenderedRestoreCase):
         repository_checks = [
             call[1] or ""
             for call in fake.calls
-            if call[0][:2] == ("sha256sum", "-c") and call[2] == "/data/backup-staging/pgbackrest"
+            if call[0][:2] == ("sha256sum", "-c") and call[2] == REPOSITORY_PATH
         ]
         self.assertEqual(len(repository_checks), 1)
         self.assertNotIn("backup.info", repository_checks[0])
@@ -2184,6 +2334,33 @@ class RestoreContracts(RenderedRestoreCase):
                 self.assertEqual(code, 1)
                 self.assertFalse(any(call[0][-1] == "down" for call in fake.calls))
                 self.assertIn("Fix:", out.getvalue())
+                self.assertIn(restore._VERIFY_FIX, out.getvalue())
+
+    def test_unreadable_repository_after_verify_names_passphrase_before_stop(self) -> None:
+        for source, repository in (
+            ("staging", None),
+            ("target", f"{backupset.STAGING}.fetch-{REMOTE_SNAPSHOT}/{CIPHER_REPOSITORY_ROOT}"),
+        ):
+            with self.subTest(source=source):
+                fake = make_host(
+                    source=source, fail_pgbackrest=True, repository_status=99,
+                    remote_listing=f"{REMOTE_SNAPSHOT}\t1\n", side_names=(LOCAL_SET,),
+                )
+                info = tuple(pgbackrest.run_argv(RENDERED, "info", "--output=json", repository=repository))
+                verify = tuple(pgbackrest.verify_argv(RENDERED, repository=repository))
+                code, output, errors = self.run_restore(fake)
+                self.assertEqual((code, errors), (1, ""), output)
+                row = self._row(output, "verify")
+                self.assertIn("verify: refuse", row)
+                self.assertIn(str(secrets.secret_path(REPOSITORY_PASSPHRASE_NAME)), row)
+                self.assertIn("docs/runbooks/backup-restore.md §5", row)
+                self.assertIn(f"Run {report.command('render')}, then retry the restore.", row)
+                self.assertNotIn(report.command("apply"), row)
+                self.assertNotIn(restore._VERIFY_FIX, row)
+                commands = [argv for argv, *_ in fake.calls]
+                self.assertEqual(commands[commands.index(verify) + 1], info)
+                self.assertEqual([argv for argv in commands if "pgbackrest" in argv and "info" in argv], [info])
+                self._assert_not_stopped(fake)
 
     def test_fetch_falls_back_to_one_off_identity_lookup(self) -> None:
         fake = make_host(
@@ -2552,12 +2729,16 @@ class IndexRestore(RenderedRestoreCase):
         self.assertTrue(detail["replaced_removed"])
         self.assertEqual(fake.generations[0], asdict(live))
         self.assertEqual(fake.generations[1]["state"], "building")
-        self.assertEqual(len(fake.generation_statements), 2)
+        # The hold's read before the recovery, the level step's read, and the demotion.
+        self.assertEqual(len(fake.generation_statements), 3)
         calls = fake.calls
         recovery = max(i for i, (_, request, _, _) in enumerate(calls)
                        if request and ("/snapshots/recover?" in request or "_restore?wait_for_completion" in request))
-        read = next(i for i, (argv, request, _, _) in enumerate(calls)
-                    if argv == tuple(worker.psql_argv(RENDERED)) and request and "row_to_json" in request)
+        hold_read, read = (i for i, (argv, request, _, _) in enumerate(calls)
+                           if argv == tuple(worker.psql_argv(RENDERED)) and request and "row_to_json(generation)" in request)
+        self.assertLess(hold_read, min(i for i, (_, request, _, _) in enumerate(calls)
+                                       if request and ("/snapshots/recover?" in request
+                                                       or "_restore?wait_for_completion" in request)))
         demotion = next(i for i, (_, request, _, _) in enumerate(calls) if request and "DO $demotion$" in request)
         alias_write = next(i for i, (_, request, _, _) in enumerate(calls)
                            if request and 'request = "POST"' in request and "/_aliases" in request)
@@ -2590,8 +2771,7 @@ class IndexRestore(RenderedRestoreCase):
         stores_line = next(line for line in output.splitlines() if line.startswith("stores:"))
         clauses = [clause for clause in stores_line.split("; ") if clause.startswith("level ")]
         self.assertEqual(clauses, [
-            f"level {live.gen_id}: live, whole, present in both stores (opensearch 0, qdrant 7), "
-            f"alias lexical none -> {live.gen_id}, dense {built.gen_id} -> {live.gen_id}",
+            f"level {live.gen_id}: live -> building, held (opensearch 0, qdrant 7), points checked at apply",
             f"level {built.gen_id}: built -> building, missing store object "
             "(opensearch absent, qdrant 0), alias dense stands",
         ])
@@ -2599,9 +2779,9 @@ class IndexRestore(RenderedRestoreCase):
             self.assertTrue(any(pattern.fullmatch(clause) for pattern in level.level_clause_patterns()), clause)
         self.assertEqual(self._detail(fake)["level"], {
             live.gen_id: {
-                "collection": live.collection, "state": "live", "outcome": "aliased",
+                "collection": live.collection, "state": "live", "outcome": "held",
                 "lexical_count": 0, "lexical_expected": None, "dense_count": 7, "dense_expected": None,
-                "lexical_alias": f"none -> {live.gen_id}", "dense_alias": f"{built.gen_id} -> {live.gen_id}",
+                "lexical_alias": None, "dense_alias": None,
             },
             built.gen_id: {
                 "collection": built.collection, "state": "built", "outcome": "demoted",
@@ -2610,9 +2790,10 @@ class IndexRestore(RenderedRestoreCase):
             },
         })
         self.assertEqual(fake.generations, [
-            asdict(live), asdict(replace(built, state="building", lexical_built_at=None, built_at=None)),
+            asdict(matters_generation(live.embedding_space)),
+            asdict(replace(built, state="building", lexical_built_at=None, built_at=None)),
         ])
-        self.assertEqual(fake.index_aliases, {store: {"matters": (live.gen_id,)} for store in ("opensearch", "qdrant")})
+        self.assertEqual(fake.index_aliases, {"opensearch": {}, "qdrant": {"matters": (built.gen_id,)}})
         self.assertEqual([line for line in output.splitlines() if line.startswith("Next:")], [
             report.next_step(path) for path in ("host provision", "apply", "backup run --full")
         ])
@@ -2658,7 +2839,8 @@ class IndexRestore(RenderedRestoreCase):
         fake = make_host()
         code, output = self._run(fake)
         self.assertEqual(code, 0, output)
-        self.assertEqual(len(fake.generation_statements), 1)
+        # The hold before the recovery reads the record once, and the level step once.
+        self.assertEqual(len(fake.generation_statements), 2)
         self.assertIn("SELECT row_to_json(generation)", fake.generation_statements[0])
         self.assertIn("; level: no generation recorded; ", output)
         self.assertEqual(self._detail(fake)["level"], {})
@@ -3352,7 +3534,8 @@ class ArchiveEndRestore(RenderedRestoreCase):
         self.assertEqual(sleeps, [])
         self.assertIn("pre-restore: ok — skipped (stack not running)", output)
         self.assertIn("files: ok — skipped (every root left in place)", output)
-        self.assertEqual(fake.files, before_files)
+        # The marker apply's check clears is the one file the stopped restore writes.
+        self.assertEqual(fake.files, {**before_files, str(backupset.UNCHECKED_MATTERS_MARKER): "restore\n"})
         self.assertEqual(fake.store_live, before_store)
         self.assertFalse(any(argv[0] in {"rsync", "chown"} for argv, _, _, _ in fake.calls))
         restore_argv = next(argv for argv, _, _, _ in fake.calls if "pgbackrest" in argv and "restore" in argv)

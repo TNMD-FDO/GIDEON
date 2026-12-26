@@ -192,16 +192,21 @@ def run_product(
     forwards: Sequence[str] = (),
     sudo: bool = True,
     input: str | None = None,
+    inspect: Callable[[str], None] | None = None,
 ) -> tuple[StageResult, str]:
     """Run one product command in the VM and keep its transcript on both sides.
 
     Returns the row and the transcript text as written under ``--out``.
+    *inspect*, when given, reads the output before redaction, so a check on
+    the product's own row words cannot be masked by a site value equal to one.
     """
 
     transcript = f"{VM_TRANSCRIPTS}/{transcript_name}"
     privilege = "sudo " if sudo else ""
     script = f"cd {shlex.quote(cwd)} && {privilege}{shlex.join(command)} 2>&1 | tee {transcript}"
     result = ssh(ctx, script, input=input, timeout=timeout, forwards=forwards)
+    if inspect is not None:
+        inspect(result.stdout)
     text = redact(result.stdout, ctx.vm_site)
     text = redact(text, ctx.site)
     host_transcript = ctx.spec.out / f"{ctx.stage_index:02d}-{transcript_name}"

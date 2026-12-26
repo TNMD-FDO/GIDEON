@@ -17,7 +17,7 @@ inputs:
   build_box: true
 files:
   compose.yaml:
-    sha256: "8ecca0fca2fb5b95344ec440fe27a1d9869f186c235e824adbc6b3151d607b96"
+    sha256: "8e4e4ef352b86d07244b60814a5d5136575fa14d6c8c5f2f743d3303c9bd9abc"
     mode: "0644"
     owners: []
   "prometheus/prometheus.yml":
@@ -116,8 +116,13 @@ files:
     owners:
       - "loki"
   "postgres/pgbackrest.conf":
-    sha256: "fe53d12eab23d1ffd196e87eef3a4ee1c23911bb0fe1bf63e1ab49704bcbbfcd"
+    sha256: "18feab66ca4de7172a518a0cc0cff7dec6d0e9a5da598f2ce5bae0e3b08b228f"
     mode: "0644"
+    owners:
+      - "postgres"
+  "postgres/env":
+    sha256: "2794eb8692bf2cbd5dbdd864b13732f3831dfb6c5a16f13044e598d257ad3c0d"
+    mode: "0600"
     owners:
       - "postgres"
   "caddy/Caddyfile":
@@ -312,7 +317,7 @@ services:
   prometheus: "ad513d0a933033e5af963ef5de8fde81c1440b83502b7c05144961812f75173f"
   node-exporter: "089a95c114c26e4af94a3e3e9f794864a078c1dccfa0d69225447bac4aad1d48"
   grafana: "0c0c9ffc9aa84f748853f7da9e2072e2585aae8ce4b51b087eeb55a799512160"
-  postgres: "03fa041aee3b05eceffad832f0c19e0ca1a5b7bcd9cb9816a2bdb116e34c4ece"
+  postgres: "a4801d489cec30ac3e0c029dc8e258450edd0d671d26c759f9033b059b5b873b"
   qdrant: "d8503702fb8c8eaffbeaf8cca3aea5983afa8820eea5b9e8f01d7757c8d01f51"
   opensearch: "f8289290eadf7d85e98819a09d6bf39c4ae88538639c381f463ba1f212733a87"
   open-webui: "2f9428784c3ba2e7b0df7a4dd788376eab95224481e6580a8b76b937645f37d4"

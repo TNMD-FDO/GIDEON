@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 
 from forms_harness import assert_logs_fix, command_form
 
-from gideon.host import owui, owuiturn, stack
+from gideon.host import owui, owuifeedbackshapes, owuiturn, stack
 from gideon.host.owui import OwuiError, OwuiTimeout, Response
 from gideon.host.render.api import API_SERVICE_NAME
 from gideon.host.render.stackroots import CI_ROOT, CI_STACK, PRODUCTION_STACK
@@ -394,7 +394,7 @@ class FinderTests(unittest.TestCase):
             )
         }
         for chat_id, response in records.items():
-            responses[("GET", owuiturn._chat_path(chat_id))] = response
+            responses[("GET", owuifeedbackshapes.chat_path(chat_id))] = response
         return FakeClient(responses)
 
     def find(
@@ -455,8 +455,8 @@ class FinderTests(unittest.TestCase):
             [path for _method, path, _body in client.requests],
             [
                 owuiturn._CHAT_LIST_PATH,
-                owuiturn._chat_path(CHAT_ID),
-                owuiturn._chat_path(foreign_id),
+                owuifeedbackshapes.chat_path(CHAT_ID),
+                owuifeedbackshapes.chat_path(foreign_id),
             ],
         )
 
@@ -609,7 +609,7 @@ class FinderTests(unittest.TestCase):
 
 class StoredTurnTests(unittest.TestCase):
     def client_for(self, response: object) -> FakeClient:
-        return FakeClient({("GET", f"{owuiturn._CHAT_PATH}{CHAT_ID}"): response})
+        return FakeClient({("GET", f"{owuifeedbackshapes.CHAT_ROUTE}{CHAT_ID}"): response})
 
     def test_read_turn_chat_reads_only_the_named_chat_and_applies_the_stored_rules(self) -> None:
         for response, problem in (
@@ -622,7 +622,7 @@ class StoredTurnTests(unittest.TestCase):
             with self.subTest(problem=problem):
                 client = self.client_for(response)
                 found = owuiturn.read_turn_chat(client, CHAT_ID, user_id=USER_ID, assistant_id=ASSISTANT_ID)
-                self.assertEqual(client.requests, [("GET", owuiturn._chat_path(CHAT_ID), None)])
+                self.assertEqual(client.requests, [("GET", owuifeedbackshapes.chat_path(CHAT_ID), None)])
                 self.assertEqual((found.chat_id, found.candidates, found.problem), (CHAT_ID, 1, None))
                 assert found.stored is not None
                 messages = cast(dict[str, Any], response.body)["chat"]["history"]["messages"]
@@ -651,7 +651,7 @@ class StoredTurnTests(unittest.TestCase):
                 self.assertIn(problem, found.refusal().problem)
                 self.assertEqual(found.refusal().fix, owuiturn._FIND_FIX)
                 self.assertNotIn("Fictitious private response.", repr(found))
-                self.assertEqual(client.requests, [("GET", owuiturn._chat_path(CHAT_ID), None)])
+                self.assertEqual(client.requests, [("GET", owuifeedbackshapes.chat_path(CHAT_ID), None)])
 
     def test_read_turn_chat_raises_on_a_malformed_record_or_other_http_error(self) -> None:
         for response, fragment in ((Response(200, {}), "invalid response"), (Response(500, None), "HTTP 500")):
@@ -673,7 +673,7 @@ class StoredTurnTests(unittest.TestCase):
         actual = owuiturn.chat_history(client, CHAT_ID, ASSISTANT_ID)
         self.assertEqual(actual, [{"role": messages[key]["role"], "content": messages[key]["content"]}
                                   for key in ("first-user", "first-assistant", USER_ID, ASSISTANT_ID)])
-        self.assertEqual(client.requests, [("GET", owuiturn._chat_path(CHAT_ID), None)])
+        self.assertEqual(client.requests, [("GET", owuifeedbackshapes.chat_path(CHAT_ID), None)])
 
     def test_chat_history_refuses_missing_links_cycles_bad_roles_and_bad_content(self) -> None:
         sentinel = "Fictitious private history content."
@@ -693,7 +693,10 @@ class StoredTurnTests(unittest.TestCase):
             client = self.client_for(Response(200, {"chat": {"history": {"messages": messages}}}))
             with self.assertRaises(OwuiError) as raised:
                 owuiturn.chat_history(client, CHAT_ID, target)
-            self.assertEqual(raised.exception.problem, f"Open WebUI returned an invalid response for {owuiturn._chat_path(CHAT_ID)}.")
+            self.assertEqual(
+                raised.exception.problem,
+                f"Open WebUI returned an invalid response for {owuifeedbackshapes.chat_path(CHAT_ID)}.",
+            )
             self.assertTrue(raised.exception.fix)
             self.assertNotIn(sentinel, repr(raised.exception))
 
@@ -742,7 +745,7 @@ class StoredTurnTests(unittest.TestCase):
 
 class DeletionTests(unittest.TestCase):
     def test_delete_chat_returns_none_only_for_confirmed_boolean_true(self) -> None:
-        client = FakeClient({("DELETE", f"{owuiturn._CHAT_PATH}{CHAT_ID}"): Response(200, True)})
+        client = FakeClient({("DELETE", f"{owuifeedbackshapes.CHAT_ROUTE}{CHAT_ID}"): Response(200, True)})
 
         self.assertIsNone(owuiturn.delete_chat(client, CHAT_ID))
 
@@ -754,7 +757,7 @@ class DeletionTests(unittest.TestCase):
         )
         for response, fragment in cases:
             with self.subTest(fragment=fragment):
-                client = FakeClient({("DELETE", f"{owuiturn._CHAT_PATH}{CHAT_ID}"): response})
+                client = FakeClient({("DELETE", f"{owuifeedbackshapes.CHAT_ROUTE}{CHAT_ID}"): response})
                 problem = owuiturn.delete_chat(client, CHAT_ID)
                 self.assertIsInstance(problem, Problem)
                 assert problem is not None

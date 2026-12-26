@@ -1,0 +1,32 @@
+{
+  "timed_out": false,
+  "_shards": {
+    "failed": 0
+  },
+  "hits": {
+    "hits": [
+      {
+        "_id": "point-beta",
+        "_source": {
+          "chunk_id": "beta",
+          "kb_id": "fixture-a",
+          "doc_id": "doc-beta",
+          "section_type": "table",
+          "token_count": 12,
+          "text": "Fictitious table of colored squares."
+        }
+      },
+      {
+        "_id": "point-shared",
+        "_source": {
+          "chunk_id": "shared",
+          "kb_id": "fixture-b",
+          "doc_id": "doc-shared",
+          "section_type": "heading",
+          "token_count": 7,
+          "text": "Fictitious shapes and sizes."
+        }
+      }
+    ]
+  }
+}

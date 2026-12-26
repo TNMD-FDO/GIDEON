@@ -43,6 +43,10 @@ class Tenants:
             raise TenantsRefused()
         object.__setattr__(self, "ids", tuple(sorted(set(self.ids))))
 
+    def singles(self) -> tuple["Tenants", ...]:
+        """Give each granted tenant its own query filter in id order."""
+        return tuple(Tenants((identifier,)) for identifier in self.ids)
+
 
 def _tenant_ids(tenants: Tenants) -> list[str]:
     if type(tenants) is not Tenants:
@@ -74,4 +78,21 @@ def lexical_body(message: str, limit: int, *, tenants: Tenants) -> dict[str, obj
         }},
         "size": limit,
         "_source": list(FIELDS),
+    }
+
+
+def passages_body(chunk_ids: Sequence[str], *, tenants: Tenants) -> dict[str, object]:
+    """Read one passage per chunk across the granted tenants."""
+    ids = _tenant_ids(tenants)
+    chunks = [] if isinstance(chunk_ids, str) else list(dict.fromkeys(chunk_ids))
+    if not chunks:
+        raise ValueError("A passage read requires at least one chunk id.")
+    return {
+        "query": {"bool": {"filter": [
+            {"terms": {"kb_id": ids}},
+            {"terms": {"chunk_id": chunks}},
+        ]}},
+        "collapse": {"field": "chunk_id"},
+        "size": len(chunks),
+        "_source": ["text", "section_type", "doc_id", "token_count", "chunk_id", "kb_id"],
     }

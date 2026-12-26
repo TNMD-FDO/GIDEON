@@ -42,6 +42,7 @@ LONG_FORM_ENTRIES = (
     ("model-upgrade.md", "From the proposal checkout at the tag, `sudo python3 -B -m gideon render --diff`", "the tagged proposal is rendered before the installed release moves"),
     ("backup-restore.md", "sudo python3 -m gideon host provision` installs", "the first provision installs the command and prints the identity"),
     ("backup-restore.md", "sudo python3 -m gideon host provision` to print", "the rebuilt box has not yet installed the command"),
+    ("backup-restore.md", "sudo python3 -m gideon render` from the checked-out release", "the previous release must render before a pending rollback restore"),
     ("backup-restore.md", "sudo python3 -B -m gideon index reseed`", "the checkout applying the release supplies the reseed command"),
     ("backup-restore.md", "sudo python3 -B -m gideon index reseed --rollback`", "the checkout that ran the reseed supplies its rollback"),
     ("install-upgrade.md", "sudo python3 -m gideon host provision --no-gpu", "the first provision declares the no-GPU mode"),

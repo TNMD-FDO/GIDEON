@@ -1,12 +1,12 @@
 """Level restored derived stores with the generation record and its live aliases."""
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from typing import Literal
 
 from gideon.host import derivedstores, report
-from gideon.host.index import aliases, record
+from gideon.host.index import aliases, bindingcheck, record
 from gideon.host.render.opensearch import OPENSEARCH_PASSWORD_SECRET_NAME
 from gideon.host.render.qdrant import QDRANT_SECRET_NAME
 from gideon.host.render.worker import UPLOAD_COLLECTION_NAMES
@@ -22,12 +22,15 @@ _WHOLE_CLAUSE = (
     "level {name}: {state}, whole (opensearch {lexical_count} of {lexical_expected}, "
     "qdrant {dense_count} of {dense_expected})"
 )
-_ALIAS_FOLLOWS = ", alias lexical {lexical_alias}, dense {dense_alias}"
-_ALIASED_CLAUSE = _WHOLE_CLAUSE + _ALIAS_FOLLOWS
+_ALIASED_CLAUSE = _WHOLE_CLAUSE + ", alias lexical {lexical_alias}, dense {dense_alias}"
 _DEMOTED_CLAUSE = "level {name}: {state} -> building, {lexical_reading}, {dense_reading}{standing}"
 _ABSENT_CLAUSE = "level {name}: absent in qdrant and opensearch, now building{standing}"
 _UPLOAD_WHOLE_CLAUSE = (
-    "level {name}: {state}, whole, present in both stores (opensearch {lexical_count}, qdrant {dense_count}){following}"
+    "level {name}: built, whole, present in both stores (opensearch {lexical_count}, qdrant {dense_count})"
+)
+_HELD_CLAUSE = (
+    "level {name}: live -> building, held (opensearch {lexical_count}, qdrant {dense_count}), "
+    "points checked at apply"
 )
 _UPLOAD_DEMOTED_CLAUSE = (
     "level {name}: {state} -> building, missing store object "
@@ -46,7 +49,7 @@ class LevelOutcome:
     name: str
     collection: str | None
     state: str
-    outcome: Literal["aliased", "whole", "demoted", "left"]
+    outcome: Literal["aliased", "whole", "demoted", "held", "left"]
     lexical_count: int | None
     lexical_expected: int | None
     dense_count: int | None
@@ -63,21 +66,55 @@ class LevelReport:
     outcomes: tuple[LevelOutcome, ...]
     next_builds: tuple[tuple[str, str], ...]
     next_promotes: tuple[str, ...]
+    points: bindingcheck.BindingReport | None = None
+
+
+def with_points(result: LevelReport, points: bindingcheck.BindingReport) -> LevelReport:
+    """Attach the drill's one-matter reading to the held generation's report."""
+
+    return replace(result, points=points)
 
 
 def _short(count: int | None, expected: int | None) -> bool:
     return count is None or (expected is not None and count < expected)
 
 
-def level_all(
-    io: Host, rendered_dir: PathLike, *,
-    recovered: Sequence[derivedstores.StoreRecovery], command_path: str,
-) -> LevelReport | Problem:
-    """Read every store before demoting short rows, then point live whole aliases."""
+def hold_uploads(io: Host, rendered_dir: PathLike, *, command_path: str) -> tuple[str, ...] | Problem:
+    """Hold every live upload-fed generation before its stores are put back."""
 
     rows = record.read_generations(io, rendered_dir, command_path=command_path)
     if isinstance(rows, Problem):
         return rows
+    held: list[str] = []
+    for row in rows:
+        if row.state == "live" and row.collection in UPLOAD_COLLECTION_NAMES:
+            outcome = record.hold_matters(io, rendered_dir, row.gen_id, command_path=command_path)
+            if isinstance(outcome, Problem):
+                return outcome
+            held.append(row.gen_id)
+    return tuple(held)
+
+
+def level_all(
+    io: Host, rendered_dir: PathLike, *,
+    recovered: Sequence[derivedstores.StoreRecovery], command_path: str,
+    held: Collection[str] = (),
+) -> LevelReport | Problem:
+    """Finish every read, demote short rows and hold live uploads, then point corpus aliases.
+
+    A name in ``held`` is an upload-fed row ``hold_uploads`` set building before
+    the recovery; it is read as the live row it was.
+    """
+
+    rows = record.read_generations(io, rendered_dir, command_path=command_path)
+    if isinstance(rows, Problem):
+        return rows
+    rows = tuple(
+        replace(row, state="live")
+        if row.gen_id in held and row.state == "building" and row.collection in UPLOAD_COLLECTION_NAMES
+        else row
+        for row in rows
+    )
     if not rows:
         return LevelReport((), (), ())
 
@@ -134,13 +171,16 @@ def level_all(
             if isinstance(dense, Problem):
                 return dense
             short = _short(lexical, lexical_expected) or _short(dense, dense_expected)
-            current = targets[row.collection]
-            outcome = replace(
-                outcome, lexical_count=lexical, dense_count=dense,
-                outcome="demoted" if short else "aliased" if row.state == "live" else "whole",
-                lexical_alias="stands" if short and row.gen_id in current.lexical else None,
-                dense_alias="stands" if short and row.gen_id in current.dense else None,
-            )
+            outcome = replace(outcome, lexical_count=lexical, dense_count=dense, outcome="whole")
+            if short:
+                current = targets[row.collection]
+                outcome = replace(
+                    outcome, outcome="demoted",
+                    lexical_alias="stands" if row.gen_id in current.lexical else None,
+                    dense_alias="stands" if row.gen_id in current.dense else None,
+                )
+            elif row.state == "live":
+                outcome = replace(outcome, outcome="held" if uploads else "aliased")
         outcomes.append(outcome)
 
     known = {row.gen_id for row in rows}
@@ -155,8 +195,15 @@ def level_all(
     builds: list[tuple[str, str]] = []
     promotes: list[str] = []
     for outcome in outcomes:
+        if outcome.outcome == "held":
+            holding = record.hold_matters(io, rendered_dir, outcome.name, command_path=command_path)
+            if isinstance(holding, Problem):
+                return holding
+            continue
         if outcome.outcome != "demoted":
             continue
+        if outcome.name in held and outcome.collection in UPLOAD_COLLECTION_NAMES:
+            continue  # held building before the recovery
         demoted = record.demote_generation(
             io, rendered_dir, outcome.name,
             lexical_short=_short(outcome.lexical_count, outcome.lexical_expected),
@@ -212,12 +259,12 @@ def level_clause(outcome: LevelOutcome) -> str:
             _BUILDING_CLAUSE if outcome.state == "building" else
             _UNREADABLE_CLAUSE if outcome.state in ("built", "live") else _LEFT_CLAUSE
         )
-    elif outcome.outcome in ("whole", "aliased"):
-        if outcome.collection in UPLOAD_COLLECTION_NAMES:
-            template = _UPLOAD_WHOLE_CLAUSE
-            values["following"] = _ALIAS_FOLLOWS.format(**values) if outcome.outcome == "aliased" else ""
-        else:
-            template = _ALIASED_CLAUSE if outcome.outcome == "aliased" else _WHOLE_CLAUSE
+    elif outcome.outcome == "held":
+        template = _HELD_CLAUSE
+    elif outcome.outcome == "aliased":
+        template = _ALIASED_CLAUSE
+    elif outcome.outcome == "whole":
+        template = _UPLOAD_WHOLE_CLAUSE if outcome.collection in UPLOAD_COLLECTION_NAMES else _WHOLE_CLAUSE
     else:
         template = (
             _UPLOAD_DEMOTED_CLAUSE if outcome.collection in UPLOAD_COLLECTION_NAMES else
@@ -276,11 +323,8 @@ def level_clause_patterns() -> tuple[re.Pattern[str], ...]:
         expression(_ALIASED_CLAUSE, name=name, state="live", lexical_alias=alias, dense_alias=alias, **counts),
         expression(_DEMOTED_CLAUSE, name=name, state="(?:built|live)", standing=standing, **readings),
         expression(_ABSENT_CLAUSE, name=name, standing=standing),
-        expression(_UPLOAD_WHOLE_CLAUSE, name=name, state="built", following="", **upload_counts),
-        expression(
-            _UPLOAD_WHOLE_CLAUSE, name=name, state="live",
-            following=expression(_ALIAS_FOLLOWS, lexical_alias=alias, dense_alias=alias), **upload_counts,
-        ),
+        expression(_UPLOAD_WHOLE_CLAUSE, name=name, **upload_counts),
+        expression(_HELD_CLAUSE, name=name, **upload_counts),
         expression(
             _UPLOAD_DEMOTED_CLAUSE, name=name, state="(?:built|live)", standing=standing,
             lexical_reading="absent", dense_reading=r"(?:\d+|absent)",
@@ -295,15 +339,18 @@ def level_clause_patterns() -> tuple[re.Pattern[str], ...]:
 def level_audit(result: LevelReport) -> Mapping[str, object]:
     """Return ids, lifecycle outcomes, and store counts without clause prose."""
 
-    return {
-        outcome.name: {
+    entries: dict[str, object] = {}
+    for outcome in result.outcomes:
+        entry: dict[str, object] = {
             "collection": outcome.collection, "state": outcome.state, "outcome": outcome.outcome,
             "lexical_count": outcome.lexical_count, "lexical_expected": outcome.lexical_expected,
             "dense_count": outcome.dense_count, "dense_expected": outcome.dense_expected,
             "lexical_alias": outcome.lexical_alias, "dense_alias": outcome.dense_alias,
         }
-        for outcome in result.outcomes
-    }
+        if outcome.outcome == "held" and result.points is not None:
+            entry["points"] = bindingcheck.binding_audit(result.points)
+        entries[outcome.name] = entry
+    return entries
 
 
 def next_commands(result: LevelReport) -> tuple[str, ...]:

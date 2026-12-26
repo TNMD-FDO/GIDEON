@@ -228,7 +228,7 @@ def run_index_promote(
             resident = guards.read_resident(io, rendered_dir, candidate=name, command_path=command_path)
             if isinstance(resident, Problem):
                 return _refuse(active_stage, resident, command_path)
-            verdict = guards.judge_promotion(resident, chunk_guards)
+            verdict = guards.judge_promotion(resident.rows, chunk_guards)
             figures = (
                 f"{name}: {guards.counted_text(verdict.counted)}; "
                 f"{verdict.resident} ≤ serving ceiling {verdict.ceiling}"
@@ -241,6 +241,7 @@ def run_index_promote(
                 ), None)
                 others = tuple(item for item in verdict.counted if item.name != name)
                 fix = guards.resident_fix(others, live=live, command_path=command_path)
+                fix += guards.matters_fix(io, rendered_dir, verdict.counted, command_path=command_path)
                 if live is not None:
                     gc_command = "index gc --stack ci" if is_sample else "index gc"
                     fix += (

@@ -2,6 +2,8 @@
 
 Each down rating is joined to its logged turn by message id, so a guardrail
 refusal is counted by family from the turn's record and never from its text.
+The refusals list the guardrail's families alphabetically, then ``unnamed``
+and ``unlisted``, and each counts toward the refused total.
 
 A ``rated`` row is never ``fired``: a thumbs-down becomes a person's step only
 through the review queue, so the report's fired count and ``status``'s
@@ -38,7 +40,8 @@ class ModelRatings:
 
     ``down_by_reason`` lists each reason with a down rating, the closed list's
     order first and ``none`` last; its counts sum to ``down``.
-    ``refused_by_family`` lists families alphabetically with ``unnamed`` last.
+    ``refused_by_family`` counts listed families alphabetically, then ``unnamed``
+    and ``unlisted``. All counts contribute to the refused total.
     """
 
     up: int
@@ -87,7 +90,7 @@ def summarise(
             ),
             refused_by_family=tuple(sorted(
                 refusals.get(model_id, Counter()).items(),
-                key=lambda item: (item[0] == turnjoin.UNNAMED_FAMILY, item[0]),
+                key=lambda item: (item[0] == turnjoin.UNLISTED_FAMILY, item[0] == turnjoin.UNNAMED_FAMILY, item[0]),
             )),
             unjoined=unjoined[model_id],
         )

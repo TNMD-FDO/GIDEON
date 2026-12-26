@@ -20,8 +20,28 @@ from unittest.mock import Mock, patch
 from test_render_ci import inputs as ci_inputs
 from test_render_ci import mapping
 
-from gideon.host import agentsession, backupset, keptturns, secrets, sessionhook, stores
-from gideon.host.render import ARTIFACTS, ci, compose, drill, parse
+from gideon.host import (
+    agentsession,
+    backupset,
+    cas,
+    derivedstores,
+    keptturns,
+    secrets,
+    sessionhook,
+    stores,
+)
+from gideon.host.render import (
+    ARTIFACTS,
+    ci,
+    compose,
+    drill,
+    engine,
+    loki,
+    opensearch,
+    parse,
+    qdrant,
+    worker,
+)
 from gideon.host.render.api import (
     EXTRACTION_SECRET_NAME,
     TURN_READER_SECRET_NAME,
@@ -33,7 +53,7 @@ from gideon.host.render.services.open_webui import OpenWebuiService
 from gideon.host.render.services.postgres import PostgresService
 from gideon.host.render.worker import METRICS_SECRET_NAME, WORKER_SECRET_NAME
 from gideon.host.steps import command as command_step
-from gideon.host.steps import devwrappers, services, site_dirs
+from gideon.host.steps import devwrappers, disk, services, site_dirs
 from gideon.improvement import candidatesfile, review
 from tools.cistack import program
 
@@ -42,6 +62,24 @@ CWD = "/fictitious-workspace"
 SESSION_ID = "fixture-session"
 POSTGRES = PostgresService.name
 FRONTEND = OpenWebuiService.name
+DRILL_STORES = {opensearch.OPENSEARCH_SERVICE_NAME, qdrant.QDRANT_SERVICE_NAME, ci.API_SERVICE_NAME}
+STORE_SERVICES = DRILL_STORES | {worker.WORKER_SERVICE_NAME, loki.LOKI_SERVICE_NAME}
+CONTAINER_ACCESS = (
+    "docker exec {container} true",
+    "docker cp {container}:/scratch/fictitious ./",
+    "docker cp ./fictitious {container}:/scratch/",
+    "docker attach {container}",
+    "docker export {container}",
+    "docker commit {container}",
+    "docker run --volumes-from {container}:ro fictitious-image",
+    "docker run --memory 123m --volumes-from {container} fictitious-image",
+    "docker create --pid=container:{container} fictitious-image",
+)
+RESEED_SIBLINGS = (
+    derivedstores.OPENSEARCH_RESEED_ASIDE,
+    derivedstores.OPENSEARCH_RESEED_REMOVING,
+    derivedstores.OPENSEARCH_RESEED_DISCARD,
+)
 
 COUNT_AND_SUMMARIZE = """wc -l fictitious-samples/README.md fictitious-guides/README.md eval/sets/eval-v1/research-qa/*.jsonl eval/sets/eval-v1/research-qa/*.ids eval/sets/eval-v1/slices/research-qa-*/*; python3 - <<'EOF'
 import json,glob
@@ -213,7 +251,7 @@ class DecisionTests(unittest.TestCase):
             command("grep -r -f fictitious.txt docs"),
             command("grep -r --file fictitious.txt docs"),
             command("rg --hidden fictitious docs", search_root),
-            command("rg --glob '*.yaml' fictitious docs", search_root),
+            command("rg --glob 'fictitious*.yaml' fictitious docs", search_root),
             command("rg --colour never fictitious docs", search_root),
             command("egrep -r fictitious docs", search_root),
             command("fgrep -r fictitious docs", search_root),
@@ -306,6 +344,26 @@ class DecisionTests(unittest.TestCase):
                 refusal = sessionhook.judge(payload, resolve=resolve)
                 actual = None if refusal is None else (refusal.rule, refusal.word, refusal.directory)
                 self.assertEqual(actual, (rule, word, directory))
+
+    def test_reseed_siblings_and_store_neighbours(self) -> None:
+        for sibling in RESEED_SIBLINGS:
+            wildcard = sibling.with_name("?" + sibling.name[1:])
+            self.check_rule("data-path", refused=[
+                command(f"stat {sibling}"),
+                command(f"stat {wildcard}"),
+                command(f"stat {sibling.with_name(sibling.name[:-2] + '*')}"),
+                command(f"sudo stat {sibling}"),
+            ], allowed=[])
+
+        observability = Path(loki.LOKI_DATA_ROOT).parent
+        self.check_rule("data-path", refused=[
+            command(f"grep -r fictitious {observability}"),
+        ], allowed=[
+            command(f"grep -r fictitious {worker.WORK_ROOT}"),
+            command(f"grep -r fictitious {worker.SNAPSHOTS_ROOT}"),
+            command(f"grep -r fictitious {observability}/prometheus"),
+            command(f"grep -r fictitious {observability}/grafana"),
+        ])
 
     def test_data_paths_and_tool_input_shapes(self) -> None:
         uploads = backupset.FRONTEND_UPLOADS
@@ -521,8 +579,10 @@ class DecisionTests(unittest.TestCase):
         ci_worker = compose.container_name(ci.WorkerService.name, project=ci.CI_PROJECT)
         ci_postgres = compose.container_name(POSTGRES, project=ci.CI_PROJECT)
         production_worker = compose.container_name(ci.WorkerService.name)
+        generator = compose.container_name(engine.ENGINE_SERVICE_NAME)
         drill_postgres = compose.container_name(POSTGRES, project=drill.DRILL_PROJECT)
         drill_api = compose.container_name(ci.API_SERVICE_NAME, project=drill.DRILL_PROJECT)
+        drill_relay = compose.container_name(drill.DRILL_EMBED_RELAY_SERVICE_NAME, project=drill.DRILL_PROJECT)
         network = compose.network_name(compose.NETWORK_NAME)
         internal_network = compose.network_name(compose.INTERNAL_NETWORK_NAME)
         mount = "/run/secrets"
@@ -637,26 +697,26 @@ class DecisionTests(unittest.TestCase):
             command(f"test -f {directory}/{open_key}"),
             command(f"sudo tar -xOf{directory}/{open_key}"),
             command(f"test -f {directory.parent}/sec*/{open_key}"),
-            command(f"docker exec {production_worker} stat {mount}/{open_key}"),
-            command(f"docker exec {production_worker} cat /run/./secrets/{open_key}"),
-            command(f"docker exec {production_worker} cat /run//secrets/{open_key}"),
-            command(f"docker exec {production_worker} cat /run/fictitious/../secrets/{open_key}"),
-            command(f"docker compose -p {compose.PROJECT_NAME} exec {ci.WorkerService.name} "
+            command(f"docker exec {generator} stat {mount}/{open_key}"),
+            command(f"docker exec {generator} cat /run/./secrets/{open_key}"),
+            command(f"docker exec {generator} cat /run//secrets/{open_key}"),
+            command(f"docker exec {generator} cat /run/fictitious/../secrets/{open_key}"),
+            command(f"docker compose -p {compose.PROJECT_NAME} exec {engine.ENGINE_SERVICE_NAME} "
                     f"cat /run/./secrets/{open_key}"),
             command(f"docker exec {ci_worker} cat /run/./secrets/{open_key}"),
             command(f"docker exec {ci_worker} cat {mount}/{open_key}/fictitious/fictitious"),
-            command(f"docker exec {production_worker} cat /run/secretsfictitious"),
+            command(f"docker exec {generator} cat /run/secretsfictitious"),
             command(f"docker exec {ci_worker} cat /run/secretsfictitious"),
-            command(f"docker exec {production_worker} cat /run/fictitious"),
-            command(f"docker exec {production_worker} cat {mount}/{open_key}"),
+            command(f"docker exec {generator} cat /run/fictitious"),
+            command(f"docker exec {generator} cat {mount}/{open_key}"),
             command(f"docker compose exec {ci.API_SERVICE_NAME} cat {mount}/{open_key}/fictitious", ci.CI_ROOT),
-            command(f"docker-compose -p {compose.PROJECT_NAME} exec {ci.WorkerService.name} "
+            command(f"docker-compose -p {compose.PROJECT_NAME} exec {engine.ENGINE_SERVICE_NAME} "
                     f"cat {mount}/{open_key}"),
-            command(f"docker compose -p {compose.PROJECT_NAME} run {ci.WorkerService.name} "
+            command(f"docker compose -p {compose.PROJECT_NAME} run {engine.ENGINE_SERVICE_NAME} "
                     f"cat {mount}/{open_key}"),
-            command(f"docker container exec {production_worker} cat {mount}/{open_key}"),
-            command(f"docker cp {production_worker}:{mount}/{open_key} ./"),
-            command(f"docker exec {drill_api} cat {mount}/{open_key}"),
+            command(f"docker container exec {generator} cat {mount}/{open_key}"),
+            command(f"docker cp {generator}:{mount}/{open_key} ./"),
+            command(f"docker exec {drill_relay} cat {mount}/{open_key}"),
             command(f"docker run --network {network} fictitious-image cat {mount}/{open_key}"),
             command(f"docker create --network {network} fictitious-image cat {mount}/{open_key}"),
             command(f"docker run --net={internal_network} fictitious-image cat {mount}/{open_key}"),
@@ -665,9 +725,9 @@ class DecisionTests(unittest.TestCase):
             command(f"docker create --network fictitious-network fictitious-image cat {mount}/{WORKER_SECRET_NAME}"),
             command(f"docker run --net=fictitious-network fictitious-image cat {mount}/{WORKER_SECRET_NAME}"),
             command(f"docker create --net=fictitious-network fictitious-image cat {mount}/{WORKER_SECRET_NAME}"),
-            command(f"docker exec {production_worker} grep -rf{mount}/{open_key} ."),
+            command(f"docker exec {generator} grep -rf{mount}/{open_key} ."),
             command(f"docker exec {ci_worker} grep -rf{mount}/{WORKER_SECRET_NAME} ."),
-            command(f"docker exec -w {workdir} {production_worker} cat {mount_name}/{open_key}"),
+            command(f"docker exec -w {workdir} {generator} cat {mount_name}/{open_key}"),
             command(f"docker exec -w {workdir} {ci_worker} ls"),
             command(f"docker exec -w {workdir} {ci_worker} cat {mount_name}/{WORKER_SECRET_NAME}"),
             command(f"docker exec {ci_worker} cat {relative_mount}"),
@@ -837,7 +897,7 @@ class DecisionTests(unittest.TestCase):
         ci_document = f"{ci.CI_ROOT}/{compose.ComposeArtifact.relative_path}"
         production = f"docker compose -p {compose.PROJECT_NAME}"
         sibling = f"docker compose -p {ci.CI_PROJECT}"
-        ordinary_service = ci.WorkerService.name
+        ordinary_service = engine.ENGINE_SERVICE_NAME
         access = ("attach", "export", "commit")
         docker_options = (
             ("-c", "fictitious-context"), ("--context", "fictitious-context"),
@@ -909,6 +969,12 @@ class DecisionTests(unittest.TestCase):
             command(f"docker exec {compose.PROJECT_NAME}-{POSTGRES} true"),
             command(f"docker inspect fictitious {frontend}"),
             command(f"docker inspect {frontend} fictitious"),
+            # Postgres's environment carries the repository passphrase.
+            command(f"docker container inspect {pg}"),
+            command(f"docker inspect {pg}"),
+            command(f"docker inspect fictitious {pg}"),
+            command(f"docker inspect {pg} fictitious"),
+            command(f"docker inspect {drill_pg}"),
             command(f"docker cp ./fictitious {frontend}:/fictitious"),
             command(f"docker cp {ci_pg}:/fictitious {frontend}:/fictitious"),
             command(f"{production} cp ./fictitious {FRONTEND}:/fictitious"),
@@ -1014,7 +1080,7 @@ class DecisionTests(unittest.TestCase):
             command(f"docker container exec {ci_pg} true"),
             command(f"docker container attach {ci_pg}"),
             command(f"docker container cp {compose.container_name(FRONTEND, project=ci.CI_PROJECT)}:/fictitious ./"),
-            command(f"docker container inspect {pg}"),
+            command(f"docker container inspect {ci_pg}"),
             command(f"/usr/bin/docker exec {ci_pg} true"),
             command(f"sudo docker container exec {ci_pg} true"),
             command(f"docker-compose -p {ci.CI_PROJECT} exec {POSTGRES} true"),
@@ -1032,8 +1098,8 @@ class DecisionTests(unittest.TestCase):
             command(f"docker exec {ci.CI_PROJECT}-{POSTGRES}-run-fictitious true"),
             command(f"docker exec {ci.CI_PROJECT}-{POSTGRES}-2 true"),
             command(f"docker exec {ci.CI_PROJECT}-{POSTGRES} true"),
-            command(f"docker inspect fictitious {pg}"),
-            command(f"docker inspect {pg} fictitious"),
+            command(f"docker inspect fictitious {ci_pg}"),
+            command(f"docker inspect {ci_pg} fictitious"),
             command(f"docker cp ./fictitious {ci_pg}:/fictitious"),
             command(f"docker cp {ci_pg}:/fictitious {ci_frontend}:/fictitious"),
             command(f"{sibling} cp ./fictitious {FRONTEND}:/fictitious"),
@@ -1080,7 +1146,7 @@ class DecisionTests(unittest.TestCase):
             command(f"docker exec -uroot {ci_pg} true"),
             command("docker exec fictitious-postgres-1 true"),
             command("docker inspect fictitious-frontend-1"),
-            command(f"docker inspect {pg}"),
+            command(f"docker inspect {ci_pg}"),
             command(f"docker run --volumes-from {ci_pg}:ro fictitious-image"),
             command("docker create --pid=host fictitious-image"),
             command("printf '%s\\n' fictitious | xargs docker logs"),
@@ -1134,19 +1200,8 @@ class DecisionTests(unittest.TestCase):
             with self.subTest(service=service):
                 production = compose.container_name(service)
                 sibling = compose.container_name(service, project=ci.CI_PROJECT)
-                access = (
-                    "docker exec {container} true",
-                    "docker cp {container}:/scratch/fictitious ./",
-                    "docker cp ./fictitious {container}:/scratch/",
-                    "docker attach {container}",
-                    "docker export {container}",
-                    "docker commit {container}",
-                    "docker run --volumes-from {container}:ro fictitious-image",
-                    "docker run --memory 123m --volumes-from {container} fictitious-image",
-                    "docker create --pid=container:{container} fictitious-image",
-                )
                 self.check_rule("container", refused=[
-                    *(command(form.format(container=production)) for form in access),
+                    *(command(form.format(container=production)) for form in CONTAINER_ACCESS),
                     command(f"docker compose -p {compose.PROJECT_NAME} exec {service} true"),
                     # The service name ends in a number, so its unnumbered container name must not lose it.
                     command(f"docker exec {compose.PROJECT_NAME}-{service} true"),
@@ -1154,7 +1209,7 @@ class DecisionTests(unittest.TestCase):
                     *(command(f"docker compose -p {compose.PROJECT_NAME} {verb} {service}")
                       for verb in ("attach", "export", "commit")),
                 ], allowed=[
-                    *(command(form.format(container=sibling)) for form in access),
+                    *(command(form.format(container=sibling)) for form in CONTAINER_ACCESS),
                     command(f"docker compose -p {ci.CI_PROJECT} exec {service} true"),
                     command(f"docker exec {ci.CI_PROJECT}-{service} true"),
                     command(f"docker compose -p {ci.CI_PROJECT} cp {service}:/scratch/fictitious ./"),
@@ -1166,11 +1221,54 @@ class DecisionTests(unittest.TestCase):
                       for verb in ("attach", "export", "commit")),
                 ])
 
+    def test_store_container_access_is_refused_in_production_and_the_drill_and_allowed_in_the_sibling(self) -> None:
+        def access(service: str, project: str, directory: str) -> list[dict[str, object]]:
+            container = compose.container_name(service, project=project)
+            return [
+                *(command(form.format(container=container)) for form in CONTAINER_ACCESS),
+                command(f"docker exec {project}-{service} true"),
+                command(f"docker compose cp {service}:/scratch/fictitious ./", directory),
+                command(f"docker compose -p {project} cp ./fictitious {service}:/scratch/"),
+                *(command(f"docker compose -p {project} {verb} {service}")
+                  for verb in ("attach", "export", "commit")),
+            ]
+
+        for service in sorted(STORE_SERVICES):
+            with self.subTest(service=service):
+                production = compose.container_name(service)
+                self.check_rule("container", refused=[
+                    *access(service, compose.PROJECT_NAME, _RENDERED_DIR),
+                    command(f"docker compose -p {compose.PROJECT_NAME} exec {service} true"),
+                    command(f"docker compose -p {drill.DRILL_PROJECT} exec {service} true"),
+                    *(access(service, drill.DRILL_PROJECT, drill.DRILL_ROOT) if service in DRILL_STORES else []),
+                ], allowed=[
+                    *access(service, ci.CI_PROJECT, ci.CI_ROOT),
+                    command(f"docker compose -p {ci.CI_PROJECT} exec {service} true"),
+                    command(f"docker inspect {production}"),
+                    command(f"docker logs {production}"),
+                    command(f"docker ps --filter name={production}"),
+                    command(f"docker compose -p {compose.PROJECT_NAME} ps {service}"),
+                ])
+
+    def test_sibling_worker_mount_targets_are_judged_before_container_access(self) -> None:
+        sibling = ci.ci_compose_document(ci_inputs())
+        volumes = mapping(mapping(sibling["services"])[worker.WORKER_SERVICE_NAME])["volumes"]
+        assert isinstance(volumes, list)
+        targets = {source: target for source, target, *_ in (volume.split(":") for volume in volumes)}
+        container = compose.container_name(worker.WORKER_SERVICE_NAME, project=ci.CI_PROJECT)
+        self.check_rule("data-path", refused=[
+            command(f"docker exec {container} stat {targets[ci.CI_CASELAW_CAS_ROOT]}"),
+            command(f"docker exec {container} stat {targets[ci.CI_SPOOL_ROOT]}"),
+        ], allowed=[
+            command(f"docker exec {container} stat {targets[ci.CI_WORK_ROOT]}"),
+            command(f"docker exec {container} true"),
+        ])
+
     def test_database_clients_and_sibling_relay(self) -> None:
         ci_pg = compose.container_name(POSTGRES, project=ci.CI_PROJECT)
         production_pg = compose.container_name(POSTGRES)
         drill_pg = compose.container_name(POSTGRES, project=drill.DRILL_PROJECT)
-        api = compose.container_name(ci.API_SERVICE_NAME)
+        generator = compose.container_name(engine.ENGINE_SERVICE_NAME)
         ci_api = compose.container_name(ci.API_SERVICE_NAME, project=ci.CI_PROJECT)
         ci_worker = compose.container_name(ci.WorkerService.name, project=ci.CI_PROJECT)
         relay_container = compose.container_name(ci.RECORD_RELAY_SERVICE_NAME, project=ci.CI_PROJECT)
@@ -1201,10 +1299,10 @@ class DecisionTests(unittest.TestCase):
             command(f"psql -h{relay_container}"),
             command(f"docker exec {ci_pg} pg_dump -h {ci.RECORD_RELAY_SERVICE_NAME}"),
             command(f"docker exec {ci_worker} psql -h {network}"),
-            command(f"docker exec {api} psql -h {POSTGRES}"),
-            command(f"docker exec {api} psql -h {POSTGRES} -d fictitious"),
-            command(f"docker compose -p {compose.PROJECT_NAME} exec {ci.API_SERVICE_NAME} psql -h {POSTGRES}"),
-            command(f"docker compose exec {ci.API_SERVICE_NAME} psql -h {POSTGRES}", _RENDERED_DIR),
+            command(f"docker exec {generator} psql -h {POSTGRES}"),
+            command(f"docker exec {generator} psql -h {POSTGRES} -d fictitious"),
+            command(f"docker compose -p {compose.PROJECT_NAME} exec {engine.ENGINE_SERVICE_NAME} psql -h {POSTGRES}"),
+            command(f"docker compose exec {engine.ENGINE_SERVICE_NAME} psql -h {POSTGRES}", _RENDERED_DIR),
             command(f"docker exec {POSTGRES} psql -d {database}"),
             command(f"docker compose exec {POSTGRES} psql -d {database}"),
             command(f"export FIXTURE=1; docker compose exec {POSTGRES} psql -d {database}"),
@@ -1357,7 +1455,7 @@ class DecisionTests(unittest.TestCase):
     def test_inner_commands_and_the_project_compose_runs_as(self) -> None:
         pg = compose.container_name(POSTGRES)
         frontend = compose.container_name(FRONTEND)
-        api = compose.container_name(ci.API_SERVICE_NAME)
+        generator = compose.container_name(engine.ENGINE_SERVICE_NAME)
         ci_pg = compose.container_name(POSTGRES, project=ci.CI_PROJECT)
         ci_api = compose.container_name(ci.API_SERVICE_NAME, project=ci.CI_PROJECT)
         production_document = f"{_RENDERED_DIR}/{compose.ComposeArtifact.relative_path}"
@@ -1512,8 +1610,8 @@ class DecisionTests(unittest.TestCase):
             command("sh -c 'psql -d openwebui'"),
             command(f'psql "host={pg} dbname=fictitious"'),
             command(f'docker exec {ci_pg} psql "host={ci.RECORD_RELAY_SERVICE_NAME} dbname=openwebui"'),
-            command(f"docker exec {api} sh -c 'psql -h {POSTGRES[:4]}\\'\"\n{POSTGRES[4:]} -d fictitious\""),
-            command(rf"""docker exec {api} sh -c 'sh -c "sh -c \"psql -h {POSTGRES[:4]}\"{POSTGRES[4:]}"'"""),
+            command(f"docker exec {generator} sh -c 'psql -h {POSTGRES[:4]}\\'\"\n{POSTGRES[4:]} -d fictitious\""),
+            command(rf"""docker exec {generator} sh -c 'sh -c "sh -c \"psql -h {POSTGRES[:4]}\"{POSTGRES[4:]}"'"""),
             command(f"docker exec {ci_pg} sh -c \"psql 'host={pg} dbname=fictitious'\""),
         ], allowed=[
             command(f'docker exec {ci_pg} psql "host={POSTGRES} dbname=openwebui"'),
@@ -1644,6 +1742,44 @@ class DecisionTests(unittest.TestCase):
 
 
 class OwnerTests(unittest.TestCase):
+    def test_reseed_family(self) -> None:
+        self.assertEqual(sessionhook.FAMILY_ROOTS, (backupset.STAGING, sessionhook.OPENSEARCH_DATA_ROOT))
+        self.assertEqual(sessionhook.OPENSEARCH_DATA_ROOT, opensearch.OPENSEARCH_DATA_ROOT)
+        for sibling in RESEED_SIBLINGS:
+            with self.subTest(sibling=sibling):
+                self.assertTrue(str(sibling).startswith(sessionhook.OPENSEARCH_DATA_ROOT))
+                self.assertFalse(any(sibling.is_relative_to(root) for root in sessionhook.DATA_PATHS))
+                self.assertEqual(sessionhook.decide(read(str(sibling)), resolve=resolve), "data-path")
+
+    def test_managed_data_directories_are_classified(self) -> None:
+        open_paths = {
+            "bulk/snapshots": "case law alone, ruling (a)",
+            "work": "case law alone, ruling (a)",
+            "models": "the weights tree",
+            "registry": "the image mirror",
+            "ci": "the sibling's root, out of this ticket's scope",
+            "acceptance": "the acceptance harness's throwaway runs",
+            "observability/prometheus": "counts and seconds from fixed vocabularies",
+            "observability/grafana": (
+                "Grafana's own database and boards, no matter's content; ruling (a) names Loki alone, "
+                "and ruling (g) records the route to Loki's API"
+            ),
+        }
+        parents = {"fast", "bulk", "observability"}
+        classified = set()
+        for row in disk._DATA_DIRS:
+            name = row.relative_path
+            path = disk.DATA_MOUNT / name
+            fenced = any(path.is_relative_to(root) for root in sessionhook.DATA_PATHS)
+            self.assertEqual(
+                sum((fenced, name in open_paths, name in parents)), 1,
+                f"{path}: fence it or list it open with a reason, exactly once",
+            )
+            classified.add(name)
+        self.assertLessEqual(set(disk.data_directories()), classified)
+        # A listed entry the layout no longer makes is stale.
+        self.assertLessEqual(set(open_paths) | parents, classified)
+
     def test_secret_registry_classification(self) -> None:
         registered = {entry.name for entry in secrets.SECRET_REGISTRY} | {
             entry.name for entry in secrets.SUPPLIED_REGISTRY
@@ -1692,7 +1828,17 @@ class OwnerTests(unittest.TestCase):
 
     def test_review_command_words_and_claude_harness_name_match_their_owners(self) -> None:
         self.assertEqual(sessionhook.REVIEW_COMMAND, tuple(review.COMMAND_PATH.split()))
-        self.assertEqual(agentsession.HARNESS_NAMES, {sessionhook.CLAUDE_HARNESS, "codex"})
+        self.assertEqual(agentsession.HARNESS_NAMES, {sessionhook.CLAUDE_HARNESS, "codex"} | agentsession.OPENCODE_NAMES)
+
+    def test_store_services_match_production_and_the_drill(self) -> None:
+        render_inputs = ci_inputs()
+        production = compose._compose_document(render_inputs)
+        drill_document = drill.drill_compose_document(render_inputs)
+        self.assertEqual(sessionhook.STORE_SERVICES, STORE_SERVICES)
+        self.assertLessEqual(sessionhook.STORE_SERVICES, mapping(production["services"]).keys())
+        self.assertEqual(sessionhook.STORE_SERVICES & mapping(drill_document["services"]).keys(), DRILL_STORES)
+        self.assertTrue(sessionhook.STORE_SERVICES.isdisjoint(sessionhook.DATA_SERVICES))
+        self.assertTrue(sessionhook.STORE_SERVICES.isdisjoint(sessionhook.PARSE_SERVICES))
 
     def test_projects_containers_documents_and_networks(self) -> None:
         render_inputs = ci_inputs()
@@ -1717,6 +1863,9 @@ class OwnerTests(unittest.TestCase):
         self.assertEqual(set(sessionhook.DATA_PATHS), {
             postgres_root, backupset.FRONTEND_UPLOADS, backupset.STAGING,
             drill.DRILL_ROOT, str(site_dirs.AGE_IDENTITY_PATH),
+            opensearch.OPENSEARCH_DATA_ROOT, opensearch.OPENSEARCH_SNAPSHOTS_ROOT,
+            qdrant.QDRANT_DATA_ROOT, qdrant.QDRANT_SNAPSHOTS_ROOT,
+            str(cas.ROOT), str(parse.PARSE_SPOOL_ROOT), loki.LOKI_DATA_ROOT,
         })
         self.assertEqual(sessionhook.CONTAINER_NAMES, {
             compose.container_name(service, project=project): (project, service)

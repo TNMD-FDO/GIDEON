@@ -117,8 +117,11 @@ services:
       - "gideon"
     mem_limit: 3000000000
   postgres:
-    image: "127.0.0.1:5000/postgres@sha256:131964147511d0b6053c4fd41c95c5cb6801cb900281bdff82a62e40eca20523"
+    image: "127.0.0.1:5000/postgres@sha256:a69cf85dbea88bcb467ef12e404254ad924d2d919b7e19489b8343ea308cc618"
     restart: "unless-stopped"
+    env_file:
+      - path: "/etc/gideon/rendered/postgres/env"
+        format: "raw"
     environment:
       POSTGRES_PASSWORD_FILE: "/run/secrets/postgres_superuser_password"
       PGDATA: "/var/lib/postgresql/18/docker"
@@ -143,7 +146,7 @@ services:
       - "max_connections=200"
     volumes:
       - "/data/fast/postgres:/var/lib/postgresql"
-      - "/data/backup-staging/pgbackrest:/data/backup-staging/pgbackrest"
+      - "/data/backup-staging/pgbackrest-cipher:/data/backup-staging/pgbackrest-cipher"
       - "/etc/gideon/rendered/postgres/pgbackrest.conf:/etc/pgbackrest.conf:ro"
     secrets:
       - "postgres_superuser_password"

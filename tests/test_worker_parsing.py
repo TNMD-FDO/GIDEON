@@ -134,6 +134,7 @@ class ParseHandoff(unittest.TestCase):
             ParseFailure("local", admitted=True),
             ParseFailure("busy", admitted=True),
             ParseFailure("written", self.usage, admitted=True),
+            *(ParseFailure(reason, self.usage, admitted=True) for reason in ("split", "damaged", "members")),
             ParseFailure("invalid"),
             ParseFailure("written"),
             ParseFailure("cancelled"),

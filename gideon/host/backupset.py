@@ -16,7 +16,11 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from gideon.host import cas, nogpu, report, servedpins
 from gideon.host.render import ARTIFACTS
 from gideon.host.render.opensearch import OPENSEARCH_SNAPSHOTS_ROOT
-from gideon.host.render.pgbackrest import REPOSITORY_PATH
+from gideon.host.render.pgbackrest import (
+    CIPHER_REPOSITORY_ROOT,
+    PLAIN_REPOSITORY_ROOT,
+    REPOSITORY_PATH,
+)
 from gideon.host.render.qdrant import QDRANT_SNAPSHOTS_ROOT, QDRANT_SNAPSHOTS_TEMP_DIR
 from gideon.host.report import Problem
 from gideon.host.steps.site_dirs import AGE_IDENTITY_PATH
@@ -105,6 +109,12 @@ CHECKOUT_EXCLUSIONS: Final = (
 )
 
 
+# Restore writes it once the set's files are back and before Postgres is
+# rewound; apply's binding check removes it, so a restore that stops early
+# leaves no matters generation served unchecked.
+UNCHECKED_MATTERS_MARKER: Final = Path("/etc/gideon/matters-unchecked")
+
+
 def etc_gideon_exclusions() -> tuple[str, ...]:
     """The state that a backup set must not carry between hosts.
 
@@ -115,7 +125,8 @@ def etc_gideon_exclusions() -> tuple[str, ...]:
     restored: a set from a VM restored on a GPU box, or the reverse, can never
     flip the host's mode. The box identity is host state of the box that made
     the set — a set carries no key that opens it, and a rebuilt box takes the
-    office identity.
+    office identity. The unchecked-matters marker belongs to the restore that
+    wrote it, never to a set.
     """
 
     return (
@@ -124,6 +135,7 @@ def etc_gideon_exclusions() -> tuple[str, ...]:
         os.fspath(nogpu.NO_GPU_PATH.relative_to("/etc/gideon")),
         os.fspath(nogpu.BUILD_BOX_PATH.relative_to("/etc/gideon")),
         os.fspath(AGE_IDENTITY_PATH.relative_to("/etc/gideon")),
+        os.fspath(UNCHECKED_MATTERS_MARKER.relative_to("/etc/gideon")),
     )
 
 
@@ -152,7 +164,7 @@ def inventory_roots(checkout: str) -> tuple[InventoryRoot, ...]:
             set_may_predate=True,
         ),
         InventoryRoot("data-bulk-cas", os.fspath(cas.ROOT), (".*",), RootKind.STORE, False, False),
-        InventoryRoot("pgbackrest", REPOSITORY_PATH, (), RootKind.REPOSITORY, False, False),
+        InventoryRoot(CIPHER_REPOSITORY_ROOT, REPOSITORY_PATH, (), RootKind.REPOSITORY, False, False),
     )
 
 
@@ -839,6 +851,29 @@ def _parse_manifest_document(document: object) -> Manifest:
         )
     except (TypeError, ValueError) as exc:
         raise _ParseError(_field_problem("manifest", str(exc))) from exc
+
+
+def predates_cipher(manifest: Manifest) -> bool:
+    """Whether the set inventories the repository from before the cipher switch."""
+
+    return PLAIN_REPOSITORY_ROOT in manifest.inventory and CIPHER_REPOSITORY_ROOT not in manifest.inventory
+
+
+def predates_cipher_detail(manifest: Manifest) -> str:
+    """Name the set and the release that can restore it."""
+
+    release = f"release {manifest.release}" if manifest.release else "unknown release"
+    return f"set {manifest.label} predates the repository cipher (made by {release})."
+
+
+def predates_cipher_fix(*, new_set: bool = False) -> str:
+    """The recovery for using a set from before the repository switch."""
+
+    action = (
+        f"Run {report.command('backup run --full')}, then retry."
+        if new_set else "Restore the set from the checkout of the release that made it."
+    )
+    return " ".join((action, "See docs/runbooks/backup-restore.md §9."))
 
 
 def parse_manifest(text: str) -> Manifest | Problem:

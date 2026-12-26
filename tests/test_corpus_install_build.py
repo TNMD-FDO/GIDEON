@@ -34,6 +34,7 @@ from gideon.host import (
     announcesync,
     apply,
     backuplock,
+    keepingrecord,
     models,
     owui,
     report,
@@ -1080,7 +1081,7 @@ class InstallBuild(unittest.TestCase):
         install_command = report.command_name(f"corpus install {small.label}")
         writers: dict[str, Callable[[Callable[[float], None]], report.StageResult]] = {
             apply_command: lambda sleep: apply._apply_manifest_stage(
-                self.host, RENDERED, context, sleep, factory, now=NOW,
+                self.host, RENDERED, context, sleep, factory, site_path=SITE_PATH, now=NOW,
             ),
             install_command: lambda sleep: install._coverage_stage(
                 self.host, RENDERED, checkout, SITE_PATH, small.label, lambda: NOW, sleep, factory,
@@ -1134,13 +1135,15 @@ class InstallBuild(unittest.TestCase):
             waiter_blocked.set()
             self.assertTrue(first_released.wait(10), "second writer timed out waiting for release")
 
-        banner_result = announcesync.SyncResult((), backuplock.Holding(False, None), owui.BannerSync())
+        banner_result = announcesync.SyncResult(
+            (), backuplock.Holding(False, None), owui.BannerSync(), keepingrecord.Recording("unchanged"),
+        )
         with (
             patch.object(self.host, "take_lock", side_effect=take_as_distinct_process),
             patch.object(self.host, "release_lock", side_effect=release_after_write),
             patch.object(coverage, "read_coverage", side_effect=read_under_lock),
             patch.object(frontend, "handle", side_effect=record_model_push),
-            patch.object(announcesync, "sync", return_value=banner_result),
+            patch.object(announcesync, "sync", return_value=banner_result) as synced,
             # The frontend reader's converge runs before the manifest; tests/test_stores.py holds it.
             patch.object(stores, "converge_owui_reader", return_value="frontend reader grants are current"),
             ThreadPoolExecutor(max_workers=2) as pool,
@@ -1160,6 +1163,8 @@ class InstallBuild(unittest.TestCase):
             first_result = first_run.result(timeout=10)
             second_result = second_run.result(timeout=10)
 
+        synced.assert_called_once()
+        self.assertEqual(synced.call_args.kwargs["site_path"], SITE_PATH)
         self.assertTrue(first_result.ok, first_result)
         self.assertTrue(second_result.ok, second_result)
         self.assertIn(small.label, first_result.detail)

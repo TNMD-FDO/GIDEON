@@ -1,4 +1,4 @@
-"""Prepare the receiving VM's certificates, site, secrets, and SMTP sink.
+"""Prepare the receiving VM's certificates, site, secrets, and bridge listeners.
 
 All material is made for one run under its run directory.  Private values are
 read from, or sent to, the VM through the Host/SSH seams; they are never part
@@ -18,7 +18,7 @@ import yaml  # type: ignore[import-untyped]
 from gideon.host import images
 from gideon.host.report import StageResult, command_detail
 from gideon.host.site import load_site_text, render_errors
-from tools.acceptance import seed, smtpsink, vm
+from tools.acceptance import ldapstandin, seed, smtpsink, vm
 from tools.acceptance.context import (
     ACCEPTANCE_REGISTRY_AUTHORITY,
     DEFAULT_VM_NAME,
@@ -29,12 +29,38 @@ from tools.acceptance.context import (
 )
 
 ACCEPTANCE_SINK_PORT: Final = 2525
+ACCEPTANCE_STANDIN_PORT: Final = 2636  # exempt: transient LDAPS port on the bridge
 ACCEPTANCE_SINK_USER: Final = "gideon-acceptance"
 ACCEPTANCE_SINK_NAME: Final = "gideon-acceptance"
 ACCEPTANCE_BRIDGE_ADDRESS: Final = ACCEPTANCE_REGISTRY_AUTHORITY.rsplit(":", 1)[0]
 ACCEPTANCE_UFW_COMMENT: Final = "gideon-acceptance"
 ACCEPTANCE_TARGET_PATH: Final = "/srv/gideon-backup"
 ACCEPTANCE_TARGET_USER: Final = "gideon-backup"
+
+
+SYNTHETIC_TIMEZONE: Final = "America/Chicago"
+SYNTHETIC_JURISDICTION: Final = {"circuit": "ca6", "districts": ["tnmd"], "states": ["tenn"]}
+_BASE: Final = "DC=acceptance,DC=invalid"
+_GROUPS: Final = f"OU=standin-groups,{_BASE}"
+_READERS: Final = f"CN=standin-readers,{_GROUPS}"
+_WARDENS: Final = f"CN=standin-wardens,{_GROUPS}"
+_MIRROR: Final = f"CN=standin-mirror,{_GROUPS}"
+_USERS: Final = tuple(
+    ldapstandin.User(
+        f"CN={name},OU=standin-people,{_BASE}", name, f"{name}@{seed.ACCEPTANCE_DOMAIN}"
+    )
+    for name in ("standin-avery", "standin-brenna", "standin-corwin")
+)
+SYNTHETIC_TREE: Final = ldapstandin.Tree(
+    base=_BASE,
+    bind_identity=f"standin-bind@{seed.ACCEPTANCE_DOMAIN}",
+    groups={
+        _READERS: tuple(user.dn for user in _USERS),
+        _WARDENS: (_USERS[1].dn,),
+        _MIRROR: (_USERS[2].dn,),
+    },
+    users=_USERS,
+)
 
 
 def sink_port(vm_name: str) -> int:
@@ -47,6 +73,12 @@ def sink_port(vm_name: str) -> int:
     """
 
     return ACCEPTANCE_SINK_PORT if vm_name == DEFAULT_VM_NAME else 0
+
+
+def standin_port(vm_name: str) -> int:
+    """Named runs let the kernel choose a free directory port."""
+
+    return ACCEPTANCE_STANDIN_PORT if vm_name == DEFAULT_VM_NAME else 0
 
 
 def ufw_comment(vm_name: str) -> str:
@@ -90,6 +122,9 @@ def _ca_paths(run_dir: Path) -> dict[str, Path]:
         "sink_key": ca / "sink.key",
         "sink_csr": ca / "sink.csr",
         "sink_cert": ca / "sink.pem",
+        "standin_key": ca / "standin.key",
+        "standin_csr": ca / "standin.csr",
+        "standin_cert": ca / "standin.pem",
     }
 
 
@@ -114,20 +149,43 @@ def _yaml(value: object) -> str:
     return rendered.removesuffix("\n...")
 
 
-def _site_text(ctx: HarnessContext, hostname: str, sink_port_bound: int) -> str:
-    if ctx.site is None:
-        raise ValueError("the box site was not loaded")
-    site = ctx.site
-    ldap = site.auth.ldap
-    ldap_document = {
-        "host": ldap.host,
-        "port": ldap.port,
-        "search_base": ldap.search_base,
-        "bind_user": ldap.bind_user,
-        "users_group": ldap.users_group_dn,
-        "admins_group": ldap.admins_group_dn,
-        "mirror_groups": list(ldap.mirror_group_dns),
-    }
+def _site_text(
+    ctx: HarnessContext, hostname: str, sink_port_bound: int, standin_port_bound: int | None = None
+) -> str:
+    if ctx.spec.synthetic_site:
+        if not standin_port_bound:
+            raise ValueError("the LDAP stand-in has no bound port")
+        timezone = SYNTHETIC_TIMEZONE
+        jurisdiction = SYNTHETIC_JURISDICTION
+        ldap_document = {
+            "host": ACCEPTANCE_BRIDGE_ADDRESS,
+            "port": standin_port_bound,
+            "search_base": SYNTHETIC_TREE.base,
+            "bind_user": SYNTHETIC_TREE.bind_identity,
+            "users_group": _READERS,
+            "admins_group": _WARDENS,
+            "mirror_groups": [_MIRROR],
+        }
+    else:
+        if ctx.site is None:
+            raise ValueError("the box site was not loaded")
+        site = ctx.site
+        timezone = site.office.timezone
+        jurisdiction = {
+            "circuit": site.jurisdiction.circuit,
+            "districts": site.jurisdiction.districts,
+            "states": site.jurisdiction.states,
+        }
+        ldap = site.auth.ldap
+        ldap_document = {
+            "host": ldap.host,
+            "port": ldap.port,
+            "search_base": ldap.search_base,
+            "bind_user": ldap.bind_user,
+            "users_group": ldap.users_group_dn,
+            "admins_group": ldap.admins_group_dn,
+            "mirror_groups": list(ldap.mirror_group_dns),
+        }
     backup_target = {
         "host": "127.0.0.1",
         "path": ACCEPTANCE_TARGET_PATH,
@@ -143,15 +201,11 @@ def _site_text(ctx: HarnessContext, hostname: str, sink_port_bound: int) -> str:
         "office": {
             "name": "GIDEON acceptance VM",
             "short_name": "ACCEPT",
-            "timezone": site.office.timezone,
+            "timezone": timezone,
         },
         "hostname": hostname,
         "lan_cidrs": [images.LIBVIRT_BRIDGE_CIDR],
-        "jurisdiction": {
-            "circuit": site.jurisdiction.circuit,
-            "districts": site.jurisdiction.districts,
-            "states": site.jurisdiction.states,
-        },
+        "jurisdiction": jurisdiction,
         "auth": {
             "ldap": ldap_document,
         },
@@ -179,7 +233,7 @@ def _site_text(ctx: HarnessContext, hostname: str, sink_port_bound: int) -> str:
 
 
 def ufw_rule(vm_name: str, port: int) -> tuple[str, ...]:
-    """The exact transient rule that lets the VM reach this run's sink on *port*."""
+    """The transient rule that lets the VM reach a run listener on *port*."""
 
     return (
         "ufw",
@@ -244,12 +298,65 @@ def sweep_ufw(ctx: HarnessContext) -> StageResult | None:
     return None
 
 
+def _leaf_commands(
+    ca: dict[str, Path], days: str, leaf: str, label: str, subject: str, alternative: str
+) -> tuple[tuple[tuple[str, ...], str], ...]:
+    """Request and sign a server leaf with the run's root."""
+
+    return (
+        (
+            (
+                "openssl",
+                "req",
+                "-new",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:prime256v1",
+                "-nodes",
+                "-keyout",
+                str(ca[f"{leaf}_key"]),
+                "-out",
+                str(ca[f"{leaf}_csr"]),
+                "-subj",
+                f"/CN={subject}",
+                "-addext",
+                f"subjectAltName={alternative}",
+                *_LEAF_EXTENSIONS,
+            ),
+            f"created the {label} certificate request",
+        ),
+        (
+            (
+                "openssl",
+                "x509",
+                "-req",
+                "-in",
+                str(ca[f"{leaf}_csr"]),
+                "-CA",
+                str(ca["root_cert"]),
+                "-CAkey",
+                str(ca["root_key"]),
+                "-CAcreateserial",
+                "-out",
+                str(ca[f"{leaf}_cert"]),
+                "-days",
+                days,
+                "-sha256",
+                "-copy_extensions",
+                "copy",
+            ),
+            f"signed the {label} certificate",
+        ),
+    )
+
+
 def prepare(ctx: HarnessContext) -> StageResult:
-    """Create certificates, site text, credentials, the sink, and its rule."""
+    """Create certificates, site text, credentials, listeners, and their rules."""
 
     days = PAIR_CA_DAYS if ctx.spec.pair else CA_DAYS
 
-    if ctx.site is None or not ctx.run_id:
+    if (not ctx.spec.synthetic_site and ctx.site is None) or not ctx.run_id:
         return StageResult("services", False, "services inputs were not resolved", SERVICE_FIX)
     run_dir = ctx.spec.run_dir
     ca = _ca_paths(run_dir)
@@ -290,109 +397,35 @@ def prepare(ctx: HarnessContext) -> StageResult:
             ),
             "created the acceptance CA",
         ),
-        (
-            (
-                "openssl",
-                "req",
-                "-new",
-                "-newkey",
-                "ec",
-                "-pkeyopt",
-                "ec_paramgen_curve:prime256v1",
-                "-nodes",
-                "-keyout",
-                str(ca["vm_key"]),
-                "-out",
-                str(ca["vm_csr"]),
-                "-subj",
-                f"/CN={hostname}",
-                "-addext",
-                f"subjectAltName=DNS:{hostname}",
-                *_LEAF_EXTENSIONS,
-            ),
-            "created the VM certificate request",
-        ),
-        (
-            (
-                "openssl",
-                "x509",
-                "-req",
-                "-in",
-                str(ca["vm_csr"]),
-                "-CA",
-                str(ca["root_cert"]),
-                "-CAkey",
-                str(ca["root_key"]),
-                "-CAcreateserial",
-                "-out",
-                str(ca["vm_cert"]),
-                "-days",
-                days,
-                "-sha256",
-                "-copy_extensions",
-                "copy",
-            ),
-            "signed the VM certificate",
-        ),
-        (
-            (
-                "openssl",
-                "req",
-                "-new",
-                "-newkey",
-                "ec",
-                "-pkeyopt",
-                "ec_paramgen_curve:prime256v1",
-                "-nodes",
-                "-keyout",
-                str(ca["sink_key"]),
-                "-out",
-                str(ca["sink_csr"]),
-                "-subj",
-                f"/CN={ACCEPTANCE_SINK_NAME}",
-                "-addext",
-                f"subjectAltName=IP:{ACCEPTANCE_BRIDGE_ADDRESS}",
-                *_LEAF_EXTENSIONS,
-            ),
-            "created the SMTP sink certificate request",
-        ),
-        (
-            (
-                "openssl",
-                "x509",
-                "-req",
-                "-in",
-                str(ca["sink_csr"]),
-                "-CA",
-                str(ca["root_cert"]),
-                "-CAkey",
-                str(ca["root_key"]),
-                "-CAcreateserial",
-                "-out",
-                str(ca["sink_cert"]),
-                "-days",
-                days,
-                "-sha256",
-                "-copy_extensions",
-                "copy",
-            ),
-            "signed the SMTP sink certificate",
+        *_leaf_commands(ca, days, "vm", "VM", hostname, f"DNS:{hostname}"),
+        *_leaf_commands(
+            ca, days, "sink", "SMTP sink", ACCEPTANCE_SINK_NAME, f"IP:{ACCEPTANCE_BRIDGE_ADDRESS}"
         ),
     )
+    if ctx.spec.synthetic_site:
+        commands += _leaf_commands(
+            ca, days, "standin", "LDAP stand-in", "gideon-acceptance-standin",
+            f"IP:{ACCEPTANCE_BRIDGE_ADDRESS}",
+        )
     for argv, detail in commands:
         failure = _run(ctx, argv, detail)
         if failure is not None:
             return failure
 
     try:
-        office_root = ctx.host.read_text(OFFICE_CA_PATH)
+        if not ctx.spec.synthetic_site:
+            office_root = ctx.host.read_text(OFFICE_CA_PATH)
         root_certificate = ctx.host.read_text(ca["root_cert"])
         vm_certificate = ctx.host.read_text(ca["vm_cert"])
         vm_key = ctx.host.read_text(ca["vm_key"])
-        bind_password = ctx.host.read_text(LDAP_BIND_PASSWORD_PATH).rstrip("\r\n")
+        if ctx.spec.synthetic_site:
+            bind_password = secrets.token_urlsafe(32)
+            bundle = root_certificate
+        else:
+            bind_password = ctx.host.read_text(LDAP_BIND_PASSWORD_PATH).rstrip("\r\n")
+            bundle = office_root.rstrip("\r\n") + "\n" + root_certificate.lstrip("\r\n")
     except (OSError, UnicodeError) as exc:
         return StageResult("services", False, f"could not prepare service material: {exc}", SERVICE_FIX)
-    bundle = office_root.rstrip("\r\n") + "\n" + root_certificate.lstrip("\r\n")
     bundle_path = run_dir / CA_DIR_NAME / "bundle.pem"
     try:
         ctx.host.write_text(bundle_path, bundle, mode=0o644)
@@ -426,8 +459,26 @@ def prepare(ctx: HarnessContext) -> StageResult:
         return StageResult("services", False, f"could not start the SMTP sink: {exc}", SERVICE_FIX)
     # The port the sink actually bound is the one the site file and the rule name.
     bound = sink.port
+    directory_port = None
+    if ctx.spec.synthetic_site:
+        factory = ctx.standin_factory or ldapstandin.LdapStandIn
+        try:
+            ctx.standin = factory(
+                address=ACCEPTANCE_BRIDGE_ADDRESS,
+                port=standin_port(ctx.spec.vm_name),
+                certfile=str(ca["standin_cert"]),
+                keyfile=str(ca["standin_key"]),
+                tree=SYNTHETIC_TREE,
+                password=bind_password,
+            )
+            ctx.standin.start()
+            directory_port = ctx.standin.port
+        except (OSError, RuntimeError, ValueError) as exc:
+            return StageResult(
+                "services", False, f"could not start the LDAP stand-in: {type(exc).__name__}", SERVICE_FIX
+            )
     try:
-        site_text = _site_text(ctx, hostname, bound)
+        site_text = _site_text(ctx, hostname, bound, directory_port)
     except (OSError, UnicodeError, ValueError, KeyError) as exc:
         return StageResult("services", False, f"could not render the acceptance site: {exc}", SERVICE_FIX)
     loaded_site = load_site_text(site_text)
@@ -451,13 +502,19 @@ def prepare(ctx: HarnessContext) -> StageResult:
     if failure is not None:
         return failure
     ctx.ufw_rule = rule
-    ctx.services = material
-    return StageResult(
-        "services",
-        True,
-        f"prepared the acceptance CA, site, secrets, and SMTP sink on {ACCEPTANCE_BRIDGE_ADDRESS}:{bound}",
-        "",
+    detail = (
+        "prepared the acceptance CA, site, secrets, and SMTP sink on "
+        f"{ACCEPTANCE_BRIDGE_ADDRESS}:{bound}"
     )
+    if directory_port is not None:
+        directory_rule = ufw_rule(ctx.spec.vm_name, directory_port)
+        failure = _run(ctx, directory_rule, "added the acceptance LDAP UFW rule")
+        if failure is not None:
+            return failure
+        ctx.standin_rule = directory_rule
+        detail += f" and LDAP stand-in on {ACCEPTANCE_BRIDGE_ADDRESS}:{directory_port}"
+    ctx.services = material
+    return StageResult("services", True, detail, "")
 
 
 def install_site(ctx: HarnessContext) -> StageResult:
@@ -528,12 +585,33 @@ def stop_sink(ctx: HarnessContext) -> StageResult | None:
     return None
 
 
-def remove_rule(ctx: HarnessContext) -> StageResult | None:
-    """Delete the exact UFW rule installed for this run."""
+def stop_standin(ctx: HarnessContext) -> StageResult | None:
+    """Stop the run's directory, if it was created."""
 
-    if ctx.ufw_rule is None:
+    if ctx.standin is None:
         return None
-    failure = _delete_ufw_rule(ctx, ctx.ufw_rule)
-    if failure is None:
-        ctx.ufw_rule = None
+    try:
+        ctx.standin.stop()
+    except (OSError, RuntimeError) as exc:
+        return StageResult(
+            "teardown", False, f"could not stop the LDAP stand-in: {type(exc).__name__}", SERVICE_FIX
+        )
+    ctx.standin = None
+    return None
+
+
+def remove_rule(ctx: HarnessContext) -> StageResult | None:
+    """Attempt every installed rule and keep failed deletions for cleanup."""
+
+    failure = None
+    if ctx.ufw_rule is not None:
+        failure = _delete_ufw_rule(ctx, ctx.ufw_rule)
+        if failure is None:
+            ctx.ufw_rule = None
+    if ctx.standin_rule is not None:
+        removed = _delete_ufw_rule(ctx, ctx.standin_rule)
+        if removed is None:
+            ctx.standin_rule = None
+        elif failure is None:
+            failure = removed
     return failure

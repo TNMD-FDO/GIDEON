@@ -17,7 +17,7 @@ from gideon.turn.scope import STATE_NAMES
 from gideon.turn.tier import AuthorityTier
 
 # Bump when rendered citation text, the section forms, or the choice of full and short forms changes.
-CITATION_FORMAT: Final = 16
+CITATION_FORMAT: Final = 17
 
 SECTION_LABELS: Final[Mapping[str, str]] = MappingProxyType({
     "syllabus": "(syllabus — not the opinion of the Court)",
@@ -121,7 +121,12 @@ PARTY_READINGS: Final = (
     "reduced, a title first", "reduced, the United States opposite", "first named, alias",
     "first named, inverted", "first named, comma", "first named, and", "first named, docket numbers",
     "first named, lost commas", "first named, ampersand",
+    "reduced, the reporter's capitals",
 )
+# exempt: the closed readings that keep a possibly personal party whole.
+_FAMILY_NAME_READINGS: Final = frozenset({"no given name", "entity word", "family name first", "second name", "long"})
+# Roles that show a person beside the name. ``united`` opens a description and a company alike.
+_PERSON_ROLES: Final = partynames.ROLE_WORDS - {"united"}
 _COMPANY_PHRASES_BY_FIRST: Final = {
     first: tuple(phrases)
     for first, phrases in groupby(
@@ -172,6 +177,21 @@ PinciteWord = Literal["found", "unavailable", "none"]
 PinciteState = Literal["pinned", "ranged", "unpinciteable"]
 PinciteCause = Literal["no_reporter", "no_anchor", "unbound", "uncovered"]
 PinciteBasis = Literal["quotation", "passage"]
+type FamilyNames = tuple[str | None, str | None]
+
+
+def read_family_names(value: object) -> FamilyNames | None:
+    """Validate the record's nullable pair of caption-side family names."""
+
+    if value is None:
+        return None
+    if isinstance(value, list) and len(value) == 2:
+        first, second = value
+        if (first is not None or second is not None) and all(
+            name is None or isinstance(name, str) and name.strip() for name in (first, second)
+        ):
+            return first, second
+    raise ValueError("invalid caption family names")
 
 
 @dataclass(frozen=True, slots=True)
@@ -189,6 +209,7 @@ class RiskSignal:
     court_form: str | None = field(repr=False)
     year: int | None = field(repr=False)
     actor: bool = False
+    family_names: FamilyNames | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -256,6 +277,7 @@ class CitationHit:
     parent_section_author: str | None = field(default=None, repr=False)
     section_form: str | None = field(default=None, repr=False)
     parent_section_form: str | None = field(default=None, repr=False)
+    family_names: FamilyNames | None = field(default=None, repr=False)
 
     @property
     def case(self) -> str:
@@ -322,10 +344,47 @@ def short_name(name: str) -> str:
     return party
 
 
-def read_party(party: str, united_states: bool) -> tuple[str, str]:
+def read_party(party: str, united_states: bool, family_name: str | None = None) -> tuple[str, str]:
     """Return the party as shown in a source name and the reason for that reading."""
 
-    return _read_party(party, united_states, stripped=False)
+    shown, why = _read_party(party, united_states, stripped=False)
+    if why in _FAMILY_NAME_READINGS and family_name and not _government(party):
+        words = partynames.SUFFIX.sub("", party).split()
+        folds = [_fold(word) for word in words]
+        wanted = [_fold(word) for word in family_name.split()]
+        if wanted and all(wanted):
+            for start in range(len(words) - len(wanted) + 1):
+                end = start + len(wanted)
+                if folds[start:end] == wanted:
+                    # A name written family name first stays whole, and so does one behind a listed
+                    # particle, which the reporters' capitals sometimes leave out of the family name.
+                    if start == 0 or _particle(words[:start + 1]) > 1 or not _reads_person(words, start, end, why):
+                        break
+                    return " ".join(words[start:end]), "reduced, the reporter's capitals"
+    return shown, why
+
+
+def _reads_person(words: list[str], start: int, end: int, why: str) -> bool:
+    """Say whether the words around the capitals are a person's, since reporters capitalize companies too."""
+
+    folds = [_fold(word) for word in words]
+    if _spaced_designator(words) or any(word.replace(".", "") in partynames.DESIGNATORS for word in folds):
+        return False
+    if start > 1 and (folds[start - 1] in partynames.FAMILY_BEFORE or folds[start - 1] in folds[:start - 1]):
+        # A person of two family names is cited by both, whichever the reporter capitalizes, and a
+        # name carried twice before the capitals is one such family name.
+        return False
+    if why != "entity word":
+        return True
+    offices = [_title(word) or fold in _PERSON_ROLES for word, fold in zip(words, folds, strict=True)]
+    return (
+        end - start == 1
+        and any(_given(fold) or office for fold, office in zip(folds[:start], offices, strict=False))
+        and not any(
+            fold in partynames.ENTITY_WORDS and not offices[index]
+            for index, fold in enumerate(folds) if not start <= index < end
+        )
+    )
 
 
 def _read_party(party: str, united_states: bool, *, stripped: bool) -> tuple[str, str]:
@@ -460,16 +519,21 @@ def _words(compound: str) -> list[str]:
     return [word.strip().casefold() for word in re.split(r"[-/]", compound)]
 
 
-def source_party(case_name: str) -> str:
+def source_party(case_name: str, family_names: FamilyNames | None = None) -> str:
     """Return the short-form party in the form used by a source name."""
 
     caption, _ = caption_step(case_name)
     selected, united_states = _split_party(caption)
     party = selected.strip()
-    return read_party(party, united_states)[0] if party else ""
+    family_name = None
+    if family_names is not None:
+        head, versus, tail = caption.partition(" v. ")
+        if versus and head.strip() and tail.strip():
+            family_name = family_names[1 if _government(head) else 0]
+    return read_party(party, united_states, family_name)[0] if party else ""
 
 
-def _read_caption(name: str) -> tuple[str, str]:
+def _read_caption(name: str, family_names: FamilyNames | None = None) -> tuple[str, str]:
     """Return the shown full caption and the party named in short form."""
 
     name, _ = caption_step(name)
@@ -479,10 +543,10 @@ def _read_caption(name: str) -> tuple[str, str]:
         return name, short_name(name)
 
     # The side the short form names keeps the United States evidence; the other side is read with none.
-    party = source_party(name)
+    party = source_party(name, family_names)
     if _government(head):
         return f"{first} v. {second if _government(tail) else party}", party
-    other = second if _government(tail) else read_party(second, False)[0]
+    other = second if _government(tail) else read_party(second, False, family_names[1] if family_names else None)[0]
     return f"{party} v. {other}", party
 
 
@@ -765,7 +829,7 @@ def render_risk(risk: RiskSignal) -> str:
     if signal is None or qualifier is None:
         raise ValueError("unsupported risk signal or qualifier")
 
-    name = _read_caption(risk.name)[1] if risk.name else ""
+    name = _read_caption(risk.name, risk.family_names)[1] if risk.name else ""
     year = str(risk.year) if risk.year is not None else ""
     court = risk.court_form if risk.source == "pattern" else None
     court_year = " ".join(part for part in (court, year) if part)
@@ -928,7 +992,7 @@ def build_citation_parts(
 
     name = hit.case_name
     if name:
-        caption, party = _read_caption(name)
+        caption, party = _read_caption(name, hit.family_names)
         name = party if short else caption
     cite = shown_cite(hit)
     reference = cite

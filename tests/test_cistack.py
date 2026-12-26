@@ -109,6 +109,7 @@ from gideon.host.render.parse import (
     parse_service_names,
     parse_spool_paths,
 )
+from gideon.host.render.pgbackrest import REPOSITORY_PASSPHRASE_NAME
 from gideon.host.render.qdrant import QDRANT_SERVICE_NAME
 from gideon.host.render.relay import RELAY_CONTAINER_PATH, RELAY_SOURCE
 from gideon.host.render.searxng import SEARXNG_SECRET_NAME
@@ -1413,6 +1414,33 @@ class SmokeCommand(unittest.TestCase):
              ("release", cistack_run.backuplock.ENGINE_LOCK.path)],
         )
         self.assertNotIn(cistack_run.backuplock.ENGINE_LOCK.path, host.locks)
+
+    def test_smoke_reads_the_expected_hash_from_the_mounted_tree(self) -> None:
+        """The served tree, not the harness's, answers the expected hash (runs 51826118997, 51826777376)."""
+
+        host = FakeHost()
+        readers: list[object] = []
+
+        def run_eval(args: object, **kwargs: object) -> int:
+            del args
+            readers.append(kwargs.get("reader"))
+            return 0
+
+        with (
+            patch.object(cistack_run, "_up_stages", return_value=0),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            code = cli.main(
+                ["smoke", "--checkout", str(ROOT / "selected-checkout")],
+                host=host, checkout=ROOT, site_path=SITE_PATH, run_eval=run_eval,
+            )
+
+        self.assertEqual(code, 0)
+        (reader,) = readers
+        self.assertIsInstance(reader, treeconfig.SiblingReader)
+        assert isinstance(reader, treeconfig.SiblingReader)
+        self.assertIs(reader.host, host)
+        self.assertEqual(reader.rendered_dir, Path(CI_ROOT))
 
     def test_failed_convergence_releases_the_lock_without_evaluating(self) -> None:
         host = FakeHost()
@@ -3010,6 +3038,31 @@ class Stages(unittest.TestCase):
         )
         self.assertNotIn(password, repr(result))
 
+    def test_stores_repair_through_the_wipe_names_the_sample_rebuild(self) -> None:
+        # `down --wipe` drops the sample's record and stores (runs 51840999365 to 51847005921).
+        sibling = ci_stack()
+        host = FakeHost()
+        host.files[str(sibling.project_dir / "compose.yaml")] = yaml.safe_dump(ci_compose_document(inputs()))
+        with (
+            patch.object(cistack_run.secrets, "SECRETS_DIR", sibling.secrets_dir),
+            patch.object(cistack_run.stores, "converge", return_value=cistack_run.stores.ConvergeReport()),
+        ):
+            host.files.update(empty_store_secrets())
+            host.files.update(turn_reader_secrets())
+            self.assertTrue(cistack_run._stores_stage(sibling, host, site_path=SITE_PATH, sleep=lambda _: None).ok)
+            [name] = host.matters_rows
+            host.matters_stores.indices.clear()
+            host.matters_stores.collections.clear()
+            result = cistack_run._stores_stage(sibling, host, site_path=SITE_PATH, sleep=lambda _: None)
+        self.assertEqual((result.name, result.ok), ("stores", False))
+        self.assertIn(f"{name}: live generation absent in", result.detail)
+        self.assertEqual(
+            result.fix,
+            "Run sudo python3 -m tools.cistack down --wipe, then sudo python3 -m tools.cistack up. "
+            f"Run {cistack_run.command('index build caselaw --sample')}, then "
+            f"{cistack_run.command('index promote <generation>')} with the generation the build names.",
+        )
+
     def test_generation_reader_refusal_names_the_sibling_rebuild_commands(self) -> None:
         sibling = ci_stack()
         host = FakeHost()
@@ -3566,7 +3619,7 @@ class DownAndSecrets(unittest.TestCase):
             set(CI_SKIPPED_SECRETS),
             {
                 ENGINE_SECRET_NAME, EMBED_SECRET_NAME, RERANK_SECRET_NAME,
-                "grafana_admin_password", SEARXNG_SECRET_NAME,
+                "grafana_admin_password", SEARXNG_SECRET_NAME, REPOSITORY_PASSPHRASE_NAME,
             },
         )
 

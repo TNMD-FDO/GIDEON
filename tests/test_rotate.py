@@ -23,6 +23,7 @@ from forms_harness import COMMAND_PREFIXES, assert_logs_fix, command_form
 from test_announcements import window_query_argv
 from test_apply import (
     PSQL_CORPUS_QUERY,
+    PSQL_KEEPING,
     SYSTEMCTL_ACTIVE_DRILL_RETRY,
     SYSTEMCTL_ACTIVE_WEEKLY,
     SYSTEMCTL_ENABLE_DRILL_RETRY,
@@ -37,6 +38,7 @@ from test_apply import (
     timer_show,
 )
 from test_owui import live_model_actions
+from test_pgbackrest import info_json
 from test_render import artifact_source_files, declared_source_files, inputs
 from test_render_qdrant import assert_read_token
 from test_secrets import (
@@ -87,6 +89,7 @@ from gideon.host.render.opensearch import (
     OPENSEARCH_TURN_SECRET_NAME,
 )
 from gideon.host.render.owui import BANNERS_ROUTE, OWUI_COLLECTION_NAMES
+from gideon.host.render.pgbackrest import REPOSITORY_PASSPHRASE_NAME
 from gideon.host.render.qdrant import QDRANT_SERVICE_NAME
 from gideon.host.render.services import all_service_names, store_services
 from gideon.host.render.services.prometheus import PrometheusService
@@ -185,6 +188,8 @@ PG_UID = tuple(exec_argv(RENDERED, "postgres", "id", "-u", "postgres"))
 PG_GID = tuple(exec_argv(RENDERED, "postgres", "id", "-g", "postgres"))
 PG_STANZA_CREATE = tuple(pgbackrest.exec_argv(RENDERED, "stanza-create"))
 PG_CHECK = tuple(pgbackrest.exec_argv(RENDERED, "check"))
+PG_ARCHIVE_HISTORY = tuple(pgbackrest.archive_history_argv(RENDERED))
+PG_INFO = tuple(pgbackrest.exec_argv(RENDERED, "info", "--output=json"))
 SYSTEMCTL_RELOAD = ("systemctl", "daemon-reload")
 SYSTEMCTL_LINK_SERVICE = (
     "systemctl",
@@ -542,6 +547,7 @@ class ApplyHost:
         self.grafana_credentials: list[tuple[str, str] | None] = []
         self.matters_rows: dict[str, GenerationRow] = {}
         self.matters_stores = LayoutStores()
+        self.keeping_rows: list[str] = []
 
     def run(
         self,
@@ -559,6 +565,14 @@ class ApplyHost:
         self.calls.append((command, env))
         self.inputs.append((command, input))
         self.timeouts.append((command, timeout))
+        if command == PSQL_KEEPING and command not in self.commands:
+            state = "on" if "SELECT 'on'," in (input or "") else "off"
+            change = "unchanged"
+            if self.keeping_rows[-1:] != [state]:
+                self.keeping_rows.append(state)
+                change = "written"
+            stamp = "1234\n" if state == "on" else ""
+            return subprocess.CompletedProcess(list(command), 0, f"{change}\n{stamp}", "")
         if command and command[0] in {"openssl", "mv"}:
             answered = answer_pair_command(command, self.files, self.public_keys)
             if answered is not None:
@@ -746,6 +760,8 @@ def healthy_commands(
         PG_GID: done(PG_GID, stdout="2345\n"),
         PG_STANZA_CREATE: done(PG_STANZA_CREATE),
         PG_CHECK: done(PG_CHECK),
+        PG_ARCHIVE_HISTORY: done(PG_ARCHIVE_HISTORY),
+        PG_INFO: done(PG_INFO, stdout=info_json()),
         SYSTEMCTL_LINK_BACKUP: done(SYSTEMCTL_LINK_BACKUP),
         SYSTEMCTL_ENABLE_BACKUP: done(SYSTEMCTL_ENABLE_BACKUP),
         SYSTEMCTL_ACTIVE_BACKUP: done(SYSTEMCTL_ACTIVE_BACKUP, stdout="active\n"),
@@ -1109,6 +1125,8 @@ class EngineRotation(RealStack):
                 ("take", backuplock.ENGINE_LOCK.path),
                 ("take", backuplock.MODEL_RECORDS_LOCK.path),
                 ("release", backuplock.MODEL_RECORDS_LOCK.path),
+                ("take", backuplock.ANNOUNCEMENTS_SYNC_LOCK.path),
+                ("release", backuplock.ANNOUNCEMENTS_SYNC_LOCK.path),
                 ("release", backuplock.ENGINE_LOCK.path),
             ],
         )
@@ -1155,6 +1173,8 @@ class EngineRotation(RealStack):
             ("take", backuplock.ENGINE_LOCK.path),
             ("take", backuplock.MODEL_RECORDS_LOCK.path),
             ("release", backuplock.MODEL_RECORDS_LOCK.path),
+            ("take", backuplock.ANNOUNCEMENTS_SYNC_LOCK.path),
+            ("release", backuplock.ANNOUNCEMENTS_SYNC_LOCK.path),
         ])
         self.assertIn(backuplock.ENGINE_LOCK.path, host.locks)
 
@@ -1691,6 +1711,7 @@ class RefusalClasses(RealStack):
             )),
             ("gideon_admin_password", ("gideon-admin", "frontend")),
             ("gideon_eval_password", ("gideon-eval", "frontend")),
+            (REPOSITORY_PASSPHRASE_NAME, ("pgBackRest repository", "cannot re-key", "docs/runbooks/backup-restore.md §9")),
         )
         for name, expected in cases:
             with self.subTest(name=name):
@@ -1707,6 +1728,14 @@ class RefusalClasses(RealStack):
                 for text in expected:
                     self.assertIn(text, err)
                 assert_no_secret_text(self, out + err)
+
+    def test_rotation_converges_empty_repository_without_a_next_step(self) -> None:
+        host = self.applied_host()
+        host.commands[PG_INFO] = done(PG_INFO, stdout=info_json(2))
+        code, out, err = run_rotate(host, RERANK.secret_name)
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn("repository holds no backup", out)
+        self.assertNotIn(report.next_step("backup run --full"), out)
 
     def test_root_refusal_has_the_given_name_and_no_host_call(self) -> None:
         host = ApplyHost(healthy_commands(), base_files(), euid=1000)

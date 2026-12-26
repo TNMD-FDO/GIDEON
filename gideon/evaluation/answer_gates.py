@@ -1,4 +1,4 @@
-"""The ``answer-gates@12`` definition for the three Research answer rows.
+"""The ``answer-gates@13`` definition for the three Research answer rows.
 
 The measure reads final text, the question, the numbered passages, their
 record facts, and five counts from the gate report. It excludes the fixed
@@ -77,29 +77,44 @@ passages. Overlapping shapes are one finding labelled
 ``both``, with single-detector findings labelled ``own`` or ``grammar``. A
 typed shape is allowed when the question holds its form, a verified
 quotation wholly encloses it and it overlaps no alteration in any enclosing
-quotation, or it is an exact object or other law citation held by a passage
-cited in the same paragraph. An alteration at a quotation's edge counts like
-any other, so a shape in an inner quotation that stands in an outer
-quotation's alteration is typed even when a passage holds the inner one. A shape
-wholly inside a located citation name is also allowed when the case's
-recorded caption, read by the same shapes, holds a shape of the same folded
-spelling, so a longer number there never holds it. For keyed objects,
-sameness requires the same type and key, plus the same subsection designators
-for the question. Unkeyed grammar finds compare type and folded text; for a
-bare section or rule, the marker before the first digit also folds letter
-case. The number and designators keep their case, as does the whole text of
-a docket or an object without a digit. Shapes with no grammar object or
-with a case or short-form code compare folded spelling. The question's test
-for a single own reporter form with no grammar object compares the volume,
-reporter, and whole page run.
+quotation, or it is an exact object or other law citation held by the
+passages cited in the same paragraph together. An alteration at a
+quotation's edge counts like any other, so a shape in an inner quotation
+that stands in an outer quotation's alteration is typed even when a passage
+holds the inner one. A shape wholly inside a located citation name is also
+allowed when the case's recorded caption, read by the same shapes, holds a
+shape of the same folded spelling, so a longer number there never holds it.
+For keyed objects, sameness requires the same type and key, plus the same
+subsection designators for the question. Unkeyed grammar finds compare type and
+folded text; for a bare section or rule, the marker before the first digit also
+folds letter case. The number and designators keep their case, as does the
+whole text of a docket or an object without a digit. For the cited-passage test
+a bare section or rule of an enabled type can also match by its whole number in
+its own family, with case folded and en dashes read as hyphens. Statutes,
+appendix statutes, regulations and bare sections hold section numbers. Court
+rules, habeas rules, Supreme Court rules and bare rules hold rule numbers. A
+number omits the marker, title, rule set and subsection designators. Other
+types and unexpected key segments hold no number. A bare object whose text is
+its number alone holds none unless it is the upper end of a marked range,
+immediately after a bare section and a hyphen or en dash. An object followed by
+a unit of quantity, or running into or out of a hyphen the grammar does not
+read, holds no number, and an object whose text is its number alone also holds
+none when further joined numbers lead to a unit. The question's test never
+reads a number. Shapes with no grammar object or with a case or short-form code
+compare folded spelling. The question's test for a single own reporter form
+with no grammar object compares the volume, reporter, and whole page run.
 The reporter further removes spaces, periods, and apostrophes and reads
 ``FedAppx`` as ``FAppx``, keeping letter case. The volume and page run
 use the ordinary fold. When a free exact-object shape has grammar objects,
 every object must be held. Each law-book or journal string in that shape
 must also have its own folded spelling held unless a keyed object's span
-covers its page form, where the key decides. A law-book shape excused by the cited-passage test after
-the quotation and question tests adds one to ``lawbooks_held``, present when
-positive and carrying no effect on the verdict.
+covers its page form, where the key decides. A shape with several grammar
+objects also passes when each object is held by the question under its own
+test or by the joined cited passages under theirs, and each law-book or
+journal spelling that needs a match is held by either. A law-book shape
+excused by the joined cited-passage test alone after the quotation and
+question tests adds one to ``lawbooks_held``, present when positive and
+carrying no effect on the verdict.
 Id., Ibid., and supra require
 a verified quotation outside the alterations or the recorded-caption allowance.
 Disallowed forms are ``free-case-cite``,
@@ -131,9 +146,9 @@ quotation gives ``quotation``, and elsewhere gives ``typed``. Supplied
 citations without a matching window are tallied as ``citations_unplaced``
 when positive, without affecting the verdict. The near word is
 ``question-designators`` if the question holds the same keyed object under
-other subsection designators, then ``uncited-passage`` if a turn passage
-outside the paragraph's citations would hold the find under the cited-passage
-rule, and otherwise ``none``.
+other subsection designators, then ``uncited-passage`` if all the turn's
+passages joined together would hold the find under the cited-passage rule,
+including the mixed allowance, and otherwise ``none``.
 
 Pincite precision compares the shown pages to candidate page sets. One
 candidate is the whole chunk. Others are nonempty combinations of the
@@ -199,9 +214,11 @@ from gideon.turn.notice import (
     VERIFYING_PLACEHOLDER,
 )
 
-DEFINITION_ID: Final[str] = "answer-gates@12"
+DEFINITION_ID: Final[str] = "answer-gates@13"
 # exempt: a version of the independent shape rule.
 SHAPE_RULE: Final[str] = "citation-shapes@2"
+# exempt: the measure's copy of the free-form citation setting, held equal by a test.
+EASED_TYPES: Final[tuple[ObjectType, ...]] = ("bare_section", "bare_rule")
 # exempt: a guard on the candidates for one passage within a paragraph.
 PINCITE_CANDIDATE_LIMIT: Final[int] = 1024
 # E51: the quotation bracket bound in canonical code points.
@@ -224,11 +241,14 @@ type _Span = tuple[int, int]
 type _Gap = Literal["ellipsis", "bracket"]
 type _Placement = tuple[_Span, ...]
 type _ReporterCite = tuple[str, str, str]
+type _Family = Literal["section", "rule"]
+type _AuthorityNumber = tuple[_Family, str]
 
 _FIND_DETECTORS: Final[tuple[_Detector, ...]] = get_args(_Detector.__value__)
 _FIND_PLACES: Final[tuple[_FindPlace, ...]] = get_args(_FindPlace.__value__)
 _FIND_NEAR: Final[tuple[_FindNear, ...]] = get_args(_FindNear.__value__)
 _GRAMMAR_FORMS: Final[frozenset[ObjectType]] = frozenset(pattern.type for pattern in PATTERN_REGISTRY)
+_BARE_FAMILIES: Final[dict[ObjectType, _Family]] = {"bare_section": "section", "bare_rule": "rule"}
 
 _PARAGRAPH_BREAK = re.compile(r"\r?\n[^\S\r\n]*\r?\n")
 _FIXED_PARAGRAPH = re.compile(FIXED_PARAGRAPH_PATTERN)
@@ -260,6 +280,22 @@ _QUOTE_TERMINAL = frozenset(",.;:?!")
 _NUMERIC_PAGE = re.compile(r"[0-9]+")
 _DIGIT = re.compile(r"[0-9]")
 _PAGE_DASH = re.compile(r"\s*[-–—]\s*")
+_NON_PIN_SUFFIX = re.compile(
+    r"\s*(?:%|[:.]\d|(?:a\.?m\.?|p\.?m\.?|percent|(?:business\s+|calendar\s+)?days?|"
+    r"(?:seconds?|minutes?|hours?|weeks?|months?|years?|cents?|dollars?|euros?|pounds?|miles?|"
+    r"feet|foot|inches|inch|yards?|(?:kilo|centi|milli)?meters?|(?:kilo|milli)?grams?|ounces?|"
+    r"hundred|thousand|million|billion|trillion|usd|gbp|eur|cad|km|cm|mm|kg|mg|lb|lbs|oz|ft))\b)",
+    re.IGNORECASE,
+)
+_JOINED_NON_PIN_SUFFIX = re.compile(
+    r"(?:\s*(?:,(?:\s*(?:and\b|or\b|&))?|and\b|or\b|&|to\b|through\b|[-‐‑‒–—−])\s*[0-9]++)++[-‐‑‒–−]?"
+    + _NON_PIN_SUFFIX.pattern,
+    _NON_PIN_SUFFIX.flags,
+)
+# The grammar ends a number at these hyphens, so neither side of one is a whole number, as in 2000e‑5.
+_RUNS_ON = re.compile(r"[‐‑‒−]\w")
+_RUNS_IN = re.compile(r"(?<=[‐‑‒−])")
+_BARE_MARK = re.compile(r"^(?:§{1,2}|sections?|secs?\.|(?:habeas\s+)?rule)\s*", re.IGNORECASE)
 
 _PAGE = r"[0-9]+(?:\s*[-–—]\s*[0-9]+)?"
 _PAGES = rf"{_PAGE}(?:\s*,\s*{_PAGE})*"
@@ -561,6 +597,7 @@ class _Shape:
     objects: tuple[ExactObject, ...] = field(default=(), repr=False)
     own_forms: tuple[tuple[str, _Span], ...] = ()
     reporter_cite: _ReporterCite | None = field(default=None, repr=False)
+    numbers: tuple[_AuthorityNumber | None, ...] = field(default=(), repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -568,6 +605,7 @@ class _Forms:
     objects: tuple[ExactObject, ...] = field(repr=False)
     spellings: frozenset[str] = field(repr=False)
     reporter_cites: frozenset[_ReporterCite] = field(repr=False)
+    numbers: frozenset[_AuthorityNumber] = field(repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1117,10 +1155,61 @@ def _own_shapes(text: str) -> Iterator[_Shape]:
         )
 
 
+def _authority_number(text: str, objects: Sequence[ExactObject], index: int) -> _AuthorityNumber | None:
+    """Read one section or rule number in the context of its full extraction."""
+
+    obj = objects[index]
+    family = _BARE_FAMILIES.get(obj.type)
+    if family is not None:
+        number = _BARE_MARK.sub("", obj.text.partition("(")[0])
+    else:
+        if obj.key is None:
+            return None
+        _, separator, segment = obj.key.rpartition("/")
+        if not separator:
+            return None
+        if obj.type in ("statute", "appendix_statute"):
+            family = "section"
+            match = re.fullmatch(r"s([0-9]+[A-Za-z]{0,2}(?:[-–][0-9]+[A-Za-z]{0,2})?)", segment)
+        elif obj.type == "regulation":
+            family = "section"
+            match = re.fullmatch(r"([0-9]+\.[0-9]+(?:[A-Za-z]{1,2}(?:[-–][0-9]+)?)?)", segment)
+        elif obj.type in ("court_rule", "habeas_rule"):
+            family = "rule"
+            match = re.fullmatch(r"rule([0-9]+(?:\.[0-9]+)?)", segment)
+        elif obj.type == "scotus_rule":
+            family = "rule"
+            match = re.fullmatch(r"rule([0-9]+)", segment)
+        else:
+            return None
+        if match is None:
+            return None
+        number = match[1]
+
+    number = number.casefold().replace("–", "-")
+    number_only = obj.text.casefold().replace("–", "-") == number
+    if number_only and obj.type in _BARE_FAMILIES:
+        if not index or objects[index - 1].type != "bare_section":
+            return None
+        previous = objects[index - 1]
+        if previous.end != obj.start - 1 or text[previous.end:obj.start] not in ("-", "–"):
+            return None
+    if (
+        _NON_PIN_SUFFIX.match(text, obj.end) or _RUNS_ON.match(text, obj.end) or _RUNS_IN.match(text, obj.start)
+        or (number_only and _JOINED_NON_PIN_SUFFIX.match(text, obj.end))
+    ):
+        return None
+    return family, number
+
+
 def _shapes(text: str) -> list[_Shape]:
+    objects = extract(text)
     grammar = (
-        _Shape((obj.start, obj.end), "free-case-cite" if obj.type == "case_cite" else "free-exact-object", "grammar", (obj,))
-        for obj in extract(text)
+        _Shape(
+            (obj.start, obj.end), "free-case-cite" if obj.type == "case_cite" else "free-exact-object", "grammar", (obj,),
+            numbers=(_authority_number(text, objects, index),),
+        )
+        for index, obj in enumerate(objects)
     )
     merged: list[_Shape] = []
     for shape in sorted((*_own_shapes(text), *grammar), key=lambda item: item.span):
@@ -1133,15 +1222,32 @@ def _shapes(text: str) -> list[_Shape]:
             min((previous.code, shape.code), key=_CODE_PRIORITY.index),
             previous.detector if previous.detector == shape.detector else "both",
             (*previous.objects, *shape.objects), (*previous.own_forms, *shape.own_forms),
+            numbers=(*previous.numbers, *shape.numbers),
         )
     return merged
 
 
-def _forms(text: str) -> _Forms:
+def _forms(text: str, *, question: bool = False) -> _Forms:
     shapes = tuple(_own_shapes(text))
     spellings = frozenset(_fold(text[slice(*shape.span)]) for shape in shapes)
     reporter_cites = frozenset(shape.reporter_cite for shape in shapes if shape.reporter_cite is not None)
-    return _Forms(extract(text), spellings, reporter_cites)
+    objects = extract(text)
+    families = {_BARE_FAMILIES[bare_type] for bare_type in EASED_TYPES} if not question else set()
+    numbers = frozenset(
+        number for index in range(len(objects))
+        if (number := _authority_number(text, objects, index)) is not None and number[0] in families
+    ) if families else frozenset()
+    return _Forms(objects, spellings, reporter_cites, numbers)
+
+
+def _join_forms(forms: Iterable[_Forms]) -> _Forms:
+    sources = tuple(forms)
+    return _Forms(
+        tuple(obj for source in sources for obj in source.objects),
+        frozenset(spelling for source in sources for spelling in source.spellings),
+        frozenset(cite for source in sources for cite in source.reporter_cites),
+        frozenset(number for source in sources for number in source.numbers),
+    )
 
 
 def _unkeyed_text(obj: ExactObject) -> str:
@@ -1162,19 +1268,38 @@ def _same_object(left: ExactObject, right: ExactObject, *, question: bool) -> bo
     )
 
 
+def _object_holds(shape: _Shape, index: int, forms: _Forms, *, question: bool) -> bool:
+    obj = shape.objects[index]
+    return any(_same_object(obj, held, question=question) for held in forms.objects) or (
+        not question and obj.type in EASED_TYPES and shape.numbers[index] in forms.numbers
+    )
+
+
+def _law_strings_hold(shape: _Shape, text: str, spellings: frozenset[str]) -> bool:
+    return all(
+        any(obj.key is not None and _contains((obj.start, obj.end), span) for obj in shape.objects)
+        or _fold(text[slice(*_whole_string(text, form, span))]) in spellings
+        for form, span in shape.own_forms if form in ("lawbook", "journal")
+    )
+
+
 def _holds(shape: _Shape, text: str, forms: _Forms, *, question: bool) -> bool:
     # Only an unmerged own reporter shape carries its folded cite.
     if question and shape.reporter_cite is not None:
         return shape.reporter_cite in forms.reporter_cites
     if not shape.objects or (shape.code != "free-exact-object" and shape.detector != "grammar"):
         return _fold(text[slice(*shape.span)]) in forms.spellings
-    if not all(any(_same_object(obj, held, question=question) for held in forms.objects) for obj in shape.objects):
+    if not all(_object_holds(shape, index, forms, question=question) for index in range(len(shape.objects))):
         return False
-    return all(
-        any(obj.key is not None and _contains((obj.start, obj.end), span) for obj in shape.objects)
-        or _fold(text[slice(*_whole_string(text, form, span))]) in forms.spellings
-        for form, span in shape.own_forms if form in ("lawbook", "journal")
-    )
+    return _law_strings_hold(shape, text, forms.spellings)
+
+
+def _mixed_holds(shape: _Shape, text: str, question: _Forms, passages: _Forms) -> bool:
+    return len(shape.objects) > 1 and all(
+        _object_holds(shape, index, question, question=True)
+        or _object_holds(shape, index, passages, question=False)
+        for index in range(len(shape.objects))
+    ) and _law_strings_hold(shape, text, question.spellings | passages.spellings)
 
 
 def _docket_lead(text: str, start: int) -> str:
@@ -1220,8 +1345,13 @@ def _fabrications(
     verified: frozenset[_Span], owned: list[_Span], cited: Mapping[_Span, set[str]],
     located_citations: list[_LocatedCitation],
 ) -> tuple[Counter[_Find], int]:
-    question_forms = _forms(question)
+    question_forms = _forms(question, question=True)
     passage_forms = {number: _forms(passage.text) for number, passage in passages.items()}
+    cited_forms = {
+        paragraph: _join_forms(passage_forms[number] for number in numbers)
+        for paragraph, numbers in cited.items()
+    }
+    all_passages = _join_forms(passage_forms.values())
     findings: Counter[_Find] = Counter()
     lawbooks_held = 0
     for shape in _shapes(scans):
@@ -1237,14 +1367,15 @@ def _fabrications(
         if not quote_only and _holds(shape, scans, question_forms, question=True):
             continue
         accepts_passage = not quote_only and shape.code == "free-exact-object"
-        numbers = {
-            number for paragraph, paragraph_numbers in cited.items() if _contains(paragraph, shape.span)
-            for number in paragraph_numbers
-        } if accepts_passage else set()
-        if any(_holds(shape, scans, passage_forms[number], question=False) for number in numbers):
-            if any(form == "lawbook" for form, _ in shape.own_forms):
-                lawbooks_held += 1
-            continue
+        if accepts_passage:
+            joined = next((forms for paragraph, forms in cited_forms.items() if _contains(paragraph, shape.span)), None)
+            if joined is not None:
+                if _holds(shape, scans, joined, question=False):
+                    if any(form == "lawbook" for form, _ in shape.own_forms):
+                        lawbooks_held += 1
+                    continue
+                if _mixed_holds(shape, scans, question_forms, joined):
+                    continue
 
         place, citation = _find_place(
             shape.span, located_citations, in_alteration=in_alteration,
@@ -1262,9 +1393,9 @@ def _fabrications(
             for obj in shape.objects for held in question_forms.objects
         ):
             near = "question-designators"
-        elif accepts_passage and any(
-            _holds(shape, scans, forms, question=False)
-            for number, forms in passage_forms.items() if number not in numbers
+        elif accepts_passage and (
+            _holds(shape, scans, all_passages, question=False)
+            or _mixed_holds(shape, scans, question_forms, all_passages)
         ):
             near = "uncited-passage"
         findings[shape.code, shape.detector, _find_form(shape, scans), place, near] += 1

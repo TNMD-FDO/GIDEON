@@ -5,7 +5,6 @@ from collections.abc import Iterator, Mapping, Sequence, Set
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Final, TypeGuard
-from urllib.parse import quote
 
 from gideon.host import keptturns, owui, owuifeedbackshapes, owuiturn, stack
 from gideon.host.render.worker import METRICS_ROLE
@@ -107,12 +106,6 @@ def _id_shaped(value: object) -> TypeGuard[str]:
     return isinstance(value, str) and owuifeedbackshapes.ID_SHAPE.fullmatch(value) is not None
 
 
-def _bind(statement: str, payload: object) -> str:
-    argument = json.dumps(payload, ensure_ascii=True, separators=(",", ":"))
-    argument = argument.replace("\\", "\\\\").replace("'", "''")
-    return f"{statement}\\bind '{argument}'\n\\g\n"
-
-
 def _rows(stdout: str, width: int) -> Iterator[list[object]]:
     for line in stdout.splitlines():
         row = json.loads(line)
@@ -135,7 +128,7 @@ def read_swept(
     argv = keptturns.psql_argv(
         rendered_dir, METRICS_ROLE, keptturns.KEEPER_DATABASE, "-v", "VERBOSITY=sqlstate",
     )
-    sql = _bind(_AUDIT_READ, {kind: sorted(ids) for kind, ids in requested.items()})
+    sql = keptturns.bind_script(_AUDIT_READ, {kind: sorted(ids) for kind, ids in requested.items()})
     result = keptturns.run_psql(host, argv, sql, "audit read", fix)
     if isinstance(result, Problem):
         return result
@@ -204,7 +197,7 @@ def gone_chats(
     problem: Problem | None = None
     for chat_id in sorted(chat_ids):
         try:
-            response = client.request("GET", f"/api/v1/chats/{quote(chat_id, safe='')}")
+            response = client.request("GET", owuifeedbackshapes.chat_path(chat_id))
         except (owui.OwuiError, OSError):
             problem = read_problem
             continue
@@ -249,7 +242,7 @@ def run(
         rendered_dir, keptturns.KEEPER_ROLE, keptturns.KEEPER_DATABASE, "--single-transaction",
     )
     fix = f"Run {stack.logs_fix(rendered_dir, keptturns.POSTGRES_SERVICE)}, then retry."
-    delete = _DROP_ALL if boundary is None else _bind(_EXPIRE, boundary)
+    delete = _DROP_ALL if boundary is None else keptturns.bind_script(_EXPIRE, boundary)
     result = keptturns.run_psql(host, argv, delete + _COUNT_KEPT, "exits", fix)
     if isinstance(result, Problem):
         return ExitsResult(kept=None, problem=result)
@@ -293,7 +286,8 @@ def run(
     for column, marks in (("rating_swept_at", rating_marks), ("chat_swept_at", chat_marks)):
         if marks:
             payload = [{"rating_id": rating_id, "at": marks[rating_id].isoformat()} for rating_id in sorted(marks)]
-            count = _remove_or_mark(host, argv, _bind(_MARK.format(column=column), payload), "mark write", fix)
+            script = keptturns.bind_script(_MARK.format(column=column), payload)
+            count = _remove_or_mark(host, argv, script, "mark write", fix)
             if isinstance(count, Problem):
                 problem = problem or count
             else:
@@ -305,7 +299,8 @@ def run(
     withdrawals.update(rating_id for rating_id, chat_id in unlisted_chats.items() if chat_id in gone)
     withdrawn = 0
     if withdrawals:
-        count = _remove_or_mark(host, argv, _bind(_WITHDRAW, sorted(withdrawals)), "withdrawal delete", fix)
+        script = keptturns.bind_script(_WITHDRAW, sorted(withdrawals))
+        count = _remove_or_mark(host, argv, script, "withdrawal delete", fix)
         if isinstance(count, Problem):
             problem = problem or count
         else:

@@ -17,6 +17,11 @@ from gideon.host.render.opensearch import (
     OPENSEARCH_DATA_ROOT,
     OPENSEARCH_SNAPSHOTS_ROOT,
 )
+from gideon.host.render.pgbackrest import (
+    CIPHER_REPOSITORY_ROOT,
+    PLAIN_REPOSITORY_ROOT,
+    REPOSITORY_PATH,
+)
 from gideon.host.render.qdrant import (
     QDRANT_DATA_ROOT,
     QDRANT_SNAPSHOTS_ROOT,
@@ -197,19 +202,21 @@ class LayoutAndLabels(unittest.TestCase):
                 "data-fast-qdrant-snapshots",
                 "data-fast-opensearch-snapshots",
                 "data-bulk-cas",
-                "pgbackrest",
+                CIPHER_REPOSITORY_ROOT,
             ],
         )
         self.assertEqual(
             roots[0].exclusions,
             (
                 "secrets/",
+                "rendered/postgres/env",
                 "rendered/open-webui/env",
                 "rendered/searxng/env",
                 "rendered/gideon-egress/env",
                 "no-gpu",
                 "build-box",
                 "backup_age_identity",
+                "matters-unchecked",
             ),
         )
         self.assertEqual(roots[1].source, "/work/GIDEON")
@@ -221,7 +228,7 @@ class LayoutAndLabels(unittest.TestCase):
         self.assertEqual(roots[5].exclusions, ("/tests-*/",))
         self.assertEqual(roots[-2].source, os.fspath(cas.ROOT))
         self.assertEqual(roots[-2].exclusions, (".*",))
-        self.assertEqual(roots[-1].source, backupset.REPOSITORY_PATH)
+        self.assertEqual(roots[-1].source, REPOSITORY_PATH)
         self.assertEqual(
             tuple(root.kind for root in roots),
             (
@@ -365,6 +372,18 @@ class InventoryParsing(unittest.TestCase):
 
 
 class ManifestContracts(unittest.TestCase):
+    def test_predates_cipher_follows_the_inventory_roots(self) -> None:
+        original = manifest("20260902T120809Z", aware(12))
+        for roots, expected in (
+            ((PLAIN_REPOSITORY_ROOT,), True),
+            ((CIPHER_REPOSITORY_ROOT,), False),
+            ((PLAIN_REPOSITORY_ROOT, CIPHER_REPOSITORY_ROOT), False),
+            ((), False),
+        ):
+            with self.subTest(roots=roots):
+                value = replace(original, inventory=dict.fromkeys(roots, ()))
+                self.assertEqual(backupset.predates_cipher(value), expected)
+
     def test_manifest_versions_and_store_copy_by_form(self) -> None:
         original = manifest("20260902T120809Z", aware(12))
         staging = Path("/example/staging")
@@ -411,11 +430,11 @@ class ManifestContracts(unittest.TestCase):
         self.assertNotIn("listings", json.loads(text))
 
     def test_manifest_listing_round_trip_and_previous_release_shape(self) -> None:
-        """A listing is optional, and every key and root a previous release reads is still written."""
+        """A listing is optional, and manifests from before the repository switch still parse."""
 
         value = manifest("20260902T120809Z", aware(12))
         store = next(root for root in backupset.inventory_roots("/opt/gideon") if root.kind is backupset.RootKind.STORE)
-        older_roots = ("etc-gideon", "checkout", "data-registry", "data-bulk-openwebui", "pgbackrest")
+        older_roots = ("etc-gideon", "checkout", "data-registry", "data-bulk-openwebui", PLAIN_REPOSITORY_ROOT)
         previous_release = {
             "version": 1,
             "label": value.label,
@@ -452,7 +471,9 @@ class ManifestContracts(unittest.TestCase):
             "objects": pin.objects, "bytes": pin.bytes,
         })
         self.assertTrue(previous_release.keys() <= written.keys())
-        self.assertTrue(set(older_roots) <= set(written["inventory"]))
+        expected_roots = (set(older_roots) - {PLAIN_REPOSITORY_ROOT}) | {CIPHER_REPOSITORY_ROOT}
+        self.assertTrue(expected_roots <= set(written["inventory"]))
+        self.assertNotIn(PLAIN_REPOSITORY_ROOT, written["inventory"])
         self.assertNotIn(store.name, written["inventory"])
 
     def test_malformed_listing_pin_names_its_field(self) -> None:

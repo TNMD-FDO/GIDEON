@@ -18,7 +18,9 @@ from gideon.turn.citation import (
     QUALIFIER_WORDS,
     SECTION_LABELS,
     SIGNAL_WORDS,
+    FamilyNames,
     RiskState,
+    read_family_names,
 )
 from gideon.turn.generation import Connect
 from gideon.turn.states import State, TurnFailure
@@ -74,14 +76,15 @@ _FINDINGS_SQL: Final = (
     "AND s.no_state_reason = ANY(%s) ORDER BY c.to_cluster, s.citation_id"
 )
 _SOURCES_SQL: Final = (
-    "SELECT o.doc_id, o.case_name, o.court, o.decided_date, o.decided_date_is_approximate, o.decided_date_contradicted "
+    "SELECT o.doc_id, o.case_name, o.court, o.decided_date, o.decided_date_is_approximate, o.decided_date_contradicted, "
+    "o.caption_family_names "
     "FROM public.opinions AS o JOIN public.documents AS d ON d.doc_id = o.doc_id "
     "WHERE o.doc_id = ANY(%s) AND EXISTS (SELECT 1 FROM public.citations AS c "
     f"WHERE c.doc_id = o.doc_id AND {_CITATION_SCOPE}) AND {OPINION_SCOPE}"
 )
 _ACTORS_SQL: Final = (
     "SELECT DISTINCT ON (o.cluster_id) o.cluster_id, o.case_name, o.court, "
-    "o.decided_date, o.decided_date_is_approximate, o.decided_date_contradicted "
+    "o.decided_date, o.decided_date_is_approximate, o.decided_date_contradicted, o.caption_family_names "
     "FROM public.opinions AS o JOIN public.documents AS d ON d.doc_id = o.doc_id "
     f"WHERE o.cluster_id = ANY(%s::bigint[]) AND {OPINION_SCOPE} ORDER BY o.cluster_id, o.doc_id"
 )
@@ -108,6 +111,7 @@ class TreatmentSignal:
     court_id: str | None = field(repr=False)
     year: int | None = field(repr=False)
     actor: bool = False
+    family_names: FamilyNames | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,6 +122,7 @@ class CitingOpinion:
     name: str | None = field(repr=False)
     court_id: str
     year: int | None
+    family_names: FamilyNames | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,6 +196,7 @@ class _ActorOpinion:
     name: str = field(repr=False)
     court_id: str
     year: int | None
+    family_names: FamilyNames | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -293,9 +299,9 @@ def _source_opinions(
 ) -> dict[str, CitingOpinion]:
     sources: dict[str, CitingOpinion] = {}
     for row in rows:
-        if not isinstance(row, tuple) or len(row) != 6:
+        if not isinstance(row, tuple) or len(row) != 7:
             raise TurnFailure(State.RECORD_REPLY_INVALID, "treatment")
-        doc_id, name, court, decided, approximate, contradicted = row
+        doc_id, name, court, decided, approximate, contradicted, family_names = row
         if not (
             isinstance(doc_id, str) and doc_id in requested and doc_id not in sources
             and (name is None or isinstance(name, str))
@@ -303,7 +309,11 @@ def _source_opinions(
         ):
             raise TurnFailure(State.RECORD_REPLY_INVALID, "treatment")
         year = _opinion_year(decided, approximate, contradicted)
-        sources[doc_id] = CitingOpinion(doc_id, name or None, court, year)
+        try:
+            names = read_family_names(family_names)
+        except ValueError as exc:
+            raise TurnFailure(State.RECORD_REPLY_INVALID, "treatment") from exc
+        sources[doc_id] = CitingOpinion(doc_id, name or None, court, year, names)
     if sources.keys() != requested:
         raise TurnFailure(State.RECORD_REPLY_INVALID, "treatment")
     return sources
@@ -314,9 +324,9 @@ def _actor_opinions(
 ) -> dict[int, _ActorOpinion | None]:
     actors: dict[int, _ActorOpinion | None] = {}
     for row in rows:
-        if not isinstance(row, tuple) or len(row) != 6:
+        if not isinstance(row, tuple) or len(row) != 7:
             raise TurnFailure(State.RECORD_REPLY_INVALID, "treatment")
-        cluster_id, name, court, decided, approximate, contradicted = row
+        cluster_id, name, court, decided, approximate, contradicted, family_names = row
         if not (
             type(cluster_id) is int and cluster_id in requested and cluster_id not in actors
             and (name is None or isinstance(name, str))
@@ -324,7 +334,11 @@ def _actor_opinions(
         ):
             raise TurnFailure(State.RECORD_REPLY_INVALID, "treatment")
         year = _opinion_year(decided, approximate, contradicted)
-        actors[cluster_id] = _ActorOpinion(name, court, year) if name and name.strip() else None
+        try:
+            names = read_family_names(family_names)
+        except ValueError as exc:
+            raise TurnFailure(State.RECORD_REPLY_INVALID, "treatment") from exc
+        actors[cluster_id] = _ActorOpinion(name, court, year, names) if name and name.strip() else None
     return actors
 
 
@@ -417,7 +431,8 @@ def _named_signal(
 
     opinion = actor if actor is not None else sources[signal.doc_id]
     return TreatmentSignal(signal.state, "pattern", signal.signal, signal.qualifier,
-                           opinion.name, opinion.court_id, opinion.year, actor=actor is not None)
+                           opinion.name, opinion.court_id, opinion.year, actor=actor is not None,
+                           family_names=opinion.family_names)
 
 
 async def read_treatment(

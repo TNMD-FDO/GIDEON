@@ -97,6 +97,8 @@ class UpstreamSectionCase(unittest.TestCase):
             build_box=build_box,
             query=lambda sql: read_rows(cast(Host, host), RENDERED, sql),
             feedback=lambda: SectionRatings((), 0, 0, "listed", FEEDBACK_WINDOW_DAYS),
+            candidates=dict,
+            kept_turns=lambda: "off",
             now=lambda: 0.0,
         )
         result = upstream.UPSTREAM_SECTION.render(context)

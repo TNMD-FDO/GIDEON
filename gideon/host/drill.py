@@ -41,7 +41,7 @@ from gideon.host import (
     unitstate,
 )
 from gideon.host.images import load_image_lock
-from gideon.host.index import level
+from gideon.host.index import bindingcheck, level, matterslayout
 from gideon.host.lock import load_host_lock
 from gideon.host.models import load_models_lock, select_profile
 from gideon.host.render import RenderInputs
@@ -227,6 +227,13 @@ def _context(
     )
     if local_set is None:
         _refuse("no complete local backup set is available.", _set_fix())
+        return None
+    assert local_set.manifest is not None
+    if backupset.predates_cipher(local_set.manifest):
+        _refuse(
+            backupset.predates_cipher_detail(local_set.manifest),
+            backupset.predates_cipher_fix(new_set=True),
+        )
         return None
 
     lock_result = load_host_lock(checkout / "host.lock", host=io)
@@ -520,7 +527,11 @@ def _verify_stage(io: Host) -> StageResult:
     problem = pgbackrest.verify(io, pgbackrest.verify_argv(DRILL_ROOT))
     if problem is not None:
         return StageResult("verify", False, problem, _VERIFY_FIX)
-    return StageResult("verify", True, "pgBackRest repository verification passed", "")
+    found = pgbackrest.info(io, DRILL_ROOT, running=False)
+    cipher_problem = pgbackrest.require_cipher(found)
+    if cipher_problem is not None:
+        return StageResult("verify", False, cipher_problem.problem, cipher_problem.fix)
+    return StageResult("verify", True, f"pgBackRest repository verification reported status: ok; repository cipher {found.cipher}", "")
 
 
 def _postgres_stage(
@@ -1091,6 +1102,25 @@ def _put_back_stage(
     level_report = levelled
     clauses = [derivedstores.recovery_clause(store) for store in recovered]
     clauses.extend(level.level_clauses(levelled))
+    matters = [row for row in levelled.outcomes if row.collection == matterslayout.COLLECTION_NAME]
+    held = next((row for row in matters if row.outcome == "held"), None)
+    if not matters:
+        clauses.append("points not checked: no matters generation recorded")
+    for row in matters:
+        if row.outcome == "demoted":
+            clauses.append(f"{row.name}: points not checked because the snapshot lacks a store object")
+    if held is not None:
+        tenant = bindingcheck.select_matter(io, DRILL_ROOT, command_path="backup drill")
+        if isinstance(tenant, Problem):
+            return result(False, tenant.problem, tenant.fix)
+        if tenant is None:
+            clauses.append(f"{held.name}: points not checked because the record holds no binding")
+        else:
+            points = bindingcheck.repair(io, DRILL_ROOT, held.name, command_path="backup drill", tenant=tenant)
+            if isinstance(points, Problem):
+                return result(False, points.problem, points.fix)
+            clauses.append(bindingcheck.binding_clause(points))
+            level_report = level.with_points(levelled, points)
     if lost_index is not None:
         clauses.insert(0, f"lost-index turn returned {_turn_reply_detail(lost_index)}")
     demoted = any(outcome.name == live_generation and outcome.outcome == "demoted" for outcome in levelled.outcomes)

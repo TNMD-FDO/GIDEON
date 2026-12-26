@@ -70,7 +70,7 @@ UPGRADE_STAGES: Final[tuple[str, ...]] = (
 )
 ROLLBACK_STAGES: Final[tuple[str, ...]] = (
     "preconditions", "select", "plan", "safety", "audit-intent", "announce", "stop", "identity",
-    "checkout", "wrappers", "restore", "units", "apply", "verify", "engine-verify", "audit-applied", "clear",
+    "checkout", "wrappers", "render", "restore", "units", "apply", "verify", "engine-verify", "audit-applied", "clear",
 )
 _SITE_PATH: Final = "/etc/gideon/site.yaml"
 _RENDERED_DIR: Final = "/etc/gideon/rendered"
@@ -146,6 +146,17 @@ def _after_apply_fix() -> str:
 # A refused rollback stage normally resumes through the rollback command.
 def _rollback_fix() -> str:
     return f"Correct the refusal, then re-run {_rollback()}."
+
+
+def _rollback_render_fix(checkout: Path, tag: str | None) -> str:
+    """The checked-out release may resume directly at restore, so render by hand first."""
+
+    render = shlex.join(["sudo", *_child_argv("python3", ("render",))])
+    rollback = _rollback() if tag is None else f"{_rollback()} {tag}"
+    return " ".join((
+        f"Correct the refusal, then run {render} from the checkout at {shlex.quote(str(checkout))}.",
+        f"Then re-run {rollback}.",
+    ))
 
 
 def _leftover_links_listing(unit_dir: Path) -> str:
@@ -1824,7 +1835,7 @@ def _run_rollback(
     report.start_stage("announce")
     handle, announced = announcesync.raise_announcement(
         io, rendered_dir, command=report.command_name("upgrade --rollback"), hostname=config.hostname,
-        timezone=timezone, kept_turns=config.retention.kept_turns,
+        timezone=timezone, site_path=site_path,
         now=effective_now if now is not None else datetime.now(UTC),
         client_factory=client_factory,
     )
@@ -1869,6 +1880,26 @@ def _run_rollback(
 
         if plan.restore_needed:
             live.heading("Restore")
+        report.start_stage("render")
+        if plan.restore_needed:
+            with timer.timed("render"):
+                render_result = _child_stage(
+                    io,
+                    live=live,
+                    executable=executable,
+                    checkout=plan.checkout,
+                    name="render",
+                    arguments=("render",),
+                    fix=_rollback_render_fix(plan.checkout, tag),
+                )
+        elif marker.restored:
+            render_result = StageResult("render", True, "skipped (already restored by the earlier run)", "")
+        else:
+            render_result = StageResult("render", True, "skipped (the new release never applied)", "")
+        print_stage(render_result)
+        if not render_result.ok:
+            return failed("render")
+
         report.start_stage("restore")
         if plan.restore_needed:
             with timer.timed("restore"):
@@ -1999,7 +2030,7 @@ def _run_rollback(
         else:
             cleared = announcesync.clear_announcement(
                 io, rendered_dir, handle, hostname=config.hostname, timezone=timezone,
-                kept_turns=restored.config.retention.kept_turns,
+                site_path=site_path,
                 now=effective_now if now is not None else datetime.now(UTC), client_factory=client_factory,
             )
         if cleared is not None:
@@ -2209,7 +2240,7 @@ def run_upgrade(
     report.start_stage("announce")
     handle, announced = announcesync.raise_announcement(
         io, rendered_dir, command=report.command_name("upgrade"), hostname=config.hostname,
-        timezone=timezone, kept_turns=config.retention.kept_turns,
+        timezone=timezone, site_path=site_path,
         now=effective_now if now is not None else datetime.now(UTC),
         client_factory=client_factory,
     )
@@ -2294,7 +2325,7 @@ def run_upgrade(
         report.start_stage("clear")
         cleared = announcesync.clear_announcement(
             io, rendered_dir, handle, hostname=config.hostname, timezone=timezone,
-            kept_turns=config.retention.kept_turns,
+            site_path=site_path,
             now=effective_now if now is not None else datetime.now(UTC), client_factory=client_factory,
         )
         if cleared is not None:

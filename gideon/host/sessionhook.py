@@ -3,7 +3,9 @@
 
 Rule             Refuses
 ---------------  -------------------------------------------------------------
-data-path        Postgres, frontend uploads, backup and drill data, age identity
+data-path        Postgres, uploads, backup and drill data, age identity,
+                 OpenSearch and Qdrant data and snapshots, the parse spool,
+                 the content-addressed store, and Loki logs
 rendered-secret  Rendered environment files carrying secrets
 secret           Fenced host secrets and their mounts in GIDEON containers
 review           The feedback review command where its words follow the program word (_runs_review)
@@ -61,21 +63,33 @@ from fnmatch import fnmatchcase
 from itertools import chain, dropwhile, takewhile
 from typing import Final
 
-# Host data roots and identity from backupset, render.services, and steps.site_dirs.
+# Host data roots and identity from backupset, render.services, steps.site_dirs,
+# render.opensearch, render.qdrant, cas, render.parse, and render.loki.
 BACKUP_STAGING: Final = "/data/backup-staging"
 DRILL_ROOT: Final = "/data/drill"
+OPENSEARCH_DATA_ROOT: Final = "/data/fast/opensearch"
 DATA_PATHS: Final = (
     "/data/fast/postgres", "/data/bulk/openwebui", BACKUP_STAGING, DRILL_ROOT,
     "/etc/gideon/backup_age_identity",
+    OPENSEARCH_DATA_ROOT, "/data/fast/opensearch-snapshots",
+    "/data/fast/qdrant", "/data/fast/qdrant-snapshots",
+    "/data/bulk/cas", "/data/spool", "/data/observability/loki",
 )
+# Backup staging and derivedstores' reseed siblings share their root's prefix.
+FAMILY_ROOTS: Final = (BACKUP_STAGING, OPENSEARCH_DATA_ROOT)
 RENDERED_ROOT: Final = "/etc/gideon/rendered"
 POSTGRES_SERVICE: Final = "postgres"
 FRONTEND_SERVICE: Final = "open-webui"
 DATA_SERVICES: Final = frozenset({POSTGRES_SERVICE, FRONTEND_SERVICE})
 PARSE_SERVICES: Final = frozenset({"gideon-parse-1", "gideon-parse-2"})
-# The secret artifacts and their owners in render.owui, render.searxng, and render.egress.
+# The stores and services that read a matter's content; the drill runs
+# OpenSearch, Qdrant, and the API of them.
+STORE_SERVICES: Final = frozenset({"opensearch", "qdrant", "gideon-worker", "gideon-api", "loki"})
+# The secret artifacts and their owners in render.owui, render.pgbackrest, render.searxng,
+# and render.egress.
 RENDERED_SECRETS: Final = {
     f"{RENDERED_ROOT}/{FRONTEND_SERVICE}/env": (FRONTEND_SERVICE,),
+    f"{RENDERED_ROOT}/{POSTGRES_SERVICE}/env": (POSTGRES_SERVICE,),
     f"{RENDERED_ROOT}/searxng/env": ("searxng",),
     f"{RENDERED_ROOT}/gideon-egress/env": ("gideon-egress",),
 }
@@ -109,7 +123,7 @@ FENCED_SECRETS: Final = frozenset({
     "searxng_secret_key", "qdrant_api_key", "qdrant_read_only_api_key", "opensearch_password",
     "opensearch_transport_key", "opensearch_transport_cert", "opensearch_metrics_password",
     "opensearch_turn_password", "tls_key", "ldap_bind_password", "smtp_password", "proxy_auth",
-    "backup_ssh_key", "backup_ssh_key.pub", "gh_runner_token",
+    "backup_ssh_key", "backup_ssh_key.pub", "gh_runner_token", "pgbackrest_repository_passphrase",
     "owui_extraction_key", "postgres_gideon_upload_password", "postgres_gideon_ro_owui_password",
 })
 CONTAINER_SECRETS_DIR: Final = "/run/secrets"
@@ -447,8 +461,8 @@ def _open_secret_file(path: str) -> bool:
 
 
 def _glob_rule(path: str, *, search: bool = False) -> str | None:
-    if any(_glob_under(path, root, ancestor=search) for root in DATA_PATHS) or _glob_under(
-        path, BACKUP_STAGING, family=True,
+    if any(_glob_under(path, root, ancestor=search) for root in DATA_PATHS) or any(
+        _glob_under(path, root, family=True) for root in FAMILY_ROOTS
     ):
         return "data-path"
     if any(_glob_under(path, root, ancestor=search) for root in RENDERED_SECRETS):
@@ -481,7 +495,7 @@ def _path_rule(path: str, *, search: bool = False, protect_hook: bool = True) ->
         rule = _glob_rule(path, search=search)
         if rule and (protect_hook or rule != "own-files"):
             return rule
-    if path.startswith(BACKUP_STAGING) or any(
+    if path.startswith(FAMILY_ROOTS) or any(
         _under(path, root) or (search and _under(root, path)) for root in DATA_PATHS
     ):
         return "data-path"
@@ -1078,7 +1092,7 @@ def _container_rule(docker: _DockerCall, words: Sequence[str]) -> Refusal | None
                 return Refusal("secret", spelling, directory)
         if project not in _PROTECTED_PROJECTS:
             continue
-        if (docker.accesses_container() and service in DATA_SERVICES | PARSE_SERVICES) or (
+        if (docker.accesses_container() and service in DATA_SERVICES | PARSE_SERVICES | STORE_SERVICES) or (
             docker.verb in {"inspect", "commit"} and service in SECRET_ENV_SERVICES
         ):
             return Refusal("container")

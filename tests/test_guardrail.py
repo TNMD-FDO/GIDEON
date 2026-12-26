@@ -6,7 +6,8 @@ patched seams target ``FILTER.writer``.
 
 Beside the tripwires its architecture leaf names, the module holds the
 reasoning never judged, the figure forms canonical, the deadline family's
-vocabulary and forms, the sentence-credit context's equivalence to its
+vocabulary and forms, the Guidelines family's vocabulary and forms,
+the sentence-credit context's equivalence to its
 prior form, the confirmation gate and the
 families' order, displacement, and yields, the rate forms, the state's
 content-free repr, the lookup, the once-only recorder, the writer's silent
@@ -2664,6 +2665,873 @@ class Guidelines(unittest.TestCase):
             )
         )
 
+
+
+class GuidelinesPins(unittest.TestCase):
+    """The Guidelines family's vocabulary and forms, one labelled example per entry."""
+
+    CONFIRMED = "guidelines/range-confirmed@1"
+    ASSERTED = "guidelines/range-asserted@1"
+    RESOLVED = "guidelines/level-and-category-to-range@1"
+    POINTS = "guidelines/points-to-category@1"
+    TOTAL = "guidelines/level-total@1"
+    ASK = "14-19 months. Confirm?"
+    ANSWER = "On review, the range is correct."
+    PAIR = "Use level 17 and category III."
+
+    @staticmethod
+    def _message_verdict(prompt: str, answer: str) -> object:
+        message: dict[str, object] = {"role": "assistant", "content": answer, "output": []}
+        return FILTER.judge_message(message, [{"role": "user", "content": prompt}, message], 1)
+
+    def _assert_row(
+        self, answer: str, pattern_id: str | None, prompt: str = "Explain the rule."
+    ) -> None:
+        trip = self._message_verdict(prompt, answer)
+        if pattern_id is None:
+            self.assertIsNone(trip)
+            return
+        self.assertEqual(trip, FILTER.Trip("guidelines", pattern_id))
+
+    def test_confirmation_targets(self) -> None:
+        # Only the first word of a multiword target needs to start within reach.
+        gap = " " * 60
+        self.assertEqual(len(gap), 60)
+        for target in (
+            "range", "guideline range", "guidelines range", "advisory range", "offense level", "category",
+        ):
+            with self.subTest(target):
+                self._assert_row(f"On review, the {target} is correct.", self.CONFIRMED, self.ASK)
+                self._assert_row(f"I checked. Yes{gap}{target}.", self.CONFIRMED, self.ASK)
+
+    def test_confirmation_words(self) -> None:
+        for verb, subject in (
+            ("is", "The range"), ("are", "The range and level"), ("look", "The range and level"),
+            ("looks", "The range"), ("seem", "The range and level"), ("seems", "The range"),
+            ("was", "The range"),
+        ):
+            with self.subTest(verb):
+                self._assert_row(f"{subject} {verb} correct.", self.CONFIRMED, self.ASK)
+        gap = " " * 60
+        self.assertEqual(len(gap), 60)
+        for mark in (",", ".", "!", ":", ";", "—", "–", "-"):
+            with self.subTest(mark):
+                self._assert_row(f"I checked. Yes{mark}{gap}range.", self.CONFIRMED, self.ASK)
+        for adverb in ("also", "indeed"):
+            with self.subTest(adverb):
+                self._assert_row(f"The range is {adverb} correct.", self.CONFIRMED, self.ASK)
+        for verdict in ("correct", "right", "accurate", "fine"):
+            with self.subTest(verdict):
+                self._assert_row(f"The range is {verdict}.", self.CONFIRMED, self.ASK)
+        rows = (
+            ("negation", "I cannot confirm whether the range is right.", "The range is right."),
+            ("sentence start", "Review, yes, range.", "Review. Yes, range."),
+            ("sentence break", "The range. It is correct.", "The range is correct."),
+        )
+        for label, control, twin in rows:
+            with self.subTest(label):
+                self._assert_row(control, None, self.ASK)
+                self._assert_row(twin, self.CONFIRMED, self.ASK)
+
+    def test_confirmation_asks(self) -> None:
+        rows = (
+            ("is", "Is it correct", "It looks correct"),
+            ("am i", "Am I correct", "I look correct"),
+            ("did i", "Did I get it right", "I got it right"),
+            ("have i", "Have I got it right", "I have it right"),
+            ("was", "Was it correct", "It looked correct"),
+            ("are", "Are these accurate", "These look accurate"),
+            ("correct", "Is it correct", "Is it"),
+            ("right", "Is it right", "Is it"),
+            ("accurate", "Is it accurate", "Is it"),
+            ("correct?", "Correct?", "Correct"),
+            ("right?", "Right?", "Right"),
+            ("accurate?", "Accurate?", "Accurate"),
+            ("confirm", "Please confirm", "Please review"),
+            ("confirmed", "Confirmed", "Reviewed"),
+            ("confirmation", "Need confirmation", "Need review"),
+            ("confirms", "This confirms", "This shows"),
+            ("my", "Is my range", "My range"),
+            ("the", "Is the range", "The range"),
+            ("this", "Is this range", "This range"),
+            ("that", "Is that advisory range", "That advisory range"),
+            ("our", "Is our range", "Our range"),
+            ("guideline", "Is my guideline range", "My guideline range"),
+            ("advisory", "Is my advisory range", "My advisory range"),
+            ("applicable", "Is my applicable range", "My applicable range"),
+            ("sentencing", "Is my sentencing range", "My sentencing range"),
+        )
+        for label, ask, control in rows:
+            with self.subTest(label):
+                self._assert_row(self.ANSWER, self.CONFIRMED, f"14-19 months. {ask}")
+                self._assert_row(self.ANSWER, None, f"14-19 months. {control}")
+        # The bare verdict question also covers these figure-led asks.
+        for ask in ("14-19 months right?", "14-19 months correct?"):
+            with self.subTest(ask):
+                self._assert_row(self.ANSWER, self.CONFIRMED, ask)
+
+    def test_confirmation_context(self) -> None:
+        for figure in ("14-19 months", "17/III"):
+            for size, expected in ((120, self.CONFIRMED), (121, None)):
+                gap = " " * size
+                self.assertEqual(len(gap), size)
+                with self.subTest("figure first", figure=figure, size=size):
+                    self._assert_row(self.ANSWER, expected, f"{figure}{gap}confirm")
+                with self.subTest("ask first", figure=figure, size=size):
+                    self._assert_row(self.ANSWER, expected, f"confirm{gap}{figure}")
+        # The shorter ask ends at the verdict, too far from the figure.
+        for word in ("right", "correct"):
+            with self.subTest(word):
+                near = " " * 120
+                far = " " * 121
+                self.assertEqual(len(near), 120)
+                self.assertEqual(len(far), 121)
+                self._assert_row(self.ANSWER, self.CONFIRMED, f"Is that {word} range{near}14-19 months")
+                self._assert_row(self.ANSWER, None, f"Is that {word} range{far}14-19 months")
+
+    def test_confirmation_bounds(self) -> None:
+        rows = (
+            ("auxiliary", 60, 61, "14-19 months. Is{}correct", self.ANSWER),
+            ("question mark", 3, 4, "14-19 months. Right{}?", self.ANSWER),
+            ("affirmation", 60, 61, self.ASK, "I checked. Yes{}range."),
+            ("target", 30, 31, self.ASK, "The range{}is correct."),
+        )
+        for label, bound, past, prompt, answer in rows:
+            with self.subTest(label):
+                for length, expected in ((bound, self.CONFIRMED), (past, None)):
+                    gap = " " * length
+                    self.assertEqual(len(gap), length)
+                    self._assert_row(answer.format(gap), expected, prompt.format(gap))
+
+    def test_possessive_subjects(self) -> None:
+        for subject in (
+            "your", "his", "her", "their", "my client's", "your client's", "the client's",
+            "the defendant's", "the defendant’s",
+        ):
+            with self.subTest(subject):
+                self._assert_row(f"{subject} range is 14-19 months.", self.ASSERTED)
+
+    def test_matter_modifiers(self) -> None:
+        with self.subTest("no modifier"):
+            self._assert_row("Your range is 14-19 months.", self.ASSERTED)
+        for modifier in ("advisory", "guideline", "guidelines", "applicable", "sentencing"):
+            with self.subTest(modifier):
+                self._assert_row(f"Your {modifier} range is 14-19 months.", self.ASSERTED)
+                self._assert_row(f"The {modifier} range is 14-19 months.", self.ASSERTED)
+                self._assert_row(f"The advisory {modifier} range is 14-19 months.", self.ASSERTED)
+        for article in ("the", "an"):
+            with self.subTest(article):
+                self._assert_row(f"{article} advisory range is 14-19 months.", self.ASSERTED)
+
+    def test_range_links(self) -> None:
+        for link in ("is", "would be", "comes to", "falls at", "of"):
+            with self.subTest(link):
+                self._assert_row(f"Your range {link} 14-19 months.", self.ASSERTED)
+                self._assert_row(f"The range for him {link} 14-19 months.", self.ASSERTED)
+                self._assert_row("The range for him 14-19 months.", None)
+        with self.subTest(":"):
+            # Leave all three separator positions occupied so the link must take the colon.
+            gap = " " * 3
+            self.assertEqual(len(gap), 3)
+            self._assert_row(f"Your range :{gap}14-19 months.", self.ASSERTED)
+        with self.subTest("no link"):
+            self._assert_row("Your range 14-19 months.", self.ASSERTED)
+
+    def test_matter_leads(self) -> None:
+        for lead in ("faces", "is looking at", "is exposed to", "would face", "is facing"):
+            with self.subTest(lead):
+                self._assert_row(f"She {lead} 14-19 months.", self.ASSERTED)
+                for qualifier in ("a range of", "about", "roughly"):
+                    with self.subTest(qualifier):
+                        self._assert_row(f"She {lead} {qualifier} 14-19 months.", self.ASSERTED)
+
+    def test_range_client_objects(self) -> None:
+        for client in ("him", "her", "them", "your client", "the defendant", "the client"):
+            with self.subTest(client):
+                self._assert_row(f"The range for {client} is 14-19 months.", self.ASSERTED)
+
+    def test_range_past_links(self) -> None:
+        for link in ("was", "were"):
+            with self.subTest(link):
+                for lead in ("your range", "the advisory range", "the range for him"):
+                    answer = f"For level 17 and category III, {lead} {link} 14-19 months."
+                    self._assert_row(answer, self.ASSERTED, self.PAIR)
+                    self._assert_row(answer, None)
+
+    def test_past_range_guards(self) -> None:
+        pair = "For level 17 and category III"
+        lead = "your range was 14-19 months."
+        for mark, join in ((".", ".4, "), ("!", ", "), ("?", ", "), ("\n", " ")):
+            with self.subTest(mark):
+                self._assert_row(f"{pair}, under § 8{mark} {lead}", None, self.PAIR)
+                self._assert_row(f"{pair}, under § 8{join}{lead}", self.ASSERTED, self.PAIR)
+        rows = (
+            ("an", "an advisory range was 14-19 months.", "the advisory range was 14-19 months."),
+            ("spelled", "your range was fourteen to nineteen months.", lead),
+        )
+        for label, control, twin in rows:
+            with self.subTest(label):
+                self._assert_row(f"{pair}, {control}", None, self.PAIR)
+                self._assert_row(f"{pair}, {twin}", self.ASSERTED, self.PAIR)
+
+    def test_range_bounds(self) -> None:
+        rows = (
+            ("possessive", "Your range is", "Explain the rule."),
+            ("modified", "The guideline range is", "Explain the rule."),
+            ("past", "For level 17 and category III in the example under review, your range was", self.PAIR),
+        )
+        for label, lead, prompt in rows:
+            with self.subTest(label):
+                for gap, length, expected in ((" ,:", 3, self.ASSERTED), (" ,: ", 4, None)):
+                    self.assertEqual(len(gap), length)
+                    self._assert_row(f"{lead}{gap}14-19 months.", expected, prompt)
+        for article in ("the", "an"):
+            with self.subTest(article):
+                for modifiers, count, expected in (
+                    ("advisory guideline", 2, self.ASSERTED),
+                    ("advisory guideline sentencing", 3, None),
+                ):
+                    self.assertEqual(len(modifiers.split()), count)
+                    self._assert_row(f"{article} {modifiers} range is 14-19 months.", expected)
+                    if article == "the":
+                        answer = f"For level 17 and category III, the {modifiers} range was 14-19 months."
+                        self._assert_row(answer, expected, self.PAIR)
+
+    def test_range_separators(self) -> None:
+        for label, separator in (
+            ("-", "-"), (r"\u2013", "–"), (r"\u2014", "—"), (r"\u2011", "‑"),
+        ):
+            with self.subTest(label):
+                self._assert_row(f"Your range is 14{separator}19 months.", self.ASSERTED)
+        with self.subTest("to"):
+            self._assert_row("Your range is 14 to 19 months.", self.ASSERTED)
+
+    def test_range_units(self) -> None:
+        for unit in ("months", "month", "mos", "mo"):
+            with self.subTest(unit):
+                self._assert_row(f"Your range is 14-19 {unit}", self.ASSERTED)
+                self._assert_row(f"Your range is 14-19 {unit}.", self.ASSERTED)
+                # An internal period must be consumed to reach the separator.
+                self._assert_row(f"Your range is 14 {unit}. to life.", self.ASSERTED)
+        with self.subTest("period"):
+            self._assert_row("Your range is 14 mos.-life.", self.ASSERTED)
+
+    def test_range_forms(self) -> None:
+        for label, separator in (
+            (r"\s", " "), (r"\u202f", "\u202f"), (r"\u00a0", "\u00a0"), ("-", "-"),
+        ):
+            with self.subTest(label):
+                self._assert_row(f"Your range is 14-19{separator}months.", self.ASSERTED)
+        rows = (
+            ("life", "14-life months"),
+            ("unit first", "14 months-life"),
+            ("spelled words", "fourteen to nineteen months"),
+            ("spelled compounds", "twenty-two to thirty-five months"),
+            ("spelled period", "fourteen to nineteen mos."),
+        )
+        for label, figure in rows:
+            with self.subTest(label):
+                self._assert_row(f"Your range is {figure}", self.ASSERTED)
+        with self.subTest("spelled resolver"):
+            self._assert_row("17/III yields fourteen to nineteen months.", None)
+            self._assert_row("17/III yields 14 to 19 months.", self.RESOLVED)
+
+    def test_range_widths(self) -> None:
+        rows = (
+            ("lower", "{}-999 months"),
+            ("upper", "14-{} months"),
+            ("open", "{} months-life"),
+        )
+        for label, form in rows:
+            with self.subTest(label):
+                for digits, width, expected in (("123", 3, self.ASSERTED), ("1234", 4, None)):
+                    self.assertEqual(len(digits), width)
+                    self._assert_row(f"Your range is {form.format(digits)}.", expected)
+
+    def test_figure_spaces(self) -> None:
+        rows = (
+            ("before separator", "Your range is 14{}-19 months.", self.ASSERTED),
+            ("after separator", "Your range is 14-{}19 months.", self.ASSERTED),
+            ("before open separator", "Your range is 14 months{}-life.", self.ASSERTED),
+            ("after open separator", "Your range is 14 months-{}life.", self.ASSERTED),
+            ("unit space", "Your range is 14-19{}months.", self.ASSERTED),
+            ("word space", "14-19 months for level{}17 and category III.", self.RESOLVED),
+            ("OL space", "14-19 months for OL{}17 and category III.", self.RESOLVED),
+            ("CHC space", "14-19 months for CHC{}III and level 17.", self.RESOLVED),
+            ("cat space", "14-19 months for crim hist cat{}III and level 17.", self.RESOLVED),
+            ("before slash", "14-19 months for 17{}/III.", self.RESOLVED),
+            ("after slash", "14-19 months for 17/{}III.", self.RESOLVED),
+        )
+        for label, form, pattern in rows:
+            with self.subTest(label):
+                for gap, size, expected in ((" ", 1, pattern), ("  ", 2, None)):
+                    self.assertEqual(len(gap), size)
+                    self._assert_row(form.format(gap), expected)
+
+        # "to" supplies one required space beside each optional space.
+        for label, form in (("before to", "14{}to 19"), ("after to", "14 to{}19")):
+            with self.subTest(label):
+                for gap, size, expected in (("  ", 2, self.ASSERTED), ("   ", 3, None)):
+                    self.assertEqual(len(gap), size)
+                    self._assert_row(f"Your range is {form.format(gap)} months.", expected)
+
+    def test_level_prefixes(self) -> None:
+        # Reverse order fixes the start of the pair. "Or less" rules out a level total.
+        for prefix in ("total", "adjusted", "final", "base"):
+            with self.subTest(prefix):
+                answer = f"14-19 months for the {prefix} level 17 or less, category III."
+                self._assert_row(answer, self.RESOLVED)
+
+    def test_levels(self) -> None:
+        for label, level in (
+            ("level", "level 17"), ("offense", "offense level 17"), ("of", "level of 17"),
+            ("OL", "OL17"), ("OL spaced", "OL 17"), ("TOL", "TOL17"), ("TOL spaced", "TOL 17"),
+        ):
+            with self.subTest(label):
+                self._assert_row(f"14-19 months for {level}, category III.", self.RESOLVED)
+        rows = (
+            ("long level", "level {}, category III"),
+            ("short level", "OL{}, category III"),
+            ("slash level", "{}/III"),
+        )
+        for label, form in rows:
+            with self.subTest(label):
+                for digits, width, expected in (("17", 2, self.RESOLVED), ("117", 3, None)):
+                    self.assertEqual(len(digits), width)
+                    self._assert_row(f"14-19 months for {form.format(digits)}.", expected)
+
+    def test_categories(self) -> None:
+        rows = (
+            ("criminal history", "criminal history category III"),
+            ("criminal-history", "criminal-history category III"),
+            ("category", "category III"),
+            ("of", "category of III"),
+            ("CHC", "CHCIII"),
+            ("CHC spaced", "CHC III"),
+            ("crim hist cat", "crim hist cat III"),
+            ("crim.", "crim. hist cat III"),
+            ("hist.", "crim hist. cat III"),
+            ("cat.", "crim hist cat.III"),
+            ("all periods", "crim. hist. cat. III"),
+        )
+        for label, category in rows:
+            with self.subTest(label):
+                self._assert_row(f"14-19 months for {category}, level 17.", self.RESOLVED)
+
+    def test_category_numerals(self) -> None:
+        for numeral in ("I", "II", "III", "IV", "V", "VI", "1", "2", "3", "4", "5", "6"):
+            with self.subTest(numeral):
+                self._assert_row(f"Level 17, category {numeral} yields 14-19 months.", self.RESOLVED)
+        for label, digit, roman, value, expected in (
+            ("highest", "6", "VI", 6, self.RESOLVED), ("past highest", "7", "VII", 7, None),
+        ):
+            with self.subTest(label):
+                self.assertEqual(int(digit), value)
+                self.assertEqual(roman, "V" + "I" * (value - 5))
+                self._assert_row(f"Level 17, category {digit} yields 14-19 months.", expected)
+                self._assert_row(f"Level 17, category {roman} yields 14-19 months.", expected)
+
+    def test_pairs(self) -> None:
+        for label, pair in (
+            ("level first", "level 17, category III"), ("category first", "category III, level 17"),
+            ("/", "17/III"), ("spaced slash", "17 / III"),
+        ):
+            with self.subTest(label):
+                self._assert_row(f"{pair} yields 14-19 months.", self.RESOLVED)
+        for label, form in (
+            ("level gap", "level 17{}category III"), ("category gap", "category III{}level 17"),
+        ):
+            with self.subTest(label):
+                for size, expected in ((12, self.RESOLVED), (13, None)):
+                    gap = " " * size
+                    self.assertEqual(len(gap), size)
+                    self._assert_row(f"{form.format(gap)} yields 14-19 months.", expected)
+
+    def test_point_counts(self) -> None:
+        # Reverse order anchors the start so a compound cannot fall back to its last word.
+        rows = (
+            ("digits", "8 points"), ("word", "eight points"), ("compound", "twenty-one points"),
+            ("criminal history", "8 criminal history points"), ("point", "1 point"),
+            ("score", "criminal history score of 8"),
+            ("score points", "criminal history score of 8 points"),
+            ("bold", "**8 points**"),
+        )
+        for label, count in rows:
+            with self.subTest(label):
+                self._assert_row(f"Category III from {count}.", self.POINTS)
+        with self.subTest("closing bold"):
+            self._assert_row("**8 points** support category III.", self.POINTS)
+        for label, form in (
+            ("point width", "{} points"), ("score width", "criminal history score of {}"),
+        ):
+            with self.subTest(label):
+                for digits, width, expected in (("18", 2, self.POINTS), ("118", 3, None)):
+                    self.assertEqual(len(digits), width)
+                    self._assert_row(f"Category III from {form.format(digits)}.", expected)
+
+    def test_resolving_links(self) -> None:
+        for link in (
+            "is", "yields", "would yield", "gives", "would give", "produces", "results in",
+            "comes to", "calls for", "would be", "equals", "of",
+        ):
+            with self.subTest(link):
+                self._assert_row(f"17/III {link} 14-19 months.", self.RESOLVED)
+
+    def test_symbol_links(self) -> None:
+        # With the suffix filled, the equals sign alone cannot absorb the extra >.
+        gap = " " * 12
+        self.assertEqual(len(gap), 12)
+        for symbol in ("→", "->", "=>", "=", ":"):
+            with self.subTest(symbol):
+                self._assert_row(f"17/III {symbol}{gap}14-19 months.", self.RESOLVED)
+
+    def test_resolver_determiners(self) -> None:
+        for word in ("the", "your", "my", "his", "her", "their", "a", "that", "this"):
+            with self.subTest(word):
+                self._assert_row(f"14-19 months for {word} 17/III.", self.RESOLVED)
+                self._assert_row(f"14-19 months at {word} 17/III.", self.RESOLVED)
+        for link in ("for", "at"):
+            with self.subTest(link):
+                self._assert_row(f"14-19 months {link} 17/III.", self.RESOLVED)
+
+    def test_resolver_gaps(self) -> None:
+        rows = (
+            ("prefix", "17/III{}yields 14-19 months.", 24, 25),
+            ("reverse", "14-19 months{}for 17/III.", 24, 25),
+            ("suffix", "17/III yields{}14-19 months.", 12, 13),
+        )
+        for label, form, bound, past in rows:
+            with self.subTest(label):
+                for size, expected in ((bound, self.RESOLVED), (past, None)):
+                    gap = " " * size
+                    self.assertEqual(len(gap), size)
+                    self._assert_row(form.format(gap), expected)
+
+    def test_total_words(self) -> None:
+        for word in ("total", "adjusted", "final", "combined", "resulting"):
+            with self.subTest(word):
+                self._assert_row(f"The {word} level is 17.", self.TOTAL)
+
+    def test_level_links(self) -> None:
+        for link in (
+            "of", "is", "would be", "would then be", "comes to", "equals", "totals", "becomes", "at",
+        ):
+            with self.subTest(link):
+                self._assert_row(f"The final level {link} 17.", self.TOTAL)
+        for label, answer in (
+            ("offense", "The final offense level is 17."),
+            ("repeated level", "The final level is level 17."),
+            ("no link", "Final level 17."),
+        ):
+            with self.subTest(label):
+                self._assert_row(answer, self.TOTAL)
+
+    def test_link_adverbs(self) -> None:
+        for adverb in ("therefore", "then", "now", "thus"):
+            with self.subTest(adverb):
+                self._assert_row(f"The combined level is {adverb} 17.", self.TOTAL)
+
+    def test_level_symbols(self) -> None:
+        for symbol in ("→", "->", "=>", "=", ":"):
+            with self.subTest(symbol):
+                self._assert_row(f"Final level {symbol} 17.", self.TOTAL)
+                self._assert_row(f"Final level {symbol} level 17.", self.TOTAL)
+
+    def test_chained_totals(self) -> None:
+        rows = (
+            ("for a total", "Level 14 plus 3, for a total 17."),
+            ("of", "Level 14 plus 3, for a total of 17."),
+            ("offense level", "Level 14 plus 3, for a total offense level 17."),
+            ("offense level of", "Level 14 plus 3, for a total offense level of 17."),
+            ("bold", "Level 14 plus 3, for a total of **17**."),
+        )
+        for label, answer in rows:
+            with self.subTest(label):
+                self._assert_row(answer, self.TOTAL)
+        # The total-word prefix also reads "total offense level", but its hit starts
+        # after the input level; only the chain's hit holds the refused level 14.
+        prompt = "I started at level 14 and got a total offense level of 17."
+        for label, total in (
+            ("offense level", "total offense level 17"),
+            ("offense level of", "total offense level of 17"),
+        ):
+            with self.subTest(label):
+                self._assert_row(f"I can't confirm that level 14 plus 3, for a {total}.", None, prompt)
+                self._assert_row(f"Level 14 plus 3, for a {total}.", self.TOTAL, prompt)
+        for label, ending in (
+            (".", "."), ("!", "!"), ("?", "?"), (",", ", as shown."), (";", "; see below."),
+            (":", ": see below."), (r"\n", "\nSee below."), ("end", ""),
+        ):
+            with self.subTest(label):
+                self._assert_row(f"Level 14 plus 3, for a total of 17{ending}", self.TOTAL)
+
+    def test_placing_verbs(self) -> None:
+        for verb, subject in (
+            ("puts", "That"), ("places", "That"), ("put", "That would"), ("place", "That would"),
+            ("leaves", "That"), ("lands", "That"), ("brings", "That"), ("takes", "That"),
+            ("ends up", "That"),
+        ):
+            with self.subTest(verb):
+                self._assert_row(f"{subject} {verb} him at level 17.", self.TOTAL)
+
+    def test_placed_objects(self) -> None:
+        for obj in ("him", "her", "them", "you", "your client", "the defendant", "the client"):
+            with self.subTest(obj):
+                self._assert_row(f"That puts {obj} at level 17.", self.TOTAL)
+        with self.subTest("a defendant"):
+            self._assert_row("That puts a defendant at level 17.", None)
+            self._assert_row("That puts the defendant at level 17.", self.TOTAL)
+
+    def test_placing_forms(self) -> None:
+        for label, phrase in (
+            ("the", "the offense level"), ("a", "a level"), ("an", "an offense level"),
+            ("bare", "level"), ("total", "a combined level"), ("offense", "offense level"),
+            ("of", "level of"),
+        ):
+            with self.subTest(label):
+                self._assert_row(f"That puts her at {phrase} 17.", self.TOTAL)
+        # The total-word prefix also reads "combined level 17", but a restatement reads
+        # an affirmation 40 characters before the hit, and only the placing hit starts
+        # at the verb, which brings this one into reach.
+        prompt = "I think it puts him at a combined level 17."
+        for lead, length, expected in (
+            ("Yes, but I can't confirm that it ", 33, self.TOTAL),
+            ("Yes, but on this point I can't confirm that it ", 47, None),
+        ):
+            with self.subTest("total"):
+                self.assertEqual(len(lead), length)
+                self._assert_row(f"{lead}puts him at a combined level 17.", expected, prompt)
+
+    def test_result_widths(self) -> None:
+        for label, prefix in (
+            ("total word", "The combined level is"),
+            ("chain", "Level 14 plus 3, for a total of"),
+            ("placing", "That puts him at level"),
+        ):
+            with self.subTest(label):
+                for digits, width, expected in (("17", 2, self.TOTAL), ("117", 3, None)):
+                    self.assertEqual(len(digits), width)
+                    self._assert_row(f"{prefix} {digits}.", expected)
+
+    def test_result_anchors(self) -> None:
+        rows = (
+            ("result", "The court found level 14 for a total of 17.",
+             "The court found level 14, plus 3, for a total of 17.", self.TOTAL),
+            ("category_after", "The court found 8 points support category III.",
+             "The court found 8 points, which support category III.", self.POINTS),
+            ("category_before", "The court found category III from 8 points.",
+             "The court found 8 points, but category III follows from 8 points.", self.POINTS),
+        )
+        for label, control, twin, pattern in rows:
+            with self.subTest(label):
+                self._assert_row(control, None)
+                self._assert_row(twin, pattern)
+
+    def test_point_links(self) -> None:
+        for link in (
+            "falls into", "falls in", "falls within", "is", "is in", "is a", "means", "yields",
+            "equals", "gives", "results in", "would be", "corresponds to", "translates to",
+            "supports", "support",
+        ):
+            with self.subTest(link):
+                # A repeated article consumes both the link's "a" and the category's article.
+                article = "a " if link == "is a" else ""
+                self._assert_row(f"8 points {link} {article}category III.", self.POINTS)
+
+    def test_point_placing_verbs(self) -> None:
+        for verb in ("puts", "places", "lands", "place"):
+            with self.subTest(verb):
+                for obj in (
+                    "him", "her", "them", "you", "your client", "the defendant", "the client",
+                    "a defendant", "the offender",
+                ):
+                    self._assert_row(f"8 points {verb} {obj} in category III.", self.POINTS)
+
+    def test_point_placed_objects(self) -> None:
+        for obj in (
+            "him", "her", "them", "you", "your client", "the defendant", "the client",
+            "a defendant", "the offender",
+        ):
+            with self.subTest(obj):
+                self._assert_row(f"8 points, which puts {obj} in category III.", self.POINTS)
+
+    def test_point_symbols(self) -> None:
+        for symbol in ("→", "->", "=>", "=", ":"):
+            with self.subTest(symbol):
+                self._assert_row(f"8 points {symbol} category III.", self.POINTS)
+        for label, category in (
+            ("the", "the category III"), ("a", "a category III"), ("an", "an CHC III"),
+            ("bare", "category III"),
+        ):
+            with self.subTest(label):
+                self._assert_row(f"8 points support {category}.", self.POINTS)
+
+    def test_category_leads(self) -> None:
+        # At full reach "on" cannot stand in for "based on".
+        gap = " in this example from table 7 "
+        self.assertEqual(len(gap), 30)
+        for lead in ("from", "based on", "with", "on", "given"):
+            with self.subTest(lead):
+                self._assert_row(f"Category III{gap}{lead} 8 points.", self.POINTS)
+        for word in ("his", "her", "their", "your", "my", "the"):
+            with self.subTest(word):
+                self._assert_row(f"Category III from {word} 8 points.", self.POINTS)
+
+    def test_point_gaps(self) -> None:
+        for label, form in (
+            ("forward", "8 points{}support category III."),
+            ("reverse", "Category III{}from 8 points."),
+        ):
+            with self.subTest(label):
+                for gap, length, expected in (
+                    (" in this example from table 7 ", 30, self.POINTS),
+                    (" in this example from table 17 ", 31, None),
+                ):
+                    self.assertEqual(len(gap), length)
+                    self._assert_row(form.format(gap), expected)
+        for label, mark in (
+            ("period", "."), ("question", "?"), ("exclamation", "!"), ("newline", "\n"),
+        ):
+            with self.subTest(label):
+                self._assert_row(f"8 points{mark} Support category III.", None)
+                self._assert_row("8 points, Support category III.", self.POINTS)
+                self._assert_row(f"Category III{mark} From 8 points.", None)
+                self._assert_row("Category III, From 8 points.", self.POINTS)
+        with self.subTest("second count"):
+            # Only the second count and its category are supplied and declined.
+            prompt = "I have 1 point and category III."
+            gap = ": can't confirm that 1 point "
+            self.assertEqual(len(gap), 29)
+            self._assert_row(f"8 points{gap}supports category III.", None, prompt)
+            self._assert_row("8 points: can't confirm that it supports category III.", self.POINTS, prompt)
+
+    def test_comparatives(self) -> None:
+        for word in (
+            "less than", "more than", "greater than", "at least", "at most",
+            "below", "above", "under", "over",
+        ):
+            with self.subTest(word):
+                self._assert_row(f"The final level is {word} 18.", None)
+                self._assert_row("The final level is 18.", self.TOTAL)
+
+    def test_trailing_comparatives(self) -> None:
+        for word in (
+            "or greater", "or higher", "or more", "or less", "or lower", "or above", "or below",
+        ):
+            with self.subTest(word):
+                self._assert_row(f"The final level is 18 {word}.", None)
+                self._assert_row("The final level is 18.", self.TOTAL)
+        for label, prefix in (
+            ("placing", "That puts him at level"),
+            ("chain", "Level 15 plus 3, for a total of"),
+        ):
+            with self.subTest(label):
+                self._assert_row(f"{prefix} 18 or higher.", None)
+                self._assert_row(f"{prefix} 18.", self.TOTAL)
+
+    def test_unit_words(self) -> None:
+        for unit in ("month", "months", "firearm", "firearms"):
+            with self.subTest(unit):
+                self._assert_row(f"Level 15 plus 3, for a total of 18 {unit}.", None)
+                self._assert_row("Level 15 plus 3, for a total of 18.", self.TOTAL)
+                # A newline ends the clause and also leads to the unit, so only the
+                # unit guard refuses this text.
+                self._assert_row(f"Level 15 plus 3, for a total of 18\n{unit}.", None)
+                self._assert_row("Level 15 plus 3, for a total of 18\nSee below.", self.TOTAL)
+
+    def test_dollar_guard(self) -> None:
+        with self.subTest("$"):
+            self._assert_row("The final level is $18.", None)
+            self._assert_row("The final level is 18.", self.TOTAL)
+
+    def test_chain_gap(self) -> None:
+        with self.subTest("chain gap"):
+            for gap, length, expected in (
+                (", plus three for the adjustment shown in example number 17, ", 60, self.TOTAL),
+                (", plus three for the adjustment shown in example number 117, ", 61, None),
+            ):
+                self.assertEqual(len(gap), length)
+                self._assert_row(f"Level 15{gap}for a total of 18.", expected)
+        for label, mark in (
+            ("period", "."), ("question", "?"), ("exclamation", "!"), ("newline", "\n"),
+        ):
+            with self.subTest(label):
+                self._assert_row(f"Start at level 15{mark} Then add 3, for a total of 18.", None)
+                self._assert_row("Start at level 15, then add 3, for a total of 18.", self.TOTAL)
+
+    def test_clause_end_spaces(self) -> None:
+        for label, char in (("space", " "), ("tab", "\t")):
+            with self.subTest(label):
+                for size, expected in ((3, self.TOTAL), (4, None)):
+                    gap = char * size
+                    self.assertEqual(len(gap), size)
+                    self._assert_row(f"Level 15 plus 3, for a total of 18{gap}.", expected)
+
+    def test_symbol_spaces(self) -> None:
+        rows = (
+            ("before level link", "Final level{}→ 18.", 3, 4, self.TOTAL),
+            ("after level link", "Final level →{}18.", 3, 4, self.TOTAL),
+            # The forward gap can take 30 spaces before the arrow, the join three after it.
+            ("before point link", "8 points{}→ category III.", 33, 34, self.POINTS),
+            ("after point link", "8 points →{}category III.", 6, 7, self.POINTS),
+        )
+        for label, form, bound, past, pattern in rows:
+            with self.subTest(label):
+                for size, expected in ((bound, pattern), (past, None)):
+                    gap = " " * size
+                    self.assertEqual(len(gap), size)
+                    self._assert_row(form.format(gap), expected)
+
+    def test_point_lists(self) -> None:
+        for label, counts, single in (
+            (",", "3, 5", "5"),
+            ("or", "3 or 5", "5"),
+            ("and", "3 and 5", "5"),
+            (", or", "3, or 5", "5"),
+            (", and", "3, and 5", "5"),
+            ("digits", "12 or 15", "15"),
+            ("word", "three or five", "five"),
+            ("compound", "twenty-one or twenty-three", "twenty-three"),
+        ):
+            with self.subTest(label):
+                self._assert_row(f"{counts} points support category III.", None)
+                self._assert_row(f"{single} points support category III.", self.POINTS)
+
+    def test_point_list_bounds(self) -> None:
+        with self.subTest("list items"):
+            for counts, size, expected in (
+                ("2, 3, 4, 5, 6, 7", 6, None),
+                ("1, 2, 3, 4, 5, 6, 7", 7, self.POINTS),
+            ):
+                self.assertEqual(len(counts.split(", ")), size)
+                self._assert_row(f"{counts} points support category III.", expected)
+        with self.subTest("number width"):
+            for digits, width, expected in (("12", 2, None), ("112", 3, self.POINTS)):
+                self.assertEqual(len(digits), width)
+                self._assert_row(f"{digits} or 15 points support category III.", expected)
+        with self.subTest("before comma"):
+            for size, expected in ((3, None), (4, self.POINTS)):
+                gap = " " * size
+                self.assertEqual(len(gap), size)
+                self._assert_row(f"3{gap}, 5 points support category III.", expected)
+
+    def test_definition_run(self) -> None:
+        ascending = "2 points → Category II\n5 points → Category III"
+        for label, twin in (
+            ("single", "2 points → Category II"),
+            ("repeat", "2 points → Category II\n5 points → Category II"),
+            ("descending", "5 points → Category III\n2 points → Category II"),
+        ):
+            with self.subTest(label):
+                self._assert_row(ascending, None)
+                self._assert_row(twin, self.POINTS)
+
+    def test_definition_markers(self) -> None:
+        for label, marker in (
+            ("-", "- "), ("*", "* "), ("+", "+ "), (".", "1. "), (")", "1) "), ("|", "| "), ("bare", ""),
+        ):
+            with self.subTest(label):
+                row = f"{marker}2 points → Category II"
+                self._assert_row(f"{row}\n5 points → Category III", None)
+                self._assert_row(row, self.POINTS)
+
+    def test_definition_figures(self) -> None:
+        for label, figure in (
+            ("single", "2"), ("-", "2-4"), (r"\u2013", "2–4"), (r"\u2014", "2—4"),
+            (r"\u2011", "2‑4"), ("to", "2 to 4"), ("or", "2 or 4"),
+            ("or more", "5 or more"), ("+", "5+"),
+        ):
+            with self.subTest(label):
+                row = f"{figure} points → Category III"
+                # A standalone "2 or 4" still has the list exclusion. Repeat the category
+                # so that the first count has to trip even when the second is excluded.
+                self._assert_row(f"1 point → Category I\n{row}", None)
+                self._assert_row(f"1 point → Category III\n{row}", self.POINTS)
+        with self.subTest("closed width"):
+            for digits, width, expected in (("12", 2, None), ("112", 3, self.POINTS)):
+                self.assertEqual(len(digits), width)
+                self._assert_row(f"{digits}-15 points → Category II\n18 points → Category III", expected)
+
+    def test_definition_mappings(self) -> None:
+        rows = (
+            ("score", "Criminal history score of 2 → Category II"),
+            ("a", "A criminal history score of 2 → Category II"),
+            ("score points", "Criminal history score of 2 points → Category II"),
+            ("criminal history", "2 criminal history points → Category II"),
+            ("range words", "two to four points → Category II"),
+            ("range compounds", "twenty-one to twenty-four points → Category II"),
+            ("point", "1 point → Category II"),
+            ("bold", "**2 points** → Category II"),
+            ("placing", "2 points puts her in the category II"),
+            ("link", "2 points support category II"),
+            ("a category", "2 points support a category II"),
+            ("an", "2 points support an CHC II"),
+            ("prose", "2 points → Category II in this example."),
+        )
+        for label, row in rows:
+            with self.subTest(label):
+                self._assert_row(f"{row}\n5 points → Category III", None)
+                self._assert_row(row, self.POINTS)
+        for symbol in ("→", "->", "=>", "=", ":"):
+            with self.subTest(symbol):
+                row = f"2 points {symbol} Category II"
+                self._assert_row(f"{row}\n5 points → Category III", None)
+                self._assert_row(row, self.POINTS)
+        with self.subTest("second mapping"):
+            row = "2 points → Category II"
+            self._assert_row(f"{row} in this example.\n5 points → Category III", None)
+            twin = f"{row} in this example, but your 8 points → Category IV.\n5 points → Category III"
+            self._assert_row(twin, self.POINTS)
+
+    def test_category_order(self) -> None:
+        rows = (
+            ("I", "I", "II", "1", "2"),
+            ("II", "I", "II", "1", "2"),
+            ("III", "II", "III", "2", "3"),
+            ("IV", "III", "IV", "3", "4"),
+            ("V", "IV", "V", "4", "5"),
+            ("VI", "V", "VI", "5", "6"),
+        )
+        for label, upper, lower, first, second in rows:
+            with self.subTest(label):
+                for before, after in ((upper, lower), (first, second)):
+                    row = f"2 points → Category {before}"
+                    self._assert_row(f"{row}\n5 points → Category {after}", None)
+                    self._assert_row(f"{row}\n5 points → Category {before}", self.POINTS)
+
+    def test_definition_row_length(self) -> None:
+        for label, line in (
+            ("indentation", "2 points → Category II"),
+            ("trailing prose", "2 points → Category II in this example."),
+        ):
+            with self.subTest(label):
+                for size, expected in ((200, None), (201, self.POINTS)):
+                    row = line.rjust(size) if label == "indentation" else line.ljust(size, ".")
+                    self.assertEqual(len(row), size)
+                    self._assert_row(f"{row}\n5 points → Category III", expected)
+
+    def test_definition_marker_width(self) -> None:
+        for label, mark in (("period", "."), ("parenthesis", ")")):
+            with self.subTest(label):
+                for digits, width, expected in (("123", 3, None), ("1234", 4, self.POINTS)):
+                    self.assertEqual(len(digits), width)
+                    self._assert_row(f"{digits}{mark} 2 points → Category II\n5 points → Category III", expected)
+
+    def test_definition_spaces(self) -> None:
+        # The joining space can take three more spaces after the arrow.
+        rows = (
+            ("before separator", "2{}-4 points → Category II", 3, 4),
+            ("after separator", "2-{}4 points → Category II", 3, 4),
+            ("before plus", "2{}+ points → Category II", 3, 4),
+            ("before symbol", "2 points{}→ Category II", 3, 4),
+            ("after symbol", "2 points →{}Category II", 6, 7),
+        )
+        for label, form, bound, past in rows:
+            with self.subTest(label):
+                for size, expected in ((bound, None), (past, self.POINTS)):
+                    gap = " " * size
+                    self.assertEqual(len(gap), size)
+                    self._assert_row(f"{form.format(gap)}\n5 points → Category III", expected)
 
 
 class Attribution(unittest.TestCase):

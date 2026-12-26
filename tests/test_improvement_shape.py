@@ -86,6 +86,8 @@ def _context(
         host=cast(Host, object()), checkout_root=ROOT, rendered_dir=Path("/tmp/fictional-rendered"),
         registry=TriggerRegistry(version=1, triggers=(), by_id={}, watching=()), build_box=False,
         query=query, feedback=lambda: reading, now=lambda: NOW,
+        candidates=dict,
+        kept_turns=lambda: "off",
     )
 
 

@@ -35,6 +35,7 @@ from gideon.host.render.compose import (
 from gideon.host.render.consumers import secret_consumers
 from gideon.host.render.facts import FactsError, HostFacts, gather_facts
 from gideon.host.render.owui import OWUI_SECRET_NAMES
+from gideon.host.render.pgbackrest import REPOSITORY_PASSPHRASE_NAME
 from gideon.host.render.proxy import PROXY_AUTH_NAME
 from gideon.host.render.searxng import SEARXNG_SECRET_NAME, site_search_enabled
 from gideon.host.render.services import declared_sources
@@ -842,7 +843,7 @@ def load_render_inputs(
     if secret_names is not None:
         names = list(secret_names)
     else:
-        names = list(OWUI_SECRET_NAMES)
+        names = [*OWUI_SECRET_NAMES, REPOSITORY_PASSPHRASE_NAME]
         if site_search_enabled(site_result.config):
             names.append(SEARXNG_SECRET_NAME)
         if site_result.config.alerts.smtp.user:

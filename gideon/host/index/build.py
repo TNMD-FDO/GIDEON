@@ -14,7 +14,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Protocol
+from typing import Literal, Protocol
 
 from gideon.host import (
     backuplock,
@@ -40,6 +40,7 @@ from gideon.host.index import (
     guards,
     lexical,
     reserve,
+    room,
     sampletexts,
     smoke,
     treatment,
@@ -393,7 +394,7 @@ def _preconditions(
 def _guard(
     host: IndexHost, rendered_dir: PathLike, inputs: generations.GenerationInputs,
     chunk_guards: models.ChunkGuards, command_path: str, *, corpus_dir: PathLike | None = None,
-) -> int:
+) -> tuple[int, str | None]:
     # _collection_scope names the snapshot <source>-YYYY-MM-DD; the projection binds both halves.
     source, snapshot_date = inputs.snapshot[:-11], inputs.snapshot[-10:]
     projection = guards.read_chunk_projection(
@@ -401,48 +402,79 @@ def _guard(
         courts=inputs.courts, pipeline=inputs.pipeline, command_path=command_path,
     )
     if isinstance(projection, Problem):
-        return _refuse("guard", projection)
-    resident = guards.read_resident(
-        host, rendered_dir, candidate=inputs.name, command_path=command_path,
-    )
-    if isinstance(resident, Problem):
-        return _refuse("guard", resident)
-    verdict = guards.judge_guard(projection, chunk_guards, resident, candidate=inputs.name)
-    margin = f"{verdict.ceiling}/{verdict.refusal}"
-    figures = (
-        f"{inputs.name}: ready {projection.ready}, chunked {projection.chunked}, "
-        f"chunks {projection.chunks}, projected chunks {projection.projected}; "
-        f"build refusal {verdict.refusal}, serving ceiling {verdict.ceiling}; "
-        f"{guards.counted_text(verdict.counted)}; margin {margin}; "
-        f"{verdict.resident} + {projection.projected} × {margin} ≤ serving ceiling {verdict.ceiling}"
-    )
-    if verdict.kind == "refused":
-        live = next((row.name for row in verdict.counted if row.state == "live"), None)
-        return _refuse("guard", Problem(
-            f"{figures}; {verdict.reason}",
-            guards.resident_fix(verdict.counted, live=live, command_path=command_path)
-            + f"Make a smaller lockfile with {report.command('corpus cut')}, or select a larger "
-            "hardware_profile in /etc/gideon/site.yaml; the guards derive from the profile's "
-            "RAM, as docs/runbooks/release-files.md §4 says; then run "
-            f"{report.command(command_path)} again.",
-        ))
-    detail = f"skipped: {verdict.reason}; {figures}" if verdict.kind == "skipped" else figures
+        return _refuse("guard", projection), None
+    answer: str | None = None
+    while True:
+        resident = guards.read_resident(
+            host, rendered_dir, candidate=inputs.name, command_path=command_path,
+        )
+        if isinstance(resident, Problem):
+            return _refuse("guard", resident), answer
+        verdict = guards.judge_guard(projection, chunk_guards, resident.rows, candidate=inputs.name)
+        margin = f"{verdict.ceiling}/{verdict.refusal}"
+        figures = (
+            f"{inputs.name}: ready {projection.ready}, chunked {projection.chunked}, "
+            f"chunks {projection.chunks}, projected chunks {projection.projected}; "
+            f"build refusal {verdict.refusal}, serving ceiling {verdict.ceiling}; "
+            f"{guards.counted_text(verdict.counted)}; margin {margin}; "
+            f"{verdict.resident} + {projection.projected} × {margin} ≤ serving ceiling {verdict.ceiling}"
+        )
+        if verdict.kind == "refused":
+            live = next((row.name for row in verdict.counted if row.state == "live"), None)
+            return _refuse("guard", Problem(
+                f"{figures}; {verdict.reason}",
+                guards.resident_fix(verdict.counted, live=live, command_path=command_path)
+                + guards.matters_fix(host, rendered_dir, verdict.counted, command_path=command_path)
+                + f"Make a smaller lockfile with {report.command('corpus cut')}, or select a larger "
+                "hardware_profile in /etc/gideon/site.yaml; the guards derive from the profile's "
+                "RAM, as docs/runbooks/release-files.md §4 says; then run "
+                f"{report.command(command_path)} again.",
+            )), answer
+        if verdict.kind == "skipped":
+            detail = f"skipped: {verdict.reason}; {figures}"
+            break
+        if answer == "room":
+            return _refuse("guard", _room_moved(figures, command_path)), answer
+
+        reply = room.admit_build(
+            host, rendered_dir, inputs.name, verdict.chunks_to_hold, verdict.ceiling,
+            resident.store_points, resident.release_count, command_path=command_path,
+        )
+        if isinstance(reply, Problem):
+            return _refuse("guard", reply), answer
+        if reply == "moved" and answer == "moved":
+            return _refuse("guard", _room_moved(figures, command_path)), reply
+        answer = reply
+        if answer in ("room", "moved"):
+            continue
+        if answer == "skip":
+            detail = f"{figures}; the generation's state takes no hold"
+        else:
+            detail = f"{figures}; build hold: {answer} {verdict.chunks_to_hold} chunks"
+        break
     report.print_stage(StageResult("guard", True, detail, ""))
-    return 0
+    return 0, answer
+
+
+def _room_moved(figures: str, command_path: str) -> Problem:
+    return Problem(
+        f"{figures}; search room moved during the guard",
+        f"Run {report.command(command_path)} again to count the current room.",
+    )
 
 
 def _reserve(
     host: IndexHost, rendered_dir: PathLike, inputs: generations.GenerationInputs,
     command_path: str,
-) -> int:
+) -> Problem | None:
     promoted = indexrecord.read_promoted(host, rendered_dir, command_path=command_path)
     if isinstance(promoted, Problem):
-        return _refuse("reserve", promoted)
+        return promoted
     measured = reserve.read_free_bytes(host)
     if isinstance(measured, Problem):
-        return _refuse("reserve", Problem(
+        return Problem(
             measured.problem, snapshots.retry_fix(measured.fix, command_path=command_path),
-        ))
+        )
     _, free = measured
     live = tuple(row for row in promoted if row.collection == inputs.collection)
     if not live:
@@ -451,53 +483,84 @@ def _reserve(
             f"skipped: no promoted generation for {inputs.collection}; reserve not judged; "
             f"/data free {free} bytes", "",
         ))
-        return 0
+        return None
     verdict = reserve.judge(free, sum(row.bytes for row in live))
     detail = reserve.describe(verdict)
     if not verdict.build_cleared:
-        return _refuse("reserve", Problem(
+        return Problem(
             detail, f"Free space under /data as {reserve.RUNBOOK_ROW} says, then run "
             f"{report.command(command_path)} again.",
-        ))
+        )
     report.print_stage(StageResult("reserve", True, detail, ""))
-    return 0
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class _ClusterResult:
+    """Only a refusal before submission lets this run give back a new hold."""
+
+    submission: Literal["none", "submitted", "unknown"]
+    problem: Problem | None
+
+    @property
+    def exit_code(self) -> int:
+        return int(self.problem is not None)
 
 
 def _cluster(
     host: IndexHost, rendered_dir: PathLike, inputs: generations.GenerationInputs,
     command_path: str, sleep: Callable[[float], None], monotonic: Callable[[], float],
-) -> int:
-    retry = command_path if inputs.sample is not None else None
-    job = lexical.live_job(host, rendered_dir, f"{DUPES_LOCK_PREFIX}{inputs.name}",
-                          prefix=DUPES_LOCK_PREFIX, command_path=command_path)
-    if isinstance(job, Problem):
-        return _refuse("cluster", job, command_path=retry)
-    rejoined = job is not None
-    if job is None:
-        job = dupes.defer_dupes(host, rendered_dir, inputs, command_path=command_path)
-    if isinstance(job, Problem):
-        return _refuse("cluster", job, command_path=retry)
-    report.print_stage(StageResult("cluster", True, f"{inputs.name}: {'rejoined' if rejoined else 'deferred'} job {job}", ""))
+) -> _ClusterResult:
+    submission: Literal["none", "submitted"] = "none"
+    while True:
+        job = lexical.live_job(
+            host, rendered_dir, f"{DUPES_LOCK_PREFIX}{inputs.name}",
+            prefix=DUPES_LOCK_PREFIX, command_path=command_path,
+        )
+        if isinstance(job, Problem):
+            return _ClusterResult(submission, job)
+        rejoined = job is not None
+        if job is None:
+            problem = lexical.inputs_problem(inputs, command_path, subject="clustering")
+            if problem is not None:
+                return _ClusterResult(submission, problem)
+            job = dupes.defer_dupes(host, rendered_dir, inputs, command_path=command_path)
+            if isinstance(job, Problem):
+                # A lost reply or an unusable id can follow a successful enqueue.
+                return _ClusterResult("unknown", job)
+        submission = "submitted"
+        action = "rejoined" if rejoined else "deferred"
+        report.print_stage(StageResult("cluster", True, f"{inputs.name}: {action} job {job}", ""))
+        problem = _wait_cluster(host, rendered_dir, inputs, command_path, job, sleep, monotonic)
+        if problem is not None or not rejoined or inputs.sample is None:
+            return _ClusterResult(submission, problem)
+        # A rejoined sample job may carry an earlier gold selection. Keep its
+        # submission recorded even if the next lookup or validation refuses.
+
+
+def _wait_cluster(
+    host: IndexHost, rendered_dir: PathLike, inputs: generations.GenerationInputs,
+    command_path: str, job: int, sleep: Callable[[float], None], monotonic: Callable[[], float],
+) -> Problem | None:
     heartbeat_at = monotonic()
     while True:
         outcome = dupes.read_dupes(host, rendered_dir, job, inputs.name, command_path=command_path)
         if isinstance(outcome, Problem):
-            return _refuse("cluster", outcome, command_path=retry)
+            return outcome
         if outcome.failure is not None:
-            return _refuse("cluster", outcome.failure, command_path=retry)
+            return outcome.failure
         now = monotonic()
         if outcome.done or now - heartbeat_at >= snapshots.HEARTBEAT_SECONDS:
             row = indexrecord.read_generation(host, rendered_dir, inputs.name, command_path=command_path)
             if isinstance(row, Problem):
-                return _refuse("cluster", row, command_path=retry)
+                return row
             if outcome.done and (row is None or row.clustered_at is None):
-                return _refuse("cluster", Problem(
+                return Problem(
                     "succeeded clustering job has no recorded clustered_at",
                     f"Run {stack.logs_fix(rendered_dir, WORKER_SERVICE_NAME)}, then run {report.command(command_path)} again.",
-                ), command_path=retry)
+                )
             if row is None:
-                return _refuse("cluster", Problem("generation progress row is missing", record.database_fix(rendered_dir, command_path)),
-                               command_path=retry)
+                return Problem("generation progress row is missing", record.database_fix(rendered_dir, command_path))
             counts = row.counts
             chunks, texts = counts.get("cluster_chunks", 0), counts.get("cluster_texts", 0)
             if outcome.done:
@@ -516,10 +579,7 @@ def _cluster(
                         + ("; nothing to cluster" if not chunks else "")
                     )
                 report.print_stage(StageResult("cluster", True, detail, ""))
-                if rejoined and inputs.sample is not None:
-                    # A rejoined sample job may carry an earlier gold selection.
-                    return _cluster(host, rendered_dir, inputs, command_path, sleep, monotonic)
-                return 0
+                return None
             report.print_stage(StageResult(
                 "cluster", True, f"{inputs.name}: clustering, documents {counts.get('cluster_documents', 0)}, "
                 f"texts {texts}, seconds {counts.get('cluster_seconds', 0)} of {CLUSTER_BUDGET_SECONDS}", "",
@@ -802,84 +862,181 @@ def _report(
     return 0
 
 
+@dataclass(slots=True)
+class StageClock:
+    """One command run's clocks, current stage, and build start time."""
+
+    clock: Callable[[], datetime] = _utc_now
+    sleep: Callable[[float], None] = time.sleep
+    monotonic: Callable[[], float] = time.monotonic
+    stage: str = "preconditions"
+    started_at: float = 0.0
+
+    def mark_start(self) -> None:
+        self.started_at = self.monotonic()
+
+    def elapsed_seconds(self) -> int:
+        return int(self.monotonic() - self.started_at)
+
+
 def _finish(
     host: IndexHost, rendered_dir: PathLike, inputs: dense.DenseInputs, command_path: str,
-    result: int, whole_build: bool, *, started_at: float, monotonic: Callable[[], float],
-    active_stage: list[str], treatment_snapshot: str | None, work_root: PathLike,
+    result: int, whole_build: bool, *, stage_clock: StageClock,
+    treatment_snapshot: str | None, work_root: PathLike,
     corpus_dir: PathLike | None = None,
 ) -> int:
     materialized: treatment.Treatment | None = None
     if not result:
-        active_stage[0] = "treatment"
+        stage_clock.stage = "treatment"
         treated = _treatment(host, rendered_dir, inputs, treatment_snapshot, command_path, corpus_dir=corpus_dir)
         if isinstance(treated, int):
             result = treated
         else:
             materialized = treated
-    failed_stage = active_stage[0] if result else None
-    active_stage[0] = "report"
+    failed_stage = stage_clock.stage if result else None
+    stage_clock.stage = "report"
     report_result = _report(
-        host, rendered_dir, inputs, int(monotonic() - started_at), failed_stage,
+        host, rendered_dir, inputs, stage_clock.elapsed_seconds(), failed_stage,
         whole_build and not result, materialized, work_root, command_path, corpus_dir=corpus_dir,
     )
     return result if result else report_result
 
 
+def _before_job_refusal(
+    host: IndexHost, rendered_dir: PathLike, inputs: generations.GenerationInputs, command_path: str,
+    stage: str, problem: Problem, admission: str | None, *, unknown: bool = False,
+) -> int:
+    """Return only this run's hold, and only while no job can be writing under it."""
+
+    detail, fix = problem.problem, problem.fix
+    retire = report.command(f"index retire {inputs.name}")
+    if unknown:
+        detail += "; the queue may have accepted the clustering job"
+        fix = f"Run {report.command(command_path)} again to rejoin any queued job."
+        if admission in ("held", "renewed"):
+            detail += "; the room stays held"
+            fix += f" The re-run renews the hold. To abandon the build, run {retire}."
+    elif admission == "held":
+        release = room.release_build(host, rendered_dir, inputs.name, command_path=command_path)
+        if isinstance(release, Problem):
+            detail += f"; room release failed: {release.problem}"
+            fix += f" {release.fix} To abandon the build, run {retire}."
+        elif release == "released":
+            detail += "; the run gave the room back"
+        else:
+            detail += "; no hold remained to give back"
+    return _refuse(stage, Problem(detail, fix), command_path=command_path if inputs.sample is not None else None)
+
+
+def _through_cluster(
+    host: IndexHost, rendered_dir: PathLike, inputs: dense.DenseInputs, command_path: str,
+    chunk_guards: models.ChunkGuards, stage_clock: StageClock, *, corpus_dir: PathLike | None = None,
+) -> int:
+    """Track the run's admission through the first job on either stack."""
+
+    stage_clock.stage = "guard"
+    result, admission = _guard(host, rendered_dir, inputs, chunk_guards, command_path, corpus_dir=corpus_dir)
+    if result:
+        return result
+    stage_clock.stage = "reserve"
+    problem = _reserve(host, rendered_dir, inputs, command_path)
+    if problem is not None:
+        return _before_job_refusal(host, rendered_dir, inputs, command_path, "reserve", problem, admission)
+    if corpus_dir is not None:
+        stage_clock.stage = "texts"
+        texts = sampletexts.copy_texts(host, corpus_dir, rendered_dir, inputs, command_path, monotonic=stage_clock.monotonic)
+        if isinstance(texts, Problem):
+            return _before_job_refusal(host, rendered_dir, inputs, command_path, "texts", texts, admission)
+        report.print_stage(StageResult(
+            "texts", True, f"documents {texts.documents}, texts {texts.texts}, copied {texts.copied}, "
+            f"present {texts.present}, seconds {texts.seconds}", "",
+        ))
+    stage_clock.stage = "cluster"
+    cluster = _cluster(host, rendered_dir, inputs, command_path, stage_clock.sleep, stage_clock.monotonic)
+    if cluster.problem is not None:
+        if cluster.submission == "submitted":
+            return _refuse("cluster", cluster.problem, command_path=command_path if inputs.sample is not None else None)
+        return _before_job_refusal(
+            host, rendered_dir, inputs, command_path, "cluster", cluster.problem, admission,
+            unknown=cluster.submission == "unknown",
+        )
+    return cluster.exit_code
+
+
+def _build_sequence(
+    host: IndexHost, rendered_dir: PathLike, inputs: dense.DenseInputs, command_path: str,
+    *, created: bool, stage_clock: StageClock, treatment_snapshot: str | None,
+    chunk_guards: models.ChunkGuards, work_root: PathLike, dense_limit: int | None,
+    corpus_dir: PathLike | None = None, qdrant_root: str = QDRANT_DATA_ROOT,
+) -> int:
+    """Run a whole or sample build from guard through report under the caller's lock.
+
+    A sample reads the corpus from corpus_dir and measures the sibling's data at qdrant_root.
+    The generation stage has already recorded its given gold and cited ids.
+    Guard and reserve refusals and a sample's texts and gold refusals return without a report.
+    Cluster, build, counts, dense, and built refusals run the finish stages.
+    """
+
+    result = _through_cluster(
+        host, rendered_dir, inputs, command_path, chunk_guards, stage_clock, corpus_dir=corpus_dir,
+    )
+    if result and stage_clock.stage != "cluster":
+        return result
+    lexical_result = _JobResult(0, False)
+    if not result:
+        stage_clock.stage = "build"
+        lexical_result = _build(host, rendered_dir, inputs, command_path, stage_clock.sleep, stage_clock.monotonic)
+        result = lexical_result.exit_code
+    dense_deferred = False
+    if not result:
+        stage_clock.stage = "counts"
+        result = _counts(host, rendered_dir, inputs.name, command_path)
+    if not result:
+        stage_clock.stage = "dense"
+        dense_result = _dense(host, rendered_dir, inputs, command_path, stage_clock.sleep, stage_clock.monotonic, stage_clock.clock, dense_limit)
+        result = dense_result.exit_code
+        dense_deferred = dense_result.deferred
+    if not result and corpus_dir is not None:
+        stage_clock.stage = "gold"
+        result = _gold(host, rendered_dir, inputs, command_path)
+        if result:
+            return result
+    if not result:
+        stage_clock.stage = "built"
+        result = _built(host, rendered_dir, inputs.name, command_path, qdrant_root=qdrant_root)
+    return _finish(
+        host, rendered_dir, inputs, command_path, result,
+        created and lexical_result.deferred and dense_deferred, stage_clock=stage_clock,
+        treatment_snapshot=treatment_snapshot,
+        work_root=work_root, corpus_dir=corpus_dir,
+    )
+
+
 def build_generation(
     host: IndexHost, rendered_dir: PathLike, inputs: dense.DenseInputs, command_path: str,
-    *, created: bool, started_at: float, sleep: Callable[[float], None],
-    monotonic: Callable[[], float], clock: Callable[[], datetime], active_stage: list[str],
+    *, created: bool, stage_clock: StageClock,
     treatment_snapshot: str | None, chunk_guards: models.ChunkGuards,
     work_root: PathLike = WORK_ROOT, dense_limit: int | None = None,
 ) -> int:
     """Guard, reserve, cluster, build both halves, materialize treatment, and report under the caller's lock."""
 
-    # A guard or reserve refusal deferred nothing and writes no build report.
-    active_stage[0] = "guard"
-    result = _guard(host, rendered_dir, inputs, chunk_guards, command_path)
-    if result:
-        return result
-    active_stage[0] = "reserve"
-    result = _reserve(host, rendered_dir, inputs, command_path)
-    if result:
-        return result
-    active_stage[0] = "cluster"
-    result = _cluster(host, rendered_dir, inputs, command_path, sleep, monotonic)
-    lexical_result = _JobResult(0, False)
-    if not result:
-        active_stage[0] = "build"
-        lexical_result = _build(host, rendered_dir, inputs, command_path, sleep, monotonic)
-        result = lexical_result.exit_code
-    dense_deferred = False
-    if not result:
-        active_stage[0] = "counts"
-        result = _counts(host, rendered_dir, inputs.name, command_path)
-    if not result:
-        active_stage[0] = "dense"
-        dense_result = _dense(host, rendered_dir, inputs, command_path, sleep, monotonic, clock, dense_limit)
-        result = dense_result.exit_code
-        dense_deferred = dense_result.deferred
-    if not result:
-        active_stage[0] = "built"
-        result = _built(host, rendered_dir, inputs.name, command_path)
-    return _finish(
-        host, rendered_dir, inputs, command_path, result,
-        created and lexical_result.deferred and dense_deferred, started_at=started_at,
-        monotonic=monotonic, active_stage=active_stage, treatment_snapshot=treatment_snapshot,
-        work_root=work_root,
+    return _build_sequence(
+        host, rendered_dir, inputs, command_path, created=created, stage_clock=stage_clock,
+        treatment_snapshot=treatment_snapshot, chunk_guards=chunk_guards,
+        work_root=work_root, dense_limit=dense_limit,
     )
 
 
 def finish_generation(
     host: IndexHost, rendered_dir: PathLike, inputs: dense.DenseInputs, command_path: str,
-    *, started_at: float, monotonic: Callable[[], float], active_stage: list[str],
+    *, stage_clock: StageClock,
     treatment_snapshot: str | None, work_root: PathLike = WORK_ROOT,
 ) -> int:
     """Materialize treatment and report a generation already built, under the caller's lock."""
 
     return _finish(
-        host, rendered_dir, inputs, command_path, 0, False, started_at=started_at,
-        monotonic=monotonic, active_stage=active_stage, treatment_snapshot=treatment_snapshot,
+        host, rendered_dir, inputs, command_path, 0, False, stage_clock=stage_clock,
+        treatment_snapshot=treatment_snapshot,
         work_root=work_root,
     )
 
@@ -911,71 +1068,23 @@ def _gold(host: IndexHost, rendered_dir: PathLike, inputs: dense.DenseInputs, co
 def _build_sample(
     host: IndexHost, rendered_dir: PathLike, inputs: dense.DenseInputs, command_path: str,
     *, corpus_dir: PathLike, chunk_guards: models.ChunkGuards, treatment_snapshot: str | None,
-    created: bool, started_at: float, work_root: PathLike,
-    sleep: Callable[[float], None], monotonic: Callable[[], float],
-    clock: Callable[[], datetime], active_stage: list[str], dense_limit: int | None = None,
+    created: bool, stage_clock: StageClock, work_root: PathLike,
+    dense_limit: int | None = None,
 ) -> int:
-    """Run a sample's guard, reserve, texts, cluster, build, counts, dense, gold, built, treatment, and report.
-
-    The generation stage has already recorded the given gold and cited ids.
-    Corpus reads use corpus_dir; generation reads and writes use rendered_dir.
-    Guard, reserve, texts, and gold refusals return without a report; cluster, build, counts,
-    dense, and built refusals run the finish stages under the engine lock.
-    """
-
-    active_stage[0] = "guard"
-    result = _guard(host, rendered_dir, inputs, chunk_guards, command_path, corpus_dir=corpus_dir)
-    if result:
-        return result
-    active_stage[0] = "reserve"
-    result = _reserve(host, rendered_dir, inputs, command_path)
-    if result:
-        return result
-    active_stage[0] = "texts"
-    texts = sampletexts.copy_texts(host, corpus_dir, rendered_dir, inputs, command_path, monotonic=monotonic)
-    if isinstance(texts, Problem):
-        return _refuse("texts", texts, command_path=command_path)
-    report.print_stage(StageResult(
-        "texts", True, f"documents {texts.documents}, texts {texts.texts}, copied {texts.copied}, "
-        f"present {texts.present}, seconds {texts.seconds}", "",
-    ))
-    active_stage[0] = "cluster"
-    result = _cluster(host, rendered_dir, inputs, command_path, sleep, monotonic)
-    lexical_result = _JobResult(0, False)
-    if not result:
-        active_stage[0] = "build"
-        lexical_result = _build(host, rendered_dir, inputs, command_path, sleep, monotonic)
-        result = lexical_result.exit_code
-    dense_deferred = False
-    if not result:
-        active_stage[0] = "counts"
-        result = _counts(host, rendered_dir, inputs.name, command_path)
-    if not result:
-        active_stage[0] = "dense"
-        dense_result = _dense(host, rendered_dir, inputs, command_path, sleep, monotonic, clock, dense_limit)
-        result = dense_result.exit_code
-        dense_deferred = dense_result.deferred
-    if not result:
-        active_stage[0] = "gold"
-        result = _gold(host, rendered_dir, inputs, command_path)
-        if result:
-            return result
-        active_stage[0] = "built"
-        result = _built(host, rendered_dir, inputs.name, command_path, qdrant_root=CI_QDRANT_DATA_ROOT)
-    return _finish(
-        host, rendered_dir, inputs, command_path, result,
-        created and lexical_result.deferred and dense_deferred, started_at=started_at,
-        monotonic=monotonic, active_stage=active_stage, treatment_snapshot=treatment_snapshot,
-        work_root=work_root, corpus_dir=corpus_dir,
+    return _build_sequence(
+        host, rendered_dir, inputs, command_path, created=created, stage_clock=stage_clock,
+        treatment_snapshot=treatment_snapshot, chunk_guards=chunk_guards,
+        work_root=work_root, dense_limit=dense_limit,
+        corpus_dir=corpus_dir, qdrant_root=CI_QDRANT_DATA_ROOT,
     )
 
 
 def run_index_build(
     args: argparse.Namespace, *, host: IndexHost | None = None,
     rendered_dir: PathLike = "/etc/gideon/rendered", checkout: PathLike | None = None,
-    site_path: PathLike = "/etc/gideon/site.yaml", clock: Callable[[], datetime] = _utc_now,
+    site_path: PathLike = "/etc/gideon/site.yaml",
     work_root: PathLike = WORK_ROOT,
-    sleep: Callable[[float], None] = time.sleep, monotonic: Callable[[], float] = time.monotonic,
+    stage_clock: StageClock | None = None,
     sources: Sequence[SourceDefinition] = SOURCES,
     dense_limit: int | None = None, sample: SampleInputs | None = None, header: str | None = context_header.RELEASE_HEADER,
     report_generation: Callable[[str], None] | None = None,
@@ -996,34 +1105,36 @@ def run_index_build(
         secrets.select_directory(Path(CI_SECRETS_DIR))
     if args.lockfile is not None:
         command_path += f" --lockfile {args.lockfile}"
-    active_stage = ["preconditions"]
+    if stage_clock is None:
+        stage_clock = StageClock()
+    stage_clock.stage = "preconditions"
     recorded = False
     claim: backuplock.Claim | None = None
     engine_lock: backuplock.Outcome | None = None
     lock_detail = ""
     try:
-        started_at = monotonic()
+        stage_clock.mark_start()
         if io.geteuid() != 0:
-            return _refuse(active_stage[0], Problem("root privileges are required", report.root_fix(command_path)))
+            return _refuse(stage_clock.stage, Problem("root privileges are required", report.root_fix(command_path)))
         if sample is None:
-            claim = backuplock.claim(io, command=report.command_name(COMMAND_PATH), now=clock(), lock=backuplock.CORPUS_LOCK)
+            claim = backuplock.claim(io, command=report.command_name(COMMAND_PATH), now=stage_clock.clock(), lock=backuplock.CORPUS_LOCK)
             if claim.refusal is not None:
-                return _refuse(active_stage[0], Problem(claim.refusal.detail, snapshots.retry_fix(claim.refusal.fix, command_path=command_path)))
+                return _refuse(stage_clock.stage, Problem(claim.refusal.detail, snapshots.retry_fix(claim.refusal.fix, command_path=command_path)))
             if not claim.taken:
-                return _refuse(active_stage[0], Problem("a corpus command is already running in this process", f"Wait, then run {report.command(command_path)} again."))
+                return _refuse(stage_clock.stage, Problem("a corpus command is already running in this process", f"Wait, then run {report.command(command_path)} again."))
         else:
             try:
                 engine_lock = backuplock.take(
-                    io, command=report.command_name(command_path), now=clock(), lock=backuplock.ENGINE_LOCK,
+                    io, command=report.command_name(command_path), now=stage_clock.clock(), lock=backuplock.ENGINE_LOCK,
                 )
             except OSError:
-                return _refuse(active_stage[0], Problem(
+                return _refuse(stage_clock.stage, Problem(
                     "engine lock could not be taken",
                     f"Repair access to the engine lock, then run {report.command(command_path)} again.",
                 ))
             if engine_lock.state is backuplock.State.REFUSED:
                 assert engine_lock.problem is not None
-                return _refuse(active_stage[0], Problem(
+                return _refuse(stage_clock.stage, Problem(
                     engine_lock.problem.problem,
                     snapshots.retry_fix(engine_lock.problem.fix, command_path=command_path),
                 ))
@@ -1033,7 +1144,7 @@ def run_index_build(
             sample=sample, production_dir=production_dir if sample is not None else None, header=header,
         )
         if isinstance(prepared, Problem):
-            return _refuse(active_stage[0], prepared, command_path=command_path if sample is not None else None)
+            return _refuse(stage_clock.stage, prepared, command_path=command_path if sample is not None else None)
         inputs = prepared.inputs
         detail = f"{inputs.collection}: {inputs.label}; {inputs.snapshot}; pipeline {inputs.pipeline}; embedding space {inputs.embedding_space}; served model {inputs.served_model}; dimensions {inputs.dimensions}"
         if sample is not None:
@@ -1042,39 +1153,39 @@ def run_index_build(
             detail += f"; lockfile {inputs.label} is superseded; resuming {prepared.resume_generation}"
         report.print_stage(StageResult("preconditions", True, detail + lock_detail, ""))
         if sample is None:
-            active_stage[0] = "smoke"
+            stage_clock.stage = "smoke"
             evidence = smoke.smoke_evidence(io, rendered_dir, root, inputs, command_path)
             if isinstance(evidence, Problem):
                 return _refuse("smoke", evidence)
             report.print_stage(StageResult("smoke", True, smoke.stage_detail(evidence), ""))
         conflict_fix = f"Run sudo python3 -m tools.cistack down --wipe, then run {report.command(command_path)} again."
         if sample is not None:
-            active_stage[0] = "lockfile"
+            stage_clock.stage = "lockfile"
             problem = record.copy_lockfile(io, production_dir, rendered_dir, inputs.label, command_path, conflict_fix=conflict_fix)
             if problem is not None:
-                return _refuse(active_stage[0], problem)
+                return _refuse(stage_clock.stage, problem)
             report.print_stage(StageResult("lockfile", True, f"{inputs.label}: copied to the sibling", ""))
-        active_stage[0] = "generation"
+        stage_clock.stage = "generation"
         if sample is not None:
             cited_by_cluster = indexrecord.read_cited_opinions(io, production_dir, sample.cited_clusters, command_path)
             if isinstance(cited_by_cluster, Problem):
-                return _refuse(active_stage[0], cited_by_cluster, command_path=command_path)
+                return _refuse(stage_clock.stage, cited_by_cluster, command_path=command_path)
             cited_ids = {identifier for identifiers in cited_by_cluster.values() for identifier in identifiers}
             missing_clusters = sorted(set(sample.cited_clusters) - cited_by_cluster.keys())
             sample = replace(sample, cited_source_ids=tuple(sorted(cited_ids)))
             inputs = replace(inputs, sample=sample)
             row = indexrecord.read_generation(io, rendered_dir, inputs.name, command_path=command_path)
             if isinstance(row, Problem):
-                return _refuse(active_stage[0], row)
+                return _refuse(stage_clock.stage, row)
             if row is not None and row.inputs_hash != inputs.inputs_hash:
-                return _refuse(active_stage[0], Problem(f"{inputs.name}: generation carries another inputs hash", conflict_fix))
+                return _refuse(stage_clock.stage, Problem(f"{inputs.name}: generation carries another inputs hash", conflict_fix))
         outcome = indexrecord.write_building(io, rendered_dir, inputs, command_path=command_path)
         if isinstance(outcome, Problem):
-            return _refuse(active_stage[0], outcome)
+            return _refuse(stage_clock.stage, outcome)
         recorded = True
         if outcome.state == "retired":
             retry = COMMAND_PATH if sample is None else command_path
-            return _refuse(active_stage[0], Problem(
+            return _refuse(stage_clock.stage, Problem(
                 f"{outcome.name}: generation is retired",
                 "A retired generation is not rebuilt in place: make a new lockfile with "
                 f"{report.command('corpus cut')} and build it with {report.command(retry)}.",
@@ -1088,7 +1199,7 @@ def run_index_build(
                 command_path=command_path,
             )
             if isinstance(problem, Problem):
-                return _refuse(active_stage[0], problem)
+                return _refuse(stage_clock.stage, problem)
             generation_detail += (
                 f"; gold {len(sample.gold)} recorded; "
                 f"cited {len(cited_ids)} recorded from {len(sample.cited_clusters)} clusters, "
@@ -1102,11 +1213,10 @@ def run_index_build(
             return 0
         if sample is not None:
             result = _build_sample(
-                io, rendered_dir, inputs, command_path, sleep=sleep, monotonic=monotonic,
-                clock=clock, active_stage=active_stage, dense_limit=dense_limit,
+                io, rendered_dir, inputs, command_path, stage_clock=stage_clock, dense_limit=dense_limit,
                 corpus_dir=production_dir, chunk_guards=prepared.chunk_guards,
                 treatment_snapshot=prepared.treatment_snapshot, created=outcome.outcome == "created",
-                started_at=started_at, work_root=work_root,
+                work_root=work_root,
             )
             if (result == 0 and dense_limit is None and outcome.name == prepared.inputs.name
                     and report_generation is not None):
@@ -1114,31 +1224,30 @@ def run_index_build(
             return result
         return build_generation(
             io, rendered_dir, inputs, command_path, created=outcome.outcome == "created",
-            started_at=started_at, sleep=sleep, monotonic=monotonic, clock=clock,
-            active_stage=active_stage, treatment_snapshot=prepared.treatment_snapshot,
+            stage_clock=stage_clock, treatment_snapshot=prepared.treatment_snapshot,
             chunk_guards=prepared.chunk_guards, work_root=work_root, dense_limit=dense_limit,
         )
     except KeyboardInterrupt:
-        if active_stage[0] == "cluster":
-            return _refuse(active_stage[0], Problem("interrupted; the clustering continues in the worker", f"Run {report.command(command_path)} again to rejoin it."))
-        if active_stage[0] == "build":
-            return _refuse(active_stage[0], Problem("interrupted; the build continues in the worker", f"Run {report.command(command_path)} again to rejoin it."))
-        if active_stage[0] == "dense":
-            return _refuse(active_stage[0], Problem("interrupted; the embed continues in the worker", f"Run {report.command(command_path)} again to rejoin it."))
-        if active_stage[0] == "built":
-            return _refuse(active_stage[0], Problem(
+        if stage_clock.stage == "cluster":
+            return _refuse(stage_clock.stage, Problem("interrupted; the clustering continues in the worker", f"Run {report.command(command_path)} again to rejoin it."))
+        if stage_clock.stage == "build":
+            return _refuse(stage_clock.stage, Problem("interrupted; the build continues in the worker", f"Run {report.command(command_path)} again to rejoin it."))
+        if stage_clock.stage == "dense":
+            return _refuse(stage_clock.stage, Problem("interrupted; the embed continues in the worker", f"Run {report.command(command_path)} again to rejoin it."))
+        if stage_clock.stage == "built":
+            return _refuse(stage_clock.stage, Problem(
                 "interrupted; the row stands; the footprint is not recorded",
                 f"Run {report.command(command_path)} again to record it.",
             ))
-        if active_stage[0] == "treatment":
-            return _refuse(active_stage[0], Problem(
+        if stage_clock.stage == "treatment":
+            return _refuse(stage_clock.stage, Problem(
                 "interrupted; the generation's states are replaced whole by the next run",
                 f"Run {report.command(command_path)} again.",
             ))
-        if active_stage[0] == "report":
-            return _refuse(active_stage[0], Problem("interrupted; the report row may stand", f"Run {report.command(command_path)} again."))
+        if stage_clock.stage == "report":
+            return _refuse(stage_clock.stage, Problem("interrupted; the report row may stand", f"Run {report.command(command_path)} again."))
         detail = "interrupted; the row stands" if recorded else "interrupted; nothing was recorded"
-        return _refuse(active_stage[0], Problem(detail, f"Run {report.command(command_path)} again."))
+        return _refuse(stage_clock.stage, Problem(detail, f"Run {report.command(command_path)} again."))
     finally:
         if claim is not None:
             backuplock.release_claim(io, claim, lock=backuplock.CORPUS_LOCK)

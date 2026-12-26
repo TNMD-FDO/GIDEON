@@ -16,7 +16,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Final
+from typing import Final, Protocol
 
 from gideon.host import (
     apply,
@@ -51,6 +51,14 @@ from gideon.host.stages import aware_now, run_stage, site_problem
 from gideon.host.sysio import Host, LockingHost, PathLike, RealHost
 
 _SITE_PATH: Final = "/etc/gideon/site.yaml"
+
+
+class RestoreHost(LockingHost, Protocol):
+    """The locking host plus the directory flush the unchecked mark needs."""
+
+    def sync_directory(self, path: PathLike) -> None: ...
+
+
 _RENDERED_DIR: Final = "/etc/gideon/rendered"
 _REPLACED_PREFIX: Final = backupset.STAGING + ".replaced-"
 _FETCH_PREFIX: Final = backupset.STAGING + ".fetch-"
@@ -368,6 +376,11 @@ def _select_staging(
     )
     if isinstance(selected, Problem):
         return StageResult("select", False, selected.problem, selected.fix), None
+    if selected.manifest is not None and backupset.predates_cipher(selected.manifest):
+        return StageResult(
+            "select", False, backupset.predates_cipher_detail(selected.manifest),
+            backupset.predates_cipher_fix(),
+        ), None
     if label is None:
         choice = _Selection("staging", at, None, None, selected)
         return StageResult("select", True, _selection_detail(choice), ""), choice
@@ -381,12 +394,30 @@ def _select_staging(
     return StageResult("select", True, detail, ""), choice
 
 
+def _cipher_refusals(candidates: Sequence[backupset.SetRef]) -> dict[str, str] | StageResult:
+    """Record pre-cipher candidates, refusing before a repository read if all predate it."""
+
+    passed = {
+        ref.label: backupset.predates_cipher_detail(ref.manifest)
+        for ref in candidates
+        if ref.manifest is not None and backupset.predates_cipher(ref.manifest)
+    }
+    if passed and len(passed) == len(candidates):
+        return StageResult(
+            "select", False,
+            "no eligible set uses the repository cipher; passed over: " + "; ".join(passed.values()),
+            backupset.predates_cipher_fix(),
+        )
+    return passed
+
+
 def _walk_candidates(
     candidates: Sequence[backupset.SetRef],
     backups: Mapping[str, pgbackrest.BackupInfo],
     history: pgbackrest.HistoryResult,
     *,
     rendered_dir: PathLike,
+    cipher_refusals: Mapping[str, str],
     include_set_command: bool = False,
 ) -> tuple[tuple[backupset.SetRef, pgbackrest.BackupInfo] | None, list[str]] | Problem:
     """Find the first backup that reaches the latest timeline, naming those passed over."""
@@ -394,6 +425,9 @@ def _walk_candidates(
     passed: list[str] = []
     for ref in candidates:
         assert ref.manifest is not None
+        if ref.label in cipher_refusals:
+            passed.append(cipher_refusals[ref.label])
+            continue
         label = ref.manifest.pgbackrest_label
         entry = backups.get(label)
         if entry is None:
@@ -447,6 +481,9 @@ def _select_staging_at(
     eligible = backupset.eligible_sets(sets, at=at)
     if isinstance(eligible, Problem):
         return StageResult("select", False, eligible.problem, eligible.fix), None
+    cipher_refusals = _cipher_refusals(eligible)
+    if isinstance(cipher_refusals, StageResult):
+        return cipher_refusals, None
     found = pgbackrest.info(io, rendered_dir, running=False)
     if not found.ok:
         return StageResult("select", False, found.problem or "pgBackRest info failed", found.fix), None
@@ -456,6 +493,7 @@ def _select_staging_at(
     backups = {entry.label: entry for entry in found.infos}
     walked = _walk_candidates(
         eligible, backups, history, rendered_dir=rendered_dir, include_set_command=True,
+        cipher_refusals=cipher_refusals,
     )
     if isinstance(walked, Problem):
         return StageResult("select", False, walked.problem, walked.fix), None
@@ -479,7 +517,8 @@ def _select_staging_at(
         f"newest set={newest.label}; backup={newest.manifest.pgbackrest_label}; "
         f"timeline={timeline}; passed over: " + "; ".join(passed)
     )
-    return StageResult("select", False, detail, _at_fallback_fix()), None
+    fix = backupset.predates_cipher_fix() if cipher_refusals else _at_fallback_fix()
+    return StageResult("select", False, detail, fix), None
 
 
 def _select_archive_end(
@@ -492,6 +531,9 @@ def _select_archive_end(
     complete = tuple(ref for ref in sets if ref.complete and ref.manifest is not None)
     if not complete:
         return StageResult("select", False, "no complete backup set is available", _set_fix()), None
+    cipher_refusals = _cipher_refusals(complete)
+    if isinstance(cipher_refusals, StageResult):
+        return cipher_refusals, None
 
     found = pgbackrest.info(io, rendered_dir, running=False)
     if not found.ok:
@@ -503,7 +545,9 @@ def _select_archive_end(
         return history, None
 
     backups = {entry.label: entry for entry in found.infos}
-    walked = _walk_candidates(complete, backups, history, rendered_dir=rendered_dir)
+    walked = _walk_candidates(
+        complete, backups, history, rendered_dir=rendered_dir, cipher_refusals=cipher_refusals,
+    )
     if isinstance(walked, Problem):
         return StageResult("select", False, walked.problem, walked.fix), None
     reached, passed = walked
@@ -528,7 +572,8 @@ def _select_archive_end(
         f"{newest.manifest.archive_through.isoformat()}; archive_end={found.archive_max}; "
         "passed over: " + "; ".join(passed)
     )
-    return StageResult("select", False, detail, _archive_fallback_fix()), None
+    fix = backupset.predates_cipher_fix() if cipher_refusals else _archive_fallback_fix()
+    return StageResult("select", False, detail, fix), None
 
 
 def _select_target(
@@ -940,6 +985,11 @@ def _fetch_stage(
     selected = backupset.select_set(sets, at=at)
     if isinstance(selected, Problem):
         return StageResult("fetch", False, selected.problem, selected.fix), None
+    if selected.manifest is not None and backupset.predates_cipher(selected.manifest):
+        return StageResult(
+            "fetch", False, backupset.predates_cipher_detail(selected.manifest),
+            backupset.predates_cipher_fix(),
+        ), None
     registry_clause = ""
     if build_box:
         seeded = _seed_registry(
@@ -1445,6 +1495,12 @@ def _stores_stage(
     # The replaced staging directory is the local fallback while the indexes
     # are put back and levelled, so it goes only after both succeed. The worker
     # is down throughout, so no job races the demotions.
+    # A matters generation is held before any snapshot comes back, so a run
+    # that stops between the recovery and the level step leaves nothing for
+    # apply to serve unchecked.
+    held = level.hold_uploads(io, rendered_dir, command_path="restore")
+    if isinstance(held, Problem):
+        return StageResult("stores", False, held.problem, held.fix), None, reach
     recovered: tuple[derivedstores.StoreRecovery, ...] | Problem = ()
     if archive_end is None:
         recovered = derivedstores.recover_all(
@@ -1452,7 +1508,9 @@ def _stores_stage(
         )
     if isinstance(recovered, Problem):
         return StageResult("stores", False, recovered.problem, recovered.fix), None, reach
-    level_report = level.level_all(io, rendered_dir, recovered=recovered, command_path="restore")
+    level_report = level.level_all(
+        io, rendered_dir, recovered=recovered, command_path="restore", held=held,
+    )
     if isinstance(level_report, Problem):
         return StageResult("stores", False, level_report.problem, level_report.fix), None, reach
 
@@ -1629,7 +1687,7 @@ def _next_stage(
 def run_restore(
     args: object,
     *,
-    host: LockingHost | None = None,
+    host: RestoreHost | None = None,
     rendered_dir: PathLike = _RENDERED_DIR,
     site_path: PathLike = _SITE_PATH,
     lock_path: PathLike | None = None,
@@ -1679,7 +1737,7 @@ def run_restore(
 def _restore_body(
     args: object,
     *,
-    io: LockingHost,
+    io: RestoreHost,
     rendered_dir: PathLike,
     site_path: PathLike,
     lock_path: PathLike,
@@ -1847,6 +1905,17 @@ def _restore_body(
         print_stage(with_kept_staging(
             StageResult("postgres", False, "selected set has no manifest", _set_fix())
         ))
+        return 1
+    try:
+        # The entry must be on disk before Postgres's own volume starts to change.
+        io.write_text(backupset.UNCHECKED_MATTERS_MARKER, "restore\n", mode=0o600)
+        io.sync_directory(backupset.UNCHECKED_MATTERS_MARKER.parent)
+    except OSError as exc:
+        print_stage(with_kept_staging(StageResult(
+            "postgres", False,
+            f"could not mark the matters generation unchecked ({type(exc).__name__})",
+            "Check that /etc/gideon is writable, then retry restore.",
+        )))
         return 1
     postgres_result = _postgres_stage(
         io,

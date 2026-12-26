@@ -8,7 +8,7 @@ from typing import Literal
 
 from gideon.host import derivedstores, models, report
 from gideon.host.corpus.snapshots import retry_fix
-from gideon.host.index import aliases, build, record
+from gideon.host.index import aliases, bindingcheck, build, record
 from gideon.host.index.generations import valid_generation_name
 from gideon.host.index.matterslayout import (
     COLLECTION_NAME,
@@ -21,6 +21,8 @@ from gideon.host.render.opensearch import OPENSEARCH_PASSWORD_SECRET_NAME
 from gideon.host.render.qdrant import QDRANT_SECRET_NAME
 from gideon.host.report import Problem
 from gideon.host.sysio import Host, PathLike
+
+_REPAIR_PATH = "index level --repair"
 
 
 def generation_name(space_id: str) -> str:
@@ -47,8 +49,10 @@ class EnsureResult:
     """The generation's convergence outcome and any refusal."""
 
     name: str | None
-    outcome: Literal["created", "live", "building", "refused"]
+    outcome: Literal["created", "made-live", "live", "building", "held", "refused"]
     problem: Problem | None = None
+    points: bindingcheck.BindingReport | None = None
+    held_problem: Problem | None = None
 
     @property
     def clause(self) -> str:
@@ -57,10 +61,14 @@ class EnsureResult:
         subject = f"matters {self.name}" if self.name is not None else "matters"
         detail = {
             "created": "created and live",
+            "made-live": "made live",
             "live": "live, aliases converged",
             "building": "building, another generation is live",
+            "held": "held, points unchecked",
             "refused": "refused",
         }[self.outcome]
+        if self.points is not None:
+            detail += f"; {bindingcheck.binding_clause(self.points)}"
         return f"{subject}: {detail}"
 
 
@@ -202,10 +210,13 @@ def ensure_generation(
     profile: models.HardwareProfile | None = None,
     retry_command: str | None = None,
     repair_fix: str | None = None,
+    carry_check: bool = False,
+    unchecked_marker: Path | None = None,
 ) -> EnsureResult:
-    """Converge the release's empty generation and its live aliases."""
+    """Check the release's building generation before it can serve, then converge its aliases."""
 
     name: str | None = None
+    points: bindingcheck.BindingReport | None = None
     retry = report.command(command_path)
 
     def refuse(problem: Problem) -> EnsureResult:
@@ -213,7 +224,7 @@ def ensure_generation(
             problem = replace(problem, fix=retry_fix(problem.fix, command_path=command_path))
         if retry_command is not None:
             problem = replace(problem, fix=problem.fix.replace(retry, retry_command))
-        return EnsureResult(name, "refused", problem)
+        return EnsureResult(name, "refused", problem, points=points)
 
     selected = profile if profile is not None else build.selected_profile(host, checkout, site_path, command_path)
     if isinstance(selected, Problem):
@@ -238,27 +249,46 @@ def ensure_generation(
             f"collection {collection} has multiple live generations",
             repair_fix or f"Run {report.command('index report')} and restore a single live generation for {collection}.",
         ))
+    if unchecked_marker is not None and live and host.exists(unchecked_marker):
+        # A restore that stopped before its level step left a row live, of
+        # this layout or another, and no check has read it since.
+        holding = record.hold_matters(host, rendered_dir, live[0].gen_id, command_path=command_path)
+        if isinstance(holding, Problem):
+            return refuse(holding)
+        matters_rows = [holding if row.gen_id == holding.gen_id else row for row in matters_rows]
+        live = []
     state_fix = repair_fix or f"Run {report.command(f'index report {name}')} to read its identity and state."
     matching = [row for row in matters_rows if row.gen_id == name or row.inputs_hash == digest]
+    state = "building"
+    created = False
     if matching:
         row = matching[0]
         if len(matching) != 1 or (row.gen_id, row.inputs_hash, row.embedding_space) != (name, digest, space.id):
             return refuse(Problem(f"{name}: generation identity differs", state_fix))
         state = row.state
-    else:
+    if state == "building" and not live:
+        # A held layout may still own all the points. There is no cross-layout fill.
+        for other in matters_rows:
+            if other.state == "building" and other.gen_id != name:
+                return refuse(Problem(
+                    f"{name}: another matters generation is building ({other.gen_id}) and none is live",
+                    f"Run {report.command('index report')} and restore the release matching the held generation.",
+                ))
+    if not matching:
         written = record.write_matters_building(
             host, rendered_dir, name, digest, space.id, command_path=command_path,
         )
         if isinstance(written, Problem):
             return refuse(written)
         state = written.state
+        created = written.outcome == "created"
     if state not in ("building", "live"):
         return refuse(Problem(f"{name}: generation is {state}", state_fix))
 
     problem = _ensure_stores(host, rendered_dir, name, state, space.dimensions, command_path, repair_fix=repair_fix)
     if problem is not None:
         return refuse(problem)
-    outcome: Literal["created", "live", "building"] = "live"
+    outcome: Literal["created", "made-live", "live", "building"] = "live"
     serving = name
     if state == "building" and live:
         # The new layout waits for its fill; the recorded live generation keeps serving.
@@ -267,26 +297,60 @@ def ensure_generation(
         if problem is not None:
             return refuse(problem)
     elif state == "building":
+        checked = bindingcheck.repair(host, rendered_dir, name, command_path=command_path)
+        if isinstance(checked, Problem):
+            if carry_check:
+                return EnsureResult(name, "held", held_problem=checked)
+            return refuse(checked)
+        points = checked
         promoted = record.make_matters_live(host, rendered_dir, name, command_path=command_path)
         if isinstance(promoted, Problem):
             return refuse(promoted)
         if promoted.state == "building":
-            return EnsureResult(name, "building")
+            return EnsureResult(name, "building", points=points)
         if promoted.state != "live":
             return refuse(Problem(f"{name}: generation is {promoted.state}", state_fix))
-        outcome = "created"
+        outcome = "created" if created else "made-live"
+
+    def unfinished(problem: Problem) -> EnsureResult:
+        # Once this run has made the generation live, a plain apply would skip
+        # the check and the ask, so only the repair finishes what is owed.
+        if points is None:
+            return refuse(problem)
+        if repair_fix is not None:
+            return refuse(replace(problem, fix=repair_fix))
+        repair = report.command(_REPAIR_PATH)
+        fix = problem.fix.replace(f"{retry} again", repair).replace(retry, repair)
+        if repair not in fix:
+            fix = f"{fix.rstrip('.')}, then run {repair}."
+        if retry != repair:
+            fix += f" Then run {retry} again."
+        return EnsureResult(name, "refused", replace(problem, fix=fix), points=points)
 
     targets = aliases.read_aliases(host, rendered_dir, collection, command_path=command_path)
     if isinstance(targets, Problem):
-        return refuse(replace(targets, problem=f"{name}: could not read store aliases"))
+        return unfinished(replace(targets, problem=f"{name}: could not read store aliases"))
     lexical = aliases.point_alias(
         host, rendered_dir, "lexical", collection, serving, targets.lexical, command_path=command_path,
     )
     if isinstance(lexical, Problem):
-        return refuse(replace(lexical, problem=f"{name}: could not point the lexical alias"))
+        return unfinished(replace(lexical, problem=f"{name}: could not point the lexical alias"))
     dense = aliases.point_alias(
         host, rendered_dir, "dense", collection, serving, targets.dense, command_path=command_path,
     )
     if isinstance(dense, Problem):
-        return refuse(replace(dense, problem=f"{name}: could not point the dense alias"))
-    return EnsureResult(name, outcome)
+        return unfinished(replace(dense, problem=f"{name}: could not point the dense alias"))
+    if points is not None:
+        asked = bindingcheck.ask(host, rendered_dir, points, command_path=_REPAIR_PATH)
+        if isinstance(asked, Problem):
+            return unfinished(asked)
+        points = asked
+        if unchecked_marker is not None:
+            try:
+                host.unlink(unchecked_marker, missing_ok=True)
+            except OSError as exc:
+                return refuse(Problem(
+                    f"{name}: could not clear the unchecked mark ({type(exc).__name__})",
+                    "Check that /etc/gideon is writable.",
+                ))
+    return EnsureResult(name, outcome, points=points)

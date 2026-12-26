@@ -12,14 +12,17 @@ from test_index_record import RENDERED, FakeHost
 
 from gideon.host import report, secrets, worker
 from gideon.host.corpus.record import database_fix
-from gideon.host.index import lexical
+from gideon.host.index import lexical, room, sample
 from gideon.host.index.guards import (
     CHUNK_PROJECTION_SQL,
     ChunkProjection,
     ResidentCollection,
+    Residents,
     counted_text,
     judge_guard,
     judge_promotion,
+    matters_fix,
+    matters_text,
     read_chunk_projection,
     read_resident,
     resident_fix,
@@ -173,28 +176,142 @@ class ProjectionReader(unittest.TestCase):
 
 
 class Guard(unittest.TestCase):
-    def test_resident_reader_counts_matters_without_querying_corpus_jobs_for_it(self) -> None:
-        previous = secrets.current_directory()
+    def setUp(self) -> None:
+        self.addCleanup(secrets.select_directory, secrets.current_directory())
         secrets.select_directory(Path("/fictitious-reserve-secrets"))
-        try:
-            host = test_index_promote.FakeHost()
-            matter = matters_generation("fictitious-matter-space", "live")
-            host.rows[matter.gen_id] = matter
-            host.points[matter.gen_id] = 13
-            host.jobs = {prefix + matter.gen_id: (73, "doing") for prefix in lexical.JOB_SUBJECTS}
-            resident = read_resident(host, RENDERED, candidate=host.name, command_path=COMMAND_PATH)
-        finally:
-            secrets.select_directory(previous)
-        self.assertIsInstance(resident, tuple)
-        assert isinstance(resident, tuple)
-        self.assertEqual(resident, tuple(sorted((
-            ResidentCollection(host.name, 11, "built"),
-            ResidentCollection(host.old, 7, "live"),
-            ResidentCollection(matter.gen_id, 13, "live"),
+
+    def read(self, host: test_index_promote.FakeHost) -> Residents | Problem:
+        return read_resident(host, RENDERED, candidate=host.name, command_path=COMMAND_PATH)
+
+    def test_resident_reader_counts_matters_without_querying_corpus_jobs_for_it(self) -> None:
+        host = test_index_promote.FakeHost()
+        matter = matters_generation("fictitious-matter-space", "live")
+        host.rows[matter.gen_id] = matter
+        host.points[matter.gen_id] = 13
+        host.jobs = {prefix + matter.gen_id: (73, "doing") for prefix in lexical.JOB_SUBJECTS}
+        resident = self.read(host)
+        self.assertIsInstance(resident, Residents)
+        assert isinstance(resident, Residents)
+        self.assertEqual(resident.rows, tuple(sorted((
+            ResidentCollection(host.name, 11, "built", lockfile=host.rows[host.name].corpus_lockfile),
+            ResidentCollection(host.old, 7, "live", lockfile=host.rows[host.old].corpus_lockfile),
+            ResidentCollection(matter.gen_id, 13, "live", reserved=0),
         ), key=lambda row: row.name)))
         self.assertEqual([event for event in host.events if event.startswith("job:")],
                          [f"job:{prefix}{host.old}" for prefix in lexical.JOB_SUBJECTS])
-        self.assertEqual(judge_promotion(resident, ChunkGuards(5, 3, 1300)).resident, 31)
+        self.assertEqual(judge_promotion(resident.rows, ChunkGuards(5, 3, 1300)).resident, 31)
+
+    def test_room_precedes_store_and_only_live_matters_carries_the_reservation(self) -> None:
+        host = test_index_promote.FakeHost()
+        live = matters_generation("fictitious-live", "live")
+        retired = matters_generation("fictitious-retired", "retired")
+        host.rows[live.gen_id] = live
+        host.rows[retired.gen_id] = retired
+        host.points.update({live.gen_id: 13, retired.gen_id: 19})
+        host.room = {
+            "reserved_chunks": 37, "release_count": 43,
+            "holds": [{"gen_id": host.name, "held_chunks": 29, "read_points": 41}],
+        }
+        resident = self.read(host)
+        assert isinstance(resident, Residents)
+        self.assertEqual(resident.release_count, 43)
+        self.assertLess(host.events.index("room"), host.events.index("dense-list"))
+        self.assertEqual(resident.rows, tuple(sorted((
+            ResidentCollection(host.name, 11, "built", held=29, lockfile=host.rows[host.name].corpus_lockfile),
+            ResidentCollection(host.old, 7, "live", lockfile=host.rows[host.old].corpus_lockfile),
+            ResidentCollection(live.gen_id, 13, "live", reserved=37),
+            ResidentCollection(retired.gen_id, 19, "retired"),
+        ), key=lambda row: row.name)))
+        guards = ChunkGuards(5, 3, 1300)
+        build = judge_guard(ChunkProjection(1, 1, 3, 3), guards, resident.rows, candidate=host.name)
+        self.assertEqual(build.resident, 7 + 37 + 19)
+        self.assertNotIn(host.name, [row.name for row in build.counted])
+        self.assertEqual(judge_promotion(resident.rows, guards).resident, build.resident + 29)
+
+    def test_unlisted_and_vanished_collections_keep_the_reservation_and_hold(self) -> None:
+        for listed in (True, False):
+            with self.subTest(listed=listed):
+                host = test_index_promote.FakeHost()
+                live = matters_generation("fictitious-matter-space", "live")
+                host.rows[live.gen_id] = live
+                host.points = {host.name: None, live.gen_id: None} if listed else {}
+                host.room = {
+                    "reserved_chunks": 31, "release_count": 2,
+                    "holds": [{"gen_id": host.name, "held_chunks": 47, "read_points": 83}],
+                }
+                resident = self.read(host)
+                assert isinstance(resident, Residents)
+                self.assertEqual(resident.rows, (
+                    ResidentCollection(
+                        host.name, 0, "built", held=47, lockfile=host.rows[host.name].corpus_lockfile,
+                    ),
+                    ResidentCollection(live.gen_id, 0, "live", reserved=31),
+                ))
+                self.assertEqual(judge_promotion(resident.rows, ChunkGuards(5, 3, 1300)).resident, 78)
+
+    def test_reservation_without_a_live_generation_is_still_counted(self) -> None:
+        host = test_index_promote.FakeHost()
+        host.room["reserved_chunks"] = 23
+        host.points.clear()
+        resident = self.read(host)
+        assert isinstance(resident, Residents)
+        self.assertEqual(resident.rows, (ResidentCollection("matters", 0, "unrecorded", reserved=23),))
+
+    def test_reservation_without_a_live_generation_still_names_the_matters(self) -> None:
+        host = test_index_promote.FakeHost()
+        rows = (ResidentCollection("matters", 0, "unrecorded", reserved=23),)
+        text = matters_fix(host, RENDERED, rows, command_path=COMMAND_PATH)
+        self.assertEqual(host.events.count("holdings"), 1)
+        self.assertTrue(text.startswith("Matters by KB id: "))
+        self.assertEqual(
+            matters_fix(host, RENDERED, (ResidentCollection("matters", 0, "unrecorded", reserved=0),),
+                        command_path=COMMAND_PATH),
+            "",
+        )
+        self.assertEqual(host.events.count("holdings"), 1)
+
+    def test_room_failure_stops_before_store_sampling(self) -> None:
+        host = test_index_promote.FakeHost()
+        host.failures["room"] = 3
+        problem = self.read(host)
+        assert isinstance(problem, Problem)
+        self.assertEqual(problem.fix, database_fix(RENDERED, COMMAND_PATH))
+        self.assertNotIn("dense-list", host.events)
+
+    def test_both_judges_count_the_larger_figure_once_in_either_direction(self) -> None:
+        guards = ChunkGuards(5, 3, 1300)
+        ceiling = guards.serving_ceiling_chunks
+        for points, promised in ((7, ceiling + 1), (ceiling + 1, 7), (7, 11), (11, 7)):
+            for row in (
+                ResidentCollection("fictitious-matters", points, "live", reserved=promised),
+                ResidentCollection("fictitious-build", points, "failed", held=promised),
+            ):
+                with self.subTest(row=row):
+                    expected = max(points, promised)
+                    self.assertEqual(row.counted, expected)
+                    build = judge_guard(ChunkProjection(1, 1, 1, 1), guards, (row,), candidate="candidate")
+                    promotion = judge_promotion((row,), guards)
+                    for verdict in (build, promotion):
+                        self.assertEqual(verdict.resident, expected)
+                        self.assertEqual(verdict.kind, "refused" if expected > ceiling else "cleared")
+
+    def test_rounded_hold_fits_exactly_when_the_original_inequality_clears(self) -> None:
+        guards = ChunkGuards(5, 3, 1300)
+        ceiling, refusal = guards.serving_ceiling_chunks, guards.build_refusal_chunks
+        for projected in (0, 1, 2, 3, 4, refusal - 1, refusal, refusal + 1, 2**54 + 1):
+            projection = ChunkProjection(1, 1, projected, projected)
+            exact = Fraction(projected * ceiling, refusal)
+            for available in (0, 1, int(exact), int(exact) + 1, ceiling):
+                if available > ceiling:
+                    continue
+                with self.subTest(projected=projected, available=available):
+                    row = ResidentCollection("other", 0, "building", held=ceiling - available)
+                    verdict = judge_guard(projection, guards, (row,), candidate="candidate")
+                    self.assertLessEqual(exact, verdict.chunks_to_hold)
+                    self.assertLess(verdict.chunks_to_hold - 1, exact)
+                    fits = available > 0 and verdict.chunks_to_hold <= available
+                    self.assertEqual(fits, available > 0 and projected * ceiling <= available * refusal)
+                    self.assertEqual(verdict.kind, "cleared" if fits else "refused")
 
     def test_skips_and_both_verdicts_include_the_one_percent_and_refusal_edges(self) -> None:
         guards = ChunkGuards(5, 3, 1300)
@@ -269,7 +386,68 @@ class Guard(unittest.TestCase):
     def test_counted_text_names_states_points_and_sum_or_none(self) -> None:
         self.assertEqual(counted_text(()), "counted none = 0")
         counted = (ResidentCollection("fictitious-a", 7, "retired"), ResidentCollection("fictitious-b", 11, "unrecorded"))
-        self.assertEqual(counted_text(counted), "counted fictitious-a (retired) 7, fictitious-b (unrecorded) 11 = 18")
+        self.assertEqual(counted_text(counted), "counted fictitious-a (retired) 7 points, fictitious-b (unrecorded) 11 points = 18")
+
+    def test_counted_text_shows_points_and_each_commitment_even_when_points_win(self) -> None:
+        rows = (
+            ResidentCollection("fictitious-live", 7, "live", reserved=19),
+            ResidentCollection("fictitious-build", 13, "building", held=11),
+            ResidentCollection("fictitious-empty", 0, "failed", held=0),
+        )
+        self.assertEqual(counted_text(rows), (
+            "counted fictitious-live (live) 19 (points 7, reserved 19), "
+            "fictitious-build (building) 13 (points 13, held 11), "
+            "fictitious-empty (failed) 0 (points 0, held 0) = 32"
+        ))
+
+    def test_held_builds_name_their_own_finish_and_retire_commands(self) -> None:
+        label = "corpus-2099-01-03"
+        name = "caselaw__" + label + "__fictitious-space"
+        sibling = sample.sample_name(name)
+        rows = (
+            ResidentCollection(name, 7, "building", held=17, lockfile=label),
+            ResidentCollection(sibling, 0, "failed", held=13, lockfile=label),
+            ResidentCollection("fictitious-idle", 11, "building"),
+            ResidentCollection("fictitious-failed", 5, "failed"),
+        )
+        fix = resident_fix(rows, live=None, command_path=COMMAND_PATH)
+        for generation, flag in ((name, ""), (sibling, " --sample")):
+            with self.subTest(generation=generation):
+                build = report.command(f"index build caselaw{flag} --lockfile {label}")
+                retire = report.command(f"index retire {generation}")
+                self.assertIn(
+                    f"{generation} (its build holds the room; finish it with {build} or free the room with {retire})",
+                    fix,
+                )
+        self.assertEqual(fix.count("its build holds the room"), 2)
+        self.assertNotIn("index retire fictitious-", fix)
+        self.assertNotIn("holds the room", resident_fix(rows[2:], live=None, command_path=COMMAND_PATH))
+
+    def test_matter_figures_show_only_ranked_ids_and_counts_then_how_to_free_room(self) -> None:
+        matters = tuple(room.Matter(f"fictitious-{i}", 97 - i, i + 1) for i in range(room.NAMED_MATTERS))
+        for size, others, other_chunks, unbound, unbound_chunks in (
+            (room.NAMED_MATTERS, 0, 0, 2, 17),
+            (2, 0, 0, 0, 0),
+            (room.NAMED_MATTERS, 3, 83, 4, 37),
+            (0, 0, 0, 0, 0),
+            (0, 0, 0, 3, 19),
+        ):
+            with self.subTest(size=size, others=others, unbound=unbound):
+                holdings = room.Holdings(matters[:size], others, other_chunks, unbound, unbound_chunks)
+                text = matters_text(holdings)
+                named = ", ".join(
+                    f"fictitious-{i} (chunks {97 - i}, documents {i + 1})" for i in range(size)
+                ) or "none"
+                figures, advice = text.split(". ", 1)
+                self.assertEqual(figures, (
+                    f"Matters by KB id: {named}; other matters {others}, chunks {other_chunks}; "
+                    f"unbound documents {unbound}, chunks {unbound_chunks}"
+                ))
+                self.assertEqual(advice, (
+                    "Removing a file from a matter in the frontend frees that binding's room if the file is also "
+                    "bound to another matter. A file's last holding and the room for an unbound file remain reserved "
+                    "until the document row leaves ready. No command does that yet. "
+                ))
 
     def test_resident_fix_groups_states_omits_live_and_names_the_stack_gc(self) -> None:
         counted = (

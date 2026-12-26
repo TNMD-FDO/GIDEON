@@ -18,7 +18,7 @@ from uuid import UUID
 
 from derivedstores_fake import empty_store_secrets, matters_generation
 from forms_harness import assert_logs_fix, command_form
-from test_corpus_install import NOW, ROOT, SITE_PATH
+from test_corpus_install import HOLDINGS, NOW, ROOT, SITE_PATH
 from test_derivedstores import os_reply, q_reply
 from test_engine_verify import models_text
 from test_index_record import LABEL, NAME, RENDERED, SPACE, row_for
@@ -85,6 +85,7 @@ class FakeHost(RealHost):
         self.targets: dict[str, tuple[str, ...]] = {"lexical": (self.old,), "dense": (self.old,)}
         self.jobs: dict[str, tuple[int, str]] = {}
         self.points: dict[str, int | None] = {self.name: 11, self.old: 7}
+        self.room = {"reserved_chunks": 0, "release_count": 0, "holds": []}
         self.site_text = (ROOT / "config/site.example.yaml").read_text() + "\nhardware_profile: 1x1v-1d\n"
         self.model_text = models_text()
         self.sibling_job: tuple[int, str] | None = None
@@ -192,6 +193,12 @@ class FakeHost(RealHost):
             event = f"job:{lock}"
             job = self.jobs.get(lock)
             data = job[0] if job is not None and job[1] in {"todo", "doing"} else ""
+        elif "FROM public.search_room" in sql:
+            event = "room"
+            data = self.room
+        elif "WITH holdings AS (" in sql:
+            event = "holdings"
+            data = HOLDINGS
         elif "ORDER BY collection, created_at, gen_id" in sql:
             code = self.event("resident-record")
             return subprocess.CompletedProcess(argv, code, "\n".join(json.dumps(asdict(row)) for row in self.rows.values()), "")
@@ -374,7 +381,7 @@ class Promote(unittest.TestCase):
         code, out, err = self.run_promote()
         self.assertEqual((code, err), (0, ""), out)
         line = next(line for line in out.splitlines() if line.startswith("memory:"))
-        expected = f"counted {OLD} (live) 7, {NAME} (built) 11, fictitious-outside (unrecorded) 5 = 23"
+        expected = f"counted {OLD} (live) 7 points, {NAME} (built) 11 points, fictitious-outside (unrecorded) 5 points = 23"
         self.assertEqual(line, f"memory: ok — {NAME}: {expected}; 23 ≤ serving ceiling {self.memory_ceiling()}")
         self.assertLess(out.index("aliases: ok"), out.index("memory: ok"))
         self.assertLess(out.index("memory: ok"), out.index("suite-part:"))
@@ -404,7 +411,7 @@ class Promote(unittest.TestCase):
                 out = self.refuse("memory", "resident chunks exceed the serving ceiling")
                 line = next(line for line in out.splitlines() if line.startswith("memory:"))
                 problem, fix = line.split(" Fix: ", 1)
-                self.assertIn(f"{self.host.name} (built) {self.host.points[self.host.name]}", problem)
+                self.assertIn(f"{self.host.name} (built) {self.host.points[self.host.name]} points", problem)
                 self.assertIn(f"= {self.memory_ceiling() + 1}; {self.memory_ceiling() + 1} ≤ serving ceiling {self.memory_ceiling()}", problem)
                 opening, rest = fix.split("The live generation", 1)
                 self.assertTrue(opening.startswith("Other resident collections: "))
@@ -424,6 +431,88 @@ class Promote(unittest.TestCase):
                 self.assertNotIn("gates:", out)
                 self.assertNotIn("flip:", out)
                 self.assert_untouched(before)
+
+    def assert_room_refusal(self, row: record.GenerationRow, kind: str, chunks: int) -> str:
+        """The exact points fit until the record's larger commitment is counted."""
+
+        ceiling = self.memory_ceiling()
+        live_points, points = 7, 3
+        candidate_points = ceiling - live_points - chunks + 1
+        self.host.rows[row.gen_id] = row
+        self.host.points = {NAME: candidate_points, OLD: live_points, row.gen_id: points}
+        self.assertLess(candidate_points + live_points + points, ceiling)
+        before = copy.deepcopy((self.host.rows, self.host.targets))
+        out = self.refuse("memory", "resident chunks exceed the serving ceiling")
+        line = next(line for line in out.splitlines() if line.startswith("memory:"))
+        problem = line.split(" Fix: ", 1)[0]
+        self.assertIn(f"{NAME} (built) {candidate_points} points", problem)
+        self.assertIn(f"{OLD} (live) {live_points} points", problem)
+        self.assertIn(f"{row.gen_id} ({row.state}) {chunks} (points {points}, {kind} {chunks})", problem)
+        self.assertIn(f"= {ceiling + 1}; {ceiling + 1} ≤ serving ceiling {ceiling}", problem)
+        self.assertNotIn("gates:", out)
+        self.assertNotIn("flip:", out)
+        self.assert_untouched(before)
+        return out
+
+    def test_memory_refuses_when_live_matters_reserves_more_than_its_points(self) -> None:
+        matter = matters_generation("fictitious-matter-space", "live")
+        reserved = 19
+        self.host.room["reserved_chunks"] = reserved
+        out = self.assert_room_refusal(matter, "reserved", reserved)
+        self.assertEqual(self.host.events.count("holdings"), 1)
+        self.assertIn("Matters by KB id: fictitious-kb (chunks 29, documents 3)", out)
+        self.assertIn("unbound documents 2, chunks 17", out)
+        self.assertLess(out.index("Other resident collections:"), out.index("Matters by KB id:"))
+        self.assertLess(out.index("Matters by KB id:"), out.index("Select a larger"))
+        self.assertIn("No command does that yet.", out)
+
+    def test_memory_refuses_when_another_generation_holds_more_than_its_points(self) -> None:
+        label = "corpus-2098-01-02"
+        name = generations.generation_name("caselaw", label, SPACE)
+        holder = replace(
+            built_row(name), state="building", built_at=None, dense_built_at=None,
+            corpus_lockfile=label, lockfiles=(label,),
+        )
+        held = 31
+        self.host.room["holds"] = [{"gen_id": name, "held_chunks": held, "read_points": 5}]
+        out = self.assert_room_refusal(holder, "held", held)
+        self.assertIn(report.command(f"index build caselaw --lockfile {label}"), out)
+        self.assertIn(report.command(f"index retire {name}"), out)
+        self.assertNotIn("holdings", self.host.events)
+
+    def test_memory_skips_the_holdings_read_for_live_matters_that_count_zero(self) -> None:
+        matter = matters_generation("fictitious-matter-space", "live")
+        self.host.rows[matter.gen_id] = matter
+        self.host.points[matter.gen_id] = 0
+        self.host.points[NAME] = self.memory_ceiling()
+        before = copy.deepcopy((self.host.rows, self.host.targets))
+        out = self.refuse("memory", "resident chunks exceed the serving ceiling")
+        self.assertIn(f"{matter.gen_id} (live) 0 (points 0, reserved 0)", out)
+        self.assertNotIn("holdings", self.host.events)
+        self.assert_untouched(before)
+
+    def test_holdings_failure_keeps_the_memory_refusal_and_leaves_the_aliases_and_record_alone(self) -> None:
+        matter = matters_generation("fictitious-matter-space", "live")
+        self.host.failures["holdings"] = 3
+        self.host.room["reserved_chunks"] = 29
+        out = self.assert_room_refusal(matter, "reserved", 29)
+        self.assertEqual(self.host.events.count("holdings"), 1)
+        self.assertEqual(out.count("The matters could not be listed."), 1)
+        self.assertIn("The live generation", out)
+        self.assertIn("Select a larger hardware_profile", out)
+        self.assertNotIn("Matters by KB id:", out)
+        self.assertNotIn("fictitious database diagnostic", out)
+
+    def test_memory_lists_matters_when_points_alone_exceed_the_ceiling(self) -> None:
+        matter = matters_generation("fictitious-matter-space", "live")
+        self.host.rows[matter.gen_id] = matter
+        self.host.points[matter.gen_id] = self.memory_ceiling()
+        before = copy.deepcopy((self.host.rows, self.host.targets))
+        out = self.refuse("memory", "resident chunks exceed the serving ceiling")
+        self.assertIn(f"(points {self.memory_ceiling()}, reserved 0)", out)
+        self.assertIn("Matters by KB id: fictitious-kb", out)
+        self.assertEqual(self.host.events.count("holdings"), 1)
+        self.assert_untouched(before)
 
     def test_memory_refusal_names_only_the_candidates_collection_as_retiring(self) -> None:
         """A live generation of another collection stays live through the flip."""

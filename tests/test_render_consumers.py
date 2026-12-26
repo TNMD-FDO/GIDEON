@@ -29,6 +29,10 @@ from gideon.host.render.opensearch import (
     OPENSEARCH_TURN_SECRET_NAME,
 )
 from gideon.host.render.owui import OwuiEnvArtifact
+from gideon.host.render.pgbackrest import (
+    REPOSITORY_PASSPHRASE_NAME,
+    PgBackRestEnvArtifact,
+)
 from gideon.host.render.searxng import SearxngEnvArtifact
 from gideon.host.render.services import declared_sources
 from gideon.host.render.worker import (
@@ -42,6 +46,7 @@ ROOT = Path(__file__).resolve().parent.parent
 EXAMPLE = ROOT / "config/site.example.yaml"
 SECOND = ROOT / "tests/fixtures/site/second-office.yaml"
 SECRETS = {
+    REPOSITORY_PASSPHRASE_NAME: FIXED_SECRETS[REPOSITORY_PASSPHRASE_NAME],
     "ldap_bind_password": "bind-password",
     "postgres_openwebui_password": "postgres-password",
     "gideon_admin_password": "admin-password",
@@ -117,6 +122,7 @@ class ConsumerMap(unittest.TestCase):
         self.assertEqual(gpu["engine_api_key"], SecretConsumers(("gideon-generator", "gideon-api"), ()))
         self.assertEqual(gpu["gideon_api_key"], SecretConsumers(("gideon-api",), ("open-webui",)))
         for consumers in (gpu, second, no_gpu):
+            self.assertEqual(consumers[REPOSITORY_PASSPHRASE_NAME], SecretConsumers((), ("postgres",)))
             self.assertEqual(
                 consumers[READER_SECRET_NAME],
                 SecretConsumers((WORKER_SERVICE_NAME,), ()),
@@ -187,6 +193,9 @@ class ConsumerMap(unittest.TestCase):
     def test_secret_declarations_equal_the_names_read_by_each_env_emitter(self) -> None:
         leftover = inputs(secrets={**SECRETS, "proxy_auth": "proxy-user:proxy-password"})
         cases = (
+            (inputs(), PgBackRestEnvArtifact()),
+            (inputs(SECOND), PgBackRestEnvArtifact()),
+            (inputs(no_gpu=True), PgBackRestEnvArtifact()),
             (inputs(), OwuiEnvArtifact()),
             (inputs(SECOND), OwuiEnvArtifact()),
             (inputs(no_gpu=True), OwuiEnvArtifact()),

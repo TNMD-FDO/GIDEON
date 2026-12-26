@@ -37,7 +37,15 @@ from gideon.host import (
 )
 from gideon.host.corpus import cut, watch
 from gideon.host.corpus import install as corpus_install
-from gideon.host.index import build, gc, inventory, promote, reseed, retire
+from gideon.host.index import (
+    build,
+    gc,
+    inventory,
+    levelcommand,
+    promote,
+    reseed,
+    retire,
+)
 from gideon.host.render import command as render_command
 from gideon.host.report import GIDEON_PASSTHROUGH_CHILD, refusal
 
@@ -234,6 +242,10 @@ def run_index_retire(args: argparse.Namespace) -> int:
 
 def run_index_report(args: argparse.Namespace) -> int:
     return _guarded("index report", inventory.run_index_report, args)
+
+
+def run_index_level(args: argparse.Namespace) -> int:
+    return _guarded(levelcommand.COMMAND_PATH, levelcommand.run_index_level, args)
 
 
 def run_index_gc(args: argparse.Namespace) -> int:

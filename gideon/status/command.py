@@ -16,9 +16,7 @@ from gideon.host.report import Problem, one_line, refusal
 from gideon.host.sysio import PathLike, RealHost
 from gideon.improvement import (
     candidatesfile,
-    candidateswait,
     proposals,
-    ratings,
     triggers,
 )
 from gideon.improvement import sections as improvement_sections
@@ -92,22 +90,15 @@ def _status_context(
     if loaded.errors or loaded.registry is None:
         return Problem(_REGISTRY_PROBLEM, triggers.REGISTRY_FIX)
 
-    def query(sql: str) -> tuple[str, ...] | Problem:
-        return improvement_sections.read_rows(host, rendered_dir, sql)
-
-    return improvement_sections.Context(
-        host=host,
+    return proposals.report_context(
+        host,
         checkout_root=checkout_root,
         rendered_dir=rendered_dir,
         registry=loaded.registry,
         build_box=build_box,
-        query=query,
-        feedback=improvement_sections.once(
-            ratings.source(host, site_path, query, now, owui_client_factory).read
-        ),
-        candidates=improvement_sections.once(
-            candidateswait.source(host, candidates_path, site_path, now).read
-        ),
+        site_path=site_path,
+        candidates_path=candidates_path,
+        client_factory=owui_client_factory,
         now=now,
     )
 

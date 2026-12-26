@@ -18,6 +18,11 @@ from gideon.worker import sectionforms
 
 FIXTURE = Path(__file__).parent / "fixtures" / "turn" / "rendered-citation.json"
 NO_ANCHOR = citation.MentionPincite("unpinciteable", "no_anchor", "passage", None)
+INVALID_FAMILY_NAMES: tuple[object, ...] = (
+    "Quillwhistle", ("Quillwhistle", None), {}, 1, False, [], ["Quillwhistle"],
+    ["Quillwhistle", None, None], [None, None], ["", None], [None, " \t"],
+    [1, None], [None, False], [["Quillwhistle"], None],
+)
 # The format's published caselaw examples, each a recorded form's expected text.
 CASELAW_EXAMPLES = (
     "United States v. Burris, 912 F.3d 386, 397 (6th Cir. 2019) (en banc) [3]",
@@ -42,7 +47,10 @@ class RenderedCitation(unittest.TestCase):
         return citation.CitationHit(**(facts | {
             "decided_date": date.fromisoformat(decided) if decided is not None else None,
             "reporter_cites": tuple(facts["reporter_cites"]),
-            "risk": citation.RiskSignal(**risk) if risk is not None else None,
+            "family_names": citation.read_family_names(facts.get("family_names")),
+            "risk": citation.RiskSignal(**(risk | {
+                "family_names": citation.read_family_names(risk.get("family_names")),
+            })) if risk is not None else None,
         }))
 
     def mention(self, form: str) -> citation.MentionPincite | None:
@@ -68,7 +76,7 @@ class RenderedCitation(unittest.TestCase):
 
     def test_recorded_citations(self) -> None:
         self.assertEqual(citation.CITATION_FORMAT, self.fixture["citation_format"])
-        self.assertEqual(citation.CITATION_FORMAT, 16)
+        self.assertEqual(citation.CITATION_FORMAT, 17)
         for form, example in self.fixture["examples"].items():
             with self.subTest(form=form):
                 hit = self.hit(form)
@@ -625,7 +633,7 @@ class SourceParty(unittest.TestCase):
             "first named, lost commas": ("John Beacon Mary Beacon", False, "Beacon"),
             "first named, ampersand": ("Beacon, Warden & Mary Lantern", False, "Beacon"),
         }
-        self.assertEqual(citation.PARTY_READINGS, tuple(cases))
+        self.assertEqual(citation.PARTY_READINGS, (*cases, "reduced, the reporter's capitals"))
         for reason, (party, united_states, shown) in cases.items():
             with self.subTest(reason=reason):
                 self.assertEqual(citation.read_party(party, united_states), (shown or party, reason))
@@ -861,6 +869,146 @@ class SourceParty(unittest.TestCase):
                 self.assertEqual(citation.read_party(party, False), (party, "one word"))
                 self.assertEqual(citation.read_party(party, True), (party, "one word"))
                 self.assertEqual(citation.source_party(party), "")
+
+
+class ReporterFamilyNames(unittest.TestCase):
+    def test_record_pair_shapes(self) -> None:
+        self.assertIsNone(citation.read_family_names(None))
+        for value, expected in (
+            (["Quillwhistle", "Mosswicket"], ("Quillwhistle", "Mosswicket")),
+            ([None, "Mosswicket"], (None, "Mosswicket")),
+            (["Quill Whistle", None], ("Quill Whistle", None)),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(citation.read_family_names(value), expected)
+        for invalid in INVALID_FAMILY_NAMES:
+            with self.subTest(value=invalid), self.assertRaises(ValueError) as caught:
+                citation.read_family_names(invalid)
+            self.assertNotIn("Quillwhistle", str(caught.exception))
+
+    def test_capitals_supply_the_family_name_for_the_five_whole_party_readings(self) -> None:
+        cases = (
+            ("Fictitious Quillwhistle", "no given name", "QUILLWHISTLE", "Quillwhistle"),
+            ("John Bureau", "entity word", "Bureau", "Bureau"),
+            ("Garcia Quillwhistle", "family name first", "Quillwhistle", "Quillwhistle"),
+            ("John Quillwhistle Mary Mosswicket", "second name", "Mosswicket", "Mosswicket"),
+            ("Fable Quillwhistle Frostwick Mosswicket Thistlewick", "long", "Mosswicket Thistlewick", "Mosswicket Thistlewick"),
+        )
+        self.assertEqual(citation._FAMILY_NAME_READINGS, {reading for _, reading, _, _ in cases})
+        for party, reading, family, expected in cases:
+            with self.subTest(party=party):
+                self.assertEqual(citation.read_party(party, False), (party, reading))
+                self.assertEqual(citation.read_party(party, False, family), (expected, "reduced, the reporter's capitals"))
+                self.assertEqual(citation.read_party(party, False, "Absentquill"), (party, reading))
+
+    def test_capitals_leave_the_other_readings_to_the_rule(self) -> None:
+        for party, united_states, family, reading in (
+            ("John Quillwhistle Mosswicket", False, "Quillwhistle", "reduced"),
+            ("Fictitious Quillwhistle Mosswicket", True, "Quillwhistle", "reduced, the United States opposite"),
+            ("Dr. Fictitious Quillwhistle", False, "Fictitious", "reduced, a title first"),
+            ("John Quillwhistle (99-4242) & Mary Mosswicket", False, "Mosswicket", "first named, docket numbers"),
+            ("John Quillwhistle a/k/a Jack Mosswicket", False, "Mosswicket", "first named, alias"),
+            ("John Quillwhistle and Mary Mosswicket", False, "Mosswicket", "first named, and"),
+            ("In re Fictitious Quillwhistle", False, "Quillwhistle", "proceeding"),
+            ("Fictitious Quillwhistle & Mosswicket", False, "Mosswicket", "ampersand"),
+            ("Fictitious Quillwhistle of Mosswicket", False, "Mosswicket", "connective"),
+            ("Fictitious QUILLWHISTLE", False, "QUILLWHISTLE", "capitals"),
+            ("United States", False, "States", "entity word"),
+        ):
+            with self.subTest(party=party):
+                baseline = citation.read_party(party, united_states)
+                self.assertEqual(baseline[1], reading)
+                self.assertEqual(citation.read_party(party, united_states, family), baseline)
+
+    def test_whole_consecutive_words_suffix_and_particle(self) -> None:
+        for party, family, shown in (
+            ("Fictitious Quillwhistle Mosswicket", "Quill", None),
+            ("Fictitious Quillwhistle Frostwick Mosswicket", "Quillwhistle Mosswicket", None),
+            ("Quillwhistle Fictitious", "Quillwhistle", None),
+            ("Quillwhistle Fictitious Quillwhistle", "Quillwhistle", None),
+            ("Fictitious Van der Quillwhistle", "Quillwhistle", None),
+            ("John Quillwhistle Mills, Jr.", "MILLS", "Mills"),
+            ("Van Quillwhistle Mosswicket", "Quillwhistle", None),
+            ("Van Quillwhistle Mosswicket", "Van Quillwhistle", None),
+            ("Fictitious van Quillwhistle Mosswicket", "Mosswicket", "Mosswicket"),
+        ):
+            with self.subTest(party=party, family=family):
+                expected = (shown, "reduced, the reporter's capitals") if shown else citation.read_party(party, False)
+                self.assertEqual(citation.read_party(party, False, family), expected)
+
+    def test_a_company_phrase_keeps_its_party_whole_whatever_the_capitals(self) -> None:
+        party = "Reed Elsevier"
+        self.assertEqual(citation.read_party(party, False), (party, "company named for a person"))
+        self.assertEqual(citation.read_party(party, False, "Elsevier"), (party, "company named for a person"))
+
+    def test_a_listed_family_name_before_the_capitals_keeps_two_family_names(self) -> None:
+        for party, family, shown in (
+            ("Maria Trujillo Quillwhistle", "Quillwhistle", None),
+            ("Trujillo Quillwhistle", "Quillwhistle", "Quillwhistle"),
+            ("Maria Trujillo Quillwhistle", "Trujillo Quillwhistle", "Trujillo Quillwhistle"),
+            ("Frostwick Mosswicket Frostwick Quillwhistle", "Quillwhistle", None),
+        ):
+            with self.subTest(party=party, family=family):
+                whole = citation.read_party(party, False)
+                self.assertIn(whole, {(party, "family name first"), (party, "second name")})
+                expected = (shown, "reduced, the reporter's capitals") if shown else whole
+                self.assertEqual(citation.read_party(party, False, family), expected)
+
+    def test_an_entity_words_capitals_need_a_persons_words_around_them(self) -> None:
+        for party, family, shown in (
+            ("John Quillwhistle Mills", "Mills", "Mills"),
+            ("Warden Fictitious Quillwhistle", "Quillwhistle", "Quillwhistle"),
+            ("John Quillwhistle Trustee", "Quillwhistle", "Quillwhistle"),
+            ("Sgt. Mills", "Mills", "Mills"),
+            ("Sergeant Mills", "Mills", "Mills"),
+            ("Sgt Mills", "Mills", None),
+            ("United Mills", "Mills", None),
+            ("John Mills P. C.", "Mills", None),
+            ("Fictitious Mills", "Mills", None),
+            ("U.S. Bank", "Bank", None),
+            ("New Quillwhistle", "Quillwhistle", None),
+            ("John Quillwhistle Living Trust", "Quillwhistle", None),
+            ("John Quillwhistle Church List", "Quillwhistle Church", None),
+            ("John Quillwhistle Brewing Co.", "Quillwhistle", None),
+            ("Fictitious Quillwhistle LLC", "LLC", None),
+            ("Quillwhistle S.P.A. Frostwick Mosswicket Thistlewick", "Frostwick", None),
+        ):
+            with self.subTest(party=party):
+                whole = citation.read_party(party, False)
+                self.assertIn(whole[1], {"entity word", "long"})
+                expected = (shown, "reduced, the reporter's capitals") if shown else whole
+                self.assertEqual(citation.read_party(party, False, family), expected)
+
+    def test_caption_sides_keep_their_own_names_through_the_caption_step(self) -> None:
+        for name, names, caption, party in (
+            ("Fictitious Quillwhistle, Plaintiff v. Fictitious Mosswicket, Defendant", ("Quillwhistle", "Mosswicket"),
+             "Quillwhistle v. Mosswicket", "Quillwhistle"),
+            ("United States of America, Plaintiff v. John Bureau, Defendant", ("States", "Bureau"),
+             "United States v. Bureau", "Bureau"),
+            ("Fictitious Quillwhistle v. United States", ("Quillwhistle", "States"),
+             "Quillwhistle v. United States", "Quillwhistle"),
+            ("State v. Fictitious Mosswicket", (None, "Mosswicket"), "State v. Mosswicket", "Mosswicket"),
+            ("Fictitious Quillwhistle v. Fictitious Mosswicket", (None, "Mosswicket"),
+             "Fictitious Quillwhistle v. Mosswicket", "Fictitious Quillwhistle"),
+            ("Fictitious Quillwhistle v. Fictitious Mosswicket", ("Mosswicket", "Quillwhistle"),
+             "Fictitious Quillwhistle v. Fictitious Mosswicket", "Fictitious Quillwhistle"),
+            ("In re John Bureau", ("Bureau", None), "In re John Bureau", "In re John Bureau"),
+            ("Fictitious Quillwhistle", ("Quillwhistle", None), "Fictitious Quillwhistle", "Fictitious Quillwhistle"),
+            ("Fictitious Quillwhistle v.", ("Quillwhistle", None), "Fictitious Quillwhistle", "Fictitious Quillwhistle"),
+        ):
+            with self.subTest(name=name, names=names):
+                self.assertEqual(citation._read_caption(name, names), (caption, party))
+                self.assertEqual(citation.source_party(name, names), party)
+
+    def test_risk_uses_the_named_cases_pair_and_repr_omits_it(self) -> None:
+        risk = citation.RiskSignal("negative", "pattern", "overruled", "none", "United States v. John Bureau",
+                                   "6th Cir.", 2099, family_names=(None, "Bureau"))
+        self.assertEqual(citation.render_risk(risk), "(overruled — see Bureau, 6th Cir. 2099)")
+        self.assertEqual(citation.render_risk(replace(risk, actor=True)), "(overruled by Bureau, 6th Cir. 2099)")
+        self.assertNotIn("Bureau", repr(risk))
+        hit = replace(fictitious_hit(), family_names=("Quillwhistle", "Mosswicket"), risk=risk)
+        for name in ("Quillwhistle", "Mosswicket", "Bureau", "family_names"):
+            self.assertNotIn(name, repr(hit))
 
 
 def fictitious_hit() -> citation.CitationHit:

@@ -6,6 +6,7 @@ from dataclasses import replace
 from gideon.turn.config import OverrideRefusal, effective_config
 from gideon.turn.fusion import LegHit, PinnedHit, PoolEntry, fuse
 from gideon.turn.latercopy import LaterCopy, substitute
+from gideon.turn.matterlegs import MatterSeat
 from gideon.turn.tier import Jurisdiction, authority_tier
 
 JURISDICTION = Jurisdiction(("fixture-scotus",), ("fixture-circuit",), (), ())
@@ -26,7 +27,103 @@ def tier_for(hit: LegHit) -> str:
     return authority_tier("caselaw", hit.court, hit.precedential, JURISDICTION)
 
 
+def matter_seat(rank: int) -> MatterSeat:
+    return MatterSeat(
+        f"fixture-upload-{rank}", rank, f"fixture-hash-{rank}", ("fixture-grant",), "fixture-document", "heading",
+    )
+
+
 class Fusion(unittest.TestCase):
+    def test_matter_seats_displace_voting_hits_without_voting_or_reordering_the_pool(self) -> None:
+        """Reserved seats take a cut priority and preserves the surviving corpus order."""
+        seats = (matter_seat(1), matter_seat(2), matter_seat(3))
+        baseline = fuse(CROSS_LEG_CLUSTER, tier_for=tier_for, rrf_k=5, boilerplate_weight=1, collapse=False, pool_cap=3)
+        for kwargs in ({"matter_seats": seats}, {"matter_reservation": 2}):
+            with self.subTest(kwargs=kwargs):
+                self.assertEqual(fuse(
+                    CROSS_LEG_CLUSTER, tier_for=tier_for, rrf_k=5, boilerplate_weight=1, collapse=False,
+                    pool_cap=3, **kwargs,
+                ), baseline)
+        result = fuse(
+            CROSS_LEG_CLUSTER, tier_for=tier_for, rrf_k=5, boilerplate_weight=1, collapse=False, pool_cap=3,
+            matter_seats=seats, matter_reservation=2,
+        )
+        corpus, first, second = result.entries
+        self.assertEqual(corpus, baseline.entries[0])
+        for rank, entry in enumerate((first, second), 1):
+            seat = seats[rank - 1]
+            self.assertEqual(entry, PoolEntry(
+                seat.chunk_id, rank + 1, 0.0, (), seat.dupe_cluster, False, "matter", rank=rank + 1, matter_rank=rank,
+            ))
+            self.assertEqual(entry.to_wire()["reserved"], "matter")
+            self.assertEqual(entry.to_wire()["matter_rank"], rank)
+        self.assertEqual(result.counts, {
+            **baseline.counts, "union": 6, "after_collapse": 6, "cut": 3,
+            "matter_kept": 2, "matter_cut": 0, "matter_collapsed": 0, "matter_apart": 0,
+        })
+
+    def test_cap_holds_pins_then_controlling_then_matter_by_rank_before_voting_hits(self) -> None:
+        pin, controlling, voting = CROSS_LEG_CLUSTER["dense"]
+        first, second = matter_seat(1), matter_seat(2)
+        for cap, expected in (
+            (1, [pin.chunk_id]),
+            (2, [pin.chunk_id, controlling.chunk_id]),
+            (3, [pin.chunk_id, controlling.chunk_id, first.chunk_id]),
+            (4, [pin.chunk_id, controlling.chunk_id, second.chunk_id, first.chunk_id]),
+            (5, [pin.chunk_id, controlling.chunk_id, voting.chunk_id, second.chunk_id, first.chunk_id]),
+        ):
+            with self.subTest(cap=cap):
+                result = fuse(
+                    {"dense": [voting, controlling]}, tier_for=tier_for, rrf_k=5, boilerplate_weight=1,
+                    collapse=False, pool_cap=cap, pins=[PinnedHit(pin, 0)], reservation=1,
+                    controlling_hits=[controlling], controlling_reservation=1,
+                    matter_seats=(second, first), matter_reservation=2,
+                )
+                self.assertEqual([entry.chunk_id for entry in result.entries], expected)
+                self.assertEqual(result.counts["matter_kept"], int(cap >= 3) + int(cap >= 4))
+                self.assertEqual(result.counts["matter_cut"], int(cap < 3) + int(cap < 4))
+                self.assertEqual(result.counts["reserved_cut"], int(cap < 2))
+
+    def test_matter_collapse_is_separate_from_corpus_promotion_and_inheritance(self) -> None:
+        controlling = CROSS_LEG_CLUSTER["dense"][1]
+        first = replace(matter_seat(1), dupe_cluster=controlling.dupe_cluster)
+        copy = replace(matter_seat(2), dupe_cluster=first.dupe_cluster)
+        for survivor, count in (("fixture-other", "reserved_promoted"), ("fixture-circuit", "reserved_inherited")):
+            lexical = replace(CROSS_LEG_CLUSTER["lexical"][0], court=survivor)
+            for collapse in (True, False):
+                with self.subTest(court=survivor, collapse=collapse):
+                    result = fuse(
+                        {"lexical": [lexical]}, tier_for=tier_for, rrf_k=5, boilerplate_weight=1, collapse=collapse,
+                        pool_cap=4, controlling_hits=[controlling], controlling_reservation=1,
+                        matter_seats=(first, copy), matter_reservation=2,
+                    )
+                    matters = [entry for entry in result.entries if entry.reserved == "matter"]
+                    self.assertEqual([entry.chunk_id for entry in matters],
+                                     [first.chunk_id] if collapse else [first.chunk_id, copy.chunk_id])
+                    self.assertTrue(all(entry.controlling_rank is None for entry in matters))
+                    self.assertEqual(result.counts[count], int(collapse))
+                    self.assertEqual(result.counts["reserved"], 1)
+                    self.assertEqual(result.counts["matter_collapsed"], int(collapse))
+                    self.assertEqual(result.counts["matter_kept"], len(matters))
+                    self.assertEqual(result.counts["after_collapse"], 2 if collapse else 4)
+                    self.assertEqual(result.counts["cut"], 0)
+
+    def test_chunk_id_collision_keeps_the_corpus_entry_and_counts_the_seat_apart(self) -> None:
+        hit = CROSS_LEG_CLUSTER["dense"][0]
+        collision = replace(matter_seat(1), chunk_id=hit.chunk_id)
+        result = fuse(
+            {"dense": [hit]}, tier_for=tier_for, rrf_k=5, boilerplate_weight=1, collapse=True, pool_cap=1,
+            matter_seats=(collision,), matter_reservation=1,
+        )
+        entry, = result.entries
+        self.assertIsNone(entry.matter_rank)
+        self.assertEqual(entry.dupe_cluster, hit.dupe_cluster)
+        self.assertEqual(entry.leg_ranks, (("dense", hit.rank),))
+        self.assertEqual(result.counts, {
+            "union": 1, "after_collapse": 1, "weighted": 0, "cut": 0, "pinned": 0, "pinned_cut": 0,
+            **NO_CONTROLLING_COUNTS, "matter_kept": 0, "matter_cut": 0, "matter_collapsed": 0, "matter_apart": 1,
+        })
+
     def test_carried_reservation_is_a_word_without_a_new_wire_key(self) -> None:
         entry = PoolEntry("fixture-chunk", 1, 0.0, (), "fixture-cluster", False, "persuasive", rank=1)
         self.assertFalse(entry.carried)
@@ -50,6 +147,8 @@ class Fusion(unittest.TestCase):
         cap = config["exact_object_cap"]
         reservation = config["reservations.exact_object"]
         controlling_reservation = config["reservations.controlling"]
+        matter_reservation = config["reservations.matter"]
+        seats = [matter_seat(rank) for rank in range(1, matter_reservation + 1)]
         pins = [
             PinnedHit(LegHit(
                 f"fixture-pin-{index}-{rank}", rank, f"fixture-pin-cluster-{index}-{rank}", False,
@@ -67,11 +166,13 @@ class Fusion(unittest.TestCase):
             {}, tier_for=tier_for, rrf_k=config["rrf.k"], boilerplate_weight=config["boilerplate_weight"],
             collapse=config["collapse"] == "on", pool_cap=config["pool_cap"], pins=pins, reservation=reservation,
             controlling_hits=controlling, controlling_reservation=controlling_reservation,
+            matter_seats=seats, matter_reservation=matter_reservation,
         )
 
-        self.assertLessEqual(cap * reservation + controlling_reservation, config["pool_cap"])
+        self.assertLessEqual(cap * reservation + controlling_reservation + matter_reservation, config["pool_cap"])
         self.assertEqual(result.counts["pinned"], len(pins))
         self.assertEqual(result.counts["reserved"], len(controlling))
+        self.assertEqual(result.counts["matter_kept"], len(seats))
         self.assertEqual(result.counts["cut"], 0)
 
     def test_equal_voice_and_one_entry_for_a_chunk_returned_by_both_legs(self) -> None:
@@ -89,7 +190,7 @@ class Fusion(unittest.TestCase):
         self.assertEqual(result.entries[0].to_wire(), {
             "chunk_id": shared.chunk_id, "pool_rank": 1, "rank": 1, "score": 2 / 7, "stage2_score": None,
             "leg_ranks": {"dense": 2, "lexical": 2}, "dupe_cluster": shared.dupe_cluster, "boilerplate": False, "authority_tier": "scotus",
-            "pinned": False, "object": None, "reserved": None, "controlling_rank": None,
+            "pinned": False, "object": None, "reserved": None, "controlling_rank": None, "matter_rank": None,
         })
         self.assertEqual([entry.authority_tier for entry in result.entries[1:]], ["circuit_published", "persuasive"])
 

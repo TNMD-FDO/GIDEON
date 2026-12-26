@@ -13,6 +13,8 @@ Reader = Callable[[Path, Path, Limits], None]
 READERS: Final[Mapping[str, str]] = MappingProxyType({
     "text": "gideon.parse.text:read_path",
     "sheet": "gideon.parse.sheet:read_path",
+    "pdf": "gideon.parse.pdf:read_path",
+    "zip": "gideon.parse.archive:read_path",
     "filetype": "gideon.parse.filetype:read_path",
 })
 

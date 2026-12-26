@@ -141,6 +141,7 @@ from gideon.host.render.owui import (
     owui_secret_names,
     webui_origin,
 )
+from gideon.host.render.pgbackrest import REPOSITORY_PASSPHRASE_NAME
 from gideon.host.render.qdrant import (
     QDRANT_SECRET_NAME,
     QDRANT_SERVICE_NAME,
@@ -338,7 +339,7 @@ class Compose(unittest.TestCase):
         assert target is not None
         services = mapping(ci_compose_document(render_inputs)["services"])
         cases = (
-            (PostgresService(), {"volumes", "command", "networks"}),
+            (PostgresService(), {"volumes", "command", "networks", "env_file"}),
             (OpenWebuiService(), {"env_file", "environment", "volumes", "ports"}),
             (QdrantService(), {"volumes", "networks"}),
             (OpensearchService(), {"volumes", "environment", "networks"}),
@@ -354,6 +355,7 @@ class Compose(unittest.TestCase):
                 )
 
         postgres = mapping(services[PostgresService.name])
+        self.assertNotIn("env_file", postgres)
         self.assertEqual(postgres["volumes"], [f"{CI_ROOT}/postgres:/var/lib/postgresql"])
         self.assertEqual(postgres["networks"], [NETWORK_NAME])
         self.assertEqual(
@@ -946,6 +948,7 @@ class Compose(unittest.TestCase):
         self.assertEqual(CI_SECRET_NAMES, owui_secret_names(inputs(), directory=False))
         self.assertIn(EXTRACTION_SECRET_NAME, CI_SECRET_NAMES)
         self.assertIn(QDRANT_SECRET_NAME, CI_SECRET_NAMES)
+        self.assertNotIn(REPOSITORY_PASSPHRASE_NAME, CI_SECRET_NAMES)
 
     def test_empty_hook_key_refuses_with_the_siblings_own_recovery_not_productions(self) -> None:
         base = inputs()
@@ -1015,7 +1018,7 @@ class Compose(unittest.TestCase):
             ):
                 self.assertIn(local, result.created)
                 self.assertIn(f"{CI_SECRETS_DIR}/{local}", host.files)
-            for shared in (ENGINE_SECRET_NAME, EMBED_SECRET_NAME, RERANK_SECRET_NAME):
+            for shared in (ENGINE_SECRET_NAME, EMBED_SECRET_NAME, RERANK_SECRET_NAME, REPOSITORY_PASSPHRASE_NAME):
                 self.assertIn(shared, CI_SKIPPED_SECRETS)
                 self.assertNotIn(shared, result.created)
                 self.assertNotIn(f"{CI_SECRETS_DIR}/{shared}", host.files)

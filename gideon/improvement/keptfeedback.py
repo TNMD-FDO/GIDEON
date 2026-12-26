@@ -60,16 +60,12 @@ def read(query: Callable[[str], tuple[str, ...] | Problem], now: float, days: in
     lines = query(statement(now, days))
     if isinstance(lines, Problem):
         return lines
-    records: list[FeedbackRecord] = []
     cutoff = int(sections.window_cutoff(now))
-    skipped = 0
-    for line in lines:
-        record = _decode(line)
-        if record is not None:
-            records.append(record)
-            continue
+
+    def count_unreadable(line: str) -> bool:
         columns = line.split("|")
         stamp = _epoch_second(columns[4]) if len(columns) > 4 else None
-        if stamp is None or stamp >= cutoff:
-            skipped += 1
-    return FeedbackReading(tuple(records), skipped)
+        return stamp is None or stamp >= cutoff
+
+    records, skipped = sections.parse_lenient(lines, _decode, count_unreadable=count_unreadable)
+    return FeedbackReading(records, skipped)

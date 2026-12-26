@@ -496,7 +496,7 @@ class UpgradeProgress(unittest.TestCase):
             ("Before the rollback", "preconditions"),
             ("Safety backup", "safety"),
             (f"Switch back to {PREVIOUS}", "audit-intent"),
-            ("Restore", "restore"),
+            ("Restore", "render"),
             (f"Apply {PREVIOUS}", "apply"),
         )
         for width in (40, 80, 120, 220):
@@ -512,7 +512,7 @@ class UpgradeProgress(unittest.TestCase):
                     self.assertEqual(err.getvalue(), "")
                     self.assertEqual(host.streamed, [
                         ((PYTHON, "-m", "gideon", *args), CHECKOUT)
-                        for args in (_RESTORE_ARGS, ("apply",), ("engine", "verify"))
+                        for args in (("render",), _RESTORE_ARGS, ("apply",), ("engine", "verify"))
                     ])
                     self.assertIn(((PYTHON, "-m", "gideon", "--version"), CHECKOUT, False), host.calls)
 
@@ -570,7 +570,7 @@ class UpgradeProgress(unittest.TestCase):
                 self.assertEqual(host.streamed, [])
                 expected_children = [("apply",), ("engine", "verify")]
                 if path == "restoring":
-                    expected_children.insert(0, _RESTORE_ARGS)
+                    expected_children[:0] = [("render",), _RESTORE_ARGS]
                 self.assertEqual(
                     [argv[3:] for argv, _, passthrough in host.calls if passthrough], expected_children,
                 )
@@ -578,6 +578,7 @@ class UpgradeProgress(unittest.TestCase):
                 self.assertEqual(details["wrappers"], "skipped (not the build box)")
                 if path != "restoring":
                     self.assertTrue(details["stop"].startswith("skipped"))
+                    self.assertTrue(details["render"].startswith("skipped"))
                     self.assertTrue(details["restore"].startswith("skipped"))
                 if path == "checkout-only":
                     self.assertTrue(details["units"].startswith("skipped"))

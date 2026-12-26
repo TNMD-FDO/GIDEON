@@ -17,6 +17,8 @@ from typing import Any
 from unittest.mock import Mock
 
 from gideon.casecite.found import CiteForm, CiteKind
+from gideon.extraction.contract import ObjectType
+from gideon.extraction.grammar import extract
 from gideon.turn import citation, freeform, history, hold, quotes
 from gideon.turn.details import DateValue, DetailValue, NumberValue
 from gideon.turn.kinds import read_user_details
@@ -28,6 +30,7 @@ from gideon.turn.objects import (
 )
 
 FIXTURE = Path(__file__).parent / "fixtures" / "turn" / "freeform-rule.json"
+RULE_2_CASE_COUNT = 62
 
 
 def fictitious_hit() -> citation.CitationHit:
@@ -71,8 +74,23 @@ class FreeformRule(unittest.TestCase):
     def test_recorded_cases_match_the_reading_of_each_sentence(self) -> None:
         fixture = json.loads(FIXTURE.read_text(encoding="utf-8"))
         self.assertEqual(freeform.FREEFORM_RULE, fixture["version"])
-        for case in fixture["cases"]:
+        self.assert_recorded_cases(fixture["cases"], freeform.EASED_TYPES)
+
+    def test_rule_two_cases_keep_their_readings_with_no_eased_types(self) -> None:
+        fixture = json.loads(FIXTURE.read_text(encoding="utf-8"))
+        self.assertGreater(len(fixture["cases"]), RULE_2_CASE_COUNT)
+        self.assert_recorded_cases(fixture["cases"][:RULE_2_CASE_COUNT], ())
+
+    def assert_recorded_cases(self, cases: list[dict[str, Any]], eased_types: tuple[ObjectType, ...]) -> None:
+        for case in cases:
             with self.subTest(case=case["name"]):
+                for text in (case["line"], *case.get("passages", {}).values()):
+                    if any(f"18 U.S.C. §§ 922 and 924, {tail}" in text for tail in (
+                        "120 to 150 months", "120–150 months",
+                    )):
+                        self.assertLessEqual(
+                            {"120", "150"}, {obj.text for obj in extract(text) if obj.type == "statute" and obj.key},
+                        )
                 messages = tuple((message["text"], _findings(message["findings"])) for message in case["users"])
                 question, *prior = [text for text, _ in messages] or [""]
                 details = read_user_details(question, tuple(history.HistoryEntry("user", text) for text in prior))
@@ -81,7 +99,7 @@ class FreeformRule(unittest.TestCase):
                 evidence = freeform.build_citation_evidence(messages, details, hits=tuple(
                     (hit, tuple(freeform.CitedCase(**record) for record in cited_cases.get(str(number), ())))
                     for number, hit in hits.items()
-                ))
+                ), eased_types=eased_types)
                 sentences = _sentences(case["line"], hits)
                 quotation_readings = tuple(quotes.read_quotations(pieces, hits) for pieces in sentences)
                 expected = case["expected"]
@@ -246,6 +264,122 @@ class FreeformRule(unittest.TestCase):
             for module in modules:
                 with self.subTest(module=module):
                     self.assertTrue(module in allowed or module.partition(".")[0] in sys.stdlib_module_names)
+
+
+class AuthorityNumbers(unittest.TestCase):
+    """The free-citation check's comparison of section and rule numbers."""
+
+    def test_keyed_numbers_follow_the_type_and_its_key(self) -> None:
+        cases: tuple[tuple[str, ObjectType, freeform._AuthorityNumber], ...] = (
+            ("18 U.S.C. § 3663A(b)", "statute", ("section", "3663a")),
+            ("18 U.S.C. § 1234–56A", "statute", ("section", "1234-56a")),
+            ("28 C.F.R. § 35.130(a)", "regulation", ("section", "35.130")),
+            ("18 U.S.C. App. II, § 3(a)", "appendix_statute", ("section", "3")),
+            ("Fed. R. Crim. P. 32.1(a)", "court_rule", ("rule", "32.1")),
+            ("§ 2254 Rule 6(a)", "habeas_rule", ("rule", "6")),
+            ("Sup. Ct. R. 14.1(a)", "scotus_rule", ("rule", "14")),
+        )
+        for text, kind, expected in cases:
+            with self.subTest(text=text):
+                objects = extract(text)
+                obj, = objects
+                self.assertEqual(obj.type, kind)
+                self.assertIsNotNone(obj.key)
+                self.assertEqual(freeform._authority_number(text, objects, 0), expected)
+                for malformed in (None, "", "/example/", "/example/unexpected", "/example/s", "/example/rule"):
+                    self.assertIsNone(freeform._authority_number(text, (replace(obj, key=malformed),), 0))
+                wrong_segment = "s123" if kind in ("court_rule", "habeas_rule", "scotus_rule", "regulation") else "rule123"
+                self.assertIsNone(freeform._authority_number(text, (replace(obj, key=f"/example/{wrong_segment}"),), 0))
+
+    def test_other_object_types_hold_no_authority_number(self) -> None:
+        for text, kind in (("U.S.S.G. § 2D1.1", "guideline"), ("No. 98-42", "docket")):
+            with self.subTest(text=text):
+                objects = extract(text)
+                obj, = objects
+                self.assertEqual(obj.type, kind)
+                self.assertIsNone(freeform._authority_number(text, objects, 0))
+
+    def test_range_end_and_cue_read_have_the_same_text_but_different_numbers(self) -> None:
+        for dash in ("-", "–"):
+            text = f"The fictitious register mentions §§ 2254{dash}2255 under 2255."
+            with self.subTest(dash=dash):
+                objects = extract(text)
+                lower, upper, cue = objects
+                self.assertEqual(upper.text, cue.text)
+                self.assertEqual(tuple(freeform._authority_number(text, objects, i) for i in range(len(objects))), (
+                    ("section", "2254"), ("section", "2255"), None,
+                ))
+                # A case span can exclude an object from the candidates, but its
+                # place in the full extraction still identifies the range end.
+                candidates = tuple(freeform._authority_candidates(text, (), ((lower.start, lower.end),)))
+                self.assertEqual([candidate.exact for candidate in candidates], [upper, cue])
+                self.assertEqual([candidate.number for candidate in candidates], [("section", "2255"), None])
+
+    def test_quantity_guard_reads_all_joined_number_separators(self) -> None:
+        for join in (", ", ", and ", ", or ", ", & ", " and ", " or ", " & ", " to ", " through ", "-", "–", "—", "‑"):
+            for unit in (" months", "-month terms", "‑month terms"):
+                text = f"18 U.S.C. §§ 922 and 924, 120{join}150{unit}"
+                with self.subTest(join=join, unit=unit):
+                    objects = extract(text)
+                    self.assertEqual(objects[1].text, "924")
+                    self.assertTrue(all(obj.type == "statute" and obj.key for obj in objects))
+                    self.assertEqual(freeform._authority_number(text, objects, 0), ("section", "922"))
+                    # A hyphenated end can leave the whole quantity outside the list; what the list holds holds no number.
+                    self.assertTrue(unit != " months" or objects[2].text == "120")
+                    self.assertEqual({freeform._authority_number(text, objects, index) for index in range(1, len(objects))}, {None})
+
+    def test_a_number_running_on_through_an_unread_hyphen_holds_none(self) -> None:
+        for text in (
+            "18 U.S.C. §§ 922 and 924, 24‑month terms", "§ 24‑month terms", "§ 2000e‑5", "42 U.S.C. § 2000e‑5", "Rule 59‑month",
+        ):
+            with self.subTest(text=text):
+                objects = extract(text)
+                self.assertIsNone(freeform._authority_number(text, objects, len(objects) - 1))
+        for text in ("42 U.S.C. § 2000e‑5(e)(1)", "§§ 2254(a)‑2255(b)"):
+            with self.subTest(text=text):
+                objects = extract(text)
+                self.assertEqual([freeform._authority_number(text, objects, index) for index in range(len(objects))], [None, None])
+        for text in ("§ 2254—years before the change", "28 U.S.C. § 2254 – years before the change"):
+            with self.subTest(text=text):
+                self.assertEqual(freeform._authority_number(text, extract(text), 0), ("section", "2254"))
+
+    def test_quantity_guard_reads_beyond_the_line_limit_in_a_passage(self) -> None:
+        prefix = "18 U.S.C. §§ 922 and 924"
+        text = prefix + ", 120" * (freeform.READ_CHAR_LIMIT // len(", 120") + 1)
+        for suffix, expected in ((" months", None), (" in the fictitious register", ("section", "924"))):
+            passage = text + suffix
+            with self.subTest(suffix=suffix):
+                objects = extract(passage)
+                self.assertEqual(objects[1].text, "924")
+                self.assertEqual(freeform._authority_number(passage, objects, 1), expected)
+
+    def test_eased_types_select_passage_families_and_leave_exact_matches_alone(self) -> None:
+        hits = _hits({"1": "The fictitious log mentions 28 U.S.C. § 2254, Rule 59(e), and § 120 months."})
+        sentences = _sentences("The fictitious pier cites Section 2254, Rule 59(b), and § 120 [SRC:1].", hits)
+        cases: tuple[tuple[tuple[ObjectType, ...], set[freeform._AuthorityNumber], tuple[bool, ...]], ...] = (
+            ((), set(), (False, False, True)),
+            (("bare_section",), {("section", "2254")}, (True, False, True)),
+            (("bare_rule",), {("rule", "59")}, (False, True, True)),
+            (("bare_section", "bare_rule"), {("section", "2254"), ("rule", "59")}, (True, True, True)),
+        )
+        for eased_types, numbers, verdicts in cases:
+            with self.subTest(eased_types=eased_types):
+                evidence = freeform.build_citation_evidence(
+                    (), read_user_details(""), hits=tuple((hit, ()) for hit in hits.values()), eased_types=eased_types,
+                )
+                self.assertEqual(evidence.passages[1].numbers, numbers)
+                reading, = freeform.read_line(sentences, Mock(return_value=()), evidence, quotations=((),))
+                self.assertEqual(tuple(found.passes for found in reading.findings), verdicts)
+
+    def test_number_evidence_and_candidates_hide_the_number_in_repr(self) -> None:
+        text = "The fictitious register mentions § 654321a."
+        hits = _hits({"1": text})
+        evidence = freeform.build_citation_evidence((), read_user_details(""), hits=tuple((hit, ()) for hit in hits.values()))
+        candidate, = freeform._authority_candidates(text, (), ())
+        self.assertEqual(evidence.passages[1].numbers, {("section", "654321a")})
+        self.assertEqual(candidate.number, ("section", "654321a"))
+        for value in (evidence.passages[1], candidate):
+            self.assertNotIn("654321a", repr(value))
 
 
 class SourceCitationSpans(unittest.TestCase):

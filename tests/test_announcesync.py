@@ -11,6 +11,7 @@ from collections.abc import Mapping
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Literal
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
@@ -35,6 +36,8 @@ from gideon.host import (
     announcements,
     announcesync,
     backuplock,
+    keepingrecord,
+    keptturns,
     owui,
     report,
     secrets,
@@ -58,6 +61,7 @@ PRIVATE = "Fictitious text posted by hand."
 BANNER_ID = f"window-{KEY}-ahead"
 PARENT = backuplock.Record("fixture upgrade", os.getpid() + 1, EVENT.at)
 CHILD = backuplock.Record("fixture apply", os.getpid() + 2, START)
+SYNC_PATH = backuplock.ANNOUNCEMENTS_SYNC_LOCK.path
 LOCK_PATHS = (backuplock.UNAVAILABLE_LOCK.path, backuplock.UNAVAILABLE_NESTED_LOCK.path)
 _DEFAULT_INSTALL_LOCK = str(servedpins.INSTALL_HOME / LOCK_NAME)
 _INSTALL_HOME = Path("/fictitious-sync-release")
@@ -75,6 +79,10 @@ class FakeHost(FrontendHost):
         self.reads = 0
         self.timeouts: list[float | None] = []
         self.reply = reply()
+        self.events: list[str] = []
+        self.keeping_exit = 0
+        self.table_absent = False
+        self.switches: list[str] = []
         self.record_exit = 0
         self.record_stderr = ""
         self.record_times_out = False
@@ -96,6 +104,8 @@ class FakeHost(FrontendHost):
 
     def read_text(self, path: PathLike, *, encoding: str = "utf-8") -> str:
         key = os.fspath(path)
+        if key == SITE_PATH:
+            self.events.append("site")
         if key == backuplock.LOCK_TABLE:
             return "\n".join(
                 f"{inode}: FLOCK ADVISORY WRITE 1 00:00:{inode} 0 EOF"
@@ -110,7 +120,9 @@ class FakeHost(FrontendHost):
 
     def take_lock(self, path: PathLike, record: str) -> str | None:
         key = os.fspath(path)
-        assert key in LOCK_PATHS
+        assert key in (*LOCK_PATHS, SYNC_PATH)
+        if key == SYNC_PATH:
+            self.events.append("take")
         self.takes.append(key)
         if key in self.take_errors:
             raise self.take_errors[key]
@@ -121,6 +133,8 @@ class FakeHost(FrontendHost):
 
     def release_lock(self, path: PathLike) -> None:
         key = os.fspath(path)
+        if key == SYNC_PATH:
+            self.events.append("release")
         self.releases.append(key)
         del self.held_files[key]
 
@@ -129,6 +143,21 @@ class FakeHost(FrontendHost):
         cwd: PathLike | None = None, env: Mapping[str, str] | None = None,
         timeout: float | None = None, passthrough: bool = False,
     ) -> subprocess.CompletedProcess[str]:
+        if list(argv) == keptturns.psql_argv(
+            RENDERED, keptturns.KEEPER_ROLE, keptturns.KEEPER_DATABASE, "--single-transaction",
+        ):
+            state = "on" if "SELECT 'on'," in (input or "") else "off"
+            self.events.append(state)
+            if self.keeping_exit:
+                return subprocess.CompletedProcess(list(argv), self.keeping_exit, PRIVATE, PRIVATE)
+            if self.table_absent:
+                return subprocess.CompletedProcess(list(argv), 0, "absent\n", "")
+            outcome = "unchanged"
+            if self.switches[-1:] != [state]:
+                self.switches.append(state)
+                outcome = "written"
+            stamp = "1234\n" if state == "on" else ""
+            return subprocess.CompletedProcess(list(argv), 0, f"{outcome}\n{stamp}", "")
         assert tuple(argv) == window_query_argv(RENDERED)
         assert input is not None and "FROM public.maintenance_window_events" in input
         self.reads += 1
@@ -166,9 +195,173 @@ class Sync(SyncFixture):
         self.assertNotIn(ADMIN_KEY, out.getvalue() + err.getvalue())
         return code, out.getvalue(), err.getvalue()
 
+    def reconcile(self, *, timeout: float | None = None) -> announcesync.SyncResult | report.Problem:
+        return announcesync.sync(
+            self.host, RENDERED, hostname=HOSTNAME, timezone=ZONE, now=EVENT.at,
+            site_path=SITE_PATH, client_factory=factory_for(self.frontend), timeout=timeout,
+        )
+
+    def test_recordings_and_banner_verification_share_one_lock(self) -> None:
+        handle = self.frontend.handle
+        events = self.host.events
+
+        def observe(method: str, path: str, body: object, credential: str | None) -> owui.Response:
+            response = handle(method, path, body, credential)
+            if path == BANNERS_ROUTE:
+                events.append(method)
+            return response
+
+        with patch.object(self.frontend, "handle", side_effect=observe):
+            for policy in ("off", "60d", "off"):
+                self.host.files[SITE_PATH] = site_with_kept_turns(SITE_TEXT, policy)
+                self.assertIsInstance(self.reconcile(), announcesync.SyncResult)
+
+        self.assertEqual(events, [
+            "take", "site", "off", "GET", "POST", "GET", "release",
+            "take", "site", "GET", "POST", "GET", "on", "release",
+            "take", "site", "off", "GET", "POST", "GET", "release",
+        ])
+        self.assertEqual(self.host.held_files, {})
+
+    def test_failed_off_preserves_the_notice_and_the_first_switch_on_reenable(self) -> None:
+        self.host.files[SITE_PATH] = site_with_kept_turns(SITE_TEXT, "60d")
+        initial = self.reconcile()
+        assert isinstance(initial, announcesync.SyncResult)
+        self.assertEqual(initial.keeping, keepingrecord.Recording("written", 1234))
+        standing = list(self.frontend.banners)
+        self.frontend.calls.clear()
+        self.host.files[SITE_PATH] = SITE_TEXT
+        self.host.keeping_exit = 2
+
+        code, out, err = self.run_sync()
+
+        self.assertEqual((code, err), (1, ""), out)
+        self.assertIn("standing: refuse", out)
+        self.assertIn("logs postgres", out)
+        self.assertNotIn(PRIVATE, out)
+        self.assertEqual(self.frontend.calls, [])
+        self.assertEqual(self.host.held_files, {})
+        self.assertEqual(self.frontend.banners, standing)
+        self.host.keeping_exit = 0
+        self.host.files[SITE_PATH] = site_with_kept_turns(SITE_TEXT, "60d")
+        resumed = self.reconcile()
+        assert isinstance(resumed, announcesync.SyncResult)
+        self.assertEqual(resumed.keeping, keepingrecord.Recording("unchanged", 1234))
+        self.assertEqual(self.host.switches, ["on"])
+        self.assertEqual(self.frontend.banners, standing)
+        self.assertNotIn(("POST", BANNERS_ROUTE), self.frontend.calls)
+
+    def test_unverified_notice_never_starts_keeping(self) -> None:
+        self.host.files[SITE_PATH] = site_with_kept_turns(SITE_TEXT, "60d")
+        self.frontend.swallow_banner_set = True
+        code, out, err = self.run_sync()
+        self.assertEqual((code, err), (1, ""), out)
+        self.assertIn("banners: refuse", out)
+        self.assertIn(("POST", BANNERS_ROUTE), self.frontend.calls)
+        self.assertNotIn("on", self.host.events)
+        self.assertEqual(self.host.held_files, {})
+
+    def test_missing_notice_in_the_verified_set_preserves_the_other_banners(self) -> None:
+        self.host.files[SITE_PATH] = site_with_kept_turns(SITE_TEXT, "60d")
+        window = announcements.window_announcements(
+            Window(KEY, START, END, EVENT.at, EVENT.actor), EVENT.at, ZONE,
+        )
+        with patch.object(announcements, "standing", return_value=window):
+            result = self.reconcile()
+        assert isinstance(result, announcesync.KeepingProblem)
+        self.assertEqual(result.verified.ids, (BANNER_ID,))
+        self.assertEqual(result.verified.changes.added, (BANNER_ID,))
+        self.assertIn("not standing", result.problem)
+        self.assertIn("announcements sync", result.fix)
+        self.assertNotIn("on", self.host.events)
+        self.assertEqual(self.host.held_files, {})
+
+    def test_absent_table_allows_off_and_directs_on_to_apply_then_sync(self) -> None:
+        self.host.table_absent = True
+        code, out, err = self.run_sync()
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertTrue(out.endswith("keeping: ok — no record yet\n"), out)
+        self.host.files[SITE_PATH] = site_with_kept_turns(SITE_TEXT, "60d")
+        code, out, err = self.run_sync()
+        self.assertEqual((code, err), (1, ""), out)
+        self.assertIn("banners: ok", out)
+        self.assertIn("keeping: refuse", out)
+        self.assertIn(f"{report.command('apply')}, then {report.command('announcements sync')}", out)
+
+    def test_failed_on_reports_only_verified_ids_and_a_content_free_problem(self) -> None:
+        self.host.files[SITE_PATH] = site_with_kept_turns(SITE_TEXT, "60d")
+        notice = announcements.kept_turn_announcement("60d")
+        assert isinstance(notice, announcements.Announcement)
+        self.host.keeping_exit = 2
+        self.frontend.banners = [{"id": "fixture-handwritten", "content": PRIVATE}]
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            result = self.reconcile()
+        assert isinstance(result, announcesync.KeepingProblem)
+        self.assertEqual(result.verified.ids, (BANNER_ID, notice.id))
+        self.assertIn(notice.id, result.verified.changes.added)
+        self.assertIn("logs postgres", result.fix)
+        self.assertEqual(self.host.held_files, {})
+        code, rows, errors = self.run_sync()
+        self.assertEqual((code, errors), (1, ""), rows)
+        self.assertIn("banners: ok", rows)
+        self.assertIn("keeping: refuse", rows)
+        self.assertIn("logs postgres", rows)
+        for private in (PRIVATE, ADMIN_KEY, notice.text):
+            self.assertNotIn(private, out.getvalue() + err.getvalue() + rows + errors + repr(result))
+
+    def test_unreadable_policy_under_the_lock_stops_before_any_record_or_post(self) -> None:
+        self.host.files[SITE_PATH] = PRIVATE
+        result = self.reconcile()
+        assert isinstance(result, report.Problem)
+        self.assertIn(SITE_PATH, result.problem)
+        self.assertIn(report.command("announcements sync"), result.fix)
+        self.assertEqual(self.host.events, ["take", "site", "release"])
+        self.assertEqual(self.frontend.calls, [])
+        self.assertNotIn(PRIVATE, repr(result))
+
+    def test_spent_wait_leaves_the_holders_lock_and_makes_no_requests(self) -> None:
+        self.host.held_files[SYNC_PATH] = PARENT.to_json()
+        result = self.reconcile(timeout=0)
+        assert isinstance(result, report.Problem)
+        self.assertEqual(result.fix, backuplock.ANNOUNCEMENTS_SYNC_LOCK.wait_fix)
+        self.assertIn("announcements sync", result.problem)
+        self.assertIn("next", result.fix)
+        self.assertEqual(self.host.events, ["take"])
+        self.assertEqual(self.host.held_files, {SYNC_PATH: PARENT.to_json()})
+        self.assertEqual(self.frontend.calls, [])
+
+    def test_opposite_sync_spends_its_wait_between_verification_and_recording(self) -> None:
+        self.host.files[SITE_PATH] = site_with_kept_turns(SITE_TEXT, "60d")
+        record = keepingrecord.record
+
+        def compete(
+            host: FakeHost, rendered_dir: PathLike, state: Literal["off", "on"], *, timeout: float | None = None,
+        ) -> keepingrecord.Recording | report.Problem:
+            self.assertEqual(state, "on")
+            self.assertEqual(self.frontend.calls[-1], ("GET", BANNERS_ROUTE))
+            self.assertIn(SYNC_PATH, self.host.held_files)
+            calls = list(self.frontend.calls)
+            self.host.files[SITE_PATH] = SITE_TEXT
+            # The timer and the command run in distinct processes.
+            with patch.object(backuplock.os, "getpid", return_value=CHILD.pid):
+                competing = self.reconcile(timeout=0)
+            assert isinstance(competing, report.Problem)
+            self.assertEqual(competing.fix, backuplock.ANNOUNCEMENTS_SYNC_LOCK.wait_fix)
+            self.assertEqual(self.frontend.calls, calls)
+            return record(host, rendered_dir, state, timeout=timeout)
+
+        with patch.object(keepingrecord, "record", side_effect=compete):
+            result = self.reconcile()
+        assert isinstance(result, announcesync.SyncResult)
+        self.assertEqual(self.host.events, ["take", "site", "take", "on", "release"])
+        self.assertIn(BANNER_ID, result.ids)
+        self.assertEqual(self.host.switches, ["on"])
+        self.assertEqual(self.host.held_files, {})
+
     def test_clean_list_is_read_once(self) -> None:
         self.host.reply = ""
-        self.assertEqual(self.run_sync(), (0, "standing: ok — none\nbanners: ok — banner list matches\n", ""))
+        self.assertEqual(self.run_sync(), (0, "standing: ok — none\nbanners: ok — banner list matches\nkeeping: ok — off\n", ""))
         self.assertEqual(self.host.reads, 1)
         self.assertEqual(self.host.timeouts, [None])
         self.assertEqual(self.frontend.calls, [("GET", BANNERS_ROUTE)])
@@ -186,9 +379,10 @@ class Sync(SyncFixture):
             ("off", window, (), (second.id,)),
         ):
             with self.subTest(policy=policy):
+                self.host.files[SITE_PATH] = site_with_kept_turns(SITE_TEXT, policy)
                 result = announcesync.sync(
                     self.host, RENDERED, hostname=HOSTNAME, timezone=ZONE, now=EVENT.at,
-                    kept_turns=policy, client_factory=factory_for(self.frontend),
+                    site_path=SITE_PATH, client_factory=factory_for(self.frontend),
                 )
                 assert isinstance(result, announcesync.SyncResult)
                 self.assertEqual(result.ids, tuple(item.id for item in desired))
@@ -200,7 +394,8 @@ class Sync(SyncFixture):
         notice = announcements.kept_turn_announcement("180d")
         assert isinstance(notice, announcements.Announcement)
         self.assertEqual(self.run_sync(), (
-            0, f"standing: ok — {BANNER_ID}, {notice.id}\nbanners: ok — added: {BANNER_ID}, {notice.id}\n", "",
+            0, f"standing: ok — {BANNER_ID}, {notice.id}\nbanners: ok — added: {BANNER_ID}, {notice.id}\n"
+            "keeping: ok — on since 1970-01-01T00:20:34Z\n", "",
         ))
 
     def test_override_install_home_adds_and_clears_only_the_model_banner(self) -> None:
@@ -208,7 +403,7 @@ class Sync(SyncFixture):
         self.host.files[_DEFAULT_INSTALL_LOCK] = MODELS_LOCK_TEXT
         self.host.files[_INSTALL_LOCK] = lock_with_altered_generator(MODELS_LOCK_TEXT, EXAMPLE_PROFILE)
         self.assertEqual(self.run_sync(), (
-            0, f"standing: ok — {BANNER_ID}\nbanners: ok — added: {BANNER_ID}\n", "",
+            0, f"standing: ok — {BANNER_ID}\nbanners: ok — added: {BANNER_ID}\nkeeping: ok — off\n", "",
         ))
         [window] = self.frontend.banners
 
@@ -219,16 +414,16 @@ class Sync(SyncFixture):
         identifier = model["id"]
         assert isinstance(identifier, str)
         self.assertRegex(identifier, r"^model-under-test-[a-f0-9]{12}$")
-        self.assertEqual(out, f"standing: ok — {BANNER_ID}, {identifier}\nbanners: ok — added: {identifier}\n")
+        self.assertEqual(out, f"standing: ok — {BANNER_ID}, {identifier}\nbanners: ok — added: {identifier}\nkeeping: ok — off\n")
         self.assertEqual(model, {"title": None, **banner_row(announcements.Announcement(
             identifier, "warning", "GIDEON is answering from a model under test.", dismissible=False,
         ))})
         self.assertEqual(self.run_sync(install_home=_INSTALL_HOME), (
-            0, f"standing: ok — {BANNER_ID}, {identifier}\nbanners: ok — banner list matches\n", "",
+            0, f"standing: ok — {BANNER_ID}, {identifier}\nbanners: ok — banner list matches\nkeeping: ok — off\n", "",
         ))
         self.host.files[_INSTALL_LOCK] = MODELS_LOCK_TEXT
         self.assertEqual(self.run_sync(install_home=_INSTALL_HOME), (
-            0, f"standing: ok — {BANNER_ID}\nbanners: ok — removed: {identifier}\n", "",
+            0, f"standing: ok — {BANNER_ID}\nbanners: ok — removed: {identifier}\nkeeping: ok — off\n", "",
         ))
         self.assertEqual(self.frontend.banners, [window])
 
@@ -259,7 +454,7 @@ class Sync(SyncFixture):
         self.frontend.banners = [{"id": "moon-cafe", "content": PRIVATE}]
         code, out, err = self.run_sync()
         self.assertEqual((code, err), (0, ""))
-        self.assertEqual(out, f"standing: ok — {BANNER_ID}\nbanners: ok — added: {BANNER_ID}; removed: moon-cafe\n")
+        self.assertEqual(out, f"standing: ok — {BANNER_ID}\nbanners: ok — added: {BANNER_ID}; removed: moon-cafe\nkeeping: ok — off\n")
         start, end = announcements.office_time(START, ZONE), announcements.office_time(END, ZONE)
         text = f"GIDEON will be unavailable for maintenance from {start} until {end}."
         banner = announcements.Announcement(BANNER_ID, "info", text, dismissible=True)
@@ -387,7 +582,7 @@ class Sync(SyncFixture):
             code, out, err = self.run_sync()
         banner = command_banner(PARENT)
         self.assertEqual((code, err), (0, ""))
-        self.assertEqual(out, f"standing: ok — none\nbanners: ok — removed: {banner.id}\n")
+        self.assertEqual(out, f"standing: ok — none\nbanners: ok — removed: {banner.id}\nkeeping: ok — off\n")
         self.assertEqual(posts, [{"banners": [banner_row(banner)]}, {"banners": []}])
         self.assertEqual(self.frontend.banners, [])
         self.assertEqual(self.host.reads, 2)
@@ -400,7 +595,7 @@ class Sync(SyncFixture):
         def raise_while_reading_window(
             argv: Command, *, input: str | None, timeout: float | None,
         ) -> subprocess.CompletedProcess[str]:
-            if self.host.reads == 0:
+            if tuple(argv) == window_query_argv(RENDERED) and self.host.reads == 0:
                 self.host.held_files[backuplock.UNAVAILABLE_LOCK.path] = PARENT.to_json()
                 self.frontend.banners = [banner_row(banner)]
             return run(argv, input=input, timeout=timeout)
@@ -408,7 +603,7 @@ class Sync(SyncFixture):
         with patch.object(self.host, "run", side_effect=raise_while_reading_window):
             code, out, err = self.run_sync()
         self.assertEqual((code, err), (0, ""))
-        self.assertEqual(out, f"standing: ok — {banner.id}\nbanners: ok — added: {banner.id}\n")
+        self.assertEqual(out, f"standing: ok — {banner.id}\nbanners: ok — added: {banner.id}\nkeeping: ok — off\n")
         self.assertEqual(self.frontend.banners, [{"title": None, **banner_row(banner)}])
         self.assertEqual(self.host.reads, 2)
         self.assertEqual(self.frontend.calls.count(("POST", BANNERS_ROUTE)), 2)
@@ -421,6 +616,8 @@ class Sync(SyncFixture):
         def raise_while_reading_window(
             argv: Command, *, input: str | None, timeout: float | None,
         ) -> subprocess.CompletedProcess[str]:
+            if tuple(argv) != window_query_argv(RENDERED):
+                return run(argv, input=input, timeout=timeout)
             self.host.held_files[backuplock.UNAVAILABLE_LOCK.path] = PARENT.to_json()
             self.frontend.banners = [banner_row(command_banner(PARENT))]
             return run(argv, input=input, timeout=timeout)
@@ -512,20 +709,22 @@ class Hooks(SyncFixture):
         self.host.reply = ""
 
     def raise_banner(self, *, kept_turns: str = "off") -> tuple[announcesync.RaiseHandle, report.StageResult]:
+        self.host.files[SITE_PATH] = site_with_kept_turns(SITE_TEXT, kept_turns)
         return announcesync.raise_announcement(
-            self.host, RENDERED, command=CHILD.command, hostname=HOSTNAME, timezone=ZONE, kept_turns=kept_turns,
+            self.host, RENDERED, command=CHILD.command, hostname=HOSTNAME, timezone=ZONE, site_path=SITE_PATH,
             now=START, client_factory=factory_for(self.frontend),
         )
 
     def clear_banner(self, handle: announcesync.RaiseHandle, *, kept_turns: str = "off") -> report.StageResult | None:
+        self.host.files[SITE_PATH] = site_with_kept_turns(SITE_TEXT, kept_turns)
         return announcesync.clear_announcement(
-            self.host, RENDERED, handle, hostname=HOSTNAME, timezone=ZONE, kept_turns=kept_turns,
+            self.host, RENDERED, handle, hostname=HOSTNAME, timezone=ZONE, site_path=SITE_PATH,
             now=START, client_factory=factory_for(self.frontend),
         )
 
     def test_raise_takes_primary_and_clear_releases_it_and_removes_the_banner(self) -> None:
         handle, raised = self.raise_banner()
-        self.assertEqual(self.host.takes, [backuplock.UNAVAILABLE_LOCK.path])
+        self.assertEqual(self.host.takes, [backuplock.UNAVAILABLE_LOCK.path, SYNC_PATH])
         record = backuplock.parse(self.host.held_files[backuplock.UNAVAILABLE_LOCK.path])
         self.assertEqual(record, backuplock.Record(CHILD.command, os.getpid(), START))
         assert record is not None
@@ -535,8 +734,24 @@ class Hooks(SyncFixture):
 
         self.assertEqual(self.clear_banner(handle), report.StageResult("clear", True, f"cleared {banner.id}", ""))
         self.assertEqual(self.frontend.banners, [])
-        self.assertEqual(self.host.releases, [backuplock.UNAVAILABLE_LOCK.path])
+        self.assertEqual(self.host.releases, [SYNC_PATH, backuplock.UNAVAILABLE_LOCK.path, SYNC_PATH])
         self.assertEqual(self.host.held_files, {})
+
+    def test_failed_on_write_reports_the_verified_command_through_both_hooks(self) -> None:
+        self.host.keeping_exit = 2
+        for parent in (None, PARENT):
+            with self.subTest(parent=parent):
+                if parent is not None:
+                    self.host.held_files[backuplock.UNAVAILABLE_LOCK.path] = parent.to_json()
+                handle, raised = self.raise_banner(kept_turns="60d")
+                cleared = self.clear_banner(handle, kept_turns="60d")
+                expected_raise = f"raised {handle.id}" if parent is None else f"announcement stands under {parent.command}"
+                expected_clear = f"cleared {handle.id}" if parent is None else f"announcement still stands under {parent.command}"
+                self.assertEqual(raised, report.StageResult("announce", True, expected_raise, ""))
+                self.assertEqual(cleared, report.StageResult("clear", True, expected_clear, ""))
+                self.assertEqual(self.host.events.count("on"), 2)
+                self.host.events.clear()
+                self.assertNotIn(PRIVATE, repr((raised, cleared)))
 
     def test_raise_and_clear_preserve_the_kept_turn_announcement(self) -> None:
         notice = announcements.kept_turn_announcement("60d")
@@ -576,7 +791,7 @@ class Hooks(SyncFixture):
         self.assertEqual(announcesync.release_announcement(self.host, handle, reason=reason, fix=fix), report.StageResult(
             "clear", True, f"lock released, banner list left standing: {reason}", fix,
         ))
-        self.assertEqual(self.host.releases, [backuplock.UNAVAILABLE_LOCK.path])
+        self.assertEqual(self.host.releases, [SYNC_PATH, backuplock.UNAVAILABLE_LOCK.path])
         self.assertEqual(self.host.held_files, {})
         self.assertEqual(self.host.reads, reads)
         self.assertEqual(self.frontend.calls, [])
@@ -623,7 +838,9 @@ class Hooks(SyncFixture):
             self.assertEqual(raised, report.StageResult("announce", True, f"raised {handle.id}", ""))
             self.assertEqual(pin_reads, [])
             self.assertEqual(self.clear_banner(handle), report.StageResult("clear", True, f"cleared {handle.id}", ""))
-        self.assertEqual(pin_reads, [(path, ()) for path in (COMPOSE_PATH, MANIFEST_PATH, _DEFAULT_INSTALL_LOCK)])
+        self.assertEqual(pin_reads, [
+            (path, (SYNC_PATH,)) for path in (COMPOSE_PATH, MANIFEST_PATH, _DEFAULT_INSTALL_LOCK)
+        ])
         [model] = self.frontend.banners
         self.assertRegex(str(model["id"]), r"^model-under-test-[a-f0-9]{12}$")
 
@@ -633,7 +850,7 @@ class Hooks(SyncFixture):
 
         def interrupt_read_back(method: str, path: str, body: object, credential: str | None) -> owui.Response:
             nonlocal posted
-            if posted and method == "GET" and self.host.held_files:
+            if posted and method == "GET" and backuplock.UNAVAILABLE_LOCK.path in self.host.held_files:
                 raise KeyboardInterrupt
             response = handle(method, path, body, credential)
             posted = posted or method == "POST"
@@ -646,7 +863,7 @@ class Hooks(SyncFixture):
             self.raise_banner()
 
         self.assertTrue(posted)
-        self.assertEqual(self.host.releases, [backuplock.UNAVAILABLE_LOCK.path])
+        self.assertEqual(self.host.releases, [SYNC_PATH, backuplock.UNAVAILABLE_LOCK.path, SYNC_PATH])
         self.assertEqual(self.host.held_files, {})
         self.assertEqual(self.frontend.banners, [])
 
@@ -654,14 +871,14 @@ class Hooks(SyncFixture):
         self.host.held_files[backuplock.UNAVAILABLE_LOCK.path] = PARENT.to_json()
         banner = command_banner(PARENT)
         handle, raised = self.raise_banner()
-        self.assertEqual(self.host.takes, list(LOCK_PATHS))
+        self.assertEqual(self.host.takes, [*LOCK_PATHS, SYNC_PATH])
         self.assertEqual(raised, report.StageResult("announce", True, f"announcement stands under {PARENT.command}", ""))
         self.assertEqual(self.frontend.banners, [{"title": None, **banner_row(banner)}])
 
         self.assertEqual(self.clear_banner(handle), report.StageResult(
             "clear", True, f"announcement still stands under {PARENT.command}", "",
         ))
-        self.assertEqual(self.host.releases, [backuplock.UNAVAILABLE_NESTED_LOCK.path])
+        self.assertEqual(self.host.releases, [SYNC_PATH, backuplock.UNAVAILABLE_NESTED_LOCK.path, SYNC_PATH])
         self.assertEqual(self.host.held_files, {backuplock.UNAVAILABLE_LOCK.path: PARENT.to_json()})
         self.assertEqual(self.frontend.banners, [{"title": None, **banner_row(banner)}])
 
@@ -714,7 +931,7 @@ class Hooks(SyncFixture):
             patch.object(owui.Client, "banners", autospec=True, side_effect=owui.OwuiTimeout(problem)) as banners,
         ):
             row = announcesync.clear_announcement(
-                self.host, RENDERED, handle, hostname=HOSTNAME, timezone=ZONE, kept_turns="off", now=START,
+                self.host, RENDERED, handle, hostname=HOSTNAME, timezone=ZONE, site_path=SITE_PATH, now=START,
             )
         self.assertEqual(row, report.StageResult(
             "clear", True, f"lock released, banner left to the next announcements sync firing: {problem}", "",
@@ -724,7 +941,7 @@ class Hooks(SyncFixture):
         self.assertEqual(client._timeout, announcesync._HOOK_TIMEOUT)
         self.assertEqual(self.host.timeouts, [announcesync._HOOK_TIMEOUT] * 2)
         self.assertEqual(self.host.held_files, {})
-        self.assertEqual(self.host.releases, [backuplock.UNAVAILABLE_LOCK.path])
+        self.assertEqual(self.host.releases, [SYNC_PATH, backuplock.UNAVAILABLE_LOCK.path, SYNC_PATH])
         self.assertEqual(len(self.frontend.banners), 1)
 
 

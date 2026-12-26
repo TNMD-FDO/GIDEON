@@ -21,6 +21,7 @@ import os
 import shlex
 import shutil
 import subprocess
+import time
 import unittest
 from collections.abc import Callable
 from dataclasses import asdict, replace
@@ -31,6 +32,7 @@ from unittest.mock import Mock, patch
 
 import test_corpus_install
 import yaml  # type: ignore[import-untyped]
+from derivedstores_fake import matters_generation
 from forms_harness import assert_logs_fix, command_form
 from test_corpus_install import NOW, RENDERED, ROOT, SITE_PATH, FakeHost
 from test_engine_verify import models_text
@@ -91,6 +93,21 @@ from gideon.host.render.worker import (
 from gideon.host.sysio import Command, PathLike
 
 
+class StageClockTests(unittest.TestCase):
+    def test_defaults_use_real_clocks_and_start_at_preconditions(self) -> None:
+        value = build.StageClock()
+        self.assertIs(value.clock, build._utc_now)
+        self.assertIs(value.sleep, time.sleep)
+        self.assertIs(value.monotonic, time.monotonic)
+        self.assertEqual(value.stage, "preconditions")
+
+    def test_elapsed_seconds_counts_whole_seconds_from_the_mark(self) -> None:
+        readings = iter((10.75, 14.25))
+        value = build.StageClock(monotonic=lambda: next(readings))
+        value.mark_start()
+        self.assertEqual(value.elapsed_seconds(), 3)
+
+
 class Build(unittest.TestCase):
     def setUp(self) -> None:
         self.fixture = test_corpus_install.Install()
@@ -121,6 +138,7 @@ class Build(unittest.TestCase):
         sources: tuple[SourceDefinition, ...] | None = None,
         header_id: str | None = None,
         report_generation: Callable[[str], None] | None = None,
+        stage_clock: build.StageClock | None = None,
     ) -> tuple[int, str, str]:
         out, err = io.StringIO(), io.StringIO()
         self.host.current_label = label or self.fixture.labels[-1]
@@ -129,16 +147,28 @@ class Build(unittest.TestCase):
         def tick(seconds: float) -> None:
             self.time += seconds
 
+        if stage_clock is None:
+            stage_clock = build.StageClock(clock=lambda: NOW, monotonic=lambda: self.time, sleep=sleep or tick)
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = build.run_index_build(
                 argparse.Namespace(collection=collection, lockfile=label, sample=sample is not None),
                 host=self.host, rendered_dir=RENDERED, checkout=self.fixture.checkout,
                 work_root=self.fixture.work,
-                sources=sources if sources is not None else (self.fixture.source,), clock=lambda: NOW,
-                monotonic=lambda: self.time, sleep=sleep or tick, dense_limit=dense_limit,
+                sources=sources if sources is not None else (self.fixture.source,),
+                stage_clock=stage_clock, dense_limit=dense_limit,
                 sample=sample, header=header_id, report_generation=report_generation,
             )
         return code, out.getvalue(), err.getvalue()
+
+    def test_reused_stage_clock_resets_before_build_preconditions(self) -> None:
+        value = build.StageClock(clock=lambda: NOW, sleep=lambda _: None, monotonic=lambda: 0.0)
+        code, out, err = self.run_build(stage_clock=value)
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertEqual(value.stage, "report")
+        with patch.object(self.host, "geteuid", side_effect=KeyboardInterrupt):
+            code, out, err = self.run_build(stage_clock=value)
+        self.assertEqual(code, 1)
+        self.assertIn("preconditions: refuse — interrupted", err)
 
     def inputs(self, label: str) -> generations.GenerationInputs:
         loaded = load_lockfile(self.fixture.checkout / f"corpus/lockfiles/{label}.yaml", known_sources={"example": replace(SOURCES[0], name="example")})
@@ -172,8 +202,9 @@ class Build(unittest.TestCase):
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = build.finish_generation(
-                self.host, RENDERED, inputs, build.COMMAND_PATH, started_at=0.0,
-                monotonic=lambda: 5.0, active_stage=["treatment"], treatment_snapshot=None,
+                self.host, RENDERED, inputs, build.COMMAND_PATH,
+                stage_clock=build.StageClock(stage="treatment", started_at=0.0, monotonic=lambda: 5.0),
+                treatment_snapshot=None,
                 work_root=self.fixture.work,
             )
         self.assertEqual((code, err.getvalue()), (0, ""), out.getvalue())
@@ -328,6 +359,19 @@ class Build(unittest.TestCase):
             args = build_parser().parse_args(words[words.index("index"):])
             self.assertTrue(args.sample)
             self.assertEqual((args.collection, args.lockfile), ("caselaw", label))
+
+    def test_whole_and_sample_builds_share_stage_order_from_guard_through_report(self) -> None:
+        label = self.fixture.labels[0]
+
+        def stages(selection: SampleInputs | None) -> list[str]:
+            code, out, err = self.run_build(label, sample=selection)
+            self.assertEqual((code, err), (0, ""), out)
+            rows = [line.split(":", 1)[0] for line in out.splitlines()]
+            return rows[rows.index("guard"):rows.index("report") + 1]
+
+        whole = stages(None)
+        sibling = stages(self.sample_inputs())
+        self.assertEqual(whole, [stage for stage in sibling if stage not in {"texts", "gold"}])
 
     def test_sample_build_holds_the_engine_and_uses_the_siblings_record_and_stores(self) -> None:
         """The sibling builds from production's corpus without writing its record."""
@@ -758,6 +802,8 @@ class Build(unittest.TestCase):
                 self.assertEqual([line.split(":", 1)[0] for line in out.splitlines()],
                                  ["preconditions", "lockfile", "generation", "guard", "reserve", "texts"])
                 self.assertIn(f"texts: refuse — {problem.problem}", out)
+                self.assertIn("room back", out)
+                self.assertIn((str(CI_ROOT), self.room_statements("build_release")[-1]), self.host.statement_directories)
                 if problem is store:
                     self.assertIn("Fix: Restore the object's bytes.", out)
                 else:
@@ -1357,6 +1403,262 @@ class Build(unittest.TestCase):
         self.host.generations[row.gen_id] = row
         return row
 
+    def room_statements(self, function: str) -> list[str]:
+        return [sql for sql in self.host.statements if f"public.{function}(" in sql]
+
+    def test_reservation_or_another_builds_hold_refuses_before_admission(self) -> None:
+        limits = build.chunk_guards(self.host, self.fixture.checkout, SITE_PATH, build.COMMAND_PATH)
+        assert isinstance(limits, models.ChunkGuards)
+        ceiling = limits.serving_ceiling_chunks
+        matter = matters_generation("fictitious-matter-space", "live")
+        other = self.seed_resident("failed")
+        for reserved in (True, False):
+            with self.subTest(reserved=reserved):
+                self.host.statements.clear()
+                self.host.room["reserved_chunks"] = ceiling if reserved else 0
+                self.host.room["holds"] = [] if reserved else [
+                    {"gen_id": other.gen_id, "held_chunks": ceiling, "read_points": 7},
+                ]
+                self.host.qdrant_points = {other.gen_id: 11}
+                if reserved:
+                    self.host.generations[matter.gen_id] = matter
+                    self.host.qdrant_points[matter.gen_id] = 13
+                code, out, err = self.run_build(self.fixture.labels[1])
+                self.assertEqual((code, err), (1, ""), out)
+                self.assertIn("guard: refuse", out)
+                if reserved:
+                    self.assertIn(f"{matter.gen_id} (live) {ceiling} (points 13, reserved {ceiling})", out)
+                    self.assertIn("Matters by KB id: fictitious-kb (chunks 29, documents 3)", out)
+                    self.assertIn("unbound documents 2, chunks 17", out)
+                    self.assertLess(out.index("Other resident collections:"), out.index("Matters by KB id:"))
+                    self.assertLess(out.index("Matters by KB id:"), out.index(report.command("corpus cut")))
+                    self.host.generations.pop(matter.gen_id)
+                else:
+                    self.assertIn(f"{other.gen_id} (failed) {ceiling} (points 11, held {ceiling})", out)
+                    self.assertIn(report.command(f"index build {other.collection} --lockfile {other.corpus_lockfile}"), out)
+                    self.assertIn(report.command(f"index retire {other.gen_id}"), out)
+                    self.assertNotIn("Matters by KB id:", out)
+                self.assertEqual(sum("WITH holdings AS (" in sql for sql in self.host.statements), int(reserved))
+                self.assertEqual(self.room_statements("build_admit"), [])
+                self.assertEqual((self.host.deferred, self.host.reports), ([], []))
+
+    def test_guard_keeps_the_counts_and_fix_when_matters_cannot_be_listed(self) -> None:
+        label = self.fixture.labels[0]
+        matter = matters_generation("fictitious-matter-space", "live")
+        self.host.generations[matter.gen_id] = matter
+        limits = build.chunk_guards(self.host, self.fixture.checkout, SITE_PATH, build.COMMAND_PATH)
+        assert isinstance(limits, models.ChunkGuards)
+        self.host.qdrant_points[matter.gen_id] = limits.serving_ceiling_chunks
+        self.host.fail_phase = "holdings"
+        code, out, err = self.run_build(label)
+        self.assertEqual((code, err), (1, ""), out)
+        self.assertIn("guard: refuse", out)
+        self.assertIn(f"{matter.gen_id} (live) {limits.serving_ceiling_chunks}", out)
+        self.assertIn("exceed the serving ceiling", out)
+        self.assertEqual(out.count("The matters could not be listed."), 1)
+        self.assertIn(report.command("corpus cut"), out)
+        self.assertIn(report.command(f"index build caselaw --lockfile {label}"), out)
+        self.assertNotIn("private diagnostic", out)
+        self.assertNotIn("Matters by KB id:", out)
+        self.assertEqual(self.room_statements("build_admit"), [])
+        self.assertEqual(sum("WITH holdings AS (" in sql for sql in self.host.statements), 1)
+        self.assertEqual((self.host.deferred, self.host.reports), ([], []))
+
+    def test_guard_does_not_list_live_matters_when_the_build_fits(self) -> None:
+        matter = matters_generation("fictitious-matter-space", "live")
+        self.host.generations[matter.gen_id] = matter
+        self.host.qdrant_points[matter.gen_id] = 23
+        code, out, err = self.run_build()
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn("(points 23, reserved 0)", out)
+        self.assertFalse(any("WITH holdings AS (" in sql for sql in self.host.statements))
+
+    def test_invalid_admission_stops_at_guard_without_reserve_or_release(self) -> None:
+        self.host.admissions = ["fictitious-invalid"]
+        code, out, err = self.run_build()
+        self.assertEqual((code, err), (1, ""), out)
+        self.assertIn("guard: refuse", out)
+        self.assertIn("build admission reply is invalid", out)
+        self.assertNotIn("reserve:", out)
+        self.assertEqual(self.room_statements("build_release"), [])
+        self.assertEqual((self.host.deferred, self.host.reports), ([], []))
+
+    def test_admission_uses_only_store_rows_including_real_zero_and_the_candidate(self) -> None:
+        label = self.fixture.labels[0]
+        inputs = self.inputs(label)
+        other = generations.generation_name(inputs.collection, label, "fictitious-empty")
+        missing = generations.generation_name(inputs.collection, label, "fictitious-missing")
+        self.host.qdrant_points = {inputs.name: 9, other: 0, missing: None}
+        self.host.room = {
+            "reserved_chunks": 17, "release_count": 41, "holds": [
+                {"gen_id": missing, "held_chunks": 31, "read_points": 45},
+                {"gen_id": inputs.name, "held_chunks": 97, "read_points": 19},
+            ],
+        }
+        self.host.admissions = ["renewed"]
+        self.host.fail_phase = "reserve"
+        code, out, err = self.run_build(label)
+        self.assertEqual((code, err), (1, ""), out)
+        limits = build.chunk_guards(self.host, self.fixture.checkout, SITE_PATH, build.COMMAND_PATH)
+        assert isinstance(limits, models.ChunkGuards)
+        ready, chunked, chunks = (self.host.projection_counts[k] for k in ("ready", "chunked", "chunks"))
+        projected = -(-ready * chunks // chunked)
+        hold = -(-projected * limits.serving_ceiling_chunks // limits.build_refusal_chunks)
+        self.assertIn(f"renewed {hold} chunks", out)
+        self.assertIn("= 48; margin", out)
+        [sql] = self.room_statements("build_admit")
+        self.assertEqual(self.host._bound(sql, "v_name"), inputs.name)
+        self.assertEqual(self.host._bound(sql, "v_chunks"), str(hold))
+        self.assertEqual(self.host._bound(sql, "v_ceiling"), str(limits.serving_ceiling_chunks))
+        self.assertEqual(self.host._bound(sql, "v_release_count"), str(self.host.room["release_count"]))
+        names = self.host._bound(sql, "v_names").strip("{}").split(",")
+        counts = self.host._bound(sql, "v_counts").strip("{}").split(",")
+        self.assertEqual(dict(zip(names, map(int, counts), strict=True)), {inputs.name: 9, other: 0})
+        self.assertEqual(self.room_statements("build_release"), [])
+
+    def test_room_rereads_and_refuses_with_fresh_figures_or_a_rerun(self) -> None:
+        label = self.fixture.labels[0]
+        limits = build.chunk_guards(self.host, self.fixture.checkout, SITE_PATH, build.COMMAND_PATH)
+        assert isinstance(limits, models.ChunkGuards)
+        for reservation in (limits.serving_ceiling_chunks, 43):
+            with self.subTest(reservation=reservation):
+                self.host.statements.clear()
+                self.host.room["reserved_chunks"] = 0
+                self.host.admissions = ["room"]
+                self.host.room_after_admission = {"reserved_chunks": reservation, "release_count": 0, "holds": []}
+                code, out, err = self.run_build(label)
+                self.assertEqual((code, err), (1, ""), out)
+                self.assertIn(f"reserved {reservation}", out)
+                self.assertEqual(out.count("guard:"), 1)
+                self.assertEqual(len(self.room_statements("build_admit")), 1)
+                self.assertEqual(sum("FROM public.search_room" in sql for sql in self.host.statements), 2)
+                self.assertEqual(self.room_statements("build_release"), [])
+                self.assertNotIn("reserve:", out)
+                self.assertIn(report.command(f"index build caselaw --lockfile {label}"), out)
+                if reservation == 43:
+                    self.assertIn("room moved", out)
+                else:
+                    self.assertIn("exceed the serving ceiling", out)
+        self.assertEqual(self.host.deferred, [])
+
+    def test_moved_samples_again_with_the_new_counter_and_stops_after_two_moves(self) -> None:
+        label = self.fixture.labels[0]
+        for reply in ("moved", "held"):
+            with self.subTest(reply=reply):
+                self.host.statements.clear()
+                self.host.room["release_count"] = 7
+                self.host.room_after_admission = {"reserved_chunks": 0, "release_count": 8, "holds": []}
+                self.host.admissions = ["moved", reply]
+                code, out, err = self.run_build(label)
+                self.assertEqual((code, err), (1 if reply == "moved" else 0, ""), out)
+                self.assertEqual([self.host._bound(sql, "v_release_count") for sql in self.room_statements("build_admit")],
+                                 ["7", "8"])
+                self.assertEqual(out.count("guard:"), 1)
+                self.assertEqual(self.room_statements("build_release"), [])
+                if reply == "moved":
+                    self.assertIn("room moved", out)
+                    self.assertIn(report.command(f"index build caselaw --lockfile {label}"), out)
+                    self.assertNotIn("reserve:", out)
+                else:
+                    self.assertIn("held ", out)
+
+    def test_reserve_and_cluster_lookup_refusals_return_only_a_new_hold(self) -> None:
+        label = self.fixture.labels[0]
+        for phase in ("reserve", "cluster-live-job"):
+            for answer in ("held", "renewed", "skip"):
+                with self.subTest(phase=phase, answer=answer):
+                    self.host.statements.clear()
+                    self.host.fail_phase = phase
+                    self.host.admissions = [answer]
+                    code, out, err = self.run_build(label)
+                    self.assertEqual((code, err), (1, ""), out)
+                    self.assertEqual(len(self.room_statements("build_release")), int(answer == "held"))
+                    if answer == "held":
+                        [release] = self.room_statements("build_release")
+                        self.assertEqual(self.host._bound(release, "v_name"), self.inputs(label).name)
+                        self.assertIn("room back", out)
+                    if phase == "cluster-live-job":
+                        self.assertIn("cluster: refuse", out)
+                        self.assertIn("report:", out)
+                        if answer == "held":
+                            write = next(sql for sql in self.host.statements if "INSERT INTO public.build_reports" in sql)
+                            self.assertLess(self.host.statements.index(release), self.host.statements.index(write))
+                    else:
+                        self.assertNotIn("report:", out)
+        self.assertEqual(self.host.deferred, [])
+
+    def test_invalid_clustering_inputs_give_back_the_hold_before_any_defer(self) -> None:
+        problem = report.Problem("fictitious invalid clustering inputs", "Use fictitious valid inputs.")
+        with patch.object(lexical, "inputs_problem", return_value=problem) as validate:
+            code, out, err = self.run_build()
+        self.assertEqual((code, err), (1, ""), out)
+        self.assertIn(problem.problem, out)
+        self.assertIn("room back", out)
+        self.assertEqual(validate.call_args.kwargs["subject"], "clustering")
+        self.assertEqual(len(self.room_statements("build_release")), 1)
+        self.assertFalse(any("procrastinate_defer_jobs_v1" in sql for sql in self.host.statements))
+        self.assertIn("report:", out)
+
+    def test_release_failure_keeps_the_original_refusal_and_both_recovery_commands(self) -> None:
+        label = self.fixture.labels[0]
+        self.host.fail_phase = "reserve"
+        self.host.release_answer = "invalid"
+        code, out, err = self.run_build(label)
+        self.assertEqual((code, err), (1, ""), out)
+        self.assertIn("reserve: refuse", out)
+        self.assertIn("room release failed", out)
+        self.assertIn("build release reply is invalid", out)
+        self.assertIn(report.command(f"index build caselaw --lockfile {label}"), out)
+        self.assertIn(report.command(f"index retire {self.inputs(label).name}"), out)
+        self.assertEqual(len(self.room_statements("build_release")), 1)
+
+    def test_lost_queue_reply_and_unusable_job_id_keep_new_and_renewed_holds(self) -> None:
+        label = self.fixture.labels[0]
+        for answer in ("held", "renewed"):
+            for phase, reply in (("cluster-lost-reply", None), (None, "fictitious-bad-id")):
+                with self.subTest(answer=answer, phase=phase):
+                    self.host.cluster_live_id = None
+                    self.host.admissions = [answer]
+                    self.host.fail_phase = phase
+                    self.host.cluster_reply = reply
+                    code, out, err = self.run_build(label)
+                    self.assertEqual((code, err), (1, ""), out)
+                    self.assertIn("cluster: refuse", out)
+                    self.assertIn("room stays held", out)
+                    self.assertIsNotNone(self.host.cluster_live_id)
+                    self.assertIn(report.command(f"index build caselaw --lockfile {label}"), out)
+                    self.assertIn(report.command(f"index retire {self.inputs(label).name}"), out)
+                    self.assertNotIn("private diagnostic", out)
+                    self.assertEqual(self.room_statements("build_release"), [])
+                    self.assertIn("report:", out)
+
+    def test_live_sample_refill_with_an_unknown_job_names_only_the_sample_rerun(self) -> None:
+        label = self.fixture.labels[0]
+        self.assertEqual(self.run_build(label, sample=self.sample_inputs())[0], 0)
+        name, row = next(iter(self.host.generations.items()))
+        self.host.generations[name] = replace(row, state="live", promoted_at=NOW.isoformat())
+        self.host.cluster_reply = "fictitious-bad-id"
+        code, out, err = self.run_build(label, sample=self.sample_inputs())
+        self.assertEqual((code, err), (1, ""), out)
+        self.assertIn("takes no hold", out)
+        self.assertIn("cluster: refuse", out)
+        self.assert_sample_fix(out, label)
+        self.assertNotIn("stays held", out)
+        self.assertNotIn("index retire", out)
+        self.assertEqual(self.room_statements("build_release"), [])
+
+    def test_deferred_or_rejoined_job_never_returns_a_new_hold_on_a_poll_failure(self) -> None:
+        label = self.fixture.labels[0]
+        self.host.fail_phase = "cluster"
+        for action in ("deferred", "rejoined"):
+            with self.subTest(action=action):
+                self.host.admissions = ["held"]
+                code, out, err = self.run_build(label)
+                self.assertEqual((code, err), (1, ""), out)
+                self.assertIn(f": {action} job", out)
+                self.assertEqual(self.room_statements("build_release"), [])
+                self.assertIsNotNone(self.host.cluster_live_id)
+
     def test_guard_counts_retired_built_and_unrecorded_collections_from_the_store(self) -> None:
         """The guard reads exact counts, orders names, and skips a collection gone at count."""
 
@@ -1364,11 +1666,12 @@ class Build(unittest.TestCase):
         assert retired.corpus_lockfile is not None
         built_name = generations.generation_name("caselaw", retired.corpus_lockfile, retired.embedding_space + "-other")
         built = self.seed_resident("built", name=built_name)
-        self.host.qdrant_points = {retired.gen_id: 7, built.gen_id: 11, "fictitious-unrecorded": 5, "gone": None}
+        outside = generations.generation_name(retired.collection, retired.corpus_lockfile, "fictitious-other-space")
+        self.host.qdrant_points = {retired.gen_id: 7, built.gen_id: 11, outside: 5, "gone": None}
         code, out, err = self.run_build(self.fixture.labels[1])
         self.assertEqual((code, err), (0, ""), out)
-        ordered = sorted(((retired.gen_id, "retired", 7), (built.gen_id, "built", 11), ("fictitious-unrecorded", "unrecorded", 5)))
-        expected = ", ".join(f"{name} ({state}) {points}" for name, state, points in ordered)
+        ordered = sorted(((retired.gen_id, "retired", 7), (built.gen_id, "built", 11), (outside, "unrecorded", 5)))
+        expected = ", ".join(f"{name} ({state}) {points} points" for name, state, points in ordered)
         guard_line = next(line for line in out.splitlines() if line.startswith("guard:"))
         self.assertIn(f"counted {expected} = 23", guard_line)
         limits = build.chunk_guards(self.host, self.fixture.checkout, SITE_PATH, build.COMMAND_PATH)
@@ -1407,6 +1710,9 @@ class Build(unittest.TestCase):
         guard_line = next(line for line in out.splitlines() if line.startswith("guard:"))
         self.assertIn("counted none = 0", guard_line)
         self.assertNotIn("999999999", guard_line)
+        sql = self.room_statements("build_admit")[-1]
+        self.assertEqual(self.host._bound(sql, "v_names"), "{" + name + "}")
+        self.assertEqual(self.host._bound(sql, "v_counts"), "{" + str(self.host.qdrant_points[name]) + "}")
         self.assertIn(f"dense: ok — {name}: rejoined job {job}", out)
         self.assertEqual(len(self.host.deferred), deferred + 2)
         self.assertIn((RENDERED, "POST", f"/collections/{name}/points/count", {"exact": True}), self.host.store_requests)
@@ -1414,10 +1720,11 @@ class Build(unittest.TestCase):
     def test_sample_guard_counts_the_sibling_store_with_its_own_key(self) -> None:
         label = self.fixture.labels[0]
         self.host.qdrant_points = {"production-only": 999999999}
-        self.host.sibling_qdrant_points = {"sibling-only": 13}
+        outside = generations.generation_name("caselaw", label, "fictitious-sibling-space")
+        self.host.sibling_qdrant_points = {outside: 13}
         code, out, err = self.run_build(label, sample=self.sample_inputs())
         self.assertEqual((code, err), (0, ""), out)
-        self.assertIn("counted sibling-only (unrecorded) 13 = 13", out)
+        self.assertIn(f"counted {outside} (unrecorded) 13 points = 13", out)
         self.assertNotIn("production-only", out)
         self.assertEqual(secrets.current_directory(), Path(CI_SECRETS_DIR))
         key_path = str(Path(CI_SECRETS_DIR) / QDRANT_SECRET_NAME)
@@ -1447,7 +1754,7 @@ class Build(unittest.TestCase):
                 self.assertEqual((code, err), (0, ""), out)
                 line = next(line for line in out.splitlines() if line.startswith("guard:"))
                 self.assertIn(f"skipped: {reason}", line)
-                self.assertIn("counted fictitious-resident (unrecorded) 13 = 13", line)
+                self.assertIn("counted fictitious-resident (unrecorded) 13 points = 13", line)
 
     def test_store_or_resident_record_failure_refuses_before_jobs_and_reports(self) -> None:
         for phase in ("resident-record", "qdrant-listing", "qdrant-count"):
@@ -1557,6 +1864,8 @@ class Build(unittest.TestCase):
                 code, out, err = self.run_build()
                 self.assertEqual((code, err), (0, ""), out)
                 self.assertIn(f"guard: ok — skipped: {reason};", out)
+                self.assertEqual(self.room_statements("build_admit"), [])
+                self.assertEqual(self.room_statements("build_release"), [])
                 self.assertIn("counted none = 0", out)
                 self.assertIn(f"ready {counts['ready']}, chunked {counts['chunked']}, chunks {counts['chunks']}", out)
                 self.assertIn("cluster: ok", out)
@@ -2277,6 +2586,7 @@ class Build(unittest.TestCase):
         self.assertEqual((code, err), (1, ""), out)
         self.assertIn("cluster: refuse", out)
         self.assertIn("clustering ran past its hour budget", out)
+        self.assertEqual(self.room_statements("build_release"), [])
         self.assertIn(report.command("corpus cut"), out)
         self.assertIn("incremental clustering", out)
         self.assertNotIn("build: ok", out)

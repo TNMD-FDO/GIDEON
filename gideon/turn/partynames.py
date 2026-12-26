@@ -1859,7 +1859,7 @@ COMPANY_PHRASES: Final = frozenset({
     "raymond i smith", "raymours furniture", "rea magnet wire", "read house",
     "read magazine", "realcomp ii", "reckitt benckiser", "record data", "record files",
     "record wide distributors", "rectangle ranche", "reddwarf starware",
-    "redland aggregates", "reebok internationale", "reed drug", "reed roller bit",
+    "redland aggregates", "reebok internationale", "reed drug", "reed elsevier", "reed roller bit",
     "reef resorts", "reel hooker sportfishing", "refined metals",
     "refinishing specialties", "refrigeration patents", "rehabilitation specialists",
     "reichart furniture", "reinforced earth", "relmar holding", "reloj cattle",

@@ -2,6 +2,8 @@
 
 The refusal reading lives here so every reader of a rated turn's record, the
 feedback section and the review among them, decides a refusal the same way.
+The decoder checks the family against the guardrail's list so every reader
+prints only a checked family or a fixed word.
 """
 
 import json
@@ -12,6 +14,7 @@ from typing import Final
 
 from gideon.evaluation.pool_coordinates import BATCH_SIZE
 from gideon.evaluation.record import reader_logs_fix
+from gideon.guardrail.families import REFUSAL_BY_FAMILY
 from gideon.guardrail.writer import bounded_id
 from gideon.host.report import Problem
 from gideon.host.sysio import Host, PathLike
@@ -20,6 +23,7 @@ from gideon.improvement.sections import parse_lines, read_rows
 
 TRIPPED_OUTCOME: Final = "tripped"
 UNNAMED_FAMILY: Final = "unnamed"
+UNLISTED_FAMILY: Final = "unlisted"
 
 _STATEMENT: Final = """WITH newest AS (
     SELECT DISTINCT ON (message_id) message_id, chat_id, outcome, trip_family, evidence
@@ -42,7 +46,10 @@ FROM newest;"""
 
 @dataclass(frozen=True, slots=True)
 class TurnRecord:
-    """The latest turn outcome and its evidence IDs in their original order."""
+    """The latest turn outcome and its evidence IDs in their original order.
+
+    The trip family is a listed family, ``unlisted``, or null.
+    """
 
     message_id: str
     chat_id: str | None
@@ -53,7 +60,7 @@ class TurnRecord:
 
 @dataclass(frozen=True, slots=True)
 class RefusalReading:
-    """Whether a turn joined and the refusal family when it tripped."""
+    """Whether a turn joined and its refusal family, including ``unnamed`` and ``unlisted``."""
 
     joined: bool
     family: str | None
@@ -84,6 +91,8 @@ def _decode(line: str) -> TurnRecord | None:
         or not isinstance(chunks, list)
     ):
         return None
+    if trip_family is not None and trip_family not in REFUSAL_BY_FAMILY:
+        trip_family = UNLISTED_FAMILY
     chunk_ids: dict[str, None] = {}
     for chunk in chunks:
         if chunk is not None:
@@ -144,7 +153,7 @@ def match_record(
 
 
 def read_refusal(record: TurnRecord | None) -> RefusalReading:
-    """Read a matched turn's refusal from its outcome and family."""
+    """Read a refusal as its listed family, ``unnamed`` for null, or ``unlisted`` for any other word."""
 
     if record is None:
         return RefusalReading(False, None)

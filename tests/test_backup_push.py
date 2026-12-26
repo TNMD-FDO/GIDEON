@@ -25,6 +25,7 @@ from gideon.host import (
     sshtarget,
     stack,
 )
+from gideon.host.render.pgbackrest import CIPHER_REPOSITORY_ROOT, PLAIN_REPOSITORY_ROOT
 from gideon.host.steps.site_dirs import AGE_RECIPIENT_PATH
 from gideon.host.sysio import Command, PathLike
 
@@ -107,7 +108,7 @@ def manifest(*, file_count: int = 1) -> backupset.Manifest:
             "checkout": (entry("gideon/__init__.py"),),
             "data-registry": (entry("image.blob"),),
             "data-bulk-openwebui": (entry("uploads/data.bin"),),
-            "pgbackrest": repository,
+            CIPHER_REPOSITORY_ROOT: repository,
         },
         "e" * 64,
         (RECIPIENT,),
@@ -454,6 +455,26 @@ class Preconditions(unittest.TestCase):
 
 
 class PushContracts(unittest.TestCase):
+    def test_newest_plaintext_set_refuses_before_the_push_record_or_transfer(self) -> None:
+        value = manifest()
+        inventory = dict(value.inventory)
+        inventory[PLAIN_REPOSITORY_ROOT] = inventory.pop(CIPHER_REPOSITORY_ROOT)
+        fake = host(local_set_manifest=replace(value, inventory=inventory))
+        record_path = os.path.join(backupset.STAGING, backupset.PUSH_RECORD_NAME)
+        fake.files[record_path] = "fictitious existing push record"
+
+        code, output = push(fake)
+
+        self.assertEqual(code, 1, output)
+        self.assertIn(
+            f"record: refuse — set {value.label} predates the repository cipher (made by release {value.release}).",
+            output,
+        )
+        self.assertIn(f"Run {report.command('backup run --full')}, then retry.", output)
+        self.assertIn("docs/runbooks/backup-restore.md §9", output)
+        self.assertEqual(fake.files[record_path], "fictitious existing push record")
+        self.assertFalse(any(argv[0] == "rsync" for argv, _, _ in fake.calls))
+
     def test_refuses_while_a_foreign_holder_has_the_lock(self) -> None:
         fake = host()
         holder = backuplock.Record("restore", os.getpid() + 1, NOW)
@@ -584,9 +605,9 @@ class PushContracts(unittest.TestCase):
         self.assertIn("sets/20260902T110000Z/manifest.json", expected)
         self.assertIn("push.json", expected)
         self.assertIn("sets/20260902T110000Z/secrets.tar.age", expected)
-        self.assertIn("pgbackrest/backup/gideon/backup.info", expected)
-        self.assertIn("pgbackrest/archive/gideon/archive.info", expected)
-        self.assertIn("pgbackrest/backup/gideon/new-full/backup.manifest", expected)
+        self.assertIn(f"{CIPHER_REPOSITORY_ROOT}/backup/gideon/backup.info", expected)
+        self.assertIn(f"{CIPHER_REPOSITORY_ROOT}/archive/gideon/archive.info", expected)
+        self.assertIn(f"{CIPHER_REPOSITORY_ROOT}/backup/gideon/new-full/backup.manifest", expected)
         self.assertNotIn(expected, " ".join(check_call[0]))
         audit_inputs = [
             call[1]
@@ -824,7 +845,7 @@ class PushContracts(unittest.TestCase):
         self.assertTrue(all("20260902T110000Z" not in command for command in removed_commands))
 
     def test_failed_checksum_row_names_only_the_count(self) -> None:
-        fake = host(check_output="pgbackrest/file: FAILED\n")
+        fake = host(check_output=f"{CIPHER_REPOSITORY_ROOT}/file: FAILED\n")
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             code = backup.run_backup_push(
@@ -835,7 +856,7 @@ class PushContracts(unittest.TestCase):
         self.assertNotIn(backuplock.BACKUP_LOCK.path, fake.locks)
         check_row = next(line for line in out.getvalue().splitlines() if line.startswith("check:"))
         self.assertIn("1 path(s)", check_row)
-        self.assertNotIn("pgbackrest/file", check_row)
+        self.assertNotIn(f"{CIPHER_REPOSITORY_ROOT}/file", check_row)
         self.assertIn(
             "Fix: Re-run sudo python3 -m gideon backup push --verify-all; if it fails "
             "again, the target's copy is corrupt — check the target's disk per "
@@ -867,12 +888,12 @@ class PushContracts(unittest.TestCase):
         )
         self.assertIsInstance(expected, str)
         assert isinstance(expected, str)
-        blob_lines = [line for line in expected.splitlines() if "pgbackrest/blob-" in line]
+        blob_lines = [line for line in expected.splitlines() if f"{CIPHER_REPOSITORY_ROOT}/blob-" in line]
         self.assertEqual(len(blob_lines), 500)
 
     def test_check_fails_when_the_inventory_lacks_a_mandatory_repository_file(self) -> None:
         value = manifest()
-        thin = replace(value, inventory={**value.inventory, "pgbackrest": tuple(item for item in value.inventory["pgbackrest"] if not item.path.endswith("archive.info"))})
+        thin = replace(value, inventory={**value.inventory, CIPHER_REPOSITORY_ROOT: tuple(item for item in value.inventory[CIPHER_REPOSITORY_ROOT] if not item.path.endswith("archive.info"))})
         local_set = backupset.SetRef(LOCAL_SET, backupset.set_dir(LOCAL_SET), thin.finished, True, thin)
         outcome = backup._push_check_input(
             host(),

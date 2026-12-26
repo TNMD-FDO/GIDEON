@@ -1,18 +1,20 @@
 """Shared helpers for the eval set's kits.
 
-The kits share atomic writes, file ownership and pins, SHA-256 validation,
+The kits share directory locks, atomic writes, file ownership and pins, SHA-256 validation,
 manifest reading, draft and intake refusals, the draft host and output check,
 argument parsing, and public opinion links.
 """
 
 import argparse
+import fcntl
 import hashlib
 import json
 import os
 import re
 import tempfile
 import urllib.parse
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Final, NoReturn, Protocol, TextIO
 
@@ -184,6 +186,32 @@ class IntakeError(Exception):
         self.stage = stage
         self.problem = problem
         self.fix = fix
+
+
+@contextmanager
+def directory_lock(path: Path) -> Iterator[None]:
+    """Hold an exclusive lock across atomic replacements of files in this directory."""
+
+    try:
+        directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError as error:
+        raise IntakeError(
+            "lock", f"the directory {path} cannot be opened", "Check the directory and its read permissions, then retry.",
+        ) from error
+    try:
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise IntakeError(
+                "lock", f"another intake holds the lock on {path}", "Wait for that intake to finish, then retry.",
+            ) from error
+        except OSError as error:
+            raise IntakeError(
+                "lock", f"the directory {path} cannot be locked", "Check directory lock support, then retry.",
+            ) from error
+        yield
+    finally:
+        os.close(directory)
 
 
 class ArgumentParser(argparse.ArgumentParser):

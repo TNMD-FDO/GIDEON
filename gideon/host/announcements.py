@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, tzinfo
 from typing import Final
 
-from gideon.host import backuplock, servedpins, windowrecord
+from gideon.host import backuplock, servedpins, site, windowrecord
 from gideon.host.report import Problem
 from gideon.host.sysio import Host, PathLike
 from gideon.host.windowrecord import Window
@@ -22,7 +22,8 @@ _COMMAND_WITH_END: Final = "GIDEON is unavailable right now, and maintenance may
 _MODEL_UNDER_TEST: Final = "GIDEON is answering from a model under test."
 _MODEL_UNDER_TEST_WITH_END: Final = "GIDEON is answering from a model under test until {end}."
 _KEPT_TURNS: Final = (
-    "Rating a Legal answer keeps a copy of its question and answer, without your name, "
+    "Rating a Legal answer keeps a copy of the answer and the conversation before it, "
+    "without your name, "
     "on this server for your office's own staff to review for {interval}, "
     "and removing the rating or deleting the chat removes that copy overnight."
 )
@@ -162,7 +163,7 @@ def model_announcement(
 def kept_turn_announcement(kept_turns: str) -> Announcement | None | Problem:
     """Render the disclosure for the site's kept-turn policy."""
 
-    if kept_turns == "off":
+    if site.kept_turns_off(kept_turns):
         return None
     interval = _KEPT_TURN_INTERVALS.get(kept_turns)
     if interval is None:

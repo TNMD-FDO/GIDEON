@@ -23,7 +23,10 @@ after a frontend restart clears the panel edits. The banner list follows the
 supplied set and starts empty after a restart.
 
 The feedback cases list and delete another account's rating with the
-break-glass session. The capture case copies a Legal rating and its update,
+break-glass session. After an account delete, the sweep case finds its rating
+through the ids route and by id while the listing omits it and its chat is gone.
+The capture cases check the notice boundary and concurrent switch writes.
+The Legal rating case copies a rating and its update,
 distinguishes unrated and unreadable rows, and reads the chat before and after
 its owner deletes it. It also checks
 that both reader roles are refused the question and answer, that the metrics role
@@ -34,6 +37,8 @@ The session reader retains socket access to GIDEON, lacks access to the frontend
 database, creates no large object, and can only set a password that stays expired
 until reconvergence clears it. The upload cases exercise the schema's guarded
 attempt transitions, frontend file id binding, transaction rollback, row locking and role permissions.
+The build hold cases exercise upload admission, generation state writes and the
+worker's room readings against the same migrated record.
 
 The frontend upload cases send text, audio and video/webm files to the stub
 extraction hook, check a staged media refusal in the stored file, and prove
@@ -55,6 +60,7 @@ The run takes the shared contract lock, clears both throwaway projects before
 startup, and holds the lock through teardown.
 """
 
+import ast
 import hashlib
 import http.client
 import io
@@ -85,11 +91,21 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import stackguard
 
 import gideon.host.secrets as secret_files
-from gideon.host import keptturns, owui, owuifeedbackshapes, owuiturn, stores
+from gideon.host import (
+    keepingrecord,
+    keptturns,
+    owui,
+    owuifeedbackshapes,
+    owuiturn,
+    stores,
+)
 from gideon.host.announcements import Announcement
 from gideon.host.audit import set_variable
 from gideon.host.images import load_image_lock, parse_registry, reference
+from gideon.host.index import generations, matters, room
+from gideon.host.index import record as indexrecord
 from gideon.host.models import HardwareProfile, load_models_lock, select_profile
+from gideon.host.render import worker
 from gideon.host.render.api import EXTRACTION_SIZE_LIMIT_MB
 from gideon.host.render.owui import (
     ALLOWED_ENDPOINTS,
@@ -111,6 +127,10 @@ from gideon.host.site import group_name, load_site
 from gideon.host.sysio import RealHost
 from gideon.improvement import keptfeedback, owuifeedback
 from gideon.improvement.feedback import DOWN_REASONS, FeedbackReading, FeedbackRecord
+
+_HOLD_LABEL = "corpus-2099-01-08"
+_OTHER_COLLECTION = generations.generation_name("caselaw", _HOLD_LABEL, "fictitious-other")
+_THIRD_COLLECTION = generations.generation_name("caselaw", _HOLD_LABEL, "fictitious-third")
 
 MANIFEST = ROOT / "tests/fixtures/render/example/open-webui/manifest.yaml"
 COMPOSE_TEMPLATE = ROOT / "tests/contract/compose.yaml"
@@ -328,11 +348,13 @@ class FrontendContract(unittest.TestCase):
     guard: stackguard.LockHandle
     stack: ContractStack
     original_secrets_dir: Path
+    signed_in_admin_token: str | None = None
 
     @classmethod
     def setUpClass(cls) -> None:
         cls.guard = stackguard.guard()
         try:
+            cls.signed_in_admin_token = None
             cls.original_secrets_dir = secret_files.SECRETS_DIR
             cls.stack = ContractStack(cls.guard)
             # The product resolves secret paths at call time through the secrets
@@ -374,7 +396,16 @@ class FrontendContract(unittest.TestCase):
         return dict(document)
 
     def admin_token(self) -> str:
-        return owuiturn.signin(client_factory, BREAK_GLASS.email, self.stack.passwords["gideon_admin_password"])
+        # The pinned frontend admits 15 sign-ins per email in 3 minutes
+        # (routers/auths.py's signin_rate_limiter, not configurable), so the
+        # break-glass account signs in once per stack and the token is reused;
+        # it survives the frontend restart case.
+        cls = type(self)
+        if cls.signed_in_admin_token is None:
+            cls.signed_in_admin_token = owuiturn.signin(
+                client_factory, BREAK_GLASS.email, self.stack.passwords["gideon_admin_password"]
+            )
+        return cls.signed_in_admin_token
 
     def admin_session(self) -> owui.Client:
         return client_factory(token=self.admin_token())
@@ -1114,10 +1145,11 @@ class ApplyManifestContract(FrontendContract):
 
     def _cleanup_rating(self, feedback_id: str) -> None:
         admin = self.admin_session()
-        response = admin.request("DELETE", owuifeedbackshapes.delete_path(feedback_id))
+        path = owuifeedbackshapes.delete_path(feedback_id)
+        response = admin.request("DELETE", path)
         if response.status != 200 or response.body is not owuifeedbackshapes.FEEDBACK_DELETE_CONFIRMATION:
-            self.assertIsNone(
-                self._listed_rating(admin, feedback_id),
+            self.assertEqual(
+                admin.request("GET", path).status, 404,
                 f"Feedback cleanup returned HTTP {response.status}",
             )
 
@@ -1136,6 +1168,7 @@ class ApplyManifestContract(FrontendContract):
         model_id: str = GENERAL_MODEL_ID,
         data: Mapping[str, object] | None = None,
         snapshot: Mapping[str, object] | None = None,
+        session: owui.Client | None = None,
     ) -> tuple[str, dict[str, object]]:
         payload: dict[str, object] = {
             "type": "rating",
@@ -1150,7 +1183,9 @@ class ApplyManifestContract(FrontendContract):
         }
         if snapshot is not None:
             payload["snapshot"] = snapshot
-        posted = self._eval_session().request("POST", "/api/v1/evaluations/feedback", payload)
+        if session is None:
+            session = self._eval_session()
+        posted = session.request("POST", "/api/v1/evaluations/feedback", payload)
         self.assertEqual(posted.status, 200, posted.body)
         self.assertIsInstance(posted.body, dict)
         assert isinstance(posted.body, dict)
@@ -1223,6 +1258,588 @@ class ApplyManifestContract(FrontendContract):
             "UPDATE documents SET deadline_at = clock_timestamp() - interval '1 second' "
             f"WHERE doc_id = '{doc_id}';", role=keptturns.SUPERUSER,
         )
+
+    def _worker_sql(self, module: str, statement: str, *values: str | int) -> str:
+        """Use the worker's literal SQL with psql bindings on the stdlib-only runner."""
+
+        # Importing the worker would require its database and HTTP clients.
+        path = ROOT / "gideon" / "worker" / f"{module}.py"
+        for node in ast.parse(path.read_text(encoding="utf-8"), filename=str(path)).body:
+            if (
+                isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)
+                and node.target.id == statement and isinstance(node.value, ast.Constant)
+                and isinstance(node.value.value, str)
+            ):
+                keys = [f"arg{i}" for i in range(len(values))]
+                bindings = [set_variable(key, str(value)) for key, value in zip(keys, values, strict=True)]
+                sql = node.value.value % tuple(f":'{key}'" for key in keys)
+                return self._upload_sql("\n".join([*bindings, sql + ";"]))
+        self.fail(f"{path.name}: {statement} is not a literal SQL statement")
+
+    def _building_generation(self) -> str:
+        """Give the case its own corpus row and return the shared room to uploads on exit."""
+
+        label, space, pipeline = _HOLD_LABEL, "fictitious-hold-space", "1.0.0"
+        name = generations.generation_name("caselaw", label, space)
+        self._upload_sql(
+            f"INSERT INTO corpus_lockfiles (label, \"schema\", pipeline, cut_at, reason, state) "
+            f"VALUES ('{label}', 1, '{pipeline}', now(), 'quarterly', 'cut');"
+        )
+        self.addCleanup(
+            self._upload_sql,
+            f"SELECT public.build_release('{name}');\n"
+            f"DELETE FROM index_generations WHERE gen_id = '{name}';\n"
+            f"DELETE FROM corpus_lockfiles WHERE label = '{label}';\n"
+            "SELECT public.room_read(1000000, 0, 0, 0, 600);",
+            role=keptturns.SUPERUSER,
+        )
+        inputs = generations.GenerationInputs(
+            name, "caselaw", label, "fictitious-2099-01-07", (), {}, pipeline, space,
+            hashlib.sha256(name.encode()).hexdigest(),
+        )
+        created = indexrecord.write_building(
+            ContractHost(), self.stack.directory, inputs, command_path="index build caselaw",
+        )
+        self.assertEqual(created, indexrecord.BuildingOutcome("created", name, "building"))
+        return name
+
+    def _room_snapshot(self) -> dict[str, Any]:
+        # room_left itself is private. Inspect the committed row as the superuser.
+        return json.loads(self._upload_sql(
+            "SELECT to_jsonb(r) || jsonb_build_object('room_left', public.room_left(r)) "
+            "FROM public.search_room AS r WHERE r.id = 1;", role=keptturns.SUPERUSER,
+        ))
+
+    def _release_count(self) -> int:
+        return int(self._worker_sql("room", "COUNTER_SQL"))
+
+    def _room_read(self, counts: Mapping[str, int], counter: int, *, ceiling: int = 100, margin: int = 10) -> str:
+        names = "{" + ",".join(counts) + "}"
+        points = "{" + ",".join(str(count) for count in counts.values()) + "}"
+        return self._worker_sql("room", "READ_SQL", ceiling, margin, 0, names, points, 600, counter)
+
+    def _admit(self, name: str, chunks: int, counts: Mapping[str, int], *, ceiling: int = 100) -> str | Problem:
+        return room.admit_build(
+            ContractHost(), self.stack.directory, name, chunks, ceiling, counts, self._release_count(),
+            command_path="index build caselaw",
+        )
+
+    def _reserved_document(self) -> tuple[str, int]:
+        _, doc_id, job = self._new_upload(self.id().encode())
+        self.addCleanup(self._upload_sql, f"DELETE FROM documents WHERE doc_id = '{doc_id}';", role=keptturns.SUPERUSER)
+        return doc_id, job
+
+    def test_build_hold_fills_the_upload_line_at_reserve_and_open(self) -> None:
+        name = self._building_generation()
+        doc_id, job = self._reserved_document()
+        reserved = self._room_snapshot()["reserved_chunks"]
+        self._room_read({}, self._release_count(), ceiling=reserved + 100)
+        self.assertEqual(self._admit(name, 90, {}, ceiling=reserved + 100), "held")
+        self.assertEqual(self._room_snapshot()["room_left"], 0)
+        self.assertEqual(self._upload_sql(f"SELECT upload_reserve('{doc_id}', {job}, 1);"), "room")
+        self.assertIsNone(self._upload_row(doc_id)["room_chunks"])
+        refused = self._upload_open(hashlib.sha256(b"FICTITIOUS_HELD_ROOM").hexdigest())
+        self.assertEqual((refused["state"], refused["failure_reason"]), ("failed", "room"))
+        self.assertEqual(self._upload_sql(
+            f"SELECT count(*) FROM documents WHERE doc_id = '{refused['doc_id']}';",
+        ), "0")
+
+    def test_build_hold_admission_counts_a_reservation_before_any_upload_point(self) -> None:
+        name = self._building_generation()
+        doc_id, job = self._reserved_document()
+        self._reserve_upload(doc_id, job, 23)
+        reserved = self._room_snapshot()["reserved_chunks"]
+        self.assertGreaterEqual(reserved, 23)
+        self.assertEqual(self._admit(name, 41, {}, ceiling=reserved + 40), "room")
+        self.assertEqual(self._room_snapshot()["held_chunks"], 0)
+        self.assertEqual(self._admit(name, 40, {}, ceiling=reserved + 40), "held")
+
+    def _held_generation(self) -> str:
+        name = self._building_generation()
+        self._room_read({_OTHER_COLLECTION: 7}, self._release_count())
+        self.assertEqual(self._admit(name, 31, {name: 11, _OTHER_COLLECTION: 7}), "held")
+        self.assertEqual(self._room_snapshot()["held_chunks"], 31)
+        return name
+
+    def _assert_state_release(self, name: str, state: str, counter: int) -> None:
+        self.assertEqual(self._upload_sql(f"SELECT state FROM index_generations WHERE gen_id = '{name}';"), state)
+        self.assertEqual(self._upload_sql(f"SELECT count(*) FROM build_holds WHERE gen_id = '{name}';"), "0")
+        row = self._room_snapshot()
+        self.assertEqual((row["held_chunks"], row["other_points"], row["release_count"]), (0, 7 + 31, counter + 1))
+
+    def test_build_hold_releases_when_the_dense_worker_completes_the_build(self) -> None:
+        name = self._held_generation()
+        counter = self._release_count()
+        at = "2099-01-08T00:00:00Z"
+        self._worker_sql("lexical", "FINISH_SQL", "{}", 17, at, at, name)
+        self.assertEqual(self._room_snapshot()["held_chunks"], 31)
+        self._worker_sql("dense", "FINISH_SQL", "{}", at, at, name)
+        self._assert_state_release(name, "built", counter)
+
+    def test_build_hold_releases_when_the_lexical_worker_completes_the_build(self) -> None:
+        name = self._held_generation()
+        counter = self._release_count()
+        at = "2099-01-08T00:00:00Z"
+        self._worker_sql("dense", "FINISH_SQL", "{}", at, at, name)
+        self.assertEqual(self._room_snapshot()["held_chunks"], 31)
+        self._worker_sql("lexical", "FINISH_SQL", "{}", 17, at, at, name)
+        self._assert_state_release(name, "built", counter)
+
+    def test_build_hold_releases_on_worker_failure(self) -> None:
+        name = self._held_generation()
+        counter = self._release_count()
+        self._worker_sql("lexical", "FAIL_SQL", "store", name)
+        self._assert_state_release(name, "failed", counter)
+
+    def test_build_hold_releases_at_retirement(self) -> None:
+        name = self._held_generation()
+        counter = self._release_count()
+        retired = indexrecord.retire_generation(
+            ContractHost(), self.stack.directory, name, command_path=f"index retire {name}",
+        )
+        self.assertIsInstance(retired, indexrecord.RetirementOutcome)
+        self._assert_state_release(name, "retired", counter)
+
+    def test_build_hold_release_rejects_a_stale_reading_until_resampled(self) -> None:
+        name = self._held_generation()
+        prior = self._release_count()
+        sample = {name: 13, _OTHER_COLLECTION: 7}
+        self._worker_sql("lexical", "FAIL_SQL", "store", name)
+        released = self._room_snapshot()
+        self.assertEqual(released["other_points"], 7 + 31)
+        self.assertEqual(released["release_count"], prior + 1)
+        self.assertEqual(self._room_read(sample, prior), "")
+        self.assertEqual(self._room_snapshot(), released)
+        self.assertEqual(room.admit_build(
+            ContractHost(), self.stack.directory, name, 31, 100, sample, prior, command_path="index build caselaw",
+        ), "moved")
+        self.assertEqual(self._room_snapshot(), released)
+        counter = self._release_count()
+        self.assertNotEqual(self._room_read(sample, counter), "")
+        self.assertEqual(self._room_snapshot()["other_points"], sum(sample.values()))
+
+    def _held_failed_generation(self) -> str:
+        name = self._building_generation()
+        self._room_read({}, self._release_count())
+        self._worker_sql("lexical", "FAIL_SQL", "store", name)
+        self.assertEqual(self._admit(name, 31, {name: 11, _OTHER_COLLECTION: 7}), "held")
+        return name
+
+    def test_build_hold_on_a_failed_row_survives_resume(self) -> None:
+        name = self._held_failed_generation()
+        counter = self._release_count()
+        self._worker_sql("lexical", "RESUME_SQL", name)
+        self.assertEqual(self._upload_sql(f"SELECT state FROM index_generations WHERE gen_id = '{name}';"), "building")
+        resumed = self._room_snapshot()
+        self.assertEqual((resumed["held_chunks"], resumed["release_count"]), (31, counter))
+
+    def test_build_hold_releases_on_failed_over_failed(self) -> None:
+        name = self._held_failed_generation()
+        counter = self._release_count()
+        self._worker_sql("lexical", "FAIL_SQL", "store", name)
+        self._assert_state_release(name, "failed", counter)
+
+    def test_build_hold_renewal_moves_partial_points_out_of_the_others_once(self) -> None:
+        name = self._building_generation()
+        doc_id, job = self._reserved_document()
+        self._reserve_upload(doc_id, job, 19)
+        counts = {name: 23, _OTHER_COLLECTION: 13}
+        reserved = self._room_snapshot()["reserved_chunks"]
+        ceiling, margin = reserved + 100, 11
+        self._room_read(counts, self._release_count(), ceiling=ceiling, margin=margin)
+        self.assertEqual(self._room_snapshot()["other_points"], sum(counts.values()))
+        for chunks, answer in ((37, "held"), (41, "renewed")):
+            with self.subTest(answer=answer):
+                self.assertEqual(self._admit(name, chunks, counts, ceiling=ceiling), answer)
+                row = self._room_snapshot()
+                self.assertEqual((row["other_points"], row["held_chunks"]), (13, chunks))
+                self.assertEqual(row["room_left"], ceiling - margin - 13 - reserved - chunks)
+                self.assertEqual(self._upload_sql(
+                    f"SELECT held_chunks, read_points FROM build_holds WHERE gen_id = '{name}';",
+                ), f"{chunks}|{counts[name]}")
+
+    def test_build_hold_run_release_returns_only_the_points_already_written(self) -> None:
+        name = self._held_generation()
+        before = self._room_snapshot()
+        self.assertEqual(room.release_build(
+            ContractHost(), self.stack.directory, name, command_path="index build caselaw",
+        ), "released")
+        released = self._room_snapshot()
+        self.assertEqual((released["other_points"], released["held_chunks"]), (7 + 11, 0))
+        self.assertEqual(released["room_left"], before["room_left"] + 31 - 11)
+        self.assertEqual(released["release_count"], before["release_count"] + 1)
+        self.assertEqual(room.release_build(
+            ContractHost(), self.stack.directory, name, command_path="index build caselaw",
+        ), "none")
+        self.assertEqual(self._room_snapshot(), released)
+
+    def test_build_hold_reading_sorts_the_holder_from_the_rest_even_above_its_projection(self) -> None:
+        name = self._held_generation()
+        counter = self._release_count()
+        reserved = self._room_snapshot()["reserved_chunks"]
+        for points, held in ((17, 31), (43, 43), (None, 31)):
+            with self.subTest(points=points):
+                counts = {_OTHER_COLLECTION: 13, _THIRD_COLLECTION: 5}
+                if points is not None:
+                    counts[name] = points
+                reading = self._room_read(counts, counter, ceiling=100 + reserved)
+                self.assertEqual(reading, f"0|18|{held}|{reserved}|{100 - 10 - 18 - held}")
+                self.assertEqual(self._upload_sql(
+                    f"SELECT read_points FROM build_holds WHERE gen_id = '{name}';",
+                ), str(points or 0))
+
+    def test_build_hold_before_the_first_reading_leaves_both_point_figures_unset(self) -> None:
+        name = self._building_generation()
+        # Other cases may already have written the stack's singleton.
+        self._upload_sql(
+            "UPDATE public.search_room SET read_at = NULL, valid_until = NULL, ceiling_chunks = NULL, "
+            "margin_chunks = NULL, matters_points = NULL, other_points = NULL WHERE id = 1;",
+            role=keptturns.SUPERUSER,
+        )
+        self.assertEqual(self._admit(name, 31, {name: 7, _OTHER_COLLECTION: 13}), "held")
+        row = self._room_snapshot()
+        self.assertEqual(row["held_chunks"], 31)
+        self.assertIsNone(row["matters_points"])
+        self.assertIsNone(row["other_points"])
+        self.assertIsNone(row["read_at"])
+        self.assertIsNone(row["room_left"])
+
+    def test_build_hold_migration_keeps_the_five_argument_reading_writable(self) -> None:
+        name = self._held_generation()
+        self.assertEqual(room.release_build(
+            ContractHost(), self.stack.directory, name, command_path="index build caselaw",
+        ), "released")
+        self._upload_sql("SELECT room_read(137, 11, 19, 23, 600);")
+        row = self._room_snapshot()
+        self.assertEqual((row["ceiling_chunks"], row["margin_chunks"]), (137, 11))
+        self.assertEqual((row["matters_points"], row["other_points"], row["held_chunks"]), (19, 23, 0))
+        self.assertIsNotNone(row["read_at"])
+        self.assertEqual(row["room_left"], 137 - 11 - 23 - max(19, row["reserved_chunks"]))
+    def _archive_upload(self) -> tuple[str, str, int]:
+        # Each fictitious upload gets its own document and queue lock, even on a rerun.
+        sha256, doc_id, job_id = self._new_upload(f"Invented archive {uuid.uuid4()}".encode())
+        self.addCleanup(self._remove_archive_document, doc_id)
+        return sha256, doc_id, job_id
+
+    def _remove_archive_document(self, doc_id: str) -> None:
+        self._upload_sql(
+            f"DELETE FROM document_members WHERE container = '{doc_id}' OR member = '{doc_id}'; "
+            f"DELETE FROM documents WHERE doc_id = '{doc_id}'; "
+            f"DELETE FROM procrastinate_jobs WHERE lock = '{doc_id}';",
+            role=keptturns.SUPERUSER,
+        )
+
+    def _put_member(
+        self, container: str, job: int, position: int, *, digest: str | None = None, reason: str | None = None,
+    ) -> dict[str, Any]:
+        sha = f"'{digest}'" if digest else "NULL"
+        word = f"'{reason}'" if reason else "NULL"
+        return json.loads(self._upload_sql(
+            f"SELECT row_to_json(m) FROM member_put('{container}', {job}, {position}, {sha}, {word}, 2) AS m;",
+        ))
+
+    def _check_upload_job(
+        self, original: int, doc_id: str, args: dict[str, object], *, delayed: bool = False,
+    ) -> None:
+        # Compare queue routing with the job the upload hook actually deferred.
+        rows = json.loads(self._upload_sql(
+            "SELECT coalesce(json_agg(row_to_json(j)), '[]') FROM ("
+            "SELECT (task.queue_name, task.task_name, task.priority, task.queueing_lock) IS NOT DISTINCT FROM "
+            "(source.queue_name, source.task_name, source.priority, source.queueing_lock) AS same_route, "
+            "task.lock, task.args, task.scheduled_at IS NOT NULL AS delayed "
+            f"FROM procrastinate_jobs AS task JOIN procrastinate_jobs AS source ON source.id = {original} "
+            f"WHERE task.lock = '{doc_id}' AND task.status = 'todo' AND task.id <> source.id"
+            ") AS j;",
+        ))
+        self.assertEqual(rows, [{"same_route": True, "lock": doc_id, "args": args, "delayed": delayed}])
+
+    def test_member_put_opens_joins_and_reopens_under_the_container_deadline(self) -> None:
+        _, container, job = self._archive_upload()
+        digest = hashlib.sha256(container.encode()).hexdigest()
+        child = hashlib.sha256(b"matter\n" + digest.encode()).hexdigest()
+        self.addCleanup(self._remove_archive_document, child)
+        opened = self._put_member(container, job, 0, digest=digest)
+        row = self._upload_row(child)
+        deadline = self._upload_row(container)["deadline_at"]
+        self.assertEqual((opened["state"], opened["doc_id"], opened["deadline_at"]), ("opened", child, deadline))
+        self.assertEqual((row["status"], row["deadline_at"]), ("processing", deadline))
+        self._check_upload_job(job, child, {"doc_id": child, "sha256": digest, "depth": 2})
+
+        joined = self._put_member(container, job, 1, digest=digest)
+        self.assertEqual((joined["state"], joined["doc_id"], joined["deadline_at"]), ("processing", child, deadline))
+        self.assertEqual(self._upload_row(child), row)
+        self.assertEqual(self._upload_sql(
+            f"SELECT upload_finish_failed('{child}', {row['job_id']}, 'interrupted', '{digest}');",
+        ), "t")
+        self.assertEqual(self._put_member(container, job, 2, digest=digest)["state"], "opened")
+        reopened = self._upload_row(child)
+        self.assertNotEqual(reopened["job_id"], row["job_id"])
+        self.assertEqual((reopened["status"], reopened["deadline_at"], reopened["failure_reason"]),
+                         ("processing", deadline, None))
+        self._reserve_upload(child, reopened["job_id"])
+        self._upload_sql(
+            f"SELECT upload_finish_ready('{child}', {reopened['job_id']}, '{digest}', '{digest}', clock_timestamp());",
+        )
+        ready = self._put_member(container, job, 3, digest=digest)
+        self.assertEqual((ready["state"], ready["doc_id"], ready["canonical_text_sha256"]), ("ready", child, digest))
+        self.assertEqual(self._upload_sql(
+            f"SELECT count(*) FROM document_members WHERE container = '{container}' AND member = '{child}';",
+        ), "4")
+        self.assertEqual(self._upload_sql(f"SELECT count(*) FROM procrastinate_jobs WHERE lock = '{child}';"), "2")
+
+    def test_member_put_joins_final_failure_and_replaces_a_link_with_a_reason(self) -> None:
+        _, container, job = self._archive_upload()
+        digest, child, attempt = self._archive_upload()
+        self.assertEqual(self._upload_sql(
+            f"SELECT upload_finish_failed('{child}', {attempt}, 'empty', '{digest}');",
+        ), "t")
+        before = self._upload_row(child)
+        joined = self._put_member(container, job, 0, digest=digest)
+        self.assertEqual((joined["state"], joined["doc_id"], joined["failure_reason"]), ("failed", child, "empty"))
+        self.assertEqual(self._upload_row(child), before)
+        self.assertEqual(self._upload_sql(f"SELECT member FROM document_members WHERE container = '{container}';"), child)
+        refused = self._put_member(container, job, 0, reason="path")
+        self.assertEqual((refused["state"], refused["doc_id"], refused["failure_reason"]), ("failed", None, "path"))
+        self.assertEqual(self._upload_sql(
+            f"SELECT member IS NULL, reason FROM document_members WHERE container = '{container}';",
+        ), "t|path")
+
+    def test_member_put_without_room_leaves_new_and_reopenable_documents_alone(self) -> None:
+        _, container, job = self._archive_upload()
+        digest, child, attempt = self._archive_upload()
+        self.assertEqual(self._upload_sql(
+            f"SELECT upload_finish_failed('{child}', {attempt}, 'interrupted', '{digest}');",
+        ), "t")
+        before = self._upload_row(child)
+        other = hashlib.sha256(container.encode()).hexdigest()
+        absent = hashlib.sha256(b"matter\n" + other.encode()).hexdigest()
+        self.addCleanup(self._remove_archive_document, absent)
+        self.addCleanup(self._upload_sql, "SELECT room_read(1000000, 0, 0, 0, 600);")
+        self._upload_sql("SELECT room_read(0, 0, 0, 0, 600);")
+        for position, name in enumerate((other, digest)):
+            refused = self._put_member(container, job, position, digest=name)
+            self.assertEqual((refused["doc_id"], refused["state"], refused["failure_reason"]), (None, "failed", "room"))
+        self.assertEqual(self._upload_sql(
+            f"SELECT count(*) FROM document_members WHERE container = '{container}' AND member IS NULL AND reason = 'room';",
+        ), "2")
+        self.assertEqual(self._upload_row(child), before)
+        self.assertEqual(self._upload_sql(f"SELECT count(*) FROM documents WHERE doc_id = '{absent}';"), "0")
+        self.assertEqual(self._upload_sql(
+            f"SELECT count(*) FROM procrastinate_jobs WHERE lock IN ('{absent}', '{child}');",
+        ), "1")
+
+    def test_member_seal_requires_a_prefix_trims_the_tail_and_defers_once(self) -> None:
+        digest, container, job = self._archive_upload()
+        manifest = hashlib.sha256(b"An invented manifest.\n").hexdigest()
+        self._put_member(container, job, 0, reason="path")
+        self._put_member(container, job, 2, reason="empty")
+        seal = f"SELECT member_seal('{container}', {job}, 2, '{manifest}', '{digest}');"
+        gap = self._capture_psql(seal, role="gideon_worker")
+        self.assertNotEqual(gap.returncode, 0)
+        self.assertIn("P0001", gap.stderr)
+        self.assertIsNone(self._upload_row(container)["manifest_sha256"])
+        self._put_member(container, job, 1, reason="encrypted")
+        for _ in range(2):
+            self.assertEqual(self._upload_sql(seal), "sealed")
+        self.assertEqual(self._upload_sql(
+            f"SELECT position FROM document_members WHERE container = '{container}' ORDER BY position;",
+        ).splitlines(), ["0", "1"])
+        self.assertEqual(self._upload_row(container)["manifest_sha256"], manifest)
+        self._check_upload_job(job, container, {"doc_id": container, "sha256": digest, "attempt": job})
+
+    def test_member_close_start_skips_stale_jobs_and_expires_before_waiting(self) -> None:
+        digest, container, job = self._archive_upload()
+        child, _, _ = self._archive_upload()
+        self._put_member(container, job, 0, digest=child)
+        self._pass_upload_deadline(container)
+        self.assertEqual(self._upload_sql(f"SELECT member_close_start('{container}', {job + 1}, '{digest}', 10);"), "skip")
+        self.assertEqual(self._upload_row(container)["status"], "processing")
+        self.assertEqual(self._upload_sql(f"SELECT member_close_start('{container}', {job}, '{digest}', 10);"), "deadline")
+        row = self._upload_row(container)
+        self.assertEqual((row["status"], row["failure_reason"], row["sha256"]), ("failed", "deadline", digest))
+
+    def test_member_close_start_redefers_while_a_child_processes_even_beside_room(self) -> None:
+        digest, container, job = self._archive_upload()
+        child, _, _ = self._archive_upload()
+        self._put_member(container, job, 0, digest=child)
+        self._put_member(container, job, 1, reason="room")
+        self.assertEqual(self._upload_sql(f"SELECT member_close_start('{container}', {job}, '{digest}', 60);"), "wait")
+        self.assertEqual(self._upload_row(container)["status"], "processing")
+        self._check_upload_job(job, container, {"doc_id": container, "sha256": digest, "attempt": job}, delayed=True)
+        self.assertEqual(self._upload_sql(
+            "SELECT scheduled_at > clock_timestamp() FROM procrastinate_jobs "
+            f"WHERE lock = '{container}' AND args ? 'attempt';",
+        ), "t")
+
+    def test_member_close_start_propagates_transient_reasons_in_precedence_order(self) -> None:
+        for reasons, link, expected in (
+            (("interrupted", "deadline"), "room", "room"),
+            (("interrupted", "deadline", "room"), "empty", "room"),
+            (("interrupted", "deadline"), "empty", "deadline"),
+            (("interrupted",), "empty", "interrupted"),
+            (("empty",), "path", "run"),
+        ):
+            with self.subTest(reasons=reasons, link=link):
+                digest, container, job = self._archive_upload()
+                self._put_member(container, job, 0, reason=link)
+                for position, reason in enumerate(reasons, 1):
+                    sha, child, attempt = self._archive_upload()
+                    self._put_member(container, job, position, digest=sha)
+                    self.assertEqual(self._upload_sql(
+                        f"SELECT upload_finish_failed('{child}', {attempt}, '{reason}', '{sha}');",
+                    ), "t")
+                self.assertEqual(self._upload_sql(
+                    f"SELECT member_close_start('{container}', {job}, '{digest}', 10);",
+                ), expected)
+                row = self._upload_row(container)
+                if expected == "run":
+                    self.assertEqual((row["status"], row["failure_reason"]), ("processing", None))
+                else:
+                    self.assertEqual((row["status"], row["failure_reason"], row["sha256"]), ("failed", expected, digest))
+
+    def test_member_close_finish_requires_one_offset_pair_per_position_and_clears_the_manifest(self) -> None:
+        digest, container, job = self._archive_upload()
+        manifest = hashlib.sha256(b"fictitious.txt\n\nlast.txt\n").hexdigest()
+        for position, reason in enumerate(("empty", "path", "encrypted")):
+            self._put_member(container, job, position, reason=reason)
+        self.assertEqual(self._upload_sql(
+            f"SELECT member_seal('{container}', {job}, 3, '{manifest}', '{digest}');",
+        ), "sealed")
+        self.assertEqual(self._upload_sql(
+            f"SELECT member_close_start('{container}', {job}, '{digest}', 10);",
+        ), "run")
+        self._reserve_upload(container, job)
+        ready = f"SELECT upload_finish_ready('{container}', {job}, '{digest}', '{manifest}', clock_timestamp());"
+        finish = f"SELECT member_close_finish('{container}', {job}, "
+        starts, ends = "ARRAY[12,NULL,71]", "ARRAY[26,NULL,79]"
+        for left, right in (("ARRAY[12]", ends), (starts, "ARRAY[26]")):
+            refused = self._capture_psql(f"BEGIN; {ready} {finish}{left}, {right}); COMMIT;", role="gideon_worker")
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("P0001", refused.stderr)
+            row = self._upload_row(container)
+            self.assertEqual((row["status"], row["manifest_sha256"]), ("processing", manifest))
+        self._upload_sql(f"BEGIN; {ready} {finish}{starts}, {ends}); COMMIT;")
+        self.assertEqual(self._upload_sql(
+            f"SELECT path_start, path_end FROM document_members WHERE container = '{container}' ORDER BY position;",
+        ).splitlines(), ["12|26", "|", "71|79"])
+        self.assertIsNone(self._upload_row(container)["manifest_sha256"])
+
+    def test_member_functions_are_worker_only(self) -> None:
+        digest, container, job = self._archive_upload()
+        calls = (
+            f"SELECT * FROM member_put('{container}', {job}, 0, NULL, 'path', 2);",
+            f"SELECT member_seal('{container}', {job}, 1, '{digest}', '{digest}');",
+            f"SELECT member_close_start('{container}', {job}, '{digest}', 1);",
+            f"SELECT member_close_finish('{container}', {job}, ARRAY[NULL]::int[], ARRAY[NULL]::int[]);",
+        )
+        for role in ("gideon_upload", "gideon_ro_metrics", "gideon_ro_session", "gideon_ro_sibling", "gideon_ro_turn"):
+            for call in calls:
+                with self.subTest(role=role, call=call):
+                    refused = self._capture_psql(call, role=role)
+                    self.assertNotEqual(refused.returncode, 0)
+                    self.assertIn("42501", refused.stderr)
+        self._reserve_upload(container, job)
+        self._upload_sql(
+            "BEGIN;\n" + "\n".join(calls[:3]) +
+            f"\nSELECT upload_finish_ready('{container}', {job}, '{digest}', '{digest}', clock_timestamp());\n"
+            + calls[-1] + "\nCOMMIT;",
+        )
+        self.assertEqual(self._upload_row(container)["status"], "ready")
+
+    def _wait_for_member_lock(self, name: str) -> None:
+        bound = time.monotonic() + 20
+        while True:
+            blocked = self._upload_sql(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity "
+                f"WHERE application_name = '{name}' AND cardinality(pg_blocking_pids(pid)) > 0);",
+                role=keptturns.SUPERUSER,
+            )
+            if blocked == "t":
+                return
+            self.assertLess(time.monotonic(), bound, "The member transaction never waited on the row.")
+            time.sleep(0.1)
+
+    def test_member_put_keeps_expiry_behind_the_link_while_waiting_on_a_shared_child(self) -> None:
+        _, container, job = self._archive_upload()
+        digest, child, _ = self._archive_upload()
+        self._pass_upload_deadline(container)
+        # Release the child only when the lock graph shows expiry behind the waiting put.
+        blocker = (
+            "BEGIN;\n"
+            f"SELECT doc_id FROM documents WHERE doc_id = '{child}' FOR UPDATE;\n"
+            "DO $hold$ BEGIN FOR probe IN 1..400 LOOP "
+            "IF EXISTS (SELECT 1 FROM pg_locks AS put JOIN pg_locks AS expiry "
+            "ON put.pid = ANY(pg_blocking_pids(expiry.pid)) "
+            "WHERE NOT put.granted AND NOT expiry.granted AND pg_backend_pid() = ANY(pg_blocking_pids(put.pid))) "
+            "THEN RETURN; END IF; PERFORM pg_sleep(0.1); END LOOP; "
+            "RAISE EXCEPTION 'expiry never waited behind member_put'; END; $hold$;\nCOMMIT;"
+        )
+        name = f"fictional-put-{job}"
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            holding = pool.submit(self._capture_psql, blocker)
+            bound = time.monotonic() + 20
+            while self._upload_sql(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE query LIKE 'DO $hold$%' AND state = 'active');",
+                role=keptturns.SUPERUSER,
+            ) != "t":
+                self.assertFalse(holding.done(), "The child lock was released early.")
+                self.assertLess(time.monotonic(), bound, "The child lock was never taken.")
+                time.sleep(0.1)
+            writing = pool.submit(
+                self._capture_psql,
+                f"SET application_name = '{name}';\nSET statement_timeout = '45s';\n"
+                f"SELECT state FROM member_put('{container}', {job}, 0, '{digest}', NULL, 2);",
+                role="gideon_worker",
+            )
+            self._wait_for_member_lock(name)
+            expired = self._upload_sql(
+                "SET statement_timeout = '45s';\n"
+                f"SELECT failure_reason FROM upload_expire('{container}');", role="gideon_upload",
+            )
+            for future in (holding, writing):
+                result = future.result()
+                self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(writing.result().stdout.strip(), "processing")
+        self.assertEqual(expired, "deadline")
+        self.assertEqual(self._upload_sql(f"SELECT member FROM document_members WHERE container = '{container}';"), child)
+
+    def test_member_put_waiting_on_expiry_and_reopen_cannot_replace_the_new_attempts_link(self) -> None:
+        digest, container, old = self._archive_upload()
+        self._put_member(container, old, 0, reason="path")
+        self._pass_upload_deadline(container)
+        # The old put starts before commit and must recheck the job on the unlocked row.
+        reopen = (
+            f"SET application_name = 'invented-reopen-{old}';\nBEGIN;\n"
+            f"SELECT failure_reason FROM upload_expire('{container}');\n"
+            f"SELECT state FROM upload_open('{digest}', 600);\n"
+            f"SELECT failure_reason FROM member_put('{container}', "
+            f"(SELECT job_id FROM documents WHERE doc_id = '{container}'), 0, NULL, 'encrypted', 2);\n"
+            "DO $wait$ BEGIN FOR probe IN 1..300 LOOP "
+            "IF EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))) "
+            "THEN RETURN; END IF; PERFORM pg_sleep(0.1); END LOOP; "
+            "RAISE EXCEPTION 'old member_put never waited for reopen'; END; $wait$;\nCOMMIT;"
+        )
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(self._capture_psql, reopen)
+            bound = time.monotonic() + 20
+            while self._upload_sql(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity "
+                f"WHERE application_name = 'invented-reopen-{old}' AND query LIKE 'DO $wait$%' AND state = 'active');",
+                role=keptturns.SUPERUSER,
+            ) != "t":
+                self.assertFalse(pending.done(), "The reopening transaction released its lock early.")
+                self.assertLess(time.monotonic(), bound, "The reopening transaction never held its lock.")
+                time.sleep(0.1)
+            answer = self._upload_sql(
+                "SET statement_timeout = '35s';\n"
+                f"SELECT state FROM member_put('{container}', {old}, 0, NULL, 'empty', 2);",
+            )
+            result = pending.result()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.split(), ["deadline", "opened", "encrypted"])
+        self.assertEqual(answer, "skip")
+        self.assertNotEqual(self._upload_row(container)["job_id"], old)
+        self.assertEqual(self._upload_sql(f"SELECT reason FROM document_members WHERE container = '{container}';"), "encrypted")
 
     def test_upload_open_joins_and_returns_the_ready_document(self) -> None:
         text = b"A fictional note from the moon observatory."
@@ -1504,6 +2121,112 @@ class ApplyManifestContract(FrontendContract):
                          ("ready", None, sha256))
         self.assertEqual(self._upload_row(doc_id)["status"], "ready")
 
+    def test_binding_repair_functions_have_only_owner_and_worker_execute(self) -> None:
+        for name in ("binding_reopen", "binding_ask"):
+            signature = f"public.{name}(text,text)"
+            with self.subTest(name=name):
+                self.assertEqual(self._upload_sql(f"""
+                    SELECT pg_get_userbyid(p.proowner), p.prosecdef,
+                           has_function_privilege('{worker.WORKER_ROLE}', p.oid, 'EXECUTE'),
+                           count(*) FILTER (WHERE a.grantee NOT IN (p.proowner, '{worker.WORKER_ROLE}'::regrole))
+                    FROM pg_proc p CROSS JOIN LATERAL aclexplode(p.proacl) a
+                    WHERE p.oid = '{signature}'::regprocedure
+                    GROUP BY p.oid;
+                """), "gideon|t|t|0")
+                for role in ("gideon_upload", "gideon_ro_turn"):
+                    denied = self._capture_psql(f"SELECT {name}('invented', repeat('a', 64));", role=role)
+                    self.assertNotEqual(denied.returncode, 0)
+                    self.assertIn("42501", denied.stderr)
+                for args in ("NULL, repeat('a', 64)", "'bad tenant', repeat('a', 64)", "'invented', NULL", "'invented', 'bad'"):
+                    invalid = self._capture_psql(f"SELECT {name}({args});", role=worker.WORKER_ROLE)
+                    self.assertNotEqual(invalid.returncode, 0)
+                    self.assertIn("P0001", invalid.stderr)
+
+    def test_binding_reopen_preserves_the_mark_and_room_and_defers_nothing(self) -> None:
+        doc = hashlib.sha256(b"Fictitious binding to reopen").hexdigest()
+        pair = f"'invented-reopen', '{doc}'"
+        where = f"kb_id = 'invented-reopen' AND doc_id = '{doc}'"
+        rows = self._upload_sql(rf"""
+            BEGIN;
+            INSERT INTO documents (doc_id, profile, status, attempts, begun_at)
+            VALUES ('{doc}', 'matter', 'processing', 0, now());
+            SELECT binding_reopen({pair});
+            SELECT binding_open({pair}, 'invented', true);
+            SELECT reserved_chunks AS before_reopen FROM search_room \gset
+            UPDATE procrastinate_jobs SET status = 'doing' WHERE lock = '{doc}';
+            SELECT binding_reopen({pair});
+            UPDATE kb_documents SET state = 'indexed', indexed_at = now() WHERE {where};
+            SELECT binding_reopen({pair});
+            SELECT state, indexed_at IS NULL, learned FROM kb_documents WHERE {where};
+            SELECT reserved_chunks = :before_reopen FROM search_room;
+            SELECT count(*) FROM procrastinate_jobs WHERE lock = '{doc}' AND status = 'todo';
+            SELECT binding_close({pair});
+            UPDATE procrastinate_jobs SET status = 'succeeded' WHERE lock = '{doc}';
+            SELECT binding_reopen({pair});
+            SELECT state, learned FROM kb_documents WHERE {where};
+            SELECT count(*) FROM procrastinate_jobs WHERE lock = '{doc}' AND status = 'todo';
+            ROLLBACK;
+        """).splitlines()
+        pending, _, removing = worker.BINDING_STATES
+        self.assertEqual(rows, [
+            "absent", pending, pending, "reopened", f"{pending}|t|t", "t", "0",
+            removing, removing, f"{removing}|t", "0",
+        ])
+
+    def test_binding_ask_uses_current_state_and_only_a_waiting_job_covers_it(self) -> None:
+        space = "fictitious-room"
+        name = matters.generation_name(space)
+        pending, indexed, removing = worker.BINDING_STATES
+        for state, task in ((pending, worker.BIND_TASK), (removing, worker.UNBIND_TASK)):
+            with self.subTest(state=state):
+                doc = hashlib.sha256(f"Fictitious ask {state}".encode()).hexdigest()
+                pair = f"'invented-ask', '{doc}'"
+                where = f"kb_id = 'invented-ask' AND doc_id = '{doc}'"
+                request = f"SELECT binding_ask({pair});"
+                change = f"SELECT binding_close({pair});" if state == removing else ""
+                rows = self._upload_sql(f"""
+                    BEGIN;
+                    UPDATE index_generations SET state = 'building', promoted_at = NULL
+                    WHERE collection = 'matters' AND state = 'live';
+                    INSERT INTO index_generations (gen_id, collection, lockfiles, embedding_space, inputs_hash, state)
+                    VALUES ('{name}', 'matters', ARRAY[]::text[], '{space}', '{matters.inputs_hash(space)}', 'building');
+                    INSERT INTO documents (doc_id, profile, status, attempts, begun_at)
+                    VALUES ('{doc}', 'matter', 'processing', 0, now());
+                    {request}
+                    SELECT binding_open({pair}, 'invented');
+                    {change}
+                    UPDATE procrastinate_jobs SET status = 'succeeded' WHERE lock = '{doc}';
+                    {request}
+                    SELECT count(*) FROM procrastinate_jobs WHERE lock = '{doc}' AND status = 'todo';
+                    UPDATE index_generations SET state = 'live', promoted_at = now() WHERE gen_id = '{name}';
+                    {request}
+                    {request}
+                    UPDATE procrastinate_jobs SET status = 'doing' WHERE lock = '{doc}' AND status = 'todo';
+                    {request}
+                    SELECT status, queue_name, task_name, priority, lock, queueing_lock IS NULL,
+                           args = jsonb_build_object('kb_id', 'invented-ask', 'doc_id', '{doc}')
+                    FROM procrastinate_jobs WHERE lock = '{doc}' AND status IN ('doing', 'todo') ORDER BY id;
+                    SELECT state FROM kb_documents WHERE {where};
+                    UPDATE procrastinate_jobs SET status = 'succeeded' WHERE lock = '{doc}';
+                    SELECT binding_close({pair});
+                    SELECT binding_open({pair}, 'invented', true);
+                    UPDATE procrastinate_jobs SET status = 'succeeded' WHERE lock = '{doc}';
+                    {request}
+                    SELECT task_name FROM procrastinate_jobs WHERE lock = '{doc}' AND status = 'todo';
+                    UPDATE procrastinate_jobs SET status = 'succeeded' WHERE lock = '{doc}';
+                    UPDATE kb_documents SET state = 'indexed', indexed_at = now() WHERE {where};
+                    {request}
+                    SELECT state, learned FROM kb_documents WHERE {where};
+                    SELECT count(*) FROM procrastinate_jobs WHERE lock = '{doc}' AND status = 'todo';
+                    ROLLBACK;
+                """).splitlines()
+                job = f"{worker.BINDING_QUEUE}|{task}|{worker.BINDING_PRIORITY}|{doc}|t|t"
+                self.assertEqual(rows, [
+                    "absent", pending, *([removing] if state == removing else []), "not-live", "0",
+                    "asked", "waiting", "asked", f"doing|{job}", f"todo|{job}", state,
+                    removing, pending, "asked", worker.BIND_TASK, indexed, f"{indexed}|t", "0",
+                ])
+
     def test_upload_roles_cannot_cross_their_grants_or_defer_another_task(self) -> None:
         sha256, doc_id, job_id = self._new_upload(b"A fictitious permissions manuscript.")
         hook_only = (
@@ -1575,9 +2298,9 @@ class ApplyManifestContract(FrontendContract):
             self.addCleanup(self._delete_poisoned_rating, feedback_id)
             self.assertEqual(inserted.stdout.strip(), feedback_id)
 
-    def _capture_fixture(self, host: ContractHost) -> keptturns.CaptureResult:
+    def _capture_fixture(self, host: ContractHost, *, boundary: int = 0) -> keptturns.CaptureResult:
         return keptturns.capture(
-            host, self.stack.directory, boundary=0,
+            host, self.stack.directory, boundary=boundary,
             read_swept_chats=lambda _: frozenset(),
         )
 
@@ -1602,13 +2325,10 @@ class ApplyManifestContract(FrontendContract):
         self.assertTrue(denied and "STATEMENT:" in statement and "jsonb_to_recordset($1::jsonb)" in statement,
                         "The failed write's log should show the statement with its bound placeholder.")
 
-    def test_rating_capture_copies_legal_updates_and_protects_the_question_and_answer(self) -> None:
-        self._bootstrap_admin()
-        host = ContractHost()
-        sentinel = "FICTIONAL_KEPT_TURN_QUESTION_SENTINEL"
-        question = f"{sentinel} Could the moon library's catalogue lend paper stars?"
-        answer = "The invented moon library lends paper stars.\nSee the shelf marked \"Fiction\"."
-        message_id, parent_id = "fictional-kept-message", "fictional-kept-parent"
+    def _rating_chat(
+        self, owner: owui.Client, message_id: str, question: str, answer: str,
+    ) -> tuple[str, dict[str, object]]:
+        parent_id = "fictional-kept-parent"
         messages = {
             parent_id: {"id": parent_id, "role": "user", "content": question, "childrenIds": [message_id]},
             message_id: {"id": message_id, "role": "assistant", "content": answer, "parentId": parent_id},
@@ -1617,13 +2337,138 @@ class ApplyManifestContract(FrontendContract):
             "title": "Fictitious kept-turn contract", "models": [LEGAL_PIPE_ID],
             "history": {"currentId": message_id, "messages": messages}, "messages": list(messages.values()),
         }
-        owner = self._eval_session()
         created = owner.request("POST", "/api/v1/chats/new", {"chat": chat})
         self.assertEqual(created.status, 200)
         assert isinstance(created.body, dict)
         chat_id = created.body.get("id")
         assert isinstance(chat_id, str) and owuifeedbackshapes.ID_SHAPE.fullmatch(chat_id)
-        snapshot = {"chat": created.body}
+        return chat_id, {"chat": created.body}
+
+    def _clear_switches(self) -> None:
+        cleared = self._capture_psql("DELETE FROM public.keeping_switches;")
+        self.assertEqual(cleared.returncode, 0, cleared.stderr)
+
+    def test_two_keepers_record_one_switch(self) -> None:
+        self.addCleanup(self._clear_switches)
+        # Hold the first insert until both keeper connections are waiting. This
+        # forces overlap even when one Compose exec starts well before the other.
+        blocker = f"""BEGIN;
+LOCK TABLE public.keeping_switches IN SHARE MODE;
+DO $wait$ BEGIN
+    FOR probe IN 1..300 LOOP
+        IF (SELECT count(DISTINCT pid) FROM pg_locks
+            WHERE NOT granted AND pid IN (
+                SELECT pid FROM pg_stat_activity WHERE usename = '{keptturns.KEEPER_ROLE}'
+            )) = 2 THEN RETURN; END IF;
+        PERFORM pg_stat_clear_snapshot();
+        PERFORM pg_sleep(0.1);
+    END LOOP;
+    RAISE EXCEPTION 'the two keepers never waited together';
+END; $wait$;
+COMMIT;
+"""
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            pending = pool.submit(self._capture_psql, blocker)
+            deadline = time.monotonic() + 20
+            while True:
+                held = self._capture_psql(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE relation = 'public.keeping_switches'::regclass "
+                    "AND mode = 'ShareLock' AND granted);"
+                )
+                self.assertEqual(held.returncode, 0, held.stderr)
+                if held.stdout.strip() == "t":
+                    break
+                if pending.done():
+                    early = pending.result()
+                    self.fail(f"Switch lock exited before both writers ({early.returncode}): {early.stderr}")
+                self.assertLess(time.monotonic(), deadline, "The switch table was never locked.")
+                time.sleep(0.1)
+            writers = [
+                pool.submit(keepingrecord.record, ContractHost(), self.stack.directory, "on", timeout=40)
+                for _ in range(2)
+            ]
+            released = pending.result()
+            self.assertEqual(released.returncode, 0, released.stderr)
+            recordings = [writer.result() for writer in writers]
+
+        since = keepingrecord.read(ContractHost(), self.stack.directory)
+        assert isinstance(since, int), since
+        outcomes: list[str] = []
+        for result in recordings:
+            assert isinstance(result, keepingrecord.Recording), result
+            outcomes.append(result.outcome)
+            self.assertEqual(result.since, since)
+        self.assertCountEqual(outcomes, ["written", "unchanged"])
+        rows = self._capture_psql("SELECT state FROM public.keeping_switches;")
+        self.assertEqual(rows.returncode, 0, rows.stderr)
+        self.assertEqual(rows.stdout.splitlines(), ["on"])
+
+    def test_rating_capture_begins_at_the_recorded_switch(self) -> None:
+        self._bootstrap_admin()
+        self.addCleanup(self._clear_switches)
+        host = ContractHost()
+        owner = self._eval_session()
+
+        def rate(label: str) -> tuple[str, int]:
+            message = f"fictional-{label}-message"
+            chat_id, snapshot = self._rating_chat(
+                owner, message, f"Which paper comet visits the {label} shelf?", "The invented violet comet.",
+            )
+
+            def cleanup_chat() -> None:
+                self.assertIsNone(owuiturn.delete_chat(owner, chat_id), "Fictitious chat cleanup failed.")
+
+            self.addCleanup(cleanup_chat)
+            rating_id, posted = self._post_rating(
+                chat_id, message, model_id=LEGAL_PIPE_ID, data={"rating": 1}, snapshot=snapshot, session=owner,
+            )
+            stamp = posted[owuifeedbackshapes.UPDATED_AT_KEY]
+            self.assertIs(type(stamp), int)
+            assert type(stamp) is int
+            return rating_id, stamp
+
+        earlier, first_stamp = rate("earlier")
+        switch = keepingrecord.record(host, self.stack.directory, "on")
+        assert isinstance(switch, keepingrecord.Recording), switch
+        self.assertEqual(switch.outcome, "written")
+        since = switch.since
+        assert since is not None
+        self.assertLess(first_stamp, since)
+        self.assertEqual(keepingrecord.read(host, self.stack.directory), since)
+        waited = self._capture_psql(
+            "SET statement_timeout = '10s';\n"
+            f"SELECT pg_sleep(greatest(0, {since} - extract(epoch FROM clock_timestamp())));\n"
+        )
+        self.assertEqual(waited.returncode, 0, waited.stderr)
+        later, second_stamp = rate("later")
+        self.assertGreaterEqual(second_stamp, since)
+
+        def cleanup_copy() -> None:
+            deleted = self._capture_psql(
+                f"{set_variable('earlier', earlier)}\n{set_variable('later', later)}\n"
+                f"DELETE FROM public.{keptturns.KEPT_TURNS_TABLE} WHERE rating_id IN (:'earlier', :'later');\n"
+            )
+            self.assertEqual(deleted.returncode, 0, deleted.stderr)
+
+        self.addCleanup(cleanup_copy)
+        captured = self._capture_fixture(host, boundary=since)
+
+        self.assertIsNone(captured.problem)
+        self.assertEqual((captured.read, captured.new, captured.unreadable), (2, 1, 0))
+        self.assertEqual(captured.uncopied_ids, frozenset({earlier}))
+        copies = {row["rating_id"]: row["updated_at"] for row in self._kept_turns()}
+        self.assertNotIn(earlier, copies)
+        self.assertEqual(copies[later], second_stamp)
+
+    def test_rating_capture_copies_legal_updates_and_protects_the_question_and_answer(self) -> None:
+        self._bootstrap_admin()
+        host = ContractHost()
+        sentinel = "FICTIONAL_KEPT_TURN_QUESTION_SENTINEL"
+        question = f"{sentinel} Could the moon library's catalogue lend paper stars?"
+        answer = "The invented moon library lends paper stars.\nSee the shelf marked \"Fiction\"."
+        message_id = "fictional-kept-message"
+        owner = self._eval_session()
+        chat_id, snapshot = self._rating_chat(owner, message_id, question, answer)
         chat_path = f"/api/v1/chats/{quote(chat_id, safe='')}"
         chat_deleted = False
 
@@ -1789,6 +2634,88 @@ class ApplyManifestContract(FrontendContract):
         self.assertFalse(
             repeated.status == 200 and repeated.body is owuifeedbackshapes.FEEDBACK_DELETE_CONFIRMATION,
         )
+
+    def test_rating_sweep_finds_a_deleted_accounts_rating_missing_from_the_listing(self) -> None:
+        self._bootstrap_admin()
+        admin = self.admin_session()
+        existing_ids = {account.id for account in admin.users_all()}
+        name = f"fictitious-rater-{uuid.uuid4()}"
+        email = f"{name}@example.invalid"
+        password = token_secrets.token_urlsafe(24)
+        user = admin.add_user(name, email, password, "user")
+        self.assertNotIn(user.id, existing_ids)
+        self.assertEqual(user.email, email)
+        user_path = f"/api/v1/users/{quote(user.id, safe='')}"
+
+        def cleanup_account() -> None:
+            if any(account.id == user.id for account in admin.users_all()):
+                removed = admin.request("DELETE", user_path)
+                self.assertEqual(removed.status, 200)
+
+        self.addCleanup(cleanup_account)
+        self.assertEqual(user.role, "user")
+        owner = client_factory(token=owuiturn.signin(client_factory, user.email, password))
+        message_id = "fictional-departed-message"
+        message = {"id": message_id, "role": "assistant", "content": "Fictitious answer."}
+        chat = {
+            "title": "Fictitious departing rater", "models": [GENERAL_MODEL_ID],
+            "history": {"currentId": message_id, "messages": {message_id: message}}, "messages": [message],
+        }
+        created = owner.request("POST", "/api/v1/chats/new", {"chat": chat})
+        self.assertEqual(created.status, 200)
+        assert isinstance(created.body, dict)
+        chat_id = created.body.get("id")
+        assert isinstance(chat_id, str) and owuifeedbackshapes.ID_SHAPE.fullmatch(chat_id)
+        chat_path = f"/api/v1/chats/{quote(chat_id, safe='')}"
+        feedback_id, _ = self._post_rating(chat_id, message_id, session=owner)
+        path = owuifeedbackshapes.delete_path(feedback_id)
+
+        def listing_total() -> int:
+            page = admin.request("GET", owuifeedbackshapes.page_path(1))
+            self.assertEqual(page.status, 200)
+            envelope = owuifeedbackshapes.read_envelope(page.body)
+            assert envelope is not None
+            return envelope[1]
+
+        def rating_in_ids() -> owuifeedbackshapes.ListedItem | None:
+            response = admin.request("GET", owuifeedbackshapes.FEEDBACK_IDS_ROUTE)
+            self.assertEqual(response.status, 200)
+            rows = owuifeedbackshapes.read_ids(response.body)
+            assert rows is not None
+            for row in rows:
+                item = owuifeedbackshapes.read_listed_item(row)
+                if item.id == feedback_id:
+                    return item
+            return None
+
+        listed = self._listed_rating(admin, feedback_id)
+        assert listed is not None
+        self.assertEqual(listed.user_id, user.id)
+        total = listing_total()
+        self.assertIsNotNone(rating_in_ids())
+        self.assertEqual(admin.request("GET", chat_path).status, 200)
+
+        removed = admin.request("DELETE", user_path)
+        self.assertEqual(removed.status, 200)
+        self.assertIsNone(self._listed_rating(admin, feedback_id))
+        self.assertEqual(listing_total(), total - 1)
+        remaining = rating_in_ids()
+        assert remaining is not None
+        self.assertEqual(remaining.user_id, user.id)
+        self.assertIs(type(remaining.updated_at), int)
+        response = admin.request("GET", path)
+        self.assertEqual(response.status, 200)
+        record = owuifeedbackshapes.read_listed_item(response.body)
+        self.assertEqual(record.id, feedback_id)
+        self.assertEqual(record.chat_id, chat_id)
+        self.assertEqual(record.model_id, GENERAL_MODEL_ID)
+        self.assertIn(admin.request("GET", chat_path).status, owuiturn.NOT_FOUND_STATUSES)
+
+        deleted = admin.request("DELETE", path)
+        self.assertEqual(deleted.status, 200)
+        self.assertIs(deleted.body, owuifeedbackshapes.FEEDBACK_DELETE_CONFIRMATION)
+        self.assertIsNone(rating_in_ids())
+        self.assertEqual(admin.request("GET", path).status, 404)
 
     def test_session_reader_stays_off_the_network_after_setting_a_password(self) -> None:
         password_env = {"PGPASSWORD": token_secrets.token_urlsafe(24)}
