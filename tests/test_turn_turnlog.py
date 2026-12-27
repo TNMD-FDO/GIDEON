@@ -246,7 +246,7 @@ class TurnLog(unittest.TestCase):
         ]
         citations = citation.GateReport(
             citation_format=citation.CITATION_FORMAT, tags=True, resolved=-1, outside_final_set=2, malformed=1,
-            full=1, short=0, sections={"majority": 1, "dissent": -1, SENTINEL: 1},
+            full=1, short=0, sections={"majority": 1, "heading": 2, "table": 3, "dissent": -1, SENTINEL: 1},
             badges={"persuasive": 1, "published": 1, "unknown": True, SENTINEL: 1},
             footnotes_unnumbered=0, docket_form=0, entries=(
                 citation.TagEntry(1, 7, "fixture-chunk", risk="negative"),
@@ -367,7 +367,7 @@ class TurnLog(unittest.TestCase):
                 "entries_truncated": None,
             },
             "citations": {
-                "full": 1, "short": 0, "sections": {"majority": 1}, "badges": {"persuasive": 1},
+                "full": 1, "short": 0, "sections": {"majority": 1, "heading": 2, "table": 3}, "badges": {"persuasive": 1},
                 "bare_markers_removed": None,
                 "separator_runs": {"punctuation": None, "word": None},
                 "risk": {"negative": 1, "caution": 2},
@@ -952,6 +952,7 @@ class Imports(unittest.TestCase):
                         or (name == "gideon.turn.carry.Thread" and node in type_imports)
                         or name in {
                             "gideon.turn.citation.BADGE_KEYS", "gideon.turn.citation.SECTION_LABELS",
+                            "gideon.turn.citation.UPLOAD_SECTION_TYPES",
                             "gideon.turn.citation.TAG_ENTRY_LIMIT", "gideon.turn.citation.TagFailureReason",
                             "gideon.turn.citation.GateReport", "gideon.turn.citation.RiskState",
                             "gideon.turn.citation.PinciteBasis", "gideon.turn.citation.PinciteCause",

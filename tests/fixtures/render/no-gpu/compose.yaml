@@ -49,6 +49,7 @@ services:
     pid: "host"
     command:
       - "--path.rootfs=/host"
+      - "--collector.textfile.directory=/host/run/gideon-textfile"
       - "--collector.systemd"
       - "--collector.systemd.unit-include=^gideon-.*\\.service$"
     volumes:

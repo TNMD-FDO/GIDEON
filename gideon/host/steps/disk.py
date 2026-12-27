@@ -28,6 +28,7 @@ from gideon.host.render.opensearch import (
     OPENSEARCH_SNAPSHOTS_ROOT,
     OPENSEARCH_UID,
 )
+from gideon.host.render.owui import OWUI_DATA_DIR
 from gideon.host.render.qdrant import QDRANT_DATA_ROOT, QDRANT_SNAPSHOTS_ROOT
 from gideon.host.report import Problem
 from gideon.host.steps import (
@@ -94,6 +95,7 @@ _DATA_DIRS: Final[tuple[_DataDirectory, ...]] = (
         0o700,
     ),
     _DataDirectory("bulk", "gideon", 0o755),
+    _DataDirectory(str(Path(OWUI_DATA_DIR).relative_to(DATA_MOUNT)), "root", 0o700),
     _DataDirectory(
         str(cas.ROOT.relative_to(DATA_MOUNT)), "gideon", cas.DIRECTORY_MODE
     ),
@@ -114,11 +116,11 @@ _DATA_DIRS: Final[tuple[_DataDirectory, ...]] = (
     ),
     _DataDirectory("models", "gideon", 0o755),
     _DataDirectory("registry", "gideon", 0o755),
-    # Only root may write these directories because it runs Compose from a
-    # document in each.
-    _DataDirectory("drill", "root", 0o755),
+    # Only root writes either Compose project. The sibling's non-root containers
+    # and the proofs lister need to read beneath ci.
+    _DataDirectory("drill", "root", 0o700),
     _DataDirectory("ci", "root", 0o755),
-    _DataDirectory("backup-staging", "gideon", 0o755),
+    _DataDirectory("backup-staging", "gideon", 0o750),
     _DataDirectory("acceptance", "gideon", 0o755),
     _DataDirectory("observability", "gideon", 0o755),
     _DataDirectory("observability/prometheus", "prometheus", 0o750),
@@ -127,6 +129,12 @@ _DATA_DIRS: Final[tuple[_DataDirectory, ...]] = (
         str(Path(LOKI_DATA_ROOT).relative_to(DATA_MOUNT)), LOKI_SERVICE_NAME, 0o700
     ),
 )
+
+
+def data_directory_modes() -> tuple[tuple[Path, int], ...]:
+    """Absolute directory paths and declared modes in layout order."""
+
+    return tuple((DATA_MOUNT / row.relative_path, row.mode) for row in _DATA_DIRS)
 
 
 def data_directories() -> tuple[str, ...]:

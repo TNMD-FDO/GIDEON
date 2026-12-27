@@ -261,7 +261,9 @@ groups:
 $upstream_rules
 $nightly_rules
 $archive_rules
+$matter_rules
 $incident_rules
+$upload_rules
   - orgId: 1
     name: metrics
     folder: GIDEON
@@ -456,6 +458,41 @@ $incident_rules
         noDataState: OK
         execErrState: OK
         annotations: {summary: The OpenSearch probe is failing, runbook: docs/runbooks/observability.md §4}
+        labels: {class: page}
+        isPaused: false
+      - uid: gideon-frontend-reconcile-stalled
+        title: Frontend reconcile stalled
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: $reconcile_window_seconds, to: 0}
+            datasourceUid: prometheus
+            model:
+              datasource: {type: prometheus, uid: prometheus}
+              expr: >-
+                sum(increase(${reconcile_runs_metric}{job="$worker_job",outcome="$reconcile_complete_outcome"}[${reconcile_window_minutes}m]))
+                and on() (up{job="$worker_job"} == 1)
+                and on() ${reconcile_runs_metric}{job="$worker_job",outcome="$reconcile_complete_outcome"} offset ${reconcile_window_minutes}m
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - {evaluator: {params: [1], type: lt}, operator: {type: and}, query: {params: [A, 5m, now]}, reducer: {params: [], type: avg}, type: query}
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: B
+              type: threshold
+        for: 0s
+        noDataState: OK
+        execErrState: OK
+        annotations: {summary: The frontend reconcile has completed no read in $reconcile_window_minutes minutes, runbook: docs/runbooks/observability.md §4}
         labels: {class: page}
         isPaused: false
 $host_unit_rules

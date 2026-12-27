@@ -12,7 +12,7 @@ from gideon.evaluation.sampling import THINKING_SAMPLING
 from gideon.host.models import HardwareProfile, ModelPin, load_models_lock
 from gideon.host.render.engine import GENERATOR
 from gideon.turn import generator, repair, research
-from gideon.turn.prompt import PromptProvenance, legal_messages
+from gideon.turn.prompt import LEGAL_INSTRUCTION_2, PromptProvenance, legal_messages
 
 ROOT = Path(__file__).resolve().parent.parent
 QUESTION = "What did the fictitious harbor board decide?"
@@ -58,7 +58,7 @@ class TurnGenerator(unittest.TestCase):
 
     def test_each_repository_holds_every_registered_set_and_sends_its_fields(self) -> None:
         served_name = "fictitious-harbor-model"
-        prompt = legal_messages(QUESTION, (), PROVENANCE, support_level="ok")
+        prompt = legal_messages(QUESTION, (), PROVENANCE, version=LEGAL_INSTRUCTION_2, support_level="ok")
         budget = 23
         for repository, entry in generator.GENERATOR_SAMPLING.items():
             with self.subTest(repository=repository):
@@ -134,7 +134,7 @@ class TurnGenerator(unittest.TestCase):
         assert research.valid_sampling(release_id)
         sampling = generator.sampling_for(pin.repo, release_id)
         assert sampling is not None
-        prompt = legal_messages(QUESTION, (), PROVENANCE, support_level="ok")
+        prompt = legal_messages(QUESTION, (), PROVENANCE, version=LEGAL_INSTRUCTION_2, support_level="ok")
         baseline = generator.request_body(pin.serve.served_name, prompt, sampling)
         max_tokens = research.RESEARCH_CONFIG["max_tokens"]
         assert type(max_tokens) is int

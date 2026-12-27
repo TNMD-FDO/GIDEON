@@ -63,6 +63,7 @@ from gideon.host.render.opensearch import (
     OPENSEARCH_SERVICE_NAME,
     OPENSEARCH_SNAPSHOTS_ROOT,
 )
+from gideon.host.render.owui import OWUI_DATA_DIR
 from gideon.host.render.qdrant import (
     QDRANT_DATA_ROOT,
     QDRANT_SERVICE_NAME,
@@ -411,10 +412,11 @@ def _prepare_stage(io: Host, context: _DrillContext, *, rendered_dir: PathLike) 
             (failure.fix if failure is not None and failure.fix else _PREPARE_FIX),
         )
     uid, gid = identity
+    frontend_uid, frontend_gid, frontend_mode = data_directory_permissions(OWUI_DATA_DIR)
     try:
         io.mkdir(postgres_path, mode=0o750, parents=True, exist_ok=True)
         io.chown(postgres_path, uid, gid)
-        io.mkdir(openwebui_path, mode=0o755, parents=True, exist_ok=True)
+        io.mkdir(openwebui_path, mode=frontend_mode, parents=True, exist_ok=True)
     except OSError as exc:
         return StageResult(
             "prepare",
@@ -432,13 +434,24 @@ def _prepare_stage(io: Host, context: _DrillContext, *, rendered_dir: PathLike) 
         ),
         backupset.FRONTEND_UPLOADS,
     ).copy
-    return run_stage(
+    copy = run_stage(
         io,
         "prepare",
         ["rsync", "-a", source.rstrip("/") + "/", openwebui_path.rstrip("/") + "/"],
         "prepared the drill data directories and uploads",
         _PREPARE_FIX,
     )
+    if not copy.ok:
+        return copy
+    # Archive mode also restores the source directory's permissions and owner.
+    try:
+        io.chmod(openwebui_path, frontend_mode)
+        io.chown(openwebui_path, frontend_uid, frontend_gid)
+    except OSError as exc:
+        return StageResult(
+            "prepare", False, f"could not secure the drill frontend directory: {exc}", _PREPARE_FIX,
+        )
+    return copy
 
 
 def parse_age_header(data: bytes, recipients: int) -> Problem | None:

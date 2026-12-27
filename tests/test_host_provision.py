@@ -31,6 +31,7 @@ from gideon.host.steps import (
     Step,
     StepFailure,
 )
+from gideon.host.steps.runnerdaemon import SUBID_FILES
 from gideon.host.sysio import Command, PathLike, RealHost
 
 
@@ -105,6 +106,8 @@ class FakeHost:
         key = os.fspath(path)
         if key in self.files:
             return self.files[key]
+        if key in SUBID_FILES:
+            raise FileNotFoundError(key)
         return Path(key).read_text()
 
     def write_text(
@@ -136,6 +139,14 @@ class FakeHost:
 
     def unlink(self, path: PathLike, *, missing_ok: bool = False) -> None:
         del path, missing_ok
+
+    def lstat(self, path: PathLike) -> os.stat_result:
+        key = os.fspath(path)
+        if key in {"/data", "/etc/gideon"}:
+            return os.stat_result((0o40755, 1, 0, 1, 0, 0, 0, 0, 0, 0))
+        if key in self.files:
+            return os.stat_result((0o100644, 1, 0, 1, 0, 0, 0, 0, 0, 0))
+        raise FileNotFoundError(key)
 
     def stat(self, path: PathLike) -> os.stat_result:
         return os.stat(path)

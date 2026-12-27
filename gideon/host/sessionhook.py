@@ -14,7 +14,14 @@ container        Data-bearing container access and disclosure of secret env file
 database-client  Clients aimed at production or drill Postgres
 own-files        Shell access to fence programs or policies, and file tools that can edit them
 harness          Nested Claude sessions in minimal mode
+mcp-server       A call to an MCP server the release's list does not name
 unreadable       Unreadable calls and internal errors
+
+MCP_SERVERS, the servers a fenced caller may reach, starts empty, and a server joins
+only by the developer's ruling on where its calls go. A tool named mcp__<server>__<tool>
+names its server in the tool name; any other name carrying mcp in any letter case is
+judged by the server field of its input. An unlisted, empty, or absent server is
+refused, and a listed server's call still meets the command and path rules.
 
 A refusal that matches a word shows it to the session. The journal records the rule.
 
@@ -44,7 +51,14 @@ its hosted tools and MCP app calls, another hook's rewrite after the check, or
 a shell-startup file run before the hook; nor OpenCode's file mentions, its
 server's own shell and file routes, full Code Mode's file globals, a plugin
 that fails to load, or a session's own working directory under its experimental
-machines flag, which the adapter judges as the plugin's load directory. The account wall carries what no hook sees.
+machines flag, which the adapter judges as the plugin's load directory. A harness
+can connect to servers at startup and read their tool lists and instructions
+before a call. An MCP skill reaches Skill under a name indistinguishable from a
+plugin skill's. A person's own prompt command or resource mention is the person's
+act. OpenCode's registry names (<namespace>_<name>) hide a tool's origin, so only
+names carrying mcp trigger the server check. Whether Codex and OpenCode resource
+tools carry either form is unverified. Names carrying neither go on to the command
+and path rules. The account wall carries what no hook sees.
 """
 
 import csv
@@ -205,6 +219,11 @@ SYSLOG_SOCKET: Final = "/dev/log"
 # Another project's account on the shared box passes.
 INSTALL_HOME: Final = "/opt/gideon"
 SESSIONS_ACCOUNT: Final = "gideon-dev"
+# The MCP servers a fenced caller may reach, empty until the developer rules on where a
+# server's calls go. A name is what a tool name reads between `mcp__` and the next `__`,
+# so a server whose own name holds `__` is listed by its first segment. The harness takes
+# the name from the account's own configuration, so a listing weighs who it can point to.
+MCP_SERVERS: Final[frozenset[str]] = frozenset()
 
 _SEARCH_TOOLS = frozenset({"Grep", "Glob"})
 _READ_TOOLS = _SEARCH_TOOLS | {"Read"}
@@ -374,8 +393,13 @@ _REFUSALS = {
     "database-client": "This call directs a database client to protected Postgres.",
     "own-files": "This call touches the files that enforce the session fence.",
     "harness": "This call starts a nested Claude session in minimal mode.",
+    "mcp-server": "This call reaches an MCP server the release's list does not name.",
     "unreadable": "The session hook could not read or judge this call.",
 }
+_MCP_FIX = (
+    "Answer it as it stands, never re-spelled: a server joins the release's list only by "
+    "the developer's ruling on where its calls go."
+)
 _FIX = (
     "Answer it as it stands, never re-spelled: this is a person's read, made by a CSA outside "
     "the session, who gives the session ids and counts. For GIDEON's own tables, use "
@@ -1709,6 +1733,18 @@ def _command_rule(
     return None
 
 
+def _mcp_rule(tool: str, inputs: dict[str, object]) -> Refusal | None:
+    if tool.startswith("mcp__"):
+        server, separator, _ = tool.removeprefix("mcp__").partition("__")
+        if not separator or not server or server not in MCP_SERVERS:
+            return Refusal("mcp-server", server or None)
+    elif "mcp" in tool.lower():
+        carried = inputs.get("server")
+        if not isinstance(carried, str) or not carried or carried not in MCP_SERVERS:
+            return Refusal("mcp-server")
+    return None
+
+
 def judge(call: object, *, resolve: Callable[[str], str] = _resolve) -> Refusal | None:
     """Return a refusal for a parsed hook call, or None to defer to permissions."""
 
@@ -1720,6 +1756,9 @@ def judge(call: object, *, resolve: Callable[[str], str] = _resolve) -> Refusal 
             return Refusal("unreadable")
         if not tool or not posixpath.isabs(cwd) or "\0" in cwd:
             return Refusal("unreadable")
+        refusal = _mcp_rule(tool, inputs)
+        if refusal is not None:
+            return refusal
         command = inputs.get("command")
         if isinstance(command, str):
             return _command_rule(command, cwd, resolve)
@@ -1834,7 +1873,8 @@ def main() -> int:
         clause = _refusal_clause(refusal)
     # Even a broken diagnostic stream must leave the tool blocked.
     with suppress(OSError, UnicodeError):
-        print(f"{HOOK_IDENTIFIER} ({rule}): {_REFUSALS[rule]}{clause} {_FIX}{journal_note}", file=sys.stderr)
+        fix = _MCP_FIX if rule == "mcp-server" else _FIX
+        print(f"{HOOK_IDENTIFIER} ({rule}): {_REFUSALS[rule]}{clause} {fix}{journal_note}", file=sys.stderr)
     return 2
 
 

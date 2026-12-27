@@ -8,7 +8,7 @@ import unittest
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 
-from gideon.evaluation import decision, omission, pairing
+from gideon.evaluation import decision, omission, pairing, slices
 from gideon.evaluation.evalset import LoadedSet
 from gideon.evaluation.judgments import Judgment
 from gideon.evaluation.rankmetrics import HOLE_DEPTH, Coordinates
@@ -17,6 +17,7 @@ from gideon.evaluation.record import ComparandRun
 from gideon.host import report
 from gideon.host.render.ci import CI_STACK, PRODUCTION_STACK
 from gideon.host.report import Problem
+from gideon.turn.plan import PLAN_INTENTS
 
 TESTED_ID = "a1111111-2222-4333-8444-555555555555"
 COMPARAND_ID = "b2222222-3333-4444-8555-666666666666"
@@ -262,6 +263,20 @@ class Figures(unittest.TestCase):
                     GOLD, SHIFTED if changed_chunking else SHARED, *COMPARAND_HOLES,
                 ))
 
+    def test_route_keys_preserve_the_paired_figures(self) -> None:
+        loaded = _loaded()
+        tested, comparand = _arms(loaded)
+        original = pairing.pair(loaded, tested, comparand)
+        assert isinstance(original, pairing.Reading), original
+        routed = replace(tested, results=tuple(
+            (case_id, repeat, {**metrics, "route": PLAN_INTENTS[0] if case_id == FIRST else None})
+            for case_id, repeat, metrics in tested.results
+        ))
+        reading = pairing.pair(loaded, routed, comparand)
+        assert isinstance(reading, pairing.Reading), reading
+        self.assertEqual(reading.tested_figures, original.tested_figures)
+        self.assertEqual(reading.comparand_figures, original.comparand_figures)
+
     def test_report_means_omission_and_verdicts_follow_the_rows(self) -> None:
         loaded = _loaded()
         tested, comparand = _arms(loaded)
@@ -370,6 +385,11 @@ class Figures(unittest.TestCase):
 
 
 class Checks(unittest.TestCase):
+    def test_judgments_accepts_neither_sampling_nor_instruction(self) -> None:
+        spec = slices.SLICE_RUNNERS["judgments"]
+        self.assertFalse(spec.accepts_sampling)
+        self.assertFalse(spec.accepts_instruction)
+
     def setUp(self) -> None:
         self.loaded = _loaded()
         self.tested, self.comparand = _arms(self.loaded)

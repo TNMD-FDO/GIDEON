@@ -1,9 +1,9 @@
-"""Read the final set's canonical spans and recorded reporter-page facts."""
+"""Read canonical spans with reporter-page facts or agreed matter document names."""
 
 import asyncio
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
 from types import MappingProxyType
@@ -27,6 +27,7 @@ _CHUNKS_SQL: Final = (
     "FROM public.chunks AS c JOIN public.documents AS d ON d.doc_id = c.doc_id "
     "WHERE c.chunk_id = ANY(%s)"
 )
+_NAMES_SQL: Final = "SELECT doc_id, name FROM public.matter_document_names(%s, %s)"
 _REPORTER_PAGES_JOIN: Final = (
     "JOIN public.anchors AS a ON a.doc_id = c.doc_id AND a.pipeline = c.pipeline AND a.kind = 'reporter_page' "
 )
@@ -50,10 +51,11 @@ class _ReadObject(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class CanonicalEvidence:
-    """Verified spans and reporter-page facts, both keyed by chunk id."""
+    """Verified spans and page facts by chunk id, and agreed names by document id."""
 
     spans: Mapping[str, CanonicalSpan]
     page_facts: Mapping[str, PageFacts]
+    names: Mapping[str, str] = field(repr=False)
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -84,6 +86,28 @@ def _chunks(rows: Sequence[tuple[object, ...]], requested: Mapping[str, str]) ->
     if chunks.keys() != requested.keys():
         raise TurnFailure(State.RECORD_REPLY_INVALID, "canonical")
     return chunks
+
+
+def _names(rows: Sequence[tuple[object, ...]], requested: set[str]) -> dict[str, str]:
+    bound: set[str] = set()
+    names: dict[str, str] = {}
+    for row in rows:
+        if not isinstance(row, tuple) or len(row) != 2:
+            raise TurnFailure(State.RECORD_REPLY_INVALID, "canonical")
+        doc_id, name = row
+        # The record's check holds the name's form; the reply is held to its shape alone.
+        if not (
+            isinstance(doc_id, str) and doc_id in requested and doc_id not in bound
+            and (name is None or (isinstance(name, str) and name))
+        ):
+            raise TurnFailure(State.RECORD_REPLY_INVALID, "canonical")
+        bound.add(doc_id)
+        if name is not None:
+            names[doc_id] = name
+    # A document no granted base still binds is mid-removal, so its text is never shown.
+    if bound != requested:
+        raise TurnFailure(State.RECORD_UNAVAILABLE, "canonical")
+    return names
 
 
 def _page_rows(rows: Sequence[tuple[object, ...]], chunks: Mapping[str, _Chunk]) -> dict[str, list[PageRow]]:
@@ -133,35 +157,41 @@ async def _read_spans(
     chunks: Mapping[str, _Chunk], cas_root: Path, read_object: _ReadObject,
 ) -> Mapping[str, CanonicalSpan]:
     host = RealHost()
-    documents: dict[str, tuple[str, str]] = {}
-    spans: dict[str, CanonicalSpan] = {}
+    by_document: dict[str, list[str]] = defaultdict(list)
     for chunk_id, chunk in chunks.items():
-        doc_id, start, end = chunk.doc_id, chunk.char_start, chunk.char_end
-        if doc_id not in documents:
-            data = await asyncio.to_thread(read_object, host, chunk.canonical_hash, root=cas_root)
-            if isinstance(data, Problem):
-                raise TurnFailure(State.RECORD_UNAVAILABLE, "canonical")
-            try:
-                document = data.decode("utf-8")
-            except UnicodeDecodeError:
-                raise TurnFailure(State.RECORD_REPLY_INVALID, "canonical") from None
-            documents[doc_id] = (chunk.canonical_hash, document)
-        stored_hash, document = documents[doc_id]
-        if chunk.canonical_hash != stored_hash or end > len(document):
-            raise TurnFailure(State.RECORD_REPLY_INVALID, "canonical")
-        text = document[start:end]
-        if sha256(text.encode("utf-8")).hexdigest() != chunk.content_hash:
-            raise TurnFailure(State.RECORD_REPLY_INVALID, "canonical")
-        spans[chunk_id] = CanonicalSpan(chunk_id, doc_id, start, end, text)
-    return MappingProxyType(spans)
+        by_document[chunk.doc_id].append(chunk_id)
+    read: dict[str, CanonicalSpan] = {}
+    # One document's text is held at a time, so a turn's memory follows its largest document.
+    for doc_id, chunk_ids in by_document.items():
+        stored_hash = chunks[chunk_ids[0]].canonical_hash
+        data = await asyncio.to_thread(read_object, host, stored_hash, root=cas_root)
+        if isinstance(data, Problem):
+            raise TurnFailure(State.RECORD_UNAVAILABLE, "canonical")
+        try:
+            document = data.decode("utf-8")
+        except UnicodeDecodeError:
+            raise TurnFailure(State.RECORD_REPLY_INVALID, "canonical") from None
+        del data
+        for chunk_id in chunk_ids:
+            chunk = chunks[chunk_id]
+            start, end = chunk.char_start, chunk.char_end
+            if chunk.canonical_hash != stored_hash or end > len(document):
+                raise TurnFailure(State.RECORD_REPLY_INVALID, "canonical")
+            text = document[start:end]
+            if sha256(text.encode("utf-8")).hexdigest() != chunk.content_hash:
+                raise TurnFailure(State.RECORD_REPLY_INVALID, "canonical")
+            read[chunk_id] = CanonicalSpan(chunk_id, doc_id, start, end, text)
+        del document
+    return MappingProxyType({chunk_id: read[chunk_id] for chunk_id in chunks})
 
 
 async def read_canonical(
     record: RecordCoordinates, hits: Iterable[tuple[str, str]], cas_root: Path,
-    *, connect: Connect = AsyncConnection.connect, read_object: _ReadObject = get,
+    *, kb_ids: tuple[str, ...] | None = None,
+    connect: Connect = AsyncConnection.connect, read_object: _ReadObject = get,
     timeout: float = CANONICAL_TIMEOUT_SECONDS,
 ) -> CanonicalEvidence:
-    """Read spans and page facts by chunk id under one deadline for the record and store."""
+    """Read spans under one deadline, selecting the matter form when grants are supplied."""
 
     requested = dict(hits)
     connection: AsyncConnection[tuple[object, ...]] | None = None
@@ -176,23 +206,31 @@ async def read_canonical(
             user=record.role, password=password, autocommit=True,
         )
         params = (list(requested),)
+        names: dict[str, str] = {}
         async with connection.cursor() as cursor:
             await cursor.execute(_CHUNKS_SQL, params)
             chunks = _chunks(await _fetch_rows(cursor), requested)
-            await cursor.execute(_PAGE_ROWS_SQL, params)
-            pages = _page_rows(await _fetch_rows(cursor), chunks)
-            await cursor.execute(_DOCUMENT_PAGES_SQL, params)
-            documents = _document_pages(
-                await _fetch_rows(cursor), {(chunk.doc_id, chunk.pipeline) for chunk in chunks.values()},
-            )
-        page_facts = {}
-        for chunk_id, chunk in chunks.items():
-            document = documents.get((chunk.doc_id, chunk.pipeline))
-            page_facts[chunk_id] = (
-                PageFacts((), 0, None) if document is None else PageFacts(tuple(pages.get(chunk_id, ())), *document)
-            )
+            if kb_ids is not None:
+                doc_ids = set(requested.values())
+                await cursor.execute(_NAMES_SQL, (list(kb_ids), sorted(doc_ids)))
+                names = _names(await _fetch_rows(cursor), doc_ids)
+                page_facts = dict.fromkeys(chunks, PageFacts((), 0, None))
+            else:
+                await cursor.execute(_PAGE_ROWS_SQL, params)
+                pages = _page_rows(await _fetch_rows(cursor), chunks)
+                await cursor.execute(_DOCUMENT_PAGES_SQL, params)
+                documents = _document_pages(
+                    await _fetch_rows(cursor), {(chunk.doc_id, chunk.pipeline) for chunk in chunks.values()},
+                )
+                page_facts = {}
+                for chunk_id, chunk in chunks.items():
+                    document = documents.get((chunk.doc_id, chunk.pipeline))
+                    page_facts[chunk_id] = (
+                        PageFacts((), 0, None) if document is None
+                        else PageFacts(tuple(pages.get(chunk_id, ())), *document)
+                    )
         spans = await _read_spans(chunks, cas_root, read_object)
-        return CanonicalEvidence(spans, MappingProxyType(page_facts))
+        return CanonicalEvidence(spans, MappingProxyType(page_facts), MappingProxyType(names))
 
     task = asyncio.create_task(read_record_and_store())
     try:

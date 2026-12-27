@@ -326,16 +326,14 @@ class Client:
                 f"Grafana alert lookup returned HTTP {response.status}.",
                 _apply_fix(),
             )
+        invalid = GrafanaError("Grafana returned an invalid alert list.", _apply_fix())
         if not isinstance(response.body, list):
-            raise GrafanaError(
-                "Grafana returned an invalid alert list.",
-                _apply_fix(),
-            )
+            raise invalid
 
         alerts: list[Alert] = []
         for item in response.body:
             if not isinstance(item, Mapping):
-                continue
+                raise invalid
             labels = item.get("labels")
             annotations = item.get("annotations")
             starts_at = item.get("startsAt")
@@ -345,15 +343,17 @@ class Client:
                 or not isinstance(annotations, Mapping)
                 or not isinstance(status, Mapping)
             ):
-                continue
+                raise invalid
             state = status.get("state")
+            if not isinstance(state, str):
+                raise invalid
             silenced_by = status.get("silencedBy")
             alerts.append(
                 Alert(
                     _string_pairs(labels),
                     _string_pairs(annotations),
                     starts_at if isinstance(starts_at, str) else "",
-                    state if isinstance(state, str) else "",
+                    state,
                     isinstance(silenced_by, list) and bool(silenced_by),
                 )
             )

@@ -10,7 +10,7 @@ would change their bytes on every run. test_pdf_fixtures holds their digests.
 
 import json
 import zlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal
 
@@ -18,6 +18,11 @@ FIXTURES = Path(__file__).resolve().parent / "fixtures" / "parse" / "pdf"
 ENCRYPTED = FIXTURES.with_name("pdf-encrypted")
 SCAN = (0, 0, 360, 480)
 STAMP_RECT = (48, 360, 288, 400)
+
+type Run = tuple[int, int, int, str]  # left, baseline, point size, text
+# A run at this size or above is set in the bold face, as a report's title and headings are.
+BOLD_SIZE = 14
+type Row = tuple[str, str]
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,6 +42,8 @@ class Page:
     warned: bool = False
     cause: str | None = None
     crop: tuple[int, int, int, int] | None = None
+    runs: tuple[Run, ...] = ()
+    rows: tuple[Row, ...] = ()
 
 
 FILES: dict[str, tuple[Page, ...]] = {
@@ -104,6 +111,71 @@ FILES: dict[str, tuple[Page, ...]] = {
 }
 
 
+def _table_page(
+    top: int, rows: tuple[Row, ...], before: tuple[Run, ...] = (), after: tuple[Run, ...] = (),
+    *, image: tuple[int, int, int, int] | None = None, rules: tuple[str, ...] = (),
+) -> Page:
+    """Draw the grid and its two columns in page points, from the header down."""
+
+    height = 42
+    bottom = top - height * len(rows)
+    grid = [f"72 {y} m 540 {y} l S" for y in range(top, bottom - 1, -height)]
+    grid.extend(f"{x} {bottom} m {x} {top} l S" for x in (72, 306, 540))
+    runs = list(before)
+    for index, (left, right) in enumerate(rows):
+        baseline = top - index * height - 26
+        if left.endswith("."):
+            # One parser line. The dots belong to the left cell.
+            runs.append((84, baseline, 12, f"{left} {right}"))
+        else:
+            runs.extend(((84, baseline, 12, left), (318, baseline, 12, right)))
+    runs.extend(after)
+    return Page(
+        tuple(word for _, _, _, text in runs for word in text.split()),
+        size=(612, 792), image=image, drawing="\n".join((*grid, *rules)), runs=tuple(runs), rows=rows,
+    )
+
+
+def _report(*, margins: bool) -> tuple[Page, ...]:
+    head = ((72, 760, 10, "Bellhaven Fruit Exchange"),) if margins else ()
+    foot = ((72, 28, 10, "Spring bulletin"),) if margins else ()
+    header = ("Orchard", "Crates")
+    return (
+        _table_page(506, (
+            header, ("Windfall", "37"), ("Honeysuckle", "62"), ("Mossbank", "15"),
+            ("Lark " + "." * 58, "49"), ("Littleford", "83"), ("Brookfield", "21"),
+            ("Bramble", "56"), ("Greengate", "74"), ("Foxglove", "18"),
+        ), before=(
+            *head, (72, 690, 24, "Orchard delivery report"),
+            (72, 626, 17, "1. Spring arrivals"),
+            (72, 600, 12, "The valley depot received fresh fruit from fifteen orchards this spring."),
+            (72, 582, 12, "Clerks recorded each load before sorting the fruit for market."),
+            (72, 524, 11, "Table 1. Crates delivered by grower"),
+        ), after=foot),
+        _table_page(714, (
+            header, ("Rosehill", "42"), ("Sunbrook", "65"), ("Stonefield", "29"),
+            ("Whitethorn", "91"), ("Dawnridge", "53"), ("Elmstead", "86"),
+        ), before=head, after=(
+            (72, 366, 17, "2. Inspection notes"),
+            (72, 340, 12, "Inspectors weighed a sample from each truck before unloading. [1]"),
+            (72, 322, 12, "The packing crew set aside bruised fruit for the cider press. [2]"),
+            (72, 110, 9, "[1] The sample came from the uppermost crate."),
+            (72, 94, 9, "[2] The counts include fruit sent for pressing."),
+            *foot,
+        ), rules=("0.5 w 72 124 m 216 124 l S",)),
+    )
+
+
+REPORTS = {
+    "invented-report.pdf": _report(margins=True),
+    "report-no-margins.pdf": _report(margins=False),
+    # The pinned layout model reads this grid as one picture, so it holds no rows.
+    "table-header-image.pdf": (replace(_table_page(680, (
+        ("Nursery", "Saplings"), ("Oakmere", "25"), ("Pinecroft", "43"), ("Fernwood", "19"),
+    ), image=(266, 646, 26, 26)), rows=()),),
+}
+
+
 def _stream(data: bytes, attributes: str = "") -> bytes:
     header = f"<<{attributes} /Length {len(data)} >>\nstream\n".encode("ascii")
     return header + data + b"endstream"
@@ -122,14 +194,18 @@ def _content(page: Page) -> bytes:
         x, y, width, height = page.image
         image = f"q {width} 0 0 {height} {x} {y} cm /Picture Do Q\n"
     text = ""
-    if page.words:
+    if page.runs:
+        text = "".join(
+            f"BT /F{2 if size >= BOLD_SIZE else 1} {size} Tf 1 0 0 1 {x} {y} Tm ({value}) Tj ET\n"
+            for x, y, size, value in page.runs
+        )
+    elif page.words:
         mode = "3 Tr " if page.layer == "invisible" else ""
         lines = [" ".join(page.words[i:i + 4]) for i in range(0, len(page.words), 4)]
         words = ") Tj 0 -24 Td (".join(lines)
         text = f"BT /F1 18 Tf {mode}{page.matrix} Tm ({words}) Tj ET\n"
-    if page.drawing:
-        return (page.drawing + "\n").encode("ascii")
-    return (text + image if page.layer == "covered" else image + text).encode("ascii")
+    drawing = page.drawing + "\n" if page.drawing else ""
+    return (drawing + (text + image if page.layer == "covered" else image + text)).encode("ascii")
 
 
 def _stamp(words: tuple[str, ...], appearance: int) -> tuple[bytes, bytes]:
@@ -163,6 +239,10 @@ def _pdf(pages: tuple[Page, ...]) -> bytes:
             " /Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceGray"
             " /BitsPerComponent 8 /Filter /FlateDecode",
         ))
+    fonts = "/F1 3 0 R"
+    if any(page.runs for page in pages):
+        objects.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>")
+        fonts += f" /F2 {len(objects)} 0 R"
     kids = []
     for page in pages:
         number = len(objects) + 1
@@ -180,7 +260,7 @@ def _pdf(pages: tuple[Page, ...]) -> bytes:
         crop = f" /CropBox [{' '.join(map(str, page.crop))}]" if page.crop else ""
         objects.append((
             f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {width} {height}]{crop}{rotate} "
-            f"/Resources << /Font << /F1 3 0 R >>{image} >> /Contents {contents}{annotation} >>"
+            f"/Resources << /Font << {fonts} >>{image} >> /Contents {contents}{annotation} >>"
         ).encode("ascii"))
         if not page.corrupt or page.drawing:
             objects.append(_stream(_content(page)))
@@ -234,6 +314,7 @@ def _refusals() -> dict[str, tuple[str, bytes]]:
 def fixtures() -> dict[str, bytes]:
     """Return every committed file, including the independent page expectations."""
 
+    documents = FILES | REPORTS
     manifest: dict[str, dict[str, object]] = {
         name: {
             "end": "success", "encrypted": name == "empty-password.pdf", "repaired": name == "rebuilt.pdf",
@@ -242,17 +323,25 @@ def fixtures() -> dict[str, bytes]:
                     "class": page.page_class, "content": page.words, "annotation": page.annotation,
                     **({"annotation_rect": STAMP_RECT} if page.annotation else {}),
                     "ink": page.ink, "warned": page.warned, "cause": page.cause,
+                    **({"rows": page.rows} if page.rows else {}),
                 }
                 for page in pages
             ],
         }
-        for name, pages in FILES.items()
+        for name, pages in documents.items()
     }
+    # The pinned layout model's reading: the title a picture, the first running head
+    # and the footnotes text, the table's title a heading.
+    manifest["invented-report.pdf"]["sections"] = (
+        "body", "unknown", "body", "table", "unknown", "table", "body", "unknown",
+    )
+    manifest["report-no-margins.pdf"]["sections"] = ("unknown", "body", "table", "body")
+    manifest["table-header-image.pdf"]["sections"] = ("unknown",)
     manifest["invented-pages.pdf"]["log_pages"] = []
     manifest["corrupt-flate.pdf"]["log_pages"] = [2]
     files = {
         name: (ENCRYPTED / name).read_bytes() if name == "empty-password.pdf" else _pdf(pages)
-        for name, pages in FILES.items()
+        for name, pages in documents.items()
     }
     rebuilt = files["rebuilt.pdf"]
     files["rebuilt.pdf"] = rebuilt[:rebuilt.index(b"xref\n")] + rebuilt[rebuilt.index(b"trailer\n"):]

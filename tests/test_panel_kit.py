@@ -29,6 +29,7 @@ from test_evaluation_set import (
     _write_research_cases,
     _write_signoffs,
 )
+from test_judge import PREMISE_CORRECTION_PROMPT
 
 from gideon.evaluation import (
     evalset,
@@ -1083,6 +1084,23 @@ class BuilderRefusals(KitTestCase):
             result = fixture.build()
         self.assert_refusal(result, "write: refused", "Choose a writable, empty output directory")
         self.assertEqual(set(fixture.directory.iterdir()), before)
+
+    def test_valid_premise_file_refuses_before_the_record_without_text(self) -> None:
+        fixture = self.fixture
+        prompt = PREMISE_CORRECTION_PROMPT
+        properties = prompt.schema["properties"]
+        assert isinstance(properties, dict)
+        header = replace(fixture.header, slice="research-qa-trap", judge_prompt=prompt.id)
+        answer = replace(fixture.answers[0], case_id=f"{header.slice}-901", judge={
+            "prompt": prompt.id, "premise": properties["premise"]["enum"][0], "reason": _text("reason", 901, 1),
+        })
+        pin = fixture.rewrite_kept(header, (answer,))
+        self.assertEqual(kept_answers.read(fixture.kept), kept_answers.KeptReadResult(header, (answer,), pin))
+        self.assert_refusal(
+            fixture.build(), "kept header does not name the selected synthesis run", "Use the id of the recorded synthesis run",
+        )
+        self.assertEqual(fixture.host.events, [])
+        self.assertFalse(fixture.output.exists())
 
     def test_malformed_kept_file_and_unknown_prompt_refuse_before_the_record(self) -> None:
         fixture = self.fixture

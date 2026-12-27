@@ -77,13 +77,27 @@ class DelimitedReader(unittest.TestCase):
             with output.open("rb") as wire:
                 result = table.assemble(wire, SHEET_OUTPUT_BYTES)
             self.assertEqual(result.text, "Café\ta b\nc\n\n\t\t007")
-            self.assertEqual(result.counts, table.Closing(1, 2, 3, 0, 0, 0))
+            self.assertEqual(result.counts, table.Closing(1, 2, 3, 0, 0, 0, 0))
             assembled, = result.sheets
             self.assertIsNone(assembled.name)
             self.assertEqual(assembled.state, "visible")
             self.assertEqual([row.number for row in assembled.rows], [3, 5])
             for row in assembled.rows:
                 self.assertTrue(all(cell.type == "text" for cell in row.cells))
+
+    def test_grouped_decimal_stays_literal_text_without_a_workbook_style(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "invented.csv"
+            output = Path(directory) / "output"
+            source.write_bytes(b'Item,Amount\nInvented,"1,234.50"\n')
+            sheet.read_path(source, output, Limits())
+            with output.open("rb") as wire:
+                result = table.assemble(wire, SHEET_OUTPUT_BYTES)
+        self.assertEqual(result.text, "Item\tAmount\n\nInvented\t1,234.50")
+        amount = result.sheets[0].rows[1].cells[1]
+        self.assertEqual(amount.type, "text")
+        self.assertIsNone(amount.stored)
+        self.assertEqual(result.counts.formats_not_rendered, 0)
 
     def test_empty_delimited_cells_refuse_empty(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

@@ -759,6 +759,26 @@ class HttpAdapters(unittest.TestCase):
             ("POST", f"/collections/{name}/points/count", {}, {"filter": expected_filter, "exact": True}),
         ])
 
+    def test_only_absent_tolerant_count_and_delete_accept_a_missing_store(self) -> None:
+        """Unbind can revisit a generation already collected by gc."""
+        name = "matters__m1__fictitious-space"
+        terms = {"kb_id": "fictitious-tenant", "doc_id": "a" * 64}
+        for status in (404, 403, 500):
+            with self.subTest(status=status):
+                store = self.store(answer(None, status=status))
+                with self.assertRaises(dense.DenseFailure):
+                    store.count(name, terms)
+                with self.assertRaises(dense.DenseFailure):
+                    store.delete_matching(name, terms)
+                if status == 404:
+                    self.assertEqual(store.count(name, terms, absent=True), 0)
+                    store.delete_matching(name, terms, absent=True)
+                else:
+                    with self.assertRaises(dense.DenseFailure):
+                        store.count(name, terms, absent=True)
+                    with self.assertRaises(dense.DenseFailure):
+                        store.delete_matching(name, terms, absent=True)
+
     def test_filtered_count_and_delete_refuse_invalid_replies(self) -> None:
         name = "matters__m1__fictitious-space"
         terms = {"kb_id": "fictitious-tenant"}

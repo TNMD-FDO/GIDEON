@@ -5,7 +5,7 @@ import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field, fields, replace
 from itertools import batched
-from typing import Any, Final
+from typing import Any, Final, Literal
 from uuid import UUID
 
 from gideon.host import derivedstores, report, stack, staging, worker
@@ -22,6 +22,7 @@ from gideon.host.render.worker import (
     BIND_TASK,
     BINDING_QUEUE,
     BINDING_STATES,
+    FILL_TASK,
     MATTERS_GENERATION_PATTERN,
     TENANT_PATTERN,
     UNBIND_TASK,
@@ -37,6 +38,29 @@ _KEYS = ("kb_id", "doc_id")
 _REOPEN = """
 SELECT count(*) FILTER (WHERE public.binding_reopen(b.kb_id, b.doc_id) = 'reopened')
 FROM jsonb_to_recordset(:'pairs'::jsonb) AS b(kb_id text, doc_id text);
+"""
+_FILL = """
+SELECT count(*) FILTER (WHERE public.binding_fill(b.kb_id, b.doc_id) = 'asked')
+FROM jsonb_to_recordset(:'pairs'::jsonb) AS b(kb_id text, doc_id text);
+"""
+_SWITCH_ASK = """\\set QUIET on
+BEGIN;
+WITH live AS (
+    SELECT gen_id, promoted_at FROM public.index_generations
+    WHERE gen_id = :'v_name' AND collection = 'matters' AND state = 'live'
+), inserted AS (
+    INSERT INTO public.binding_switch_asks (gen_id, promoted_at)
+    SELECT gen_id, promoted_at FROM live
+    ON CONFLICT (gen_id, promoted_at) DO NOTHING
+    RETURNING gen_id
+)
+SELECT CASE WHEN EXISTS (SELECT 1 FROM inserted) THEN (
+    SELECT count(*) FILTER (WHERE public.binding_ask(b.kb_id, b.doc_id) = 'asked')
+    FROM public.kb_documents AS b
+    WHERE b.state IN ('pending', 'removing')
+)::text ELSE 'null' END
+FROM live;
+COMMIT;
 """
 _ASK = """
 SELECT count(*) FILTER (WHERE public.binding_ask(b.kb_id, b.doc_id) = 'asked')
@@ -54,7 +78,7 @@ _JOBS = f"""
 SELECT json_build_array(args->>'kb_id', args->>'doc_id', task_name)
 FROM public.procrastinate_jobs
 WHERE queue_name = '{BINDING_QUEUE}' AND status IN ('todo', 'doing')
-  AND task_name IN ('{BIND_TASK}', '{UNBIND_TASK}')
+  AND task_name IN ('{BIND_TASK}', '{UNBIND_TASK}', '{FILL_TASK}')
   AND (:'tenant' = '' OR args->>'kb_id' = :'tenant');
 """
 _SELECTION = """
@@ -80,7 +104,7 @@ class Reading:
     dense: StoreCounts
     lexical: StoreCounts
     bindings: dict[Pair, tuple[str, int]] = field(repr=False)
-    jobs: set[tuple[Pair, str]] = field(repr=False)
+    jobs: Counter[tuple[Pair, str]] = field(repr=False)
 
 
 def _tenant(value: object) -> bool:
@@ -135,10 +159,10 @@ def select_matter(host: Host, rendered_dir: PathLike, *, command_path: str) -> s
 
 def _record(
     host: Host, rendered_dir: PathLike, tenant: str | None, command_path: str,
-) -> tuple[dict[Pair, tuple[str, int]], set[tuple[Pair, str]]] | Problem:
+) -> tuple[dict[Pair, tuple[str, int]], Counter[tuple[Pair, str]]] | Problem:
     prefix = worker.bind("tenant", tenant or "") + "\n"
     bindings: dict[Pair, tuple[str, int]] = {}
-    jobs: set[tuple[Pair, str]] = set()
+    jobs: Counter[tuple[Pair, str]] = Counter()
     try:
         rows = _record_rows(host, rendered_dir, prefix + _BINDINGS, command_path)
         if isinstance(rows, Problem):
@@ -154,9 +178,9 @@ def _record(
         if isinstance(rows, Problem):
             return rows
         for row in rows:
-            if not isinstance(row, list) or len(row) != 3 or row[2] not in (BIND_TASK, UNBIND_TASK):
+            if not isinstance(row, list) or len(row) != 3 or row[2] not in (BIND_TASK, UNBIND_TASK, FILL_TASK):
                 raise ValueError
-            jobs.add((_pair(row[0], row[1], tenant), row[2]))
+            jobs[_pair(row[0], row[1], tenant), row[2]] += 1
     except ValueError:
         return Problem("invalid binding or job row", database_fix(rendered_dir, command_path))
     return bindings, jobs
@@ -614,14 +638,11 @@ def _delete_points(
     )
 
 
-def repair(
-    host: Host, rendered_dir: PathLike, name: str, *, command_path: str, tenant: str | None = None,
-) -> BindingReport | Problem:
-    """Repair one fresh reading while the caller holds the generation building."""
+def _clean(
+    host: Host, rendered_dir: PathLike, name: str, reading: Reading, tenant: str | None, command_path: str,
+) -> tuple[BindingReport, list[Pair]] | Problem:
+    """Delete and verify stray points before asking for any indexed pair to be written."""
 
-    reading = read(host, rendered_dir, name, command_path=command_path, tenant=tenant)
-    if isinstance(reading, Problem):
-        return reading
     judgement = judge(reading)
     counts = summarize(judgement)
     deletes: list[Pair] = []
@@ -645,16 +666,121 @@ def repair(
             return outcome
         counts = outcome
 
-    for batch in batched(sorted(marks), REOPEN_BATCH):
+    return counts, sorted(marks)
+
+
+def _batches(
+    host: Host, rendered_dir: PathLike, marks: list[Pair], counts: BindingReport, command_path: str,
+    operation: Literal["reopen", "fill"],
+) -> int | Problem:
+    statement = _REOPEN if operation == "reopen" else _FILL
+    changed = 0
+    for batch in batched(marks, REOPEN_BATCH):
         payload = [{"kb_id": pair.kb_id, "doc_id": pair.doc_id} for pair in batch]
-        sql = worker.bind("pairs", json.dumps(payload, separators=(",", ":"))) + "\n" + _REOPEN
-        reopened = _change_count(host, rendered_dir, sql, command_path)
-        if isinstance(reopened, Problem):
-            return _progress(reopened, counts, command_path)
-        if reopened > len(batch):
-            return _progress(Problem("invalid reopen count", database_fix(rendered_dir, command_path)), counts, command_path)
-        counts = replace(counts, reopened=counts.reopened + reopened)
-    return counts
+        sql = worker.bind("pairs", json.dumps(payload, separators=(",", ":"))) + "\n" + statement
+        answered = _change_count(host, rendered_dir, sql, command_path)
+        if isinstance(answered, Problem):
+            return _progress(answered, counts, command_path)
+        if answered > len(batch):
+            return _progress(Problem(f"invalid {operation} count", database_fix(rendered_dir, command_path)), counts, command_path)
+        changed += answered
+        if operation == "reopen":
+            counts = replace(counts, reopened=changed)
+    return changed
+
+
+def repair(
+    host: Host, rendered_dir: PathLike, name: str, *, command_path: str, tenant: str | None = None,
+) -> BindingReport | Problem:
+    """Repair one fresh reading while the caller holds the generation building."""
+
+    reading = read(host, rendered_dir, name, command_path=command_path, tenant=tenant)
+    if isinstance(reading, Problem):
+        return reading
+    cleaned = _clean(host, rendered_dir, name, reading, tenant, command_path)
+    if isinstance(cleaned, Problem):
+        return cleaned
+    counts, marks = cleaned
+    reopened = _batches(host, rendered_dir, marks, counts, command_path, "reopen")
+    if isinstance(reopened, Problem):
+        return reopened
+    return replace(counts, reopened=reopened)
+
+
+@dataclass(frozen=True, slots=True)
+class CandidatePass:
+    """One candidate census and the work it leaves for a later pass."""
+
+    report: BindingReport
+    fills: int
+    jobs: int
+    whole: bool
+
+
+def check_candidate(
+    host: Host, rendered_dir: PathLike, name: str, *, command_path: str,
+) -> CandidatePass | Problem:
+    """Check the candidate once, filling indexed pairs without changing their state."""
+
+    reading = read(host, rendered_dir, name, command_path=command_path)
+    if isinstance(reading, Problem):
+        return reading
+    cleaned = _clean(host, rendered_dir, name, reading, None, command_path)
+    if isinstance(cleaned, Problem):
+        return cleaned
+    counts, marks = cleaned
+    fills = _batches(host, rendered_dir, marks, counts, command_path, "fill")
+    if isinstance(fills, Problem):
+        return fills
+    jobs = reading.jobs.total()
+    whole = not (counts.dense_deleted or counts.lexical_deleted or marks or jobs)
+    return CandidatePass(counts, fills, jobs, whole)
+
+
+def fill_figures(
+    candidate: CandidatePass | None, *, room_refused: bool = False, build_busy: bool = False,
+) -> dict[str, int]:
+    """Name a pass's figures for the row, zero where the room stopped it before the check."""
+
+    counts = candidate.report if candidate is not None else BindingReport(
+        tenants=0, dense_unkeyed=0, lexical_unkeyed=0, agrees=True, matters=(),
+    )
+    return {
+        "fill_indexed": counts.whole + counts.short + counts.over,
+        "fill_whole": counts.whole,
+        "fill_short": counts.short,
+        "fill_over": counts.over,
+        "fill_unbound": counts.unbound,
+        "fill_dense_unkeyed": counts.dense_unkeyed,
+        "fill_lexical_unkeyed": counts.lexical_unkeyed,
+        "fill_dense_deleted": counts.dense_deleted,
+        "fill_lexical_deleted": counts.lexical_deleted,
+        "fill_asked": candidate.fills if candidate is not None else 0,
+        "fill_jobs": candidate.jobs if candidate is not None else 0,
+        "fill_room_refused": int(room_refused),
+        "fill_build_busy": int(build_busy),
+    }
+
+
+def switch_ask(
+    host: Host, rendered_dir: PathLike, name: str, *, command_path: str,
+) -> int | None | Problem:
+    """Ask once per live promotion. A repeated key returns None, even after a zero-job ask."""
+
+    fix = database_fix(rendered_dir, command_path)
+    if not valid_generation_name(name) or not re.fullmatch(MATTERS_GENERATION_PATTERN, name):
+        return Problem("invalid matters generation", fix)
+    sql = worker.bind("v_name", name) + "\n" + _SWITCH_ASK
+    rows = _record_rows(host, rendered_dir, sql, command_path)
+    if isinstance(rows, Problem):
+        return rows
+    if not rows:
+        return Problem(f"{name} is no longer live", f"Run {report.command(f'index report {name}')} to read its state.")
+    if rows == [None]:
+        return None
+    if len(rows) != 1 or type(rows[0]) is not int or rows[0] < 0:
+        return Problem("invalid switch ask count", fix)
+    return rows[0]
 
 
 def ask(

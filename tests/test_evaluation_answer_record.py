@@ -1,4 +1,11 @@
-"""Passage facts and refusals through the metrics-role record reader."""
+"""Passage facts and refusals through the metrics-role record reader.
+
+Among the cases: a blank recorded caption read as absent; the upload builders'
+``heading``, ``body``, ``table``, and ``caption`` admitted by the turn-row and
+displayed-chunk reads, the admitted words held equal to the turn log's; the
+displayed-chunk read's opinion facts and cited sibling; the listed-cluster and
+cluster-state reads; the first-text read's batches and refusals.
+"""
 
 import json
 import subprocess
@@ -22,6 +29,7 @@ from gideon.evaluation import (
 from gideon.evaluation.results import RunContext
 from gideon.host import stack
 from gideon.host.report import Problem
+from gideon.turn import citation
 
 PRODUCTION = Path("/fictitious/production-rendered")
 SIBLING = Path("/fictitious/sibling-rendered")
@@ -371,6 +379,16 @@ class TurnRead(unittest.TestCase):
                 run.assert_called_once()
         self.assertEqual(self.clock.waits, [])
 
+    def test_turn_rows_keep_the_upload_builders_section_counts(self) -> None:
+        sections = {"heading": 1, "body": 2, "table": 3, "caption": 4, "dissent": 1}
+        expected = replace(self.expected, sections=sections)
+        with patch.object(self.host, "run", return_value=completed(turn_row_payload(expected))) as run:
+            self.assertEqual(self.read(), expected)
+        run.assert_called_once()
+
+    def test_the_admitted_section_words_are_the_turn_logs(self) -> None:
+        self.assertEqual(answer_record._SECTION_WORDS, citation.SECTION_LABELS.keys() | citation.UPLOAD_SECTION_TYPES)
+
     def assert_problem(self, result: object, detail: str) -> None:
         assert isinstance(result, Problem)
         self.assertEqual(result.problem, detail)
@@ -484,6 +502,21 @@ class BatchedReportReads(unittest.TestCase):
             for batch in (ids[:size], ids[size:])
         ))
         self.assertNotIn(ids[-1], repr(run.call_args.args[0]))
+
+    def test_displayed_chunks_read_the_upload_builders_section_types(self) -> None:
+        words = ("heading", "body", "table", "caption")
+        ids = [f"{value:064x}" for value in range(len(words))]
+        rows: list[dict[str, object]] = [
+            {"chunk_id": chunk_id, "section_type": word, "opinion": None, "siblings": []}
+            for chunk_id, word in zip(ids, words, strict=True)
+        ]
+        with patch.object(self.host, "run", return_value=completed(*rows)) as run:
+            result = answer_record.read_displayed_chunks(ids, self.context)
+        self.assertEqual(result, {
+            chunk_id: answer_record.DisplayedChunkRow(word, None, None)
+            for chunk_id, word in zip(ids, words, strict=True)
+        })
+        run.assert_called_once()
 
     def test_displayed_chunks_keep_only_the_cited_siblings_cluster_id(self) -> None:
         slip = replace(self.opinion, reporter_cites=())

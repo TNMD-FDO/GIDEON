@@ -82,6 +82,11 @@ RETENTION_LOCK = Lock(
     "retention sweep",
     "Wait for the running retention sweep to finish, then retry.",
 )
+RECONCILE_LOCK = Lock(
+    f"{LOCK_DIR}/users-reconcile.lock",
+    "users reconcile",
+    "Wait for the running users reconcile to finish, then retry.",
+)
 REVIEW_LOCK = Lock(
     f"{LOCK_DIR}/review.lock",
     "feedback review",

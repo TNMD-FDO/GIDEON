@@ -41,6 +41,7 @@ CHILD_STATUS: Final = MappingProxyType(
         "damaged": 95,
         "split": 96,
         "members": 97,
+        "models": 98,
     }
 )
 

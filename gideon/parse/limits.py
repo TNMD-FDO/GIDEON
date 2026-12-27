@@ -11,6 +11,11 @@ MEMORY_BYTES: Final = 8_000_000_000
 WALL_SECONDS: Final = 1_500
 # E73 starting value: the wall bound at four CPU threads.
 CPU_SECONDS: Final = 6_000
+# E73 starting value: leave five minutes of the wall bound for the plain decode,
+# model load and stage shutdown.
+LAYOUT_SECONDS: Final = 1_200
+# E73 starting value: the thread count assumed by the CPU bound.
+LAYOUT_THREADS: Final = 4
 # E73 starting value: twice the census's 1 GiB decoded PDF bound, for input and output.
 SCRATCH_BYTES: Final = 2 * 1024**3
 # E73 starting value: four times the scratch bound, allowing reuse of the space.
@@ -77,12 +82,13 @@ REASON_CODES: Final = MappingProxyType(
         "damaged": 24,
         "split": 25,
         "members": 26,
+        "models": 27,
     }
 )
 READER_LIMIT_REASONS: Final = frozenset({"pages", "nesting", "written", "members"})
 READER_REFUSAL_REASONS: Final = frozenset(
     {"undecodable", "empty", "media", "case-file", "database", "disk-image",
-     "program", "encrypted", "zeros", "unlisted", "damaged", "split"}
+     "program", "encrypted", "zeros", "unlisted", "damaged", "split", "models"}
 )
 BOUND_REASONS: Final = frozenset(
     {"memory", "cpu", "wall", "written", "scratch", "processes", "pages", "nesting", "members"}

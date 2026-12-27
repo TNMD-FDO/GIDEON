@@ -18,8 +18,20 @@ from gideon.host import harnesswrap, releasetag, siblingtree
 from gideon.host.corpus.lockfile import LABEL
 from gideon.host.render.worker import GENERATION_PATTERN
 from gideon.host.steps import devwrappers
-from gideon.turn.research import SAMPLING_IDS
+from gideon.turn.research import (
+    INSTRUCTION,
+    INSTRUCTION_IDS,
+    INSTRUCTION_PATTERN,
+    RESEARCH_CONFIG,
+    SAMPLING_IDS,
+)
 from tools.turns import cli as turns_cli
+
+RELEASE_INSTRUCTION = str(RESEARCH_CONFIG[INSTRUCTION])
+BAD_INSTRUCTIONS = (
+    "legal-instruction/a@1", "-legal-instruction@1", "legal-instruction-A@1", "legal-instruction a@1",
+    "legal-instruction@0", "legal-instruction@1000", "legal-instruction-a-b-c-d-e@1", "",
+)
 
 RUN_ID = "12345678-1234-1234-1234-123456789abc"
 OTHER_ID = "abcdefab-1234-1234-1234-123456789abc"
@@ -114,6 +126,7 @@ class HarnessWrapper(unittest.TestCase):
         for verb, words, expected, passes in (
             ("eval-pair", ("--run", RUN_ID, "--against", OTHER_ID),
              ("eval", "pair", "--run", RUN_ID, "--against", OTHER_ID), False),
+            ("eval-run", ("--slice", "judgments", "--instruction", RELEASE_INSTRUCTION), (), False),
             ("eval-run", ("--slice", "judgments", "--assessed"),
              ("eval", "run", "--slice", "judgments", "--assessed", "-"), True),
             ("eval-run", ("--slice", "judgments", "--slice", "extraction", "--kind", "smoke",
@@ -143,6 +156,12 @@ class HarnessWrapper(unittest.TestCase):
             for index in range(len(words) + 1):
                 with self.subTest(verb=verb, index=index):
                     self.refuse(verb, words[:index] + (path,) + words[index + 1:], absent=path)
+
+    def test_instruction_refuses_bad_words_and_repetition_before_exec(self) -> None:
+        for value in BAD_INSTRUCTIONS:
+            with self.subTest(value=value):
+                self.refuse("eval-run", ("--instruction", value))
+        self.refuse("eval-run", ("--instruction", RELEASE_INSTRUCTION) * 2)
 
     def test_disallowed_words_and_kinds(self) -> None:
         for verb in FORMS:
@@ -250,6 +269,12 @@ class GrammarCoupling(unittest.TestCase):
         label = "corpus-2030-01-02"
         self.assertEqual(parser.parse_args(["index", "build", "caselaw", "--sample", "--lockfile", label]).lockfile,
                          label)
+
+    def test_instruction_grammar_matches_the_registry(self) -> None:
+        pattern = harnesswrap.VERBS["eval-run"].valued_flags["--instruction"]
+        self.assertEqual(pattern.pattern, INSTRUCTION_PATTERN.pattern)
+        for version in INSTRUCTION_IDS:
+            self.assertIsNotNone(pattern.fullmatch(version))
 
     def test_owner_grammars(self) -> None:
         rules = harnesswrap.VERBS["eval-run"].valued_flags

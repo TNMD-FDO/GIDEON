@@ -1,6 +1,7 @@
 """Acceptance harness contracts over fake Host and Fetcher seams."""
 
 import ast
+import base64
 import contextlib
 import hashlib
 import io
@@ -69,6 +70,11 @@ from tools.acceptance.run import (
 from tools.pinwatch.fetch import FetchError, Response
 
 ROOT = Path(__file__).resolve().parent.parent
+WORKER_ROW = "worker-verify: ok — worker verify completed"
+REHEARSAL_LEG = f"{WORKER_ROW}\nupgrade: ok — complete\n"
+ENGINE_SKIP_ROW = stage_line(
+    StageResult("engine-verify", True, host_install.ENGINE_VERIFY_SKIPPED_DETAIL, "")
+)
 STORE_ROW = next(root for root in backupset.inventory_roots("/repo") if root.kind is backupset.RootKind.STORE)
 SITE = ROOT / "config/site.example.yaml"
 TEMPLATE = ROOT / "tools/acceptance/domain.xml.tmpl"
@@ -285,16 +291,7 @@ class FakeHost:
                 output = self.install_stdout
                 if output is None:
                     output = (
-                        "install: ok\n"
-                        + stage_line(
-                            StageResult(
-                                "engine-verify",
-                                True,
-                                host_install.ENGINE_VERIFY_SKIPPED_DETAIL,
-                                "",
-                            )
-                        )
-                        + "\nhttps://test-vm.acceptance.invalid\n"
+                        f"install: ok\n{WORKER_ROW}\n{ENGINE_SKIP_ROW}\nhttps://test-vm.acceptance.invalid\n"
                     )
                 return completed(command, stdout=output)
             if "sudo python3 -m gideon alerts test" in script:
@@ -665,6 +662,188 @@ def vm_sql_argv(ctx: HarnessContext, database: str) -> tuple[str, ...]:
         f"{shlex.join(stages.psql_argv('/etc/gideon/rendered', database))}"
     )
     return tuple(vm.ssh_argv(ctx, script))
+
+
+# A fictitious SSH wire record with a 32-byte payload.
+SESSION_KEY = base64.b64encode(
+    b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20" + b"s" * 32
+).decode()
+SESSION_WORDS = ["--synthetic-site", "--session-key", SESSION_KEY]
+FINGERPRINT_COMMAND = ("ssh-keygen", "-l", "-f", str(RUN_DIR / "known_hosts"))
+
+
+class SessionContracts(unittest.TestCase):
+    """The synthetic VM accepts the session on its second account."""
+
+    def test_refusals_do_no_host_work(self) -> None:
+        held = [*SESSION_WORDS, "--hold", "17"]
+        cases = [
+            (["--source", "/session.git"], "--source requires --synthetic-site"),
+            (["--session-key", SESSION_KEY], "--session-key requires --synthetic-site"),
+            (["--synthetic-site", "--source", "relative"], "--source requires an absolute path"),
+            (["--synthetic-site", "--hold", "17"], "--hold requires --session-key"),
+            ([*held, "--keep"], "--hold conflicts with --keep"),
+        ]
+        for stage in STAGE_IDENTIFIERS[: STAGE_IDENTIFIERS.index("boot")]:
+            cases.append(([*held, "--until", stage], "--hold requires a running VM"))
+        for seconds in ("0", "-1", "1.5", "five", "２", ""):
+            cases.append(([*SESSION_WORDS, "--hold", seconds], "invalid --hold"))
+        wire = base64.b64decode(SESSION_KEY)
+        for key in (
+            "",
+            SESSION_KEY[:-1],
+            SESSION_KEY + "A",
+            "!" + SESSION_KEY[1:],
+            SESSION_KEY[:-1] + "=",
+            base64.b64encode(wire.replace(b"ed25519", b"example")).decode(),
+            base64.b64encode(wire.replace(b"\x00\x00\x00\x20", b"\x00\x00\x00\x21")).decode(),
+            f"ssh-ed25519 {SESSION_KEY} comment",
+        ):
+            cases.append((["--synthetic-site", "--session-key", key], "invalid --session-key"))
+        for words, problem in cases:
+            with self.subTest(words=words):
+                host = FakeHost()
+                code, out, err, _ = invoke(host, argv=["HEAD", *words])
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn(problem, err)
+                self.assertIn("Fix: ", err)
+                self.assertEqual(host.calls, [])
+                self.assertEqual(host.reads, [])
+                self.assertEqual(host.writes, [])
+                self.assertEqual(host.chowns, [])
+
+    def test_dry_run_names_the_source_and_bound(self) -> None:
+        host = FakeHost()
+        code, out, err, _ = invoke(
+            host, argv=["HEAD", *SESSION_WORDS, "--source", "/session.git", "--hold", "17", "--dry-run"]
+        )
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("source: /session.git", out)
+        self.assertIn("hold: 17 seconds", out)
+        self.assertNotIn(SESSION_KEY, out)
+        self.assertEqual(host.calls, [])
+
+    def test_ref_and_mirror_share_the_repository_and_only_csa2_gets_the_session_key(self) -> None:
+        for source in (None, Path("/session.git")):
+            with self.subTest(source=source):
+                commands = phase_b_commands()
+                argv = ["HEAD", "--name", "test-vm", "--until", "seed"]
+                repository = source or CHECKOUT
+                if source:
+                    argv.extend([*SESSION_WORDS, "--source", str(source)])
+                resolve = ("git", "-c", f"safe.directory={repository}", *REV_PARSE[3:])
+                clone = (*resolve[:3], "clone", "--mirror", str(repository), str(RUN_DIR / "GIDEON.git"))
+                commands.pop(REV_PARSE)
+                commands[resolve] = completed(resolve, stdout=RESOLVED + "\n")
+                commands[clone] = completed(clone)
+                host = FakeHost(commands=commands, files=base_files())
+                code, out, err, _ = invoke(host, argv=argv)
+                self.assertEqual(code, 0, out + err)
+                self.assertEqual([cwd for cmd, _, _, cwd in host.calls if cmd == resolve], [repository])
+                self.assertEqual([cmd for cmd, *_ in host.calls if "--mirror" in cmd], [clone])
+                data = yaml.safe_load(host.files[str(RUN_DIR / "user-data")])
+                users = {user["name"]: user for user in data["users"]}
+                run_key = host.files[str(RUN_DIR / "id_ed25519.pub")].strip()
+                self.assertEqual(users["csa1"]["ssh_authorized_keys"], [run_key])
+                second = f"ssh-ed25519 {SESSION_KEY} session" if source else run_key
+                self.assertEqual(users["csa2"]["ssh_authorized_keys"], [second])
+
+
+class HoldContracts(unittest.TestCase):
+    """The hold publishes the host keys and always yields to teardown."""
+
+    def test_interrupt_and_expiry_close_the_hold_before_destroying_the_vm(self) -> None:
+        for interrupt in (False, True):
+            with self.subTest(interrupt=interrupt):
+                self._check_hold(interrupt)
+
+    def _check_hold(self, interrupt: bool) -> None:
+        from tools.acceptance.context import Stage
+        from tools.acceptance.run import run
+
+        commands = phase_b_commands()
+        commands.pop(("virsh", "dumpxml", "test-vm"))
+        commands[FINGERPRINT_COMMAND] = completed(
+            FINGERPRINT_COMMAND,
+            stdout="256 SHA256:first lease (ED25519)\n3072 SHA256:second lease (RSA)\n",
+        )
+        host = FakeHost(commands=commands, files=base_files())
+        spec = replace(
+            harness_context(host).spec, synthetic_site=True, session_key=SESSION_KEY,
+            hold_seconds=17, until="boot",
+        )
+        sleeps: list[float] = []
+
+        def boot(ctx: HarnessContext) -> StageResult:
+            ctx.clock = lambda: sum(sleeps)
+            return vm.boot(ctx)
+
+        def sleep(seconds: float) -> None:
+            self.assertEqual(sleeps, [])
+            self.assertNotIn(("virsh", "destroy", "test-vm"), [cmd for cmd, *_ in host.calls])
+            sleeps.append(seconds)
+            if interrupt:
+                raise KeyboardInterrupt
+
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), patch.dict(os.environ, {}, clear=True):
+            code = run(
+                spec, host=host, fetcher=FakeFetcher(), checkout=CHECKOUT,
+                site_path=SITE, template_path=CHECKOUT / "tools/acceptance/domain.xml.tmpl",
+                sleep=sleep, sink_factory=cast(SinkFactory, fake_sink_factory),
+                standin_factory=FakeStandInFactory(),
+                stages=(*STAGES[:STAGE_IDENTIFIERS.index("boot")], Stage("boot", boot, vm.VM_FIX)),
+            )
+        out = output.getvalue()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(sleeps, [17])
+        first, last = [line for line in out.splitlines() if line.startswith("hold:")]
+        self.assertTrue(first.startswith("hold: ok — holding VM "))
+        lease = commands[("virsh", "domifaddr", "test-vm", "--source", "lease")]
+        address = lease.stdout.split()[-1].split("/")[0]
+        self.assertIn(f"csa2@{address}", first)
+        self.assertIn("17 s", first)
+        self.assertIn("SHA256:first (ED25519)", first)
+        self.assertIn("SHA256:second (RSA)", first)
+        ending = "by caller" if interrupt else "at the bound"
+        self.assertEqual(last, f"hold: ok — hold ended {ending}")
+        self.assertLess(out.index("boot: ok"), out.index(first))
+        self.assertLess(out.index(last), out.index("teardown: ok"))
+        self.assertIn(("virsh", "destroy", "test-vm"), [cmd for cmd, *_ in host.calls])
+        self.assertIn("LDAP stand-in stopped", out)
+
+    def test_missing_or_empty_host_keys_refuse_and_failed_boot_never_holds(self) -> None:
+        for failure in ("missing", "empty", "boot"):
+            with self.subTest(failure=failure):
+                commands = phase_b_commands()
+                commands.pop(("virsh", "dumpxml", "test-vm"))
+                if failure == "boot":
+                    start = ("virsh", "start", "test-vm")
+                    commands[start] = completed(start, returncode=1)
+                elif failure == "missing":
+                    commands[FINGERPRINT_COMMAND] = completed(
+                        FINGERPRINT_COMMAND, returncode=1, stderr="known_hosts: No such file"
+                    )
+                else:
+                    commands[FINGERPRINT_COMMAND] = completed(FINGERPRINT_COMMAND)
+                host = FakeHost(commands=commands, files=base_files())
+                code, out, err, _ = invoke(
+                    host, argv=["HEAD", *SESSION_WORDS, "--name", "test-vm", "--until", "boot", "--hold", "17"]
+                )
+                self.assertEqual(code, 1, out + err)
+                calls = [cmd for cmd, *_ in host.calls]
+                if failure == "boot":
+                    self.assertIn("boot: refuse", out)
+                    self.assertNotIn("hold:", out)
+                    self.assertNotIn(FINGERPRINT_COMMAND, calls)
+                else:
+                    self.assertIn("boot: ok", out)
+                    self.assertIn(FINGERPRINT_COMMAND, calls)
+                    self.assertIn("hold: refuse", out)
+                    self.assertIn("Fix: Check ssh-keygen", out)
+                    self.assertNotIn("hold: ok", out)
+                self.assertIn("teardown: ok", out)
+                self.assertIn(("virsh", "destroy", "test-vm"), calls)
 
 
 class HarnessCli(unittest.TestCase):
@@ -2488,6 +2667,7 @@ class ServicesContracts(unittest.TestCase):
         # The transcript is redacted against the VM's site before the URL is read.
         self.assertEqual(ctx.install_url, "https://<hostname>")
         self.assertIn(ctx.install_url or "", result.detail)
+        self.assertIn("worker-verify ok", result.detail)
         self.assertIn(host_install.ENGINE_VERIFY_SKIPPED_DETAIL, result.detail)
 
     def test_install_requires_the_exact_engine_verify_skip_row(self) -> None:
@@ -2500,7 +2680,7 @@ class ServicesContracts(unittest.TestCase):
         for transcript in variants:
             with self.subTest(transcript=transcript):
                 host, ctx = self._prepared()
-                host.install_stdout = transcript
+                host.install_stdout = f"{WORKER_ROW}\n{transcript}"
                 stage = next(stage for stage in STAGES if stage.identifier == "install")
                 result = stage.callable(ctx)
                 self.assertFalse(result.ok)
@@ -2510,6 +2690,19 @@ class ServicesContracts(unittest.TestCase):
                     result.fix,
                     f"Inspect {ctx.spec.out / f'{ctx.stage_index:02d}-install.txt'}, then retry acceptance.",
                 )
+
+    def test_install_requires_worker_verify_ok(self) -> None:
+        for row in ("", "worker-verify: refuse — worker verify refused (exit 1) Fix: retry"):
+            with self.subTest(row=row):
+                host, ctx = self._prepared()
+                host.install_stdout = f"{row}\n{ENGINE_SKIP_ROW}\nhttps://test-vm.acceptance.invalid\n"
+                stage = next(stage for stage in STAGES if stage.identifier == "install")
+                result = stage.callable(ctx)
+                transcript = ctx.spec.out / f"{ctx.stage_index:02d}-install.txt"
+                self.assertFalse(result.ok)
+                self.assertIn("worker-verify", result.detail)
+                self.assertIn(str(transcript), result.detail)
+                self.assertEqual(result.fix, f"Inspect {transcript}, then retry acceptance.")
 
     def test_alerts_waits_for_a_new_authenticated_message(self) -> None:
         host, ctx = self._prepared()
@@ -3191,7 +3384,7 @@ class PhaseFourRehearsal(unittest.TestCase):
         for git_command in (add, commit, tag, remove):
             host.commands[git_command] = completed(git_command)
         host.commands[push] = push_result or completed(push)
-        outputs = leg_outputs or ("upgrade: ok — complete\n",) * 4
+        outputs = leg_outputs or (REHEARSAL_LEG,) * 4
         for number, output in enumerate(outputs, start=1):
             if number % 2:
                 leg_command = ("./upgrade.sh", "v1.2.4-rc.1")
@@ -3303,6 +3496,23 @@ class PhaseFourRehearsal(unittest.TestCase):
         result = rehearsal.rehearse(ctx)
         self.assertFalse(result.ok)
         self.assertIn("rehearse-1-upgrade.txt", result.detail)
+        self.assertIn("contains a refusal row", result.detail)
+
+    def test_rehearsal_requires_worker_verify_ok_on_each_leg(self) -> None:
+        for number, action in enumerate(("upgrade", "rollback", "upgrade", "rollback"), start=1):
+            with self.subTest(leg=number):
+                outputs = [REHEARSAL_LEG] * 4
+                outputs[number - 1] = "run: ok — fixture job succeeded\nupgrade: ok — complete\n"
+                _, ctx = self._tag_context(leg_outputs=outputs)
+                result = rehearsal.rehearse(ctx)
+                name = f"rehearse-{number}-{action}.txt"
+                path = ctx.spec.out / f"{ctx.stage_index:02d}-{name}"
+                self.assertFalse(result.ok)
+                self.assertIn(name, result.detail)
+                self.assertIn("worker-verify", result.detail)
+                self.assertIn(str(path), result.detail)
+                self.assertEqual(result.fix, f"Inspect {path}, then retry acceptance.")
+                self.assertEqual(len(ctx.transcripts), number)
 
     def _restore_context(
         self,

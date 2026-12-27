@@ -221,7 +221,12 @@ profiles:
         # caching is set off by decision (E39): vLLM v0.32.0 (#50991) defaults
         # it on for hybrid Mamba/GDN models, so no-enable-prefix-caching keeps
         # it off. mamba-cache-mode stays unset: a deprecated no-op from
-        # v0.33.0, moot while caching is off. Not set, by decision:
+        # v0.33.0, moot while caching is off.
+        # Extensible KV caching is off by decision: vLLM v0.34.0 defaults it
+        # on for CUDA, turning gpu-memory-utilization from a pre-allocated
+        # budget into a cap, so the flag ships with the v0.36.0 image since
+        # v0.33.0 does not recognise it.
+        # Not set, by decision:
         # default-chat-template-kwargs (thinking stays the model's default,
         # E40), any speculative-decoding flag (E44); sampling is the model's
         # generation_config.json, the engine's default. The three scheduler
@@ -238,9 +243,9 @@ profiles:
           served_name: gideon-generator
           env:
             # Mandatory on SM120: block-scaled FP8 crashes through DeepGEMM
-            # (vLLM #47436); v0.33.0 excludes qwen3_5_text from DeepGEMM on
-            # SM120 by code, but the switch stays until a run without it is
-            # measured.
+            # (vLLM #47436, still open). v0.36.0 still excludes qwen3_5_text
+            # from DeepGEMM on SM120 by code, but the switch stays until a
+            # run without it is measured.
             VLLM_USE_DEEP_GEMM: "0"
             HF_HUB_OFFLINE: "1"
             HF_HOME: /data/models
@@ -255,6 +260,7 @@ profiles:
             gpu-memory-utilization: 0.92
             reasoning-parser: qwen3
             no-enable-prefix-caching: true
+            no-enable-extensible-kv-cache: true
         files:
           LICENSE:
             sha256: sha256:bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a
@@ -832,6 +838,12 @@ profiles:
         # the capped split's measured 385,619 / 18,396 = 20.96, floored.
         # The batched-token and long-prefill numbers carry the reference's
         # starting values. E39 keeps prefix caching off by the same decision.
+        # Extensible KV caching is off by decision: vLLM v0.34.0 defaults it
+        # on for CUDA, turning gpu-memory-utilization from a pre-allocated
+        # budget into a cap, so the flag ships with the v0.36.0 image since
+        # v0.33.0 does not recognise it.
+        # No box has yet served this profile with the flag; the box serves
+        # the reference profile, whose generator carries the same flag.
         # The gemma4 parser name was read on v0.32.0 and v0.33.0.
         serve:
           served_name: gideon-generator
@@ -849,6 +861,7 @@ profiles:
             gpu-memory-utilization: 0.7709
             reasoning-parser: gemma4
             no-enable-prefix-caching: true
+            no-enable-extensible-kv-cache: true
         files:
           README.md:
             sha256: sha256:68c5824b37ace62bab0bc556ab593cd6a949f1e6d4b80eb9ceb27ca85cbf6cd2

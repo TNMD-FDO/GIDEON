@@ -26,6 +26,7 @@ from typing import Any
 from unittest.mock import Mock, patch
 
 from conftest import disable_git_auto_maintenance
+from test_harnesswrap import BAD_INSTRUCTIONS, RELEASE_INSTRUCTION
 
 from gideon.evaluation import command as evaluation
 from gideon.evaluation import datafile, evalset, reference
@@ -36,7 +37,7 @@ from gideon.host.render.services import declared_sources
 from gideon.host.render.systemd import NIGHTLY_SET_SLICES
 from gideon.host.render.yamlout import dump
 from gideon.host.steps import devwrappers
-from gideon.turn.research import SAMPLING_IDS
+from gideon.turn.research import INSTRUCTION_IDS, INSTRUCTION_PATTERN, SAMPLING_IDS
 from tools.cistack import program
 from tools.cistack import run as cistack
 
@@ -47,6 +48,7 @@ HARNESS_FORMS = (
                   "--width", "123", "--baseline", "off", "--override", "fictional=1",
                   "--override", "other_fictional=true", "--thinking-budget", "off", "--sampling", SAMPLING_IDS[0],
                   "--generation", "caselaw__corpus-2030-01-02__fictional", "--over", "example-other", "--ranked"), True),
+    ("eval-run", ("--slice", "judgments", "--instruction", RELEASE_INSTRUCTION), False),
     ("eval-run", ("--assessed",), True),
     ("eval-run", ("--kind", "smoke"), False),
     ("turns", ("--service", "--model", "legal", "--stream", "--repeat", "2", "--concurrent", "3",
@@ -297,6 +299,14 @@ class _SiblingFixture(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("git"), "git is not installed")
 class WorktreeTests(_SiblingFixture):
+    def test_instruction_refuses_bad_words_and_repetition_before_git(self) -> None:
+        source = ("--worktree", str(self.worktree))
+        for value in BAD_INSTRUCTIONS:
+            with self.subTest(value=value):
+                self.refused(*source, "--instruction", value, verb="eval-run", problem="grammar", git_calls=0)
+        repeated = ("--instruction", RELEASE_INSTRUCTION) * 2
+        self.refused(*source, *repeated, verb="eval-run", problem="grammar", git_calls=0)
+
     def test_harness_words_refuse_before_opening_the_source(self) -> None:
         with patch.object(siblingtree, "_worktree") as worktree, patch.object(siblingtree, "_primary") as primary:
             for verb in siblingtree.VERBS:
@@ -1840,6 +1850,12 @@ class BoundaryTests(unittest.TestCase):
     def test_harness_bounds_match_the_readers(self) -> None:
         self.assertEqual(siblingtree.MAX_STDIN_BYTES, datafile.MAX_BYTES)
         self.assertGreater(siblingtree.STOP_SECONDS, STOP_SWEEP_SECONDS)
+
+    def test_instruction_grammar_matches_the_registry(self) -> None:
+        pattern = siblingtree.VERBS["eval-run"].valued_flags["--instruction"]
+        self.assertEqual(pattern.pattern, INSTRUCTION_PATTERN.pattern)
+        for version in INSTRUCTION_IDS:
+            self.assertIsNotNone(pattern.fullmatch(version))
 
     def test_tag_grammar_matches_the_release_tag_parser(self) -> None:
         for word in ("v0.0.0", "v9875.4.3-rc.1", "v1.2.3-0", "v1.2.3-001a",

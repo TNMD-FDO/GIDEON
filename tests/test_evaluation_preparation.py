@@ -26,6 +26,7 @@ from test_engine_verify import completed, models_text
 from test_evaluation_assessments import FIXTURE_MODEL, FIXTURE_PROMPT
 from test_evaluation_record import read_psql_set
 from test_evaluation_run import (
+    LOCAL_RESEARCH_DETAIL,
     NOW,
     ROOT,
     EvalHost,
@@ -113,7 +114,14 @@ from gideon.host.render.engine import GENERATOR, RERANK
 from gideon.host.render.owui import GENERAL_MODEL_ID
 from gideon.host.sysio import Host, ReadBytesHost
 from gideon.turn import config as turn_config
-from gideon.turn.research import SAMPLING, THINKING_BUDGET, ThinkingArm, turn_hash
+from gideon.turn.research import (
+    INSTRUCTION,
+    RESEARCH_CONFIG,
+    SAMPLING,
+    THINKING_BUDGET,
+    ThinkingArm,
+    turn_hash,
+)
 
 _ENGINE_RESEARCH_SURFACES = frozenset({CallSurface.ENGINE, CallSurface.RESEARCH, CallSurface.STORES})
 
@@ -222,6 +230,10 @@ class SliceSurfaces(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "accepting --thinking-budget must name the Research surface"):
             replace(SLICE_RUNNERS["extraction"], accepts_thinking_budget=True)
 
+    def test_accepting_instruction_without_research_is_refused_at_construction(self) -> None:
+        with self.assertRaisesRegex(ValueError, "accepting --instruction must name the Research surface"):
+            replace(SLICE_RUNNERS["extraction"], accepts_instruction=True)
+
     def test_accepting_sampling_without_research_is_refused_at_construction(self) -> None:
         with self.assertRaisesRegex(ValueError, "accepting --sampling must name the Research surface"):
             replace(SLICE_RUNNERS["extraction"], accepts_sampling=True)
@@ -270,6 +282,10 @@ class SliceSurfaces(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "part requirements cannot accept --thinking-budget"):
             replace(SLICE_RUNNERS["smoke"], accepts_thinking_budget=True)
 
+    def test_part_requirements_with_instruction_are_refused_at_construction(self) -> None:
+        with self.assertRaisesRegex(ValueError, "part requirements cannot accept --instruction"):
+            replace(SLICE_RUNNERS["smoke"], accepts_instruction=True)
+
     def test_part_requirements_with_sampling_are_refused_at_construction(self) -> None:
         with self.assertRaisesRegex(ValueError, "part requirements cannot accept --sampling"):
             replace(SLICE_RUNNERS["smoke"], accepts_sampling=True)
@@ -306,6 +322,13 @@ class SliceSurfaces(unittest.TestCase):
             {name for name, spec in SLICE_RUNNERS.items() if spec.accepts_thinking_budget},
             {"research-qa-retrieval", "research-qa-synthesis"},
         )
+
+    def test_only_registered_full_research_turn_slices_accept_instruction(self) -> None:
+        self.assertEqual({name for name, spec in SLICE_RUNNERS.items() if spec.accepts_instruction}, {
+            "research-qa-retrieval", "research-qa-synthesis", "research-qa-lookup", "research-qa-unanswerable",
+            "research-qa-section-attribution", "research-qa-treatment", "research-qa-existence", "research-qa-trap",
+            "research-qa-poisoned-premise", "guardrails-legal", planted_slice.SLICE_NAME,
+        })
 
     def test_only_registered_full_research_turn_slices_accept_sampling(self) -> None:
         self.assertEqual({name for name, spec in SLICE_RUNNERS.items() if spec.accepts_sampling}, {
@@ -433,6 +456,20 @@ class PlainRuns(unittest.TestCase):
                         slices.DEFINITION_KEY: "fictitious-definition", selection: True,
                     },
                 }))
+
+    def test_either_recorded_instruction_fact_makes_a_run_an_arm(self) -> None:
+        instruction = {INSTRUCTION: RESEARCH_CONFIG[INSTRUCTION]}
+        for name, run_facts in (
+            (RETRIEVAL, {slices.DEFINITION_KEY: research_qa_slice.DEFINITION_ID, **instruction}),
+            ("guardrails-legal", instruction),
+            (planted_slice.SLICE_NAME, instruction),
+        ):
+            spec = SLICE_RUNNERS[name]
+            key = spec.door_facts_key
+            assert key is not None
+            for overrides in ({key: {slices.TURN_OVERRIDES_KEY: instruction}}, {research_qa_slice.RUN_KEY: run_facts}):
+                with self.subTest(slice=name, overrides=overrides):
+                    self.assertFalse(is_plain_run(spec, overrides))
 
     def test_either_recorded_sampling_fact_makes_a_run_an_arm(self) -> None:
         sampling = {SAMPLING: "card-instruct@1"}
@@ -891,6 +928,7 @@ class PreparationRoutes(unittest.TestCase):
                         self.assertTrue(preconditions.endswith(
                             f", door {command.research_door.TURN_PATH} probed, baseline {baseline or 'shipped'}"
                             + ("" if plan is None else f", plan {plan}")
+                            + (LOCAL_RESEARCH_DETAIL if CallSurface.STORES in surfaces else ", sampling shipped, instruction shipped")
                         ), preconditions)
 
     def test_image_only_skips_engine_guards_while_smoke_keeps_them(self) -> None:
@@ -1596,6 +1634,7 @@ class ResearchPreparation(unittest.TestCase):
                     self.assertTrue(preconditions.endswith(
                         f"generation {generation['gen_id']} ({generation['corpus_lockfile']}, live), "
                         f"door {command.research_door.TURN_PATH} probed, {label}, plan {effective['query_plan']}"
+                        f"{LOCAL_RESEARCH_DETAIL}"
                     ), preconditions)
                     self.assertEqual([path for path, _ in host.lock_records], [lock_path])
                     self.assertEqual(host.locks, {})
@@ -1676,7 +1715,7 @@ class ResearchPreparation(unittest.TestCase):
             f"preconditions: ok — root, site, profile {self.hardware_profile}, "
             f"{command.record.EVAL_ROLE} connects (the insert is not proven), "
             f"generation {generation['gen_id']} ({generation['corpus_lockfile']}, {generation['state']}), "
-            f"door {command.research_door.TURN_PATH} probed, baseline shipped, plan off"
+            f"door {command.research_door.TURN_PATH} probed, baseline shipped, plan off{LOCAL_RESEARCH_DETAIL}"
         ))
         self.assertEqual(host.lock_records, [])
         runner.assert_called_once()
@@ -1900,7 +1939,7 @@ class ResearchPreparation(unittest.TestCase):
                 self.assertEqual(context.turn_overrides, overrides)
                 self.assertEqual((context.baseline, context.override_keys), (baseline, keys))
                 self.assertTrue(_summary_line(stdout, "preconditions: ok").endswith(
-                    f"door {command.research_door.TURN_PATH} probed, {label}"
+                    f"door {command.research_door.TURN_PATH} probed, {label}{LOCAL_RESEARCH_DETAIL}"
                 ), stdout)
                 facts = json.loads(_binding(_write_sql(host), "overrides"))
                 self.assertEqual(facts["research"], {
@@ -1926,8 +1965,10 @@ class ResearchPreparation(unittest.TestCase):
         expected = turn_config.effective_config({"collapse": "off"}, reranker=self.production_reranker)
         assert not isinstance(expected, turn_config.OverrideRefusal)
         first, second = (line for line in stdout.splitlines() if line.startswith("preconditions: ok"))
-        self.assertTrue(first.endswith("overrides collapse, query_plan"), first)
-        self.assertTrue(second.endswith(f"door {command.research_door.TURN_PATH} probed, overrides collapse"), second)
+        self.assertTrue(first.endswith(f"overrides collapse, query_plan{LOCAL_RESEARCH_DETAIL}"), first)
+        self.assertTrue(second.endswith(
+            f"door {command.research_door.TURN_PATH} probed, overrides collapse{LOCAL_RESEARCH_DETAIL}"
+        ), second)
         writes = [sql for _, sql in host.calls if sql is not None and "INSERT INTO eval_runs" in sql]
         write, = (sql for sql in writes if _binding(sql, "slice") == RETRIEVAL)
         self.assertEqual(json.loads(_binding(write, "overrides"))["research"], {
@@ -1977,7 +2018,8 @@ class ResearchPreparation(unittest.TestCase):
             )
         self.assertEqual((code, stderr), (0, ""), stdout)
         config_hash.assert_called_once_with(
-            None, reranker=self.production_reranker, thinking_budget=None, sampling=None, reader=treeconfig.IN_PROCESS,
+            None, reranker=self.production_reranker, thinking_budget=None, sampling=None, instruction=None,
+            reader=treeconfig.IN_PROCESS,
         )
         context, = contexts
         self.assertEqual(context.expected_config_hash, expected_hash)
@@ -2138,12 +2180,12 @@ class ResearchPreparation(unittest.TestCase):
 
         def refuse_part_hash(
             overrides: Mapping[str, object] | None, *, reranker: bool, thinking_budget: ThinkingArm = None,
-            sampling: str | None = None, reader: treeconfig.Reader = treeconfig.IN_PROCESS,
+            sampling: str | None = None, instruction: str | None = None, reader: treeconfig.Reader = treeconfig.IN_PROCESS,
         ) -> str | report.Problem:
             if overrides == required:
                 return hash_refusal
             return config_hash(overrides, reranker=reranker, thinking_budget=thinking_budget, sampling=sampling,
-                               reader=reader)
+                               instruction=instruction, reader=reader)
 
         for function, replacement, refusal in (
             ("merge_required_overrides", refuse_part_merge, merge_refusal),
@@ -2187,7 +2229,7 @@ class ResearchPreparation(unittest.TestCase):
                 )
                 self.assertEqual((code, stderr), (0, ""), stdout)
                 config_hash.assert_called_once_with(
-                    None, reranker=False, thinking_budget=None, sampling=None, reader=treeconfig.IN_PROCESS,
+                    None, reranker=False, thinking_budget=None, sampling=None, instruction=None, reader=treeconfig.IN_PROCESS,
                 )
                 context, = contexts
                 self.assertEqual(context.expected_config_hash, expected_hash)
@@ -2283,7 +2325,7 @@ class ResearchPreparation(unittest.TestCase):
                 code, stdout, stderr = self.run_judgments(host, *flags)
                 expected_hash.assert_called_once_with(
                     None if baseline is None else baselines.BASELINES[baseline], reranker=self.production_reranker,
-                    thinking_budget=None, sampling=None, reader=treeconfig.IN_PROCESS,
+                    thinking_budget=None, sampling=None, instruction=None, reader=treeconfig.IN_PROCESS,
                 )
                 probe.assert_not_called()
                 self.assertEqual((code, stderr), (1, ""), stdout)
@@ -2371,7 +2413,7 @@ class ResearchPreparation(unittest.TestCase):
             return False
 
         def config_hash(
-            turn_overrides: object, *, reranker: bool, thinking_budget: object, sampling: object,
+            turn_overrides: object, *, reranker: bool, thinking_budget: object, sampling: object, instruction: object,
             reader: treeconfig.Reader = treeconfig.IN_PROCESS,
         ) -> str:
             self.assertIsNone(turn_overrides)
@@ -2450,7 +2492,7 @@ class ResearchPreparation(unittest.TestCase):
                 if refusal == "hash":
                     expected_hash.assert_called_once_with(
                         baselines.BASELINES["off"], reranker=self.production_reranker, thinking_budget=None, sampling=None,
-                        reader=treeconfig.IN_PROCESS,
+                        instruction=None, reader=treeconfig.IN_PROCESS,
                     )
                 self.assertEqual(research_probe.call_count, int(refusal == "probe"))
                 self.assertFalse(any(argv[0] == "git" or sql == "SELECT 1;\n" for argv, sql in host.calls))

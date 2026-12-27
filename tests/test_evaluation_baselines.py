@@ -18,11 +18,13 @@ from gideon.host.report import Problem
 from gideon.host.sysio import BoundedOutputHost
 from gideon.turn.config import RETRIEVAL_CONFIG, OverrideRefusal, effective_config
 from gideon.turn.research import (
+    INSTRUCTION,
     RESEARCH_CONFIG,
     SAMPLING,
     SAMPLING_IDS,
     THINKING_BUDGET,
     turn_hash,
+    valid_instruction,
     valid_sampling,
 )
 
@@ -135,6 +137,50 @@ class Baselines(unittest.TestCase):
         self.assertEqual(baselines.plan_clause("on"), ", plan on")
         self.assertEqual(baselines.plan_clause("off"), ", plan off")
 
+    def test_research_ids_fill_only_unnamed_settings_when_the_run_holds_the_served_tree(self) -> None:
+        shipped_set = RESEARCH_CONFIG[SAMPLING]
+        shipped_version = RESEARCH_CONFIG[INSTRUCTION]
+        named_set = "fictitious-sampling@1"
+        named_version = "legal-instruction-fictitious@1"
+        for held in (False, True):
+            default_set = shipped_set if held else None
+            default_version = shipped_version if held else None
+            for overrides, expected in (
+                (None, (default_set, default_version)),
+                ({"query_plan": "on"}, (default_set, default_version)),
+                ({SAMPLING: named_set}, (named_set, default_version)),
+                ({INSTRUCTION: named_version}, (default_set, named_version)),
+                ({INSTRUCTION: named_version, SAMPLING: named_set}, (named_set, named_version)),
+            ):
+                with self.subTest(held=held, overrides=overrides):
+                    self.assertEqual(baselines.research_ids(overrides, holds_served_tree=held), expected)
+
+    def test_research_clause_prints_shipped_for_each_unnamed_id(self) -> None:
+        sampling = "fictitious-sampling@1"
+        instruction = "legal-instruction-fictitious@1"
+        for ids, expected in (
+            ((None, None), ", sampling shipped, instruction shipped"),
+            ((sampling, None), f", sampling {sampling}, instruction shipped"),
+            ((None, instruction), f", sampling shipped, instruction {instruction}"),
+            ((sampling, instruction), f", sampling {sampling}, instruction {instruction}"),
+        ):
+            with self.subTest(ids=ids):
+                self.assertEqual(baselines.research_clause(ids), expected)
+
+    def test_research_flags_rebuild_only_the_runs_explicit_settings_in_order(self) -> None:
+        sampling = SAMPLING_IDS[-1]
+        instruction = RESEARCH_CONFIG[INSTRUCTION]
+        assert valid_instruction(instruction)
+        for overrides, expected in (
+            (None, ""),
+            ({THINKING_BUDGET: 2}, ""),
+            ({SAMPLING: sampling}, f" --sampling {sampling}"),
+            ({INSTRUCTION: instruction}, f" --instruction {instruction}"),
+            ({INSTRUCTION: instruction, SAMPLING: sampling}, f" --sampling {sampling} --instruction {instruction}"),
+        ):
+            with self.subTest(overrides=overrides):
+                self.assertEqual(baselines.research_flags(overrides), expected)
+
     def test_override_value_reads_json_or_keeps_the_original_text(self) -> None:
         repeated_member = '{"fictitious": {"member": 1, "member": 2}}'
         cases = (
@@ -157,6 +203,26 @@ class Baselines(unittest.TestCase):
         self.assertIs(baselines.merge_overrides(word, ()), baseline)
         self.assertEqual(baselines.merge_overrides(None, pairs), _LABEL_OVERRIDES)
         self.assertEqual(baselines.merge_overrides(word, pairs), {**baseline, **_LABEL_OVERRIDES})
+
+    def test_plan_on_with_message_legs_rebuilds_its_flags_and_changes_the_hash(self) -> None:
+        word = "plan-on"
+        arm = baselines.merge_overrides(word, (("query_plan.message_legs", "on"),))
+        assert arm is not None and not isinstance(arm, Problem)
+        self.assertEqual(arm, {**baselines.BASELINES[word], "query_plan.message_legs": "on"})
+        self.assertEqual(baselines.arm_flags(word, arm), " --baseline plan-on --override query_plan.message_legs=on")
+        for reranker in (True, False):
+            with self.subTest(reranker=reranker):
+                planned = baselines.expected_config_hash(baselines.BASELINES[word], reranker=reranker)
+                combined = baselines.expected_config_hash(arm, reranker=reranker)
+                self.assertIsInstance(planned, str)
+                self.assertIsInstance(combined, str)
+                self.assertNotEqual(combined, planned)
+
+    def test_message_legs_without_a_plan_are_refused_by_the_whitelist(self) -> None:
+        self.assertEqual(baselines.merge_overrides(None, (("query_plan.message_legs", "on"),)), Problem(
+            "the checkout's retrieval configuration refused the overrides (override_invalid)",
+            "Use overrides allowed by this checkout's retrieval whitelist, then retry.",
+        ))
 
     def test_empty_requirements_return_the_original_arm(self) -> None:
         for arm in (None, _LABEL_OVERRIDES):
@@ -323,6 +389,29 @@ class Baselines(unittest.TestCase):
             with self.subTest(reranker=reranker):
                 self.assertEqual(
                     baselines.expected_config_hash(None, reranker=reranker, sampling=release_id),
+                    baselines.expected_config_hash(None, reranker=reranker),
+                )
+
+    def test_instruction_override_joins_the_other_research_settings_in_the_hash(self) -> None:
+        overrides = baselines.BASELINES["off"]
+        retrieval = effective_config(overrides, reranker=True)
+        assert not isinstance(retrieval, OverrideRefusal)
+        candidate = "legal-instruction-fictitious@1"
+        sampling = SAMPLING_IDS[-1]
+        actual = baselines.expected_config_hash(
+            overrides, reranker=True, thinking_budget=2, sampling=sampling, instruction=candidate,
+        )
+        research = {**RESEARCH_CONFIG, THINKING_BUDGET: 2, SAMPLING: sampling, INSTRUCTION: candidate}
+        self.assertEqual(actual, turn_hash(retrieval, research))
+        self.assertNotEqual(actual, baselines.expected_config_hash(overrides, reranker=True, thinking_budget=2, sampling=sampling))
+
+    def test_explicit_release_instruction_hashes_as_shipped(self) -> None:
+        version_id = RESEARCH_CONFIG[INSTRUCTION]
+        assert valid_instruction(version_id)
+        for reranker in (False, True):
+            with self.subTest(reranker=reranker):
+                self.assertEqual(
+                    baselines.expected_config_hash(None, reranker=reranker, instruction=version_id),
                     baselines.expected_config_hash(None, reranker=reranker),
                 )
 

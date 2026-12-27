@@ -21,6 +21,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import cast
 from unittest.mock import patch
+from urllib.parse import quote
 
 import httpx
 import psycopg
@@ -133,22 +134,40 @@ class Record:
 
 class FileId(unittest.TestCase):
     def test_accepts_the_frontend_boundaries(self) -> None:
-        for suffix in (b"_name.txt", b".txt", b"", b"_\xff"):
+        for suffix, expected in (
+            (b"_name.txt", "name.txt"), (b".txt", None), (b"", None),
+            (b"_%20Cafe%CC%81%20%2B+_page.txt%20", "Caf\u00e9 ++_page.txt"),
+            ("_part\u2028two".encode(), "part\u2028two"),
+        ):
             with self.subTest(suffix=suffix):
-                self.assertEqual(process._file_id([(b"x-filename", FILE_ID.encode() + suffix)]), FILE_ID)
+                self.assertEqual(process._file_id([(b"X-Filename", FILE_ID.encode() + suffix)]), (FILE_ID, expected))
+
+    def test_unusable_names_keep_the_id(self) -> None:
+        for suffix in (b"", b"\xff", b"%FF", b"%20%C2%A0", b"a%00b", b"a%1Fb", b"a%7Fb", b"a%C2%9Fb",
+                       b"%09trimmed", b"x" * (process.FILE_NAME_LIMIT + 1)):
+            with self.subTest(suffix=suffix):
+                header = FILE_ID.encode() + b"_" + suffix
+                self.assertEqual(process._file_id([(b"x-filename", header)]), (FILE_ID, None))
+
+    def test_byte_bound_allows_a_fully_escaped_name_but_never_truncates(self) -> None:
+        name = "\U0001f600" * process.FILE_NAME_LIMIT
+        header = f"{FILE_ID}_{quote(name)}".encode()
+        self.assertEqual(process._file_id([(b"x-filename", header)]), (FILE_ID, name))
+        # Trimming would otherwise make the longer header a valid name.
+        self.assertEqual(process._file_id([(b"x-filename", header + b" ")]), (FILE_ID, None))
 
     def test_missing_duplicate_and_malformed_ids_are_ignored(self) -> None:
         header = b"x-filename"
         valid = FILE_ID.encode()
-        self.assertIsNone(process._file_id([]))
-        self.assertIsNone(process._file_id([(header, valid), (b"X-Filename", valid)]))
+        self.assertEqual(process._file_id([]), (None, None))
+        self.assertEqual(process._file_id([(header, valid), (b"X-Filename", valid)]), (None, None))
         for value in (
             b"tmp12345678.txt", valid.upper(), valid.replace(b"a", b"%61", 1),
             valid.replace(b"-4", b"-5"), valid.replace(b"-9", b"-7"),
             valid[:-1], valid + b"-name", valid + b"\n", b" " + valid,
         ):
             with self.subTest(value=value):
-                self.assertIsNone(process._file_id([(header, value)]))
+                self.assertEqual(process._file_id([(header, value)]), (None, None))
 
 
 class Process(unittest.TestCase):
@@ -326,10 +345,12 @@ class Process(unittest.TestCase):
             self.assert_staging_empty()
 
     def test_open_statement_and_parameters_across_states_with_and_without_a_file_id(self) -> None:
-        self.assertEqual(process.OPEN_FILE_SQL, "SELECT * FROM public.upload_open_file(%s, %s, %s)")
+        self.assertEqual(process.OPEN_FILE_SQL, "SELECT * FROM public.upload_open_file(%s, %s, %s, %s)")
         for name, statement, parameters in (
             (NAME_MARKER, process.OPEN_SQL, (SHA256, process.DEADLINE_SECONDS)),
-            (f"{FILE_ID}_{NAME_MARKER}", process.OPEN_FILE_SQL, (SHA256, process.DEADLINE_SECONDS, FILE_ID)),
+            (f"{FILE_ID}_Cafe%CC%81.txt", process.OPEN_FILE_SQL, (SHA256, process.DEADLINE_SECONDS, FILE_ID, "Café.txt")),
+            (f"{FILE_ID}.txt", process.OPEN_FILE_SQL, (SHA256, process.DEADLINE_SECONDS, FILE_ID, None)),
+            (f"{FILE_ID}_%FF", process.OPEN_FILE_SQL, (SHA256, process.DEADLINE_SECONDS, FILE_ID, None)),
         ):
             for state, reason, status in (
                 ("opened", None, 200), ("processing", None, 200), ("ready", None, 200),
@@ -355,7 +376,7 @@ class Process(unittest.TestCase):
         with self.assertLogs(process.__name__, level="WARNING") as logs:
             response = self.request(record, headers={**HEADERS, "X-Filename": f"{FILE_ID}.txt"})
         self.assert_reply(response, 503, process.UNAVAILABLE_TEXT)
-        self.assertEqual(record.calls, [(process.OPEN_FILE_SQL, (SHA256, process.DEADLINE_SECONDS, FILE_ID))])
+        self.assertEqual(record.calls, [(process.OPEN_FILE_SQL, (SHA256, process.DEADLINE_SECONDS, FILE_ID, None))])
         self.assertEqual(record.closed, 1)
         self.assertEqual([row.getMessage() for row in logs.records], [type(error).__name__])
 
@@ -566,7 +587,7 @@ class Process(unittest.TestCase):
             marked_headers = {**HEADERS, "X-Filename": f"{FILE_ID}_{NAME_MARKER}"}
             ready = Record([(process.OPEN_FILE_SQL, (DOC_ID, "ready", None, self.canonical, None))])
             answer = self.request(ready, headers=marked_headers)
-            self.assertEqual(ready.calls, [(process.OPEN_FILE_SQL, (SHA256, process.DEADLINE_SECONDS, FILE_ID))])
+            self.assertEqual(ready.calls, [(process.OPEN_FILE_SQL, (SHA256, process.DEADLINE_SECONDS, FILE_ID, NAME_MARKER))])
             self.assert_ready(answer)
             self.assertIn(TEXT_MARKER, answer.json()["page_content"])
             marked_upload = b"7z\xbc\xaf\x27\x1c" + TEXT_MARKER.encode()
@@ -582,13 +603,13 @@ class Process(unittest.TestCase):
             type_answer = self.request(type_refused, content=marked_upload, headers=marked_headers)
             self.assert_reply(type_answer, 422, process.TYPE_REFUSAL_TEXTS[reason])
             self.assertEqual(type_refused.calls, [
-                (process.OPEN_FILE_SQL, (marked_sha256, process.DEADLINE_SECONDS, FILE_ID)),
+                (process.OPEN_FILE_SQL, (marked_sha256, process.DEADLINE_SECONDS, FILE_ID, NAME_MARKER)),
                 (process.STATE_SQL, (marked_doc_id,)),
             ])
             self.assertEqual(type_refused.closed, 1)
             self.assertEqual(cas.get(RealHost(), marked_sha256, root=self.root), marked_upload)
             for marker in MARKERS:
-                for surface in (type_answer.text, reason, repr(type_refused.calls)):
+                for surface in (type_answer.text, reason):
                     self.assertNotIn(marker, surface)
             other = Record()
             with patch.object(cas, "put_stream", return_value=Problem(TEXT_MARKER, NAME_MARKER)):
@@ -625,13 +646,20 @@ class Process(unittest.TestCase):
                     self.assertEqual(record.closed, int(record.connect_error is None))
                     for marker in MARKERS:
                         self.assertNotIn(marker, failed.text)
-                        self.assertNotIn(marker, repr(record.calls))
             for marker in MARKERS:
                 self.assertNotIn(marker, refused.text)
-                self.assertNotIn(marker, repr(ready.calls))
                 if marker != TEXT_MARKER:
                     self.assertNotIn(marker, answer.text)
-            messages = "\n".join(row.getMessage() for row in logs.records)
+            # Only the fourth bound value may carry the name, never the SQL or any other parameter.
+            for record in (ready, type_refused, failed_connect, failed_open, failed_poll, failed_expire, malformed):
+                for sql, params in record.calls:
+                    if sql == process.OPEN_FILE_SQL:
+                        self.assertEqual(params[3:], (NAME_MARKER,))
+                        params = params[:3]
+                    for marker in MARKERS:
+                        self.assertNotIn(marker, repr((sql, params)))
+            formatter = logging.Formatter()
+            messages = "\n".join(formatter.format(row) for row in logs.records)
             self.assertIn("OperationalError", messages)
             for marker in MARKERS:
                 self.assertNotIn(marker, messages)

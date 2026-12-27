@@ -36,6 +36,7 @@ from gideon.evaluation.rankmetrics2 import mean_figure, render_figure
 from gideon.evaluation.record import ComparandRun, GradedRun, GradeRow
 from gideon.evaluation.slices import SLICE_RUNNERS
 from gideon.host import report
+from gideon.turn import research
 
 SLICE: Final = "research-qa-synthesis"
 _METRIC: Final = decision.DecisionMetric("synthesis-grade", higher_is_better=True, value=lambda _: None)
@@ -167,14 +168,20 @@ def _retrieval_arm(door: Mapping[str, object]) -> tuple[str | None, dict[str, ob
     baseline = door.get("baseline")
     overrides = _mapping(door.get("turn_overrides"))
     return baseline if isinstance(baseline, str) else None, {
-        key: value for key, value in overrides.items() if key != research_qa_slice.THINKING_BUDGET
+        key: value for key, value in overrides.items()
+        if key not in (research.THINKING_BUDGET, research.SAMPLING, research.INSTRUCTION)
     }
 
 
 def _fresh_run_fix(run: ComparandRun, door: Mapping[str, object], selection: Mapping[str, object]) -> str:
     baseline, overrides = _retrieval_arm(door)
     flags = baselines.arm_flags(baseline, overrides) if baseline is not None or overrides else ""
-    if flags is None or run.generation_id is None:
+    recorded = _mapping(door.get("turn_overrides"))
+    if (
+        flags is None or run.generation_id is None
+        or (research.SAMPLING in recorded and not research.valid_sampling(recorded[research.SAMPLING]))
+        or (research.INSTRUCTION in recorded and not research.valid_instruction(recorded[research.INSTRUCTION]))
+    ):
         return f"Pass a complete {SLICE} run with a recorded generation and reproducible arm."
     path = f"eval run --slice {SLICE} --generation {quote(run.generation_id)} --stack {quote(run.stack)}"
     for mark in ("tuning", "unsigned"):
@@ -183,6 +190,7 @@ def _fresh_run_fix(run: ComparandRun, door: Mapping[str, object], selection: Map
     budget = selection.get(research_qa_slice.THINKING_BUDGET)
     if research_qa_slice.thinking_budget_detail(budget):
         path += f" --thinking-budget {budget}"
+    path += baselines.research_flags(recorded)
     return f"Run {report.command(path + flags)} and pair the fresh run."
 
 
@@ -352,10 +360,14 @@ def _measure_arm(
     key = SLICE_RUNNERS[SLICE].door_facts_key
     assert key is not None
     first = arm[0]
-    baseline, overrides = _retrieval_arm(_mapping(first.run.metrics.overrides.get(key)))
+    door = _mapping(first.run.metrics.overrides.get(key))
+    baseline, overrides = _retrieval_arm(door)
     baseline_overrides = baselines.BASELINES.get(baseline or "", {})
     label = baselines.baseline_label(baseline, tuple(overrides.keys() - baseline_overrides.keys()))
     label += research_qa_slice.thinking_budget_detail(first.thinking_budget) or ", thinking shipped"
+    label += baselines.research_clause(baselines.research_ids(
+        _mapping(door.get("turn_overrides")), holds_served_tree=False,
+    ))
     figures = ArmFigures(
         runs=tuple(RunEngineFigures(
             facts.run.metrics.run_id, facts.run.grades.engine_in_flight_max, facts.run.grades.engine_preemptions,

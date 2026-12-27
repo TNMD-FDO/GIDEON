@@ -18,6 +18,7 @@ import openpyxl
 from gideon.parse import sheet, table
 from gideon.parse.limits import SHEET_OUTPUT_BYTES, LimitExceeded, Limits, ReaderRefusal
 from gideon.parse.readers import READERS, load_reader
+from gideon.turn import details, kinds
 
 _MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 _STRICT_MAIN = "http://purl.oclc.org/ooxml/spreadsheetml/main"
@@ -112,7 +113,7 @@ def _oracle_value(value: object, data_type: str) -> tuple[str, str]:
     raise AssertionError("unexpected oracle cell type")
 
 
-class Workbook(unittest.TestCase):
+class _WorkbookReader(unittest.TestCase):
     def setUp(self) -> None:
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -137,6 +138,8 @@ class Workbook(unittest.TestCase):
         with self.output.open("rb") as wire:
             return table.assemble(wire, SHEET_OUTPUT_BYTES)
 
+
+class Workbook(_WorkbookReader):
     def test_round_trip_against_full_workbook_reader(self) -> None:
         self.source = self.source.with_suffix(".xlsx")
         workbook = openpyxl.Workbook()
@@ -226,7 +229,7 @@ class Workbook(unittest.TestCase):
                 total_uncached += uncached
         self.assertGreater(total_uncached, 0)
         self.assertEqual(assembled.counts, table.Closing(
-            len(oracle.worksheets), total_rows, total_cells, total_uncached, 0, 0,
+            len(oracle.worksheets), total_rows, total_cells, total_uncached, 0, 0, 0,
         ))
         records = [json.loads(line) for line in self.output.read_bytes().splitlines()]
         self.assertEqual(
@@ -249,7 +252,7 @@ class Workbook(unittest.TestCase):
         assembled = self.read(parts)
         self.assertEqual(assembled.text, "First\n\n11\n\nSecond\n\ninvented value")
         self.assertEqual([(s.position, s.state) for s in assembled.sheets], [(1, "visible"), (2, "hidden")])
-        self.assertEqual(assembled.counts, table.Closing(2, 2, 2, 0, 0, 0))
+        self.assertEqual(assembled.counts, table.Closing(2, 2, 2, 0, 0, 0, 0))
 
     def test_strict_namespaces_and_relationship_types(self) -> None:
         # ingestion-spreadsheets.md sections 6, 8: the oracle cannot read this conformance class.
@@ -457,7 +460,7 @@ class Workbook(unittest.TestCase):
         parts["xl/workbook.xml"] = _book(*sheets)
         parts["xl/_rels/workbook.xml.rels"] = _rels(*rels)
         assembled = self.read(parts)
-        self.assertEqual(assembled.counts, table.Closing(len(sheets), 1, 1, 0, len(kinds), 1))
+        self.assertEqual(assembled.counts, table.Closing(len(sheets), 1, 1, 0, len(kinds), 1, 0))
         self.assertEqual([s.state for s in assembled.sheets], ["visible", "very_hidden", "hidden", "hidden", "hidden"])
         self.assertTrue(all(not s.rows for s in assembled.sheets[1:]))
         for span, kind in zip(assembled.sheets[1:], kinds, strict=True):
@@ -492,6 +495,58 @@ class Workbook(unittest.TestCase):
         self.assertEqual([cell.hidden for cell in row.cells], [False, True, True])
         self.assertLess(self.output.stat().st_size, 1_000)
 
+    def test_custom_and_builtin_styles_keep_stored_numbers_at_their_coordinates(self) -> None:
+        """A quotation reads the shown text, and code can still recover the stored amount."""
+        # spreadsheet-number-formats.md sections 1.2, 5.3: the file can supply a code even for a built-in id.
+        styles = _formats(201, 4, 0, custom={201: "#,##0.00", 4: "0000.0"})
+        parts = _parts(
+            '<row r="7"><c r="B7" s="0"><v>-1234.506</v></c>'
+            '<c r="D7" s="1"><f>3+4</f><v>7</v></c><c r="E7" s="2"><v>7</v></c></row>',
+            styles=styles,
+        )
+        assembled = self.read(parts)
+        self.assertEqual(assembled.text, "Invented\n\n\t-1,234.51\t\t0007.0\t7")
+        sheet_span, = assembled.sheets
+        row, = sheet_span.rows
+        self.assertEqual((sheet_span.position, row.number), (1, 7))
+        self.assertEqual(_cells(assembled, row), [
+            (2, "-1,234.51", "number"), (4, "0007.0", "number"), (5, "7", "number"),
+        ])
+        stored = {(book.position, line.number, cell.column): cell.stored
+                  for book in assembled.sheets for line in book.rows for cell in line.cells}
+        self.assertEqual(stored, {(1, 7, 2): "-1234.506", (1, 7, 4): "7", (1, 7, 5): None})
+        self.assertTrue(row.cells[1].formula)
+        self.assertEqual(assembled.counts, table.Closing(1, 1, 3, 0, 0, 0, 0))
+
+    def test_unknown_format_counts_only_number_cells_per_sheet_and_in_total(self) -> None:
+        parts = _parts(
+            '<row><c s="1"><v>1234.50</v></c><c s="1" t="str"><v>invented</v></c></row>',
+            styles=_formats(0, 213, custom={213: "0.00E+00"}),
+        )
+        parts["xl/workbook.xml"] = _book(("First", "sheet1", "visible"), ("Second", "sheet2", "visible"))
+        parts["xl/_rels/workbook.xml.rels"] = _rels(
+            ("sheet1", "worksheet", "worksheets/sheet1.xml"), ("sheet2", "worksheet", "worksheets/sheet2.xml"),
+            ("styles", "styles", "styles.xml"),
+        )
+        parts["xl/worksheets/sheet2.xml"] = _worksheet(
+            '<row><c s="1"><v>8</v></c><c s="1"><f>2-2</f><v>0</v></c><c><v>9</v></c></row>'
+        )
+        assembled = self.read(parts)
+        self.assertEqual(assembled.text, "First\n\n1234.5\tinvented\n\nSecond\n\n8\t0\t9")
+        self.assertTrue(all(cell.stored is None for span in assembled.sheets for row in span.rows for cell in row.cells))
+        wire = [json.loads(line) for line in self.output.read_bytes().splitlines()]
+        self.assertEqual([line["formats_not_rendered"] for line in wire if line["kind"] == "sheet_end"], [1, 2])
+        self.assertEqual(assembled.counts, table.Closing(2, 2, 5, 0, 0, 0, 3))
+
+    def test_shown_text_emptied_by_the_cell_rule_keeps_the_number_and_counts_once(self) -> None:
+        # The optional digit disappears on zero. The quoted OOXML escape leaves a control alone.
+        parts = _parts('<row><c s="1"><v>0</v></c></row>', styles=_formats(0, 201, custom={201: '#"_x0001_"'}))
+        assembled = self.read(parts)
+        row, = assembled.sheets[0].rows
+        self.assertEqual(_cells(assembled, row), [(1, "0", "number")])
+        self.assertIsNone(row.cells[0].stored)
+        self.assertEqual(assembled.counts.formats_not_rendered, 1)
+
     def test_builtin_number_formats_include_locale_dates_and_exclude_elapsed_time(self) -> None:
         # ingestion-spreadsheets.md sections 4.2, 10: the oracle reads locale-bound date ids as numbers.
         date_ids = (*range(14, 23), *range(27, 37), 45, 47, *range(50, 59), *range(71, 82))
@@ -516,8 +571,8 @@ class Workbook(unittest.TestCase):
             ("[Red]d/m", "1900-03-01", "date"),
             ("[>=100]d;0", "1900-03-01", "date"),
             ("Standard", "1900-03-01", "date"),
-            ('0.0 "m"', "61", "number"),
-            (r"0\m", "61", "number"),
+            ('0.0 "m"', "61.0 m", "number"),
+            (r"0\m", "61m", "number"),
             ("0_m", "61", "number"),
             ("[Red]0", "61", "number"),
             ("0.00;d", "61", "number"),
@@ -645,7 +700,7 @@ class Workbook(unittest.TestCase):
         first, second = assembled.sheets
         self.assertEqual(_cells(assembled, first.rows[0]), [(4, "7", "number")])
         self.assertEqual(_cells(assembled, second.rows[0]), [(1, "8", "number")])
-        self.assertEqual(assembled.counts, table.Closing(2, 2, 2, 3, 0, 0))
+        self.assertEqual(assembled.counts, table.Closing(2, 2, 2, 3, 0, 0, 0))
         wire = [json.loads(line) for line in self.output.read_bytes().splitlines()]
         self.assertEqual([record["formulas_without_cache"] for record in wire if record["kind"] == "sheet_end"], [2, 1])
 
@@ -675,5 +730,32 @@ class Workbook(unittest.TestCase):
         self.assertEqual([[cell.formula for cell in row.cells] for row in assembled.sheets[0].rows], [
             [True, True, False], [True, True, True, False], [True], [True, False],
         ])
-        self.assertEqual(assembled.counts, table.Closing(1, 4, 10, 0, 0, 0))
+        self.assertEqual(assembled.counts, table.Closing(1, 4, 10, 0, 0, 0, 0))
         self.assertLess(self.output.stat().st_size, 2_000)
+
+
+class ShownFigures(_WorkbookReader):
+    """The details check holds a sentence against the reader's canonical workbook text."""
+
+    def test_shown_figure_passes_and_a_different_figure_is_held(self) -> None:
+        for code, stored, shown, faithful, changed in (
+            # spreadsheet-number-formats.md section 6: currency symbol and currency code.
+            ('"$"#,##0.00', "1234.5", "$1,234.50", "The fee was $1,234.50.", "The fee was $1,243.50."),
+            ("[$USD] #,##0.00", "5678.9", "USD 5,678.90", "The fee was USD 5,678.90.", "The fee was USD 5,678.91."),
+            # spreadsheet-number-formats.md section 4: the quoted rate is the scaled percent.
+            ("0.0%", "0.125", "12.5%", "The rate was 12.5%.", "The rate was 12.6%."),
+            # spreadsheet-number-formats.md section 1.2: grouped, fixed decimals.
+            ("#,##0.00", "12345.678", "12,345.68", "The total was 12,345.68.", "The total was 12,345.67."),
+            # spreadsheet-number-formats.md section 2: compare magnitudes only; the check's sign reading is open.
+            ("0.00;(0.00)", "-312.6", "(312.60)", "The loss was 312.60.", "The loss was 312.61."),
+        ):
+            with self.subTest(code=code):
+                parts = _parts(f'<row><c s="1"><v>{stored}</v></c></row>', styles=_formats(0, 201, custom={201: code}))
+                assembled = self.read(parts)
+                self.assertEqual(assembled.text, f"Invented\n\n{shown}")
+                source = details.read_source(assembled.text)
+                for sentence, expected in ((faithful, True), (changed, False)):
+                    with self.subTest(sentence=sentence):
+                        figure, = kinds.read_figures(sentence, False)
+                        self.assertTrue(figure.values)
+                        self.assertEqual(details.holds_figure(figure.values, source), expected)

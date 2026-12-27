@@ -8,6 +8,7 @@ import zlib
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Literal
 from unittest.mock import patch
 
 from gideon.parse import archive
@@ -313,6 +314,41 @@ class ArchiveTests(unittest.TestCase):
                     (Member(0, "expands.txt", reason="ratio"), b""),
                     (Member(1, "next.txt", "text", len(_NOTE)), _NOTE),
                 ])
+
+    def test_a_local_method_unlike_the_directory_is_one_damaged_member_on_every_runtime(self) -> None:
+        for method in [zipfile.ZIP_DEFLATED, *self._methods()]:
+            with self.subTest(method=method):
+                stream = BytesIO()
+                with zipfile.ZipFile(stream, "w", compression=method) as bundle:
+                    bundle.writestr("first.txt", _NOTE)
+                    bundle.writestr("next.txt", _NOTE)
+                data = bytearray(stream.getvalue())
+                # The first local header's method field sits at byte 8; the directory keeps the real one.
+                data[8:10] = struct.pack("<H", zipfile.ZIP_STORED)
+                self.assertEqual(self.read(bytes(data), Closing(1, {"damaged": 1}, 0)), [
+                    (Member(0, "first.txt", reason="damaged"), b""),
+                    (Member(1, "next.txt", "text", len(_NOTE)), _NOTE),
+                ])
+
+    def test_the_reasons_hold_where_the_library_refuses_a_method_unlike_the_local_header(self) -> None:
+        # CPython 3.14.11 (gh-161945) refuses to open a member under a method its local header
+        # does not name; this stands in for that check on any runtime.
+        opened = zipfile.ZipFile.open
+
+        def strict(bundle: zipfile.ZipFile, name: str | zipfile.ZipInfo, mode: Literal["r", "w"] = "r",
+                   pwd: bytes | None = None, *, force_zip64: bool = False) -> object:
+            if mode == "r":
+                info = name if isinstance(name, zipfile.ZipInfo) else bundle.getinfo(name)
+                assert bundle.fp is not None
+                bundle.fp.seek(info.header_offset)
+                (local,) = struct.unpack_from("<H", bundle.fp.read(30), 8)
+                if local != info.compress_type:
+                    raise zipfile.BadZipFile("the local header names another method")
+            return opened(bundle, name, mode, pwd, force_zip64=force_zip64)
+
+        with patch.object(zipfile.ZipFile, "open", strict):
+            self.test_an_expanding_member_under_each_such_method_is_refused_alone()
+            self.test_each_method_the_reader_decodes_itself_round_trips()
 
     def test_a_unicode_path_field_cut_at_a_nul_names_no_path(self) -> None:
         stored = "cut.txt"

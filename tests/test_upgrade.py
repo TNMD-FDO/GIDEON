@@ -20,7 +20,7 @@ from typing import Any, cast
 from unittest.mock import Mock, call, patch
 from zoneinfo import ZoneInfo
 
-from forms_harness import command_form
+from forms_harness import COMMAND_PREFIXES, command_form
 from test_announcements import site_with_kept_turns, window_query_argv
 from test_apply import lock_stat, lock_table
 from test_owui import ADMIN_KEY, Frontend, banner_row, factory_for
@@ -81,11 +81,13 @@ NEXT_MAJOR_PATCH = f"v{CURRENT.major + 1}.0.1"
 SECOND_MAJOR_PATCH = f"v{CURRENT.major + 2}.0.1"
 FORWARD_ROWS = [
     "preconditions", "fetch", "signature", "version", "preflight", "backup", "audit-intent",
-    "announce", "checkout", "provision", "preflight", "apply", "verify", "engine-verify", "audit-applied", "clear",
+    "announce", "checkout", "provision", "preflight", "apply", "verify",
+    "worker-verify", "engine-verify", "audit-applied", "clear",
 ]
 ROLLBACK_ROWS = [
     "preconditions", "select", "plan", "safety", "audit-intent", "announce", "stop", "identity", "checkout",
-    "wrappers", "render", "restore", "units", "apply", "verify", "engine-verify", "audit-applied", "clear",
+    "wrappers", "render", "restore", "units", "apply", "verify",
+    "worker-verify", "engine-verify", "audit-applied", "clear",
 ]
 # The release a rollback returns to: the current version's own pre-release, so the
 # fictitious set names a release other than the running one.
@@ -443,6 +445,8 @@ class FakeHost:
         self.links.pop(os.fspath(path), None)
 
     def listdir(self, path: PathLike) -> list[str]:
+        if os.fspath(path) in {"/data", "/etc/gideon"}:
+            return [Path(key).name for key in self.files if Path(key).parent == Path(path)]
         if os.fspath(path) == os.fspath(derivedstores.OPENSEARCH_RESEED_ASIDE.parent):
             self.reseed_lock_reads.append(set(self.held_files))
             return list(self.reseed_entries)
@@ -462,6 +466,8 @@ class FakeHost:
 
     def lstat(self, path: PathLike) -> os.stat_result:
         key = os.fspath(path)
+        if key in {"/data", "/etc/gideon"}:
+            return os.stat_result((stat.S_IFDIR | 0o755, 1, 0, 1, 0, 0, 0, 0, 0, 0))
         if key in self.links:
             return os.stat_result((stat.S_IFLNK | 0o777, 1, 0, 1, 0, 0, 0, 0, 0, 0))
         if key in self.files:
@@ -948,6 +954,7 @@ class UpgradeTests(CommandRunner):
                 (("preflight",), CHECKOUT, True),
                 (("apply",), CHECKOUT, True),
                 (("--version",), CHECKOUT, False),
+                (("worker", "verify"), CHECKOUT, True),
                 (("engine", "verify"), CHECKOUT, True),
             ],
         )
@@ -994,6 +1001,7 @@ class UpgradeTests(CommandRunner):
                 ("preflight",),
                 ("apply",),
                 ("--version",),
+                ("worker", "verify"),
                 ("engine", "verify"),
             ],
         )
@@ -1016,6 +1024,7 @@ class UpgradeTests(CommandRunner):
                 ("preflight",),
                 ("apply",),
                 ("--version",),
+                ("worker", "verify"),
                 ("engine", "verify"),
             ],
         )
@@ -1586,6 +1595,120 @@ def rollback_host(**kwargs: Any) -> FakeHost:
     return FakeHost(**defaults)
 
 
+class WorkerVerifyTests(CommandRunner):
+    def test_worker_refusal_stops_before_engine_and_records_the_gate(self) -> None:
+        for path, host in (
+            ("forward", FakeHost(failing_child="worker verify")),
+            ("restore needed", rollback_host(failing_child="worker verify")),
+            ("checkout-only", rollback_host(render_release=PREVIOUS, failing_child="worker verify")),
+        ):
+            with self.subTest(path=path):
+                if path == "forward":
+                    code, out, err, _, backend = self.run_upgrade(host)
+                    stages = FORWARD_ROWS
+                else:
+                    code, out, err, _, backend = self.run_rollback(host)
+                    stages = ROLLBACK_ROWS
+                    self.assertIn(f"plan: ok — {path}", out)
+                self.assertEqual((code, err), (1, ""), out)
+                self.assertEqual(
+                    rows_of(out), [*stages[:stages.index("worker-verify") + 1], "audit-applied", "clear"]
+                )
+                children = [argv[3:] for argv, _, _ in host.calls if argv[:3] == (PYTHON, "-m", "gideon")]
+                self.assertEqual(children[-2:], [("--version",), ("worker", "verify")])
+                self.assertNotIn(("engine", "verify"), children)
+                self.assertEqual([row.detail["phase"] for row in backend.rows], ["intent", "failed"])
+                failed = backend.rows[-1].detail
+                self.assertEqual(failed["failed_phase"], "worker-verify")
+                durations = failed["durations"]
+                assert isinstance(durations, Mapping)
+                self.assertEqual(list(durations)[-2:], ["verify", "worker-verify"])
+                self.assertEqual(host.held_files, {})
+
+    def test_worker_fixes_in_both_command_forms(self) -> None:
+        for installed, prefix in COMMAND_PREFIXES.items():
+            forward = (
+                f"Run {prefix} logs gideon-worker, then run {prefix} worker verify by hand. "
+                f"When it passes, re-run {prefix} upgrade {HIGHER}. "
+                f"Run {prefix} upgrade --rollback {HIGHER} only if that hand run fails again."
+            )
+            rollback = (
+                "Do not go live. Follow the fix on worker verify's failed row above, "
+                f"then run {prefix} worker verify by hand. "
+                f"When it passes, re-run {prefix} upgrade --rollback"
+            )
+            for rolling_back, tag, fix in (
+                (False, HIGHER, forward),
+                (True, None, f"{rollback}."),
+                (True, HIGHER, f"{rollback} {HIGHER}."),
+            ):
+                with self.subTest(installed=installed, rollback=rolling_back, tag=tag), command_form(installed):
+                    host = rollback_host() if rolling_back else FakeHost()
+                    host.failing_child = "worker verify"
+                    code, out, _, _, _ = self.run_upgrade(host, tag=tag, rollback=rolling_back)
+                    self.assertEqual(code, 1, out)
+                    row = next(line for line in out.splitlines() if line.startswith("worker-verify: refuse"))
+                    self.assertEqual(row.partition(" Fix: ")[2], fix)
+
+    def test_same_tag_after_worker_refusal_reuses_the_set_and_reaches_the_gate(self) -> None:
+        host = FakeHost(failing_child="worker verify")
+        code, out, _, _, failed = self.run_upgrade(host)
+        self.assertEqual(code, 1, out)
+        self.assertEqual(failed.rows[-1].detail["failed_phase"], "worker-verify")
+        label = failed.rows[0].detail["set_label"]
+        self.assertEqual(host.head, TARGET_COMMIT)
+        host.failing_child = None
+        host.calls.clear()
+        with patch.object(gideon, "__version__", HIGHER.removeprefix("v")):
+            code, out, _, runners, backend = self.run_upgrade(host)
+        self.assertEqual(code, 0, out)
+        self.assertEqual([name for name, _ in runners.calls], ["preflight"])
+        self.assertEqual(backend.rows[0].detail["set_label"], label)
+        self.assertIn(f"backup: ok — reused {label} taken at ", out)
+        self.assertFalse(any("checkout" in command for command in host.git_calls()))
+        self.assertIn("worker-verify: ok — worker verify completed", out)
+        self.assertEqual(rows_of(out), FORWARD_ROWS)
+
+    def test_rollback_after_worker_refusal_resumes_the_selected_set_without_restoring_twice(self) -> None:
+        label = f"pre-{HIGHER}"
+        other = f"pre-{NEXT_MAJOR}"
+        for tag in (None, HIGHER):
+            with self.subTest(tag=tag):
+                sets = {label: manifest_json(label, release=PREVIOUS, finished=NOW - timedelta(hours=1))}
+                if tag is not None:
+                    sets[other] = manifest_json(other, release=PREVIOUS, finished=NOW)
+                host = rollback_host(sets=sets, failing_child="worker verify")
+                code, out, _, _, backend = self.run_rollback(host, tag=tag)
+                self.assertEqual(code, 1, out)
+                self.assertEqual(backend.rows[-1].detail["failed_phase"], "worker-verify")
+                marker = host.files[MARKER]
+                record = json.loads(marker)
+                self.assertEqual(record["set_label"], label)
+                self.assertTrue(record["restored"])
+
+                # The fake git checkout always moves to TARGET_COMMIT, even on rollback.
+                host.head = FROM_COMMIT
+                host.failing_child = None
+                with patch.object(gideon, "__version__", PREVIOUS):
+                    if tag is not None:
+                        code, out, _, _, refused = self.run_rollback(host)
+                        self.assertEqual(code, 1, out)
+                        self.assertIn(f"select: ok — selected {other};", out)
+                        self.assertEqual(rows_of(out), ["preconditions", "select", "plan"])
+                        self.assertIn(f"plan: refuse — a rollback of {label}", out)
+                        self.assertEqual(refused.rows, [])
+                        self.assertEqual(host.files[MARKER], marker)
+                    code, out, _, _, _ = self.run_rollback(host, tag=tag)
+                self.assertEqual(code, 0, out)
+                self.assertIn(f"plan: ok — resuming the rollback of {label}", out)
+                self.assertIn("restore: ok — skipped (already restored by the earlier run)", out)
+                self.assertIn("worker-verify: ok — worker verify completed", out)
+                self.assertEqual(rows_of(out), ROLLBACK_ROWS)
+                self.assertNotIn(MARKER, host.files)
+                restores = [argv[3:] for argv, _, _ in host.calls if argv[3:4] == ("restore",)]
+                self.assertEqual(restores, [("restore", "--from", "staging", "--set", label)])
+
+
 class AnnouncementLifecycle(CommandRunner):
     def frontend_for(self, host: FakeHost) -> Frontend:
         frontend = Frontend()
@@ -2034,6 +2157,7 @@ class RollbackTests(CommandRunner):
                 (("restore", "--from", "staging", "--set", suffixed), CHECKOUT, True),
                 (("apply",), CHECKOUT, True),
                 (("--version",), CHECKOUT, False),
+                (("worker", "verify"), CHECKOUT, True),
                 (("engine", "verify"), CHECKOUT, True),
             ],
         )
@@ -2218,7 +2342,7 @@ class RollbackTests(CommandRunner):
             self.assertIn("restore: ok — skipped (already restored by the earlier run)", out)
             self.assertIn("units: ok — no stale unit is linked\n", out)
             children = [call[0][3:] for call in host.calls if call[0][:3] == (PYTHON, "-m", "gideon")]
-            self.assertEqual(children, [("apply",), ("--version",), ("engine", "verify")])
+            self.assertEqual(children, [("apply",), ("--version",), ("worker", "verify"), ("engine", "verify")])
             self.assertFalse(any(command[-1] == "down" for command, _, _ in host.calls))
         with self.subTest(case="a record for another set"):
             host = rollback_host()
@@ -2286,7 +2410,7 @@ class RollbackTests(CommandRunner):
             self.assertEqual(runners.calls, [])
             self.assertFalse(any(command[-1] == "down" for command, _, _ in host.calls))
             children = [call[0][3:] for call in host.calls if call[0][:3] == (PYTHON, "-m", "gideon")]
-            self.assertEqual(children, [("apply",), ("--version",), ("engine", "verify")])
+            self.assertEqual(children, [("apply",), ("--version",), ("worker", "verify"), ("engine", "verify")])
             self.assertFalse(backend.rows[0].detail["restore_needed"])
         for case, render_release, reason in (
             ("missing", None, "rendered manifest is missing"),
@@ -2473,7 +2597,10 @@ class RollbackRenderTests(CommandRunner):
                 else:
                     self.assertIn(f"render: ok — skipped ({skip})\n", out)
                     self.assertIn(f"restore: ok — skipped ({skip})\n", out)
-                    self.assertEqual(children, [(("apply",), CHECKOUT), (("--version",), CHECKOUT), (("engine", "verify"), CHECKOUT)])
+                    self.assertEqual(children, [
+                        (("apply",), CHECKOUT), (("--version",), CHECKOUT),
+                        (("worker", "verify"), CHECKOUT), (("engine", "verify"), CHECKOUT),
+                    ])
 
     def test_render_failure_stops_before_restore_with_two_command_fix(self) -> None:
         for installed in (False, True):
@@ -2566,6 +2693,7 @@ class RollbackWrappersTests(CommandRunner):
         expected.extend([
             ((PYTHON, "-m", "gideon", "apply"), CHECKOUT, True),
             ((PYTHON, "-m", "gideon", "--version"), CHECKOUT, False),
+            ((PYTHON, "-m", "gideon", "worker", "verify"), CHECKOUT, True),
             ((PYTHON, "-m", "gideon", "engine", "verify"), CHECKOUT, True),
         ])
         self.assertEqual([call for call in host.calls if call[0][:3] == (PYTHON, "-m", "gideon")], expected)

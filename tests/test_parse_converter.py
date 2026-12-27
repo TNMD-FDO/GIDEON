@@ -13,7 +13,7 @@ from unittest.mock import Mock, patch
 
 from gideon.host import weights
 from gideon.parse import converter, settings
-from gideon.parse.limits import Limits
+from gideon.parse.limits import LAYOUT_THREADS, Limits
 
 
 def snapshot(root: Path, repo: str, files: tuple[str, ...]) -> settings.ModelSnapshot:
@@ -129,6 +129,7 @@ class PdfPipeline(unittest.TestCase):
         }))
         self.enterContext(chdir(self.root))
         self.pdf = object()
+        self.cpu = object()
         self.ocr = SimpleNamespace(enabled=False, _engine=None)
         pipeline = SimpleNamespace(ocr_model=self.ocr)
         document = SimpleNamespace(
@@ -140,6 +141,9 @@ class PdfPipeline(unittest.TestCase):
         self.instance.initialized_pipelines = {(type(pipeline), "example"): pipeline}
         self.instance.convert.return_value = self.result
         self.enterContext(patch.dict(sys.modules, {
+            "docling.datamodel.accelerator_options": SimpleNamespace(
+                AcceleratorDevice=SimpleNamespace(CPU=self.cpu), AcceleratorOptions=SimpleNamespace,
+            ),
             "docling.datamodel.base_models": SimpleNamespace(
                 InputFormat=SimpleNamespace(PDF=self.pdf), ConversionStatus=Status,
             ),
@@ -162,7 +166,24 @@ class PdfPipeline(unittest.TestCase):
         self.assertIs(pipeline.do_ocr, False)
         self.assertIs(pipeline.enable_remote_services, False)
         self.assertIs(pipeline.allow_external_plugins, False)
+        self.assertIs(pipeline.do_table_structure, True)
+        self.assertIsNone(pipeline.document_timeout)
+        self.assertIs(pipeline.accelerator_options.device, self.cpu)
+        self.assertEqual(pipeline.accelerator_options.num_threads, LAYOUT_THREADS)
+        self.assertEqual(pipeline.layout_batch_size, 1)
         self.instance.initialize_pipeline.assert_called_once_with(self.pdf)
+
+    def test_table_model_and_budget_are_independent(self) -> None:
+        for tables, budget in ((False, None), (True, 17), (False, 17)):
+            with self.subTest(tables=tables, budget=budget):
+                converter.load_converter(self.root, table_model=tables, budget=budget)
+                options = self.factory.call_args.kwargs["format_options"][self.pdf].pipeline_options
+                self.assertIs(options.do_table_structure, tables)
+                self.assertEqual(options.document_timeout, budget)
+                self.assertIs(options.accelerator_options.device, self.cpu)
+                self.assertEqual(options.accelerator_options.num_threads, LAYOUT_THREADS)
+                self.assertEqual(options.layout_batch_size, 1)
+                self.assertIs(options.do_ocr, False)
 
     def test_loaded_ocr_model_must_be_disabled_and_have_no_engine(self) -> None:
         for enabled, engine in ((True, None), (False, object())):

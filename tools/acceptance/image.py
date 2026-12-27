@@ -222,10 +222,10 @@ def _mirror(ctx: HarnessContext, mirror: Path) -> StageResult:
     result = _run(
         ctx.host,
         checkout_git(
-            ctx.checkout,
+            ctx.repository,
             "clone",
             "--mirror",
-            str(ctx.checkout),
+            str(ctx.repository),
             str(mirror),
         ),
         detail=f"cloned the checkout mirror into {mirror}",

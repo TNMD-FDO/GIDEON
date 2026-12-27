@@ -16,11 +16,12 @@ from unittest.mock import patch
 
 from derivedstores_fake import matters_generation
 from test_corpus_install import NOW
+from test_index_matters import ROOT, SITE_PATH
 from test_index_record import NAME, RENDERED, row_for
 
 from gideon.cli import main
-from gideon.host import backuplock, report, secrets, stack, worker
-from gideon.host.index import lexical, record, retire, sample
+from gideon.host import backuplock, derivedstores, report, secrets, stack, worker
+from gideon.host.index import build, lexical, record, retire, sample
 from gideon.host.render.ci import CI_ROOT, CI_STACK, PRODUCTION_STACK
 from gideon.host.render.worker import WORKER_SERVICE_NAME
 from gideon.host.report import StageResult
@@ -50,6 +51,8 @@ class FakeHost(RealHost):
         self.sibling_job: tuple[int, str] | None = None
         self.euid = 0
         self.files = {str(Path(self.directory) / "compose.yaml"): "fictitious compose"}
+        self.record_directories: set[Path] = set()
+        self.reseed_entries: list[str] = []
         self.reads: list[str] = []
         self.locks: dict[str, str] = {}
         self.lock_paths: list[str] = []
@@ -66,6 +69,10 @@ class FakeHost(RealHost):
 
     def exists(self, path: PathLike) -> bool:
         return os.fspath(path) in self.files
+
+    def listdir(self, path: PathLike) -> list[str]:
+        assert Path(path) == derivedstores.OPENSEARCH_RESEED_ASIDE.parent
+        return self.reseed_entries
 
     def read_text(self, path: PathLike, *, encoding: str = "utf-8") -> str:
         key = os.fspath(path)
@@ -109,6 +116,7 @@ class FakeHost(RealHost):
         timeout: float | None = None, passthrough: bool = False,
     ) -> subprocess.CompletedProcess[str]:
         assert env is None and input is not None
+        self.record_directories.add(secrets.current_directory())
         command = list(argv)
         self.calls.append((command, input))
         assert command == worker.psql_argv(self.directory), f"unexpected child: {command}"
@@ -125,6 +133,10 @@ class FakeHost(RealHost):
             event = f"job:{lock}"
             job = self.jobs.get(lock)
             data = job[0] if job is not None and job[1] in {"todo", "doing"} else ""
+        elif "ORDER BY collection, created_at, gen_id" in sql:
+            code = self.event("inventory")
+            rows = "\n".join(json.dumps(asdict(row)) for row in self.rows.values())
+            return subprocess.CompletedProcess(argv, code, rows, "fictitious database diagnostic" if code else "")
         elif "row_to_json(generation)" in sql:
             event = "candidate"
             row = self.rows.get(self.bound(sql, "v_name"))
@@ -161,7 +173,7 @@ class Retire(unittest.TestCase):
     def setUp(self) -> None:
         self.host = FakeHost()
 
-    def run_retire(self, name: str | None = None) -> tuple[int, str, str]:
+    def run_retire(self, name: str | None = None, *, stack_name: str | None = None) -> tuple[int, str, str]:
         out, err = io.StringIO(), io.StringIO()
         before_locks = dict(self.host.locks)
         attempts = len(self.host.lock_paths)
@@ -169,14 +181,16 @@ class Retire(unittest.TestCase):
         directory = secrets.current_directory()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = retire.run_index_retire(
-                argparse.Namespace(gen=self.host.name if name is None else name),
+                argparse.Namespace(gen=self.host.name if name is None else name, stack=stack_name),
+                checkout=ROOT, site_path=SITE_PATH,
                 host=self.host, rendered_dir=RENDERED, clock=lambda: NOW,
             )
         self.assertEqual(self.host.locks, before_locks)
         expected = [path for path in self.host.lock_paths[attempts:] if path not in before_locks]
         self.assertEqual(self.host.releases[releases:], expected)
         self.assertEqual(secrets.current_directory(), directory)
-        self.assertEqual(self.host.reads, [])
+        if not (name or self.host.name).startswith("matters__"):
+            self.assertEqual(self.host.reads, [])
         return code, out.getvalue(), err.getvalue()
 
     def refuse(self, stage: str, phrase: str, *, name: str | None = None) -> str:
@@ -194,20 +208,133 @@ class Retire(unittest.TestCase):
         self.assertNotIn("retire", self.host.events)
         self.assertFalse(any("UPDATE public.index_generations" in (sql or "") for _, sql in self.host.calls))
 
-    def test_matters_refuses_at_preconditions_before_locks_or_reads(self) -> None:
-        matter = matters_generation("fictitious-matter-space", "built")
-        self.host.rows[matter.gen_id] = matter
-        before = copy.deepcopy(self.host.rows)
-        code, out, err = self.run_retire(matter.gen_id)
-        self.assertEqual((code, err), (1, ""))
-        self.assertEqual(out.splitlines(), [
-            f"preconditions: refuse — {matter.gen_id}: matters generations are managed by apply "
-            f"Fix: Run {report.command('apply')} to create and level the matters generation.",
-        ])
-        self.assertEqual(self.host.lock_paths, [])
-        self.assertEqual(self.host.reads, [])
-        self.assertEqual(self.host.calls, [])
-        self.assert_untouched(before)
+    def matters_rows(self, sibling: bool, state: str = "building") -> str:
+        self.host = FakeHost(sibling=sibling)
+        self.host.files[str(SITE_PATH)] = SITE_PATH.read_text()
+        self.host.files[str(ROOT / "models.lock")] = (ROOT / "models.lock").read_text()
+        profile = build.selected_profile(self.host, ROOT, SITE_PATH, retire.COMMAND_PATH)
+        assert not isinstance(profile, report.Problem) and profile.embedding_space is not None
+        release = matters_generation(profile.embedding_space.id, "live")
+        held = matters_generation("fictitious-held-space", state)
+        self.host.name = held.gen_id
+        self.host.rows = {held.gen_id: held, release.gen_id: release}
+        self.host.reads.clear()
+        return release.gen_id
+
+    def matters_refusal(self, sibling: bool, phrase: str) -> str:
+        before = self.host.rows.copy()
+        code, out, err = self.run_retire(stack_name=CI_STACK if sibling else PRODUCTION_STACK)
+        self.assertEqual((code, err), (1, ""), out)
+        self.assertIn(phrase, out)
+        self.assertNotIn(report.NEXT_LABEL, out)
+        if "retire" not in self.host.failures:
+            self.assert_untouched(before)
+        else:
+            self.assertEqual(self.host.events.count("retire"), 1)
+            self.assertEqual(self.host.rows, before)
+        if sibling:
+            self.assertNotIn("index report", out)
+            for words in report.command_runs(out):
+                self.assertIn("--stack", words)
+                self.assertIn(CI_STACK, words)
+        return out
+
+    def test_matters_retires_on_its_stack_without_job_checks_and_confirms_on_retry(self) -> None:
+        for sibling in (False, True):
+            for state in ("building", "built", "failed", "retired"):
+                with self.subTest(sibling=sibling, state=state):
+                    release = self.matters_rows(sibling, state)
+                    self.host.sibling_job = (77, "doing")
+                    self.host.jobs[f"index-{self.host.name}"] = (78, "todo")
+                    for attempt in range(2):
+                        code, out, err = self.run_retire(stack_name=CI_STACK if sibling else None)
+                        self.assertEqual((code, err), (0, ""), out)
+                        self.assertEqual(self.host.rows[self.host.name].state, "retired")
+                        self.assertEqual(self.host.rows[release].state, "live")
+                        self.assertEqual(self.host.events.count("retire"), int(state != "retired"))
+                        self.assertIn(report.next_step("index gc --stack ci" if sibling else "index gc"), out)
+                        self.assertNotIn("corpus cut", out)
+                        if attempt or state == "retired":
+                            self.assertIn("already retired", out)
+                    lock = backuplock.ENGINE_LOCK if sibling else backuplock.CORPUS_LOCK
+                    self.assertEqual(self.host.lock_paths, [lock.path, lock.path])
+                    # The record is read through the stack's compose project; no secret is selected.
+                    self.assertEqual(self.host.record_directories, {secrets.current_directory()})
+                    self.assertEqual(set(self.host.events), {"inventory"} if state == "retired" else {"inventory", "retire"})
+                    self.assertEqual(set(self.host.reads), {str(SITE_PATH), str(ROOT / "models.lock")})
+
+    def test_release_own_matters_generation_refuses_in_every_state_on_both_stacks(self) -> None:
+        for sibling in (False, True):
+            for state in ("building", "built", "live", "failed", "retired"):
+                with self.subTest(sibling=sibling, state=state):
+                    release = self.matters_rows(sibling)
+                    self.host.name = release
+                    self.host.rows[release] = matters_generation(self.host.rows[release].embedding_space, state)
+                    out = self.matters_refusal(sibling, "release's own")
+                    self.assertIn("tools.cistack up" if sibling else report.command("apply"), out)
+
+    def test_no_live_matters_row_preserves_the_held_row_and_names_the_switch_before_retire(self) -> None:
+        for sibling in (False, True):
+            for state in ("building", "built", "failed", "retired"):
+                with self.subTest(sibling=sibling, state=state):
+                    release = self.matters_rows(sibling, state)
+                    self.host.rows[release] = matters_generation(self.host.rows[release].embedding_space)
+                    self.host.rows[NAME] = FakeHost(state="live").rows[NAME]
+                    out = self.matters_refusal(sibling, "no live generation")
+                    suffix = " --stack ci" if sibling else ""
+                    switch = report.command(f"index promote {release}{suffix}")
+                    retry = report.command(f"index retire {self.host.name}{suffix}")
+                    self.assertLess(out.index(switch), out.index(retry))
+
+    def test_other_live_and_absent_matters_rows_refuse_on_their_stack(self) -> None:
+        for sibling in (False, True):
+            with self.subTest(sibling=sibling):
+                release = self.matters_rows(sibling, "live")
+                del self.host.rows[release]
+                suffix = " --stack ci" if sibling else ""
+                out = self.matters_refusal(sibling, "generation is live")
+                self.assertIn(report.command(f"index promote {release}{suffix}"), out)
+                live = matters_generation("fictitious-live-space", "live")
+                self.host.rows[live.gen_id] = live
+                del self.host.rows[self.host.name]
+                out = self.matters_refusal(sibling, "not recorded")
+                self.assertIn("tools.cistack up" if sibling else report.command("apply"), out)
+
+    def test_matters_retires_beside_an_unfinished_reseed_and_uses_engine_lock_on_ci(self) -> None:
+        """A retirement touches neither store, so an unfinished reseed does not stop it."""
+        self.matters_rows(False)
+        self.host.reseed_entries.append(derivedstores.OPENSEARCH_RESEED_ASIDE.name)
+        code, out, err = self.run_retire()
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertEqual(self.host.rows[self.host.name].state, "retired")
+        self.matters_rows(True)
+        self.host.lock_error = True
+        self.matters_refusal(True, "engine lock")
+        self.assertFalse(self.host.calls)
+
+    def test_sibling_matters_profile_read_record_read_and_write_refusals_stay_on_ci(self) -> None:
+        for event in ("profile", "inventory", "retire"):
+            with self.subTest(event=event):
+                self.matters_rows(True)
+                if event == "profile":
+                    self.host.files[str(ROOT / "models.lock")] = "fictitious: invalid"
+                else:
+                    self.host.failures[event] = 3
+                out = self.matters_refusal(True, "refuse")
+                self.assertIn(report.command(f"index retire {self.host.name} --stack ci"), out)
+                if event != "profile":
+                    self.assertIn(stack.logs_fix(CI_ROOT, "postgres"), out)
+
+    def test_corpus_stack_refuses_the_wrong_suffix_and_accepts_the_matching_form(self) -> None:
+        for sibling in (False, True):
+            with self.subTest(sibling=sibling):
+                self.host = FakeHost(sibling=sibling)
+                code, out, err = self.run_retire(stack_name=PRODUCTION_STACK if sibling else CI_STACK)
+                self.assertEqual((code, err), (1, ""), out)
+                self.assertIn(report.command(f"index retire {sample.sample_name(NAME)} --stack ci"), out)
+                self.assertFalse(self.host.lock_paths)
+                code, out, err = self.run_retire(stack_name=CI_STACK if sibling else PRODUCTION_STACK)
+                self.assertEqual((code, err), (0, ""), out)
 
     def test_each_eligible_state_retires_with_one_stdin_write_and_names_the_sweep(self) -> None:
         for sibling in (False, True):
@@ -459,6 +586,8 @@ class Retire(unittest.TestCase):
         args = run.call_args.args[0]
         self.assertEqual(args.gen, NAME)
         self.assertEqual(args.command_path, "index retire")
+        self.assertEqual(run.call_args.kwargs["checkout"], ROOT)
+        self.assertEqual(run.call_args.kwargs["site_path"], "/etc/gideon/site.yaml")
 
     def test_cli_boundary_turns_unexpected_errors_into_a_refusal(self) -> None:
         out, err = io.StringIO(), io.StringIO()

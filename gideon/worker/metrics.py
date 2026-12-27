@@ -11,6 +11,7 @@ from typing import Any, Final
 import psycopg
 
 from . import parsing, reconcile
+from .binding import BINDING_QUEUE
 from .caselaw import CASELAW_QUEUE
 from .fetch import FETCH_QUEUE
 from .health import CONNECT_TIMEOUT
@@ -18,6 +19,7 @@ from .lexical import LEXICAL_QUEUE
 from .settings import Settings, connection_kwargs
 from .staging import STAGE_QUEUE
 from .tasks import RECOVERY_QUEUE, VERIFY_QUEUE
+from .upload import UPLOAD_QUEUE
 
 # exempt: an address; the unpublished listener shares the engine's port.
 METRICS_PORT: Final = 8000
@@ -25,6 +27,7 @@ METRICS_PATH: Final = "/metrics"
 CONTENT_TYPE: Final = "text/plain; version=0.0.4; charset=utf-8"
 KNOWN_QUEUES: Final = (
     VERIFY_QUEUE, RECOVERY_QUEUE, FETCH_QUEUE, STAGE_QUEUE, CASELAW_QUEUE, LEXICAL_QUEUE,
+    UPLOAD_QUEUE, BINDING_QUEUE,
 )
 LIVE_STATUSES: Final = ("todo", "doing")
 QUEUE_JOBS_METRIC: Final = "gideon_worker_queue_jobs"

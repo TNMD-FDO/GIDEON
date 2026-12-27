@@ -13,6 +13,7 @@ from test_turn_citation import FIXTURE
 from gideon.turn import chip, citation, panel, research, risk
 from gideon.turn.finalset import FinalHit
 from gideon.turn.passages import Passage
+from gideon.turn.passagevalue import MatterPassage
 
 
 def _citation_hit(facts: dict[str, Any]) -> citation.CitationHit:
@@ -64,6 +65,42 @@ class SourceChips(unittest.TestCase):
             if hit.number != self.hits[0].number else None
             for hit in self.hits
         )
+
+    def test_matter_chips_use_the_document_and_section_and_distinguish_unnamed_sources(self) -> None:
+        """Uploaded evidence carries no opinion treatment or status."""
+        hits = tuple(
+            replace(hit, authority_tier="matter", seat="score", doc_id=f"fixture-upload-{hit.number}")
+            for hit in self.hits[:3]
+        )
+        passages = tuple(
+            MatterPassage(hit.chunk_id, hit.pool_rank, section, "Fictitious upload text.", hit.doc_id, hit.tokens)
+            for hit, section in zip(hits, ("heading", "table", "unknown"), strict=True)
+        )
+        names = ("Fictitious inventory.csv", None, None)
+        cited = tuple(
+            replace(base, authority_tier="matter", case_name=name, case_key=None, doc_id=hit.doc_id,
+                    section_type=passage.section_type, risk=None)
+            for base, hit, passage, name in zip(self.citation_hits[:3], hits, passages, names, strict=True)
+        )
+        sources = chip.build_chips(hits, passages, cited, (None,) * len(hits), research.RESEARCH_CONFIG)
+        self.assertEqual(len({source.name for source in sources}), len(hits))
+        for source, hit, passage, name in zip(sources, hits, passages, names, strict=True):
+            lead = name or "Matter document"
+            self.assertEqual(source.name, f"{lead} [{hit.number}]")
+            self.assertEqual(source.citation, f"{lead} [matter] [{hit.number}]")
+            self.assertEqual(source.bare_citation, f"{lead} [matter]")
+            self.assertEqual(source.document, passage.text)
+            self.assertEqual(source.payload, hit.to_wire() | {
+                "case": hit.doc_id, "writing": passage.section_type, "section_type": passage.section_type,
+            })
+            self.assertEqual(source.badge_keys, ())
+            self.assertIsNone(source.risk_state)
+            self.assertIsNone(source.risk_parenthetical)
+            self.assertIsNone(source.writing_label)
+            self.assertIsNone(source.treatment_panel)
+            for private in (lead, passage.text):
+                self.assertNotIn(private, repr(source))
+                self.assertNotIn(private, repr(source.payload))
 
     def test_recorded_names(self) -> None:
         for form, hit, expected in recorded_names():

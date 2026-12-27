@@ -515,12 +515,13 @@ class ProcessRouteTests(unittest.TestCase):
 
     def assert_record(
         self, record: str, status: int, *, key_matched: bool = True,
-        file_id: str | None = None, boundary: str = "end",
+        file_id: str | None = None, boundary: str = "end", name_matched: bool = False,
     ) -> None:
         self.assertEqual(json.loads(record), {
             "key_matched": key_matched,
             "file_id": file_id,
             "boundary": boundary,
+            "name_matched": name_matched,
             "content_type": self.headers.get("Content-Type"),
             "byte_count": len(self.body),
             "sha256": hashlib.sha256(self.body).hexdigest(),
@@ -547,6 +548,23 @@ class ProcessRouteTests(unittest.TestCase):
                 _, _, log, record = self.put()
                 self.assert_record(record, 200, file_id=expected, boundary=boundary)
                 self.assertNotIn(marker, record + log)
+
+    def test_name_matches_only_the_staged_name_after_an_underscore_boundary(self) -> None:
+        file_id = "abcdef01-2345-4678-9abc-def012345678"
+        staged = "FICTITIOUS PRIVATE [1] NAME.txt"
+        (self.scripts / "process-name.txt").write_text(staged, encoding="utf-8")
+        for filename, boundary, matched in (
+            (f"{file_id}_{quote(staged)}", "underscore", True),
+            (f"{file_id}_{staged}", "underscore", True),
+            (f"{file_id}_{quote(staged)}x", "underscore", False),
+            (f"{file_id}.{quote(staged)}", "dot", False),
+            (f"{file_id}_FICTITIOUS_OTHER_NAME.txt", "underscore", False),
+        ):
+            with self.subTest(filename=filename):
+                self.headers["X-Filename"] = filename
+                _, _, log, record = self.put()
+                self.assert_record(record, 200, file_id=file_id, boundary=boundary, name_matched=matched)
+                self.assertNotIn("FICTITIOUS", record + log)
 
     def test_extraction_key_is_loaded_from_its_own_environment_name(self) -> None:
         with patch.dict(os.environ, {"STUB_API_KEY": self.turn_key, "STUB_EXTRACTION_KEY": self.key}, clear=True):

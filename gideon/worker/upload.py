@@ -7,8 +7,8 @@ import math
 import re
 import secrets
 import time
-from collections.abc import Callable, Mapping
-from contextlib import suppress
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from types import MappingProxyType
@@ -17,7 +17,7 @@ from typing import Final
 import gideon.host.cas
 from gideon.host.report import Problem
 from gideon.host.sysio import RealHost
-from gideon.parse import allowlist, limits, pagewire, table
+from gideon.parse import allowlist, layoutwire, limits, pagewire, table
 from gideon.parse.client import ParseFailure
 from gideon.parse.members import MemberError
 
@@ -40,12 +40,21 @@ from .tokens import Counter, TokenizerProblem, load_counter
 UPLOAD_TASK: Final = "gideon.worker.tasks.upload"
 UPLOAD_QUEUE: Final = "upload"
 UPLOAD_PRIORITY: Final = 1  # exempt: uploads precede the default-priority corpus jobs.
+# exempt: restates the five minutes E73 leaves for chunking, embedding and indexing.
+LAYOUT_RESERVE_SECONDS: Final = 300
+# exempt: the reader keys with a second pass over the same original.
+LAYOUT_READERS: Final = MappingProxyType({"pdf": "layout"})
+# exempt: a layout bound or a reader crash leaves the verified text usable.
+LAYOUT_FALLBACK_REASONS: Final = frozenset({
+    "memory", "cpu", "wall", "written", "scratch", "processes", "reader",
+})
 DOC_ID_PREFIX: Final = b"matter\n"
 HASH_PATTERN: Final = re.compile(r"[0-9a-f]{64}")
 UPLOAD_FAILURE_REASONS: Final = frozenset({"invalid", "store", "database", "local", "chunker"})
 # The row's reason for each way a parse fails.
 PARSE_ROW_REASONS: Final = MappingProxyType({
     **{reason: reason for reason in limits.BOUND_REASONS | limits.READER_REFUSAL_REASONS},
+    "models": "interrupted",
     "reader": "unparseable",
     "busy": "deadline",
     "cancelled": "interrupted",
@@ -83,32 +92,37 @@ def _sheet_counts(counts: table.Closing) -> tuple[tuple[str, int], ...]:
         ("formulas_without_cache", counts.formulas_without_cache),
         ("sheets_not_read", counts.sheets_not_read),
         ("drawings_not_read", counts.drawings_not_read),
+        ("formats_not_rendered", counts.formats_not_rendered),
     )
 
 
-def _text_output(path: Path, pipeline: Pipeline, count: Counter) -> _Output:
-    del pipeline, count
+def _text_output(path: Path, layout: Path | None, pipeline: Pipeline, count: Counter) -> _Output:
+    del layout, pipeline, count
     return _plain_output(path.read_bytes().decode("utf-8"))
 
 
 def _plain_output(text: str) -> _Output:
     section = sections.Section("unknown", "none", 0, len(text), None, None, None)
-    return text, (section,), (), _sheet_counts(table.Closing(0, 0, 0, 0, 0, 0))
+    return text, (section,), (), _sheet_counts(table.Closing(0, 0, 0, 0, 0, 0, 0))
 
 
-def _sheet_output(path: Path, pipeline: Pipeline, count: Counter) -> _Output:
+def _sheet_output(path: Path, layout: Path | None, pipeline: Pipeline, count: Counter) -> _Output:
+    del layout
     with path.open("rb") as source:
         assembled = table.assemble(source, limits.SHEET_OUTPUT_BYTES)
     text, section_spans, anchor_spans = sheets.build(assembled, pipeline, count)
     return text, section_spans, anchor_spans, _sheet_counts(assembled.counts)
 
 
-def _pdf_output(path: Path, pipeline: Pipeline, count: Counter) -> _Output:
-    with path.open("rb") as source:
-        return pdfpages.build(source, pipeline, count)
+def _pdf_output(path: Path, layout: Path | None, pipeline: Pipeline, count: Counter) -> _Output:
+    with (
+        path.open("rb") as source,
+        layout.open("rb") if layout is not None else nullcontext() as layout_source,
+    ):
+        return pdfpages.build(source, pipeline, count, layout_source)
 
 
-OUTPUT_BUILDERS: Final[Mapping[str, Callable[[Path, Pipeline, Counter], _Output]]] = MappingProxyType({
+OUTPUT_BUILDERS: Final[Mapping[str, Callable[[Path, Path | None, Pipeline, Counter], _Output]]] = MappingProxyType({
     "text": _text_output,
     "sheet": _sheet_output,
     "pdf": _pdf_output,
@@ -322,35 +336,57 @@ def _ingest(
             raise documents.DocumentFailure("store")
         # A job the recovery reruns can overlap an execution still alive, so each
         # has its own outputs and removes no other's.
-        type_destination = staging / f"{doc_id}-{job_id}-{secrets.token_hex(8)}"
-        try:
-            with io.BytesIO(original) as source:
-                parse_call(
-                    parse_sockets, parse_client_directory, "filetype", source, type_destination,
-                    deadline=deadline, clock=monotonic,
-                )
+        @contextmanager
+        def parsed(reader: str, until: float) -> Iterator[Path]:
+            destination = staging / f"{doc_id}-{job_id}-{secrets.token_hex(8)}"
+            try:
+                with io.BytesIO(original) as source:
+                    parse_call(
+                        parse_sockets, parse_client_directory, reader, source, destination,
+                        deadline=until, clock=monotonic,
+                    )
+                yield destination
+            finally:
+                destination.unlink(missing_ok=True)
+
+        with parsed("filetype", deadline) as type_destination:
             try:
                 accepted = allowlist.ACCEPTED_TYPES[type_destination.read_bytes().decode("ascii")]
                 build = None if accepted.container else OUTPUT_BUILDERS[accepted.reader_key]
             except (KeyError, UnicodeDecodeError):
                 raise documents.DocumentFailure("local") from None
-        finally:
-            type_destination.unlink(missing_ok=True)
-        destination = staging / f"{doc_id}-{job_id}-{secrets.token_hex(8)}"
-        try:
-            with io.BytesIO(original) as source:
-                parse_call(
-                    parse_sockets, parse_client_directory, accepted.reader_key, source, destination,
-                    deadline=deadline, clock=monotonic,
-                )
+        with parsed(accepted.reader_key, deadline) as destination, ExitStack() as extra:
             if build is None:
                 members.first_pass(host, store_root, destination, doc_id, sha256, job_id, depth, record, started)
                 return
+            layout = None
+            fallback = None
+            if layout_reader := LAYOUT_READERS.get(accepted.reader_key):
+                layout_deadline = deadline - LAYOUT_RESERVE_SECONDS
+                if monotonic() >= layout_deadline:
+                    fallback = "deadline"
+                else:
+                    try:
+                        layout = extra.enter_context(parsed(layout_reader, layout_deadline))
+                    except ParseFailure as exc:
+                        # A wait can exhaust the layout budget while the row still has time.
+                        if exc.reason in {"cancelled", "busy"}:
+                            if monotonic() >= deadline:
+                                raise
+                        elif exc.reason not in LAYOUT_FALLBACK_REASONS:
+                            raise
+                        fallback = exc.reason
             pipeline = PIPELINES[PIPELINE_VERSION]
             count = _counter(pipeline, counter_loader)
-            output = build(destination, pipeline, count)
-        finally:
-            destination.unlink(missing_ok=True)
+            try:
+                output = build(destination, layout, pipeline, count)
+            except layoutwire.LayoutWireError:
+                # Only the layout was refused. Recheck the page wire independently.
+                fallback = "wire"
+                with destination.open("rb") as source:
+                    output = pdfpages.build(source, pipeline, count, layout_refused=True)
+            if fallback is not None:
+                _LOGGER.info("upload job_id=%d doc_id=%s layout_fallback=%s", job_id, doc_id, fallback)
         rows = _rows(doc_id, pipeline, count, output)
         chunk_count = len(rows[2])
         reserve_answer = record.reserve(doc_id, job_id, chunk_count)

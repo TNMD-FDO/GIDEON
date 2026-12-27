@@ -6,7 +6,8 @@ A door turn with no generator attempt uses whole mode. The stored answer
 must be one exact note alert over the door's released paragraphs and reach
 line, with no stored sources. A generated door turn uses parts mode even
 when either answer ends with a fixed note because nothing was verified.
-The stored reading undoes the Pipe's link escape before keeping or comparing its text.
+The stored reading undoes the Pipe's link escape in the answer and each stored
+source document before keeping or comparing their text.
 It also reads a stored source's name with its no-break spaces and hyphens put back to ordinary ones.
 
 Parts mode first requires known cards-look blocks. A statutes block is a
@@ -408,6 +409,7 @@ def _source(entry: object) -> _Source | None:
         or not isinstance(metadata, list) or len(metadata) != len(documents) or not isinstance(metadata[0], Mapping)
     ):
         return None
+    documents = [_undo_link_escapes(document) for document in documents]
     citation = documents[0].split("\n\n")
     passage_label, _, text = documents[1].partition("\n\n")
     chunk_id = metadata[0].get("source")

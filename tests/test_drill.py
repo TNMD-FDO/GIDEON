@@ -67,6 +67,7 @@ from gideon.host.render.opensearch import (
     OPENSEARCH_SERVICE_NAME,
     OPENSEARCH_SNAPSHOTS_ROOT,
 )
+from gideon.host.render.owui import OWUI_DATA_DIR
 from gideon.host.render.pgbackrest import (
     CIPHER_REPOSITORY_ROOT,
     PLAIN_REPOSITORY_ROOT,
@@ -1698,9 +1699,10 @@ class RetryTime(unittest.TestCase):
 class DrillContracts(unittest.TestCase):
     def test_document_prepare_identity_upload_and_teardown(self) -> None:
         host = FakeHost(leftover=True)
+        operations = mock.Mock(wraps=host)
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            self.assertEqual(run(host), 0)
+            self.assertEqual(run(operations), 0)
         document = yaml.safe_load(host.files[os.path.join(DRILL_ROOT, "compose.yaml")])
         self.assertEqual(document["name"], "gideon-drill")
         self.assertIn("command", document["services"]["postgres"])
@@ -1715,17 +1717,17 @@ class DrillContracts(unittest.TestCase):
         )
         self.assertEqual(document["services"]["open-webui"]["ports"], ["127.0.0.1:18090:8080"])
         self.assertIn((os.path.join(DRILL_ROOT, "postgres"), 0o750), host.mkdir_calls)
-        self.assertIn((os.path.join(DRILL_ROOT, "openwebui"), 0o755), host.mkdir_calls)
         self.assertIn((os.path.join(DRILL_ROOT, "postgres"), 1000, 1001), host.chown_calls)
-        self.assertIn(
-            (
-                "rsync",
-                "-a",
-                f"{backupset.set_dir(SET_LABEL)}/files/data-bulk-openwebui/",
-                "/data/drill/openwebui/",
-            ),
-            [call[0] for call in host.calls],
-        )
+        frontend = os.path.join(DRILL_ROOT, Path(OWUI_DATA_DIR).name)
+        uid, gid, mode = data_directory_permissions(OWUI_DATA_DIR)
+        source = f"{backupset.set_dir(SET_LABEL)}/files/data-bulk-openwebui/"
+        self.assertIn((frontend, mode), host.mkdir_calls)
+        operations.assert_has_calls([
+            mock.call.mkdir(frontend, mode=mode, parents=True, exist_ok=True),
+            mock.call.run(["rsync", "-a", source, frontend + "/"], input=None, timeout=None),
+            mock.call.chmod(frontend, mode),
+            mock.call.chown(frontend, uid, gid),
+        ])
         commands = [call[0] for call in host.calls]
         self.assertEqual(sum(command[0:2] == ("docker", "compose") and "down" in command for command in commands), 2)
         for path in (
@@ -1736,6 +1738,21 @@ class DrillContracts(unittest.TestCase):
             self.assertEqual(commands.count(("rm", "-rf", path)), 2)
         self.assertIn("cas-walk: ok — walked", out.getvalue())
         self.assertIn("retrieval-read: ok — read chunk", out.getvalue())
+
+    def test_frontend_mode_failure_refuses_prepare_with_its_fix(self) -> None:
+        host = FakeHost()
+        out = io.StringIO()
+        with (
+            mock.patch.object(host, "chmod", side_effect=PermissionError("invented denial")) as chmod,
+            contextlib.redirect_stdout(out),
+        ):
+            self.assertEqual(run(host), 1)
+        _, _, mode = data_directory_permissions(OWUI_DATA_DIR)
+        chmod.assert_called_once_with(os.path.join(DRILL_ROOT, Path(OWUI_DATA_DIR).name), mode)
+        self.assertIn("prepare: refuse", out.getvalue())
+        self.assertIn("invented denial", out.getvalue())
+        self.assertIn(drill._PREPARE_FIX, out.getvalue())
+        self.assertNotIn("tarball: ok", out.getvalue())
 
     def test_tarball_bash_probe_and_verify_restore_argv(self) -> None:
         host = FakeHost()

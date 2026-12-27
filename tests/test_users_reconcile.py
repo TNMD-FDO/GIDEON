@@ -3,6 +3,7 @@
 import argparse
 import contextlib
 import io
+import json
 import os
 import subprocess
 import unittest
@@ -11,8 +12,9 @@ from pathlib import Path
 from typing import Any
 
 from forms_harness import assert_logs_fix, command_form
+from test_backuplock import LockFake
 
-from gideon.host import report
+from gideon.host import backuplock, keptturns, matterowners, report
 from gideon.host.ldap import ldapsearch_argv
 from gideon.host.owui import Client, Response
 from gideon.host.render.owui import BREAK_GLASS, EVAL_IDENTITY
@@ -30,6 +32,11 @@ BASE = "DC=example,DC=org"
 USERS_DN = f"CN=GIDEON-Users,CN=Users,{BASE}"
 ADMINS_DN = f"CN=GIDEON-Admins,CN=Users,{BASE}"
 AUDIT_PSQL = tuple(exec_argv(RENDERED, "postgres", "psql", "-U", "gideon_audit", "-d", "gideon", "-v", "ON_ERROR_STOP=1", "--single-transaction", "-f", "-"))
+
+
+OWNERS_PSQL = tuple(keptturns.psql_argv(
+    RENDERED, matterowners.OWNERS_ROLE, keptturns.KEEPER_DATABASE, "-v", "VERBOSITY=sqlstate",
+))
 
 
 def search(group_dn: str) -> tuple[str, ...]:
@@ -53,7 +60,9 @@ class FakeHost:
         self.euid = euid
         self.audit_rc = audit_rc
         self.audit_sql: list[str] = []
+        self.owners_sql: list[str] = []
         self.calls: list[tuple[str, ...]] = []
+        self.guard = LockFake()
 
     def run(self, argv: Command, *, check: bool = False, input: str | None = None, cwd: PathLike | None = None, env: Mapping[str, str] | None = None, timeout: float | None = None, passthrough: bool = False) -> subprocess.CompletedProcess[str]:
         command = tuple(argv)
@@ -61,6 +70,9 @@ class FakeHost:
         if command == AUDIT_PSQL:
             self.audit_sql.append(input or "")
             return subprocess.CompletedProcess(list(command), self.audit_rc, "", "")
+        if command == OWNERS_PSQL:
+            self.owners_sql.append(input or "")
+            return self.commands.get(command, subprocess.CompletedProcess(list(command), 0, "", ""))
         return self.commands.get(command, subprocess.CompletedProcess(list(command), 127, "", "not found"))
 
     def read_text(self, path: PathLike, *, encoding: str = "utf-8") -> str:
@@ -91,7 +103,13 @@ class FakeHost:
         raise NotImplementedError
 
     def mkdir(self, path: PathLike, *, mode: int = 0o755, parents: bool = False, exist_ok: bool = False) -> None:
-        raise NotImplementedError
+        self.guard.mkdir(path, mode=mode, parents=parents, exist_ok=exist_ok)
+
+    def take_lock(self, path: PathLike, record: str) -> str | None:
+        return self.guard.take_lock(path, record)
+
+    def release_lock(self, path: PathLike) -> None:
+        self.guard.release_lock(path)
 
     def geteuid(self) -> int:
         return self.euid
@@ -101,6 +119,8 @@ class Frontend:
     def __init__(self, users: list[dict[str, Any]], knowledge: list[dict[str, Any]] | None = None) -> None:
         self.users = users
         self.knowledge = knowledge or []
+        self.user_total: int | None = None
+        self.knowledge_total: int | None = None
         self.role_updates: list[tuple[str, str]] = []
         self.ready = True
         self.fail_update_for: str | None = None
@@ -112,7 +132,8 @@ class Frontend:
         if credential != ADMIN_KEY:
             return Response(401, {"detail": "unauthorized"})
         if route == "/api/v1/users/all":
-            return Response(200, {"users": self.users, "total": len(self.users)})
+            total = len(self.users) if self.user_total is None else self.user_total
+            return Response(200, {"users": self.users, "total": total})
         if route.startswith("/api/v1/users/") and route.endswith("/update"):
             assert isinstance(body, Mapping)
             user_id = route.split("/")[4]
@@ -124,7 +145,8 @@ class Frontend:
             return Response(200, user)
         if route == "/api/v1/knowledge/":
             page = int(path.partition("page=")[2] or 1)
-            return Response(200, {"items": self.knowledge if page == 1 else [], "total": len(self.knowledge)})
+            total = len(self.knowledge) if self.knowledge_total is None else self.knowledge_total
+            return Response(200, {"items": self.knowledge if page == 1 else [], "total": total})
         return Response(200, "<!doctype html>")
 
 
@@ -203,11 +225,13 @@ class Report(unittest.TestCase):
         self.assertIn("would orphaned knowledge base kb-3: owner u-ghost is missing", lines)
         self.assertFalse(any("kb-4" in line for line in lines), "a restored owner is not an orphan")
         self.assertIn("would snapshot: 2 groups recorded", lines)
+        self.assertIn("would record owners for 4 knowledge base(s)", lines)
         self.assertIn("would Summary: 5 correction(s), 2 orphaned knowledge base(s), 2 group(s) snapshotted.", lines)
         for absent in ("u-admin", "u-eval", "u-erin", "kb-2"):
             self.assertFalse(any(absent in line for line in lines), absent)
         self.assertEqual(front.role_updates, [])
         self.assertEqual(host.audit_sql, [])
+        self.assertNotIn(OWNERS_PSQL, host.calls)
         self.assertNotIn(ADMIN_KEY, out)
 
 
@@ -221,7 +245,10 @@ class Enforce(unittest.TestCase):
         self.assertEqual(front.role_updates, [("u-alice", "admin"), ("u-bob", "user"), ("u-carol", "pending"), ("u-dave", "user"), ("u-frank", "pending")])
         lines = out.splitlines()
         self.assertEqual(lines[0], "snapshot: 2 groups recorded")
-        self.assertEqual(lines[-1], "Summary: 5 correction(s), 2 orphaned knowledge base(s), 2 group(s) snapshotted.")
+        self.assertEqual(lines[-1], (
+            "Summary: 5 correction(s), 2 orphaned knowledge base(s), 2 group(s) snapshotted, "
+            "0 matter(s) marked unowned, 0 mark(s) ended."
+        ))
         self.assertLess(lines.index("u-alice: user → admin (in GIDEON-Admins)"), lines.index("orphaned knowledge base kb-1: owner u-carol is pending"))
         self.assertEqual(host.audit_sql[0], "SELECT 1;\n")
         snapshot = host.audit_sql[1]
@@ -235,10 +262,93 @@ class Enforce(unittest.TestCase):
         self.assertIn("\\set v_actor 'u-admin'", host.audit_sql[2])
         run_ids = {line for sql in host.audit_sql[1:] for line in sql.splitlines() if line.startswith("\\set v_run_id")}
         self.assertEqual(len(run_ids), 1)
+        self.assertEqual(host.calls[-2:], [AUDIT_PSQL, OWNERS_PSQL])
+        self.assertEqual(host.calls.count(OWNERS_PSQL), 1)
+        script, = host.owners_sql
+        self.assertIn(next(iter(run_ids)), script.splitlines())
+        bound, = (line for line in script.splitlines() if line.startswith("\\bind "))
+        self.assertEqual(json.loads(bound.removeprefix("\\bind '").removesuffix("'")), [
+            {"kb_id": "kb-1", "owner_user_id": "u-carol", "unowned": True},
+            {"kb_id": "kb-2", "owner_user_id": "u-erin", "unowned": False},
+            {"kb_id": "kb-3", "owner_user_id": "u-ghost", "unowned": True},
+            {"kb_id": "kb-4", "owner_user_id": "u-dave", "unowned": False},
+        ])
         joined = "\n".join(host.audit_sql)
         self.assertIn("alice@example.org", joined)
         for text in ("Matter", ADMIN_KEY):
             self.assertNotIn(text, joined)
+
+    def test_owner_events_follow_corrections_and_precede_inconsistencies_and_orphans(self) -> None:
+        since = "2036-01-03T22:15:10Z"
+        expiry = "2036-04-02T22:15:10Z"
+        events = (
+            "kb-1|matter_owner_changed||\n"
+            f"kb-1|matter_unowned|{since}|{expiry}\n"
+            f"kb-3|matter_unowned|{since}|{expiry}\n"
+            f"kb-4|matter_unowned_ended|{since}|{expiry}\n"
+        )
+        commands = directory()
+        commands[OWNERS_PSQL] = subprocess.CompletedProcess(list(OWNERS_PSQL), 0, events, "")
+        host = FakeHost(commands, files())
+        code, out, err = reconcile(host, frontend(), now=True)
+        self.assertEqual((code, err), (0, ""), out)
+        lines = out.splitlines()
+        dates = f"unowned_since={since} expires_at={expiry}"
+        start = lines.index("u-frank: user → pending (not in GIDEON-Users)") + 1
+        self.assertEqual(lines[start:start + 5], [
+            "matter_owner_changed kb-1",
+            f"matter_unowned kb-1 {dates}",
+            f"matter_unowned kb-3 {dates}",
+            f"matter_unowned_ended kb-4 {dates}",
+            "inconsistency: zed is in GIDEON-Admins but not GIDEON-Users",
+        ])
+        self.assertEqual(lines[-3:], [
+            "orphaned knowledge base kb-1: owner u-carol is pending",
+            "orphaned knowledge base kb-3: owner u-ghost is missing",
+            "Summary: 5 correction(s), 2 orphaned knowledge base(s), 2 group(s) snapshotted, "
+            "2 matter(s) marked unowned, 1 mark(s) ended.",
+        ])
+
+    def test_invalid_ids_are_counted_once_per_base_and_excluded_from_both_readings(self) -> None:
+        for now in (False, True):
+            with self.subTest(now=now):
+                host = FakeHost(directory(), files())
+                front = frontend()
+                front.knowledge.extend([
+                    {"id": "bad:id", "name": "Private", "user_id": "u-erin"},
+                    {"id": "kb-5", "name": "Private", "user_id": "bad owner"},
+                    {"id": "other:bad", "name": "Private", "user_id": "bad owner"},
+                ])
+                code, out, err = reconcile(host, front, now=now)
+                self.assertEqual((code, err), (0, ""), out)
+                self.assertNotIn("Private", out)
+                if now:
+                    self.assertIn("owners: 3 knowledge base(s) skipped", out)
+                    self.assertIn("orphaned knowledge base kb-5: owner bad owner is missing", out)
+                    script, = host.owners_sql
+                    for invalid in ("bad:id", "kb-5", "other:bad", "bad owner", "Private"):
+                        self.assertNotIn(invalid, script)
+                    self.assertIn("kb-1", script)
+                else:
+                    self.assertIn("would record owners for 4 knowledge base(s)", out)
+                    self.assertNotIn(OWNERS_PSQL, host.calls)
+
+    def test_ownership_failure_keeps_applied_corrections_and_refuses_with_the_function_fix(self) -> None:
+        commands = directory()
+        commands[OWNERS_PSQL] = subprocess.CompletedProcess(list(OWNERS_PSQL), 3, "", "ERROR:  42883\n")
+        host = FakeHost(commands, files())
+        front = frontend()
+        code, out, err = reconcile(host, front, now=True)
+        self.assertEqual(code, 1)
+        self.assertIn("SQLSTATE 42883", err)
+        self.assertIn(report.apply_fix(), err)
+        self.assertEqual(front.role_updates[-1], ("u-frank", "pending"))
+        self.assertEqual(len(front.role_updates), 5)
+        self.assertIn("reconcile.role.applied", host.audit_sql[-1])
+        self.assertIn("u-frank: user → pending", out)
+        self.assertNotIn("Summary:", out)
+        self.assertNotIn("inconsistency:", out)
+        self.assertNotIn("orphaned knowledge base", out)
 
     def test_failed_update_stops_after_its_intent_row(self) -> None:
         host = FakeHost(directory(), files())
@@ -255,6 +365,7 @@ class Enforce(unittest.TestCase):
         applied = [sql for sql in host.audit_sql if "reconcile.role.applied" in sql]
         self.assertEqual(len(intents), 2)
         self.assertEqual(len(applied), 1)
+        self.assertNotIn(OWNERS_PSQL, host.calls)
 
     def test_audit_probe_failure_refuses_before_any_update(self) -> None:
         host = FakeHost(directory(), files(), audit_rc=2)
@@ -267,7 +378,66 @@ class Enforce(unittest.TestCase):
         self.assertEqual(host.audit_sql, ["SELECT 1;\n"])
 
 
+class OneEnforcingRun(unittest.TestCase):
+    def test_enforcing_run_holds_the_reconcile_lock_and_releases_it(self) -> None:
+        host = FakeHost(directory(), files())
+        code, out, err = reconcile(host, frontend(), now=True)
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertEqual(host.guard.take_calls, [backuplock.RECONCILE_LOCK.path])
+        self.assertEqual(host.guard.locks, {})
+
+    def test_bare_run_takes_no_lock(self) -> None:
+        host = FakeHost(directory(), files())
+        code, _, err = reconcile(host, frontend(), now=False)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(host.guard.take_calls, [])
+
+    def test_a_held_lock_refuses_before_any_read_or_write(self) -> None:
+        host = FakeHost(directory(), files())
+        holder = backuplock.Record("gideon users reconcile", 4242, backuplock.datetime.datetime(2035, 1, 1, tzinfo=backuplock.datetime.UTC))
+        host.guard.locks[backuplock.RECONCILE_LOCK.path] = holder.to_json()
+        front = frontend()
+        code, out, err = reconcile(host, front, now=True)
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("the users reconcile lock is held by gideon users reconcile", err)
+        self.assertIn("pid 4242", err)
+        self.assertEqual(host.audit_sql, [])
+        self.assertEqual(front.role_updates, [])
+        self.assertNotIn(OWNERS_PSQL, host.calls)
+        self.assertNotIn(search(USERS_DN), host.calls)
+        self.assertNotIn(search(ADMINS_DN), host.calls)
+        self.assertIn(backuplock.RECONCILE_LOCK.path, host.guard.locks)
+
+    def test_a_failed_owners_write_still_releases_the_lock(self) -> None:
+        commands = directory()
+        commands[OWNERS_PSQL] = subprocess.CompletedProcess(list(OWNERS_PSQL), 3, "", "ERROR:  22023\n")
+        host = FakeHost(commands, files())
+        code, _, _ = reconcile(host, frontend(), now=True)
+        self.assertEqual(code, 1)
+        self.assertEqual(host.guard.locks, {})
+
+
 class Refusals(unittest.TestCase):
+    def assert_short_read(self, front: Frontend, count: int) -> None:
+        host = FakeHost(directory(), files())
+        code, out, err = reconcile(host, front, now=True)
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn(f"{count} distinct ids, reported total {count + 1}", err)
+        self.assertIn("Open WebUI", err)
+        self.assertEqual(host.audit_sql, ["SELECT 1;\n"])
+        self.assertEqual(front.role_updates, [])
+        self.assertNotIn(OWNERS_PSQL, host.calls)
+
+    def test_user_list_one_short_refuses_before_snapshot_correction_or_owner_write(self) -> None:
+        front = frontend()
+        front.user_total = len(front.users) + 1
+        self.assert_short_read(front, len(front.users))
+
+    def test_knowledge_list_one_short_refuses_before_snapshot_correction_or_owner_write(self) -> None:
+        front = frontend()
+        front.knowledge_total = len(front.knowledge) + 1
+        self.assert_short_read(front, len(front.knowledge))
+
     def test_root_and_missing_key_fixes_follow_the_invoked_form(self) -> None:
         self.addCleanup(report.set_form_from_environment, os.environ.copy())
         for installed in (False, True):

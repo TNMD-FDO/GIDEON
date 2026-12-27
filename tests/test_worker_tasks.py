@@ -150,7 +150,7 @@ class RecoveryTask(unittest.TestCase):
             {tasks.VERIFY_TASK, tasks.RECOVERY_TASK, room.ROOM_TASK, fetch.FETCH_TASK,
              staging.STAGE_TASK, caselaw.CASELAW_TASK, agreement.AGREEMENT_TASK,
              lexical.LEXICAL_TASK, dense.DENSE_TASK, worker.OVERRULED_TASK, dupes.DUPES_TASK,
-             upload.UPLOAD_TASK, binding.BIND_TASK, binding.UNBIND_TASK, reconcile.RECONCILE_TASK},
+             upload.UPLOAD_TASK, binding.BIND_TASK, binding.UNBIND_TASK, binding.FILL_TASK, reconcile.RECONCILE_TASK},
         )
         reading = app.tasks[room.ROOM_TASK]
         self.assertEqual(reading.queue, tasks.RECOVERY_QUEUE)
@@ -204,9 +204,13 @@ class RecoveryTask(unittest.TestCase):
         self.assertIsNone(uploaded.retry_strategy)
         self.assertIs(uploaded.func, tasks.upload)
         self.assertFalse(inspect.iscoroutinefunction(tasks.upload))
-        for name, function in ((binding.BIND_TASK, tasks.bind), (binding.UNBIND_TASK, tasks.unbind)):
+        for name, function, priority in (
+            (binding.BIND_TASK, tasks.bind, binding.BINDING_PRIORITY),
+            (binding.UNBIND_TASK, tasks.unbind, binding.BINDING_PRIORITY),
+            (binding.FILL_TASK, tasks.fill, binding.FILL_PRIORITY),
+        ):
             registered_binding = app.tasks[name]
-            self.assertEqual((registered_binding.queue, registered_binding.priority), (binding.BINDING_QUEUE, binding.BINDING_PRIORITY))
+            self.assertEqual((registered_binding.queue, registered_binding.priority), (binding.BINDING_QUEUE, priority))
             self.assertTrue(registered_binding.pass_context)
             self.assertIsNone(registered_binding.queueing_lock)
             self.assertIsNone(registered_binding.retry_strategy)

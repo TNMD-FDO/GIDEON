@@ -230,6 +230,8 @@ def _registered_artifacts() -> tuple[Artifact, ...]:
         AnnouncementsSyncTimerArtifact,
         ArchivePushServiceArtifact,
         ArchivePushTimerArtifact,
+        AttentionCountServiceArtifact,
+        AttentionCountTimerArtifact,
         BackupServiceArtifact,
         BackupTimerArtifact,
         DrillRetryServiceArtifact,
@@ -317,6 +319,8 @@ def _registered_artifacts() -> tuple[Artifact, ...]:
         RetentionSweepTimerArtifact(),
         AnnouncementsSyncServiceArtifact(),
         AnnouncementsSyncTimerArtifact(),
+        AttentionCountServiceArtifact(),
+        AttentionCountTimerArtifact(),
         DcgmCountersArtifact,
     )
 

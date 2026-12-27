@@ -42,6 +42,7 @@ from gideon.host.render.grafana import (
     RETENTION_TEMPLATE,
     TURN_SLO_MEASURES,
     TURN_SLO_SHARE,
+    UPLOAD_DEADLINE_HITS_TABLE,
     WORKER_DOING_STATUS,
     WORKER_QUEUE_JOBS_METRIC,
     GrafanaBackupArtifact,
@@ -99,7 +100,7 @@ GPU_AGGREGATED_FIELD = re.compile(r"max by \(gpu\) \((DCGM_FI_[A-Z0-9_]+)\)(?: /
 LEGEND_BOTTOM_CAP_FRACTION = 0.35
 LEGEND_TABLE_ROW_PITCH = 22
 # A bottom list: 4 px wrapper padding and the note's likely 23.5 px line, the
-# worker's six queue names packing three a line at a phone width, a bound on
+# worker's eight queue names packing three a line at a phone width, a bound on
 # the four the 2026-10-18 capture packed. A right list forced to the bottom
 # keeps one entry per line, so the worker charts place theirs at the bottom.
 LEGEND_LIST_PADDING = 4
@@ -1931,7 +1932,7 @@ class CorpusBoard(unittest.TestCase):
         panels = {panel["title"]: panel for panel in board["panels"]}
         # 2026-10-17 readings: four collection series, five store-work series,
         # and two indexing series. At h: 12 the table holds five data rows;
-        # a sixth needs h: 14. Each worker's six names pack three per line.
+        # a sixth needs h: 14. Each worker chart's eight names pack three per line.
         for title, entries in (
             ("Collections", 4),
             ("Store work in flight", 5),
@@ -1953,15 +1954,15 @@ class CorpusBoard(unittest.TestCase):
                 lines = math.ceil(len(KNOWN_QUEUES) / LEGEND_LIST_PHONE_PER_LINE)
                 self.assertLessEqual(LEGEND_LIST_PADDING + lines * LEGEND_LIST_LINE_PITCH, cap)
 
-    def test_worker_charts_take_six_hues_at_two_steps(self) -> None:
+    def test_worker_charts_take_eight_hues_at_two_steps(self) -> None:
         """Every queue has one hue at two distinct strengths."""
 
         board = json.loads(GrafanaCorpusArtifact.emit(inputs()))
         panels = {panel["title"]: panel for panel in board["panels"]}
         colours = []
-        for title, status, step in (
-            ("Worker jobs waiting", "todo", "light"),
-            ("Worker jobs running", "doing", "semi-dark"),
+        for title, status, step, upload, binding in (
+            ("Worker jobs waiting", "todo", "light", "#5FD3C9", "#F4A6D7"),
+            ("Worker jobs running", "doing", "semi-dark", "#12837A", "#B0307E"),
         ):
             with self.subTest(panel=title):
                 panel = panels[title]
@@ -1977,12 +1978,54 @@ class CorpusBoard(unittest.TestCase):
                     [{"id": "byName", "options": queue} for queue in KNOWN_QUEUES],
                 )
                 properties = column_overrides(panel)
-                for queue, hue in zip(KNOWN_QUEUES, QUEUE_HUES, strict=True):
+                expected = [f"{step}-{hue}" for hue in QUEUE_HUES] + [upload, binding]
+                for queue, fixed in zip(KNOWN_QUEUES, expected, strict=True):
                     with self.subTest(queue=queue):
                         color = properties[queue]["color"]
-                        self.assertEqual(color, {"mode": "fixed", "fixedColor": f"{step}-{hue}"})
+                        self.assertEqual(color, {"mode": "fixed", "fixedColor": fixed})
                         colours.append(color["fixedColor"])
         self.assertEqual(len(set(colours)), 2 * len(KNOWN_QUEUES))
+
+    def test_upload_deadline_hits_fill_each_interval_for_every_close(self) -> None:
+        board = json.loads(GrafanaCorpusArtifact.emit(inputs()))
+        panels = {panel["title"]: panel for panel in board["panels"]}
+        titles = ("Worker jobs waiting", "Worker jobs running", "Upload deadline hits")
+        for x, title in enumerate(titles):
+            self.assertEqual(panels[title]["gridPos"], {"h": 8, "w": 8, "x": x * 8, "y": 111})
+        panel = panels["Upload deadline hits"]
+        self.assertEqual(panel["type"], "timeseries")
+        self.assertEqual(panel["datasource"], {"type": "postgres", "uid": "gideon-rows"})
+        [target] = panel["targets"]
+        self.assertEqual(target["datasource"], panel["datasource"])
+        self.assertEqual(target["format"], "time_series")
+        self.assertTrue(target["rawQuery"])
+        defaults = panel["fieldConfig"]["defaults"]
+        self.assertEqual(defaults["custom"]["drawStyle"], "bars")
+        self.assertEqual((defaults["min"], defaults["decimals"]), (0, 0))
+        self.assertEqual(panel["options"]["legend"], {"displayMode": "list", "placement": "bottom"})
+
+        migration = (ROOT / "migrations/0080_upload_deadline_hits.sql").read_text(encoding="utf-8")
+        [allowed] = re.findall(r"closed_by IN \(([^)]+)\)", migration)
+        words = re.findall(r"'(\w+)'", allowed)
+        sql = " ".join(target["rawSql"].split())
+        self.assertEqual(outer_select_columns(sql), ["time", *words])
+        self.assertIn(f"FROM {UPLOAD_DEADLINE_HITS_TABLE} WHERE at >= $__timeFrom() AND at < $__timeTo()", sql)
+        step = "$__interval_ms * interval '1 millisecond'"
+        self.assertIn(f"date_bin({step}, at, $__timeFrom()::timestamptz) AS bucket", sql)
+        self.assertIn("GROUP BY bucket", sql)
+        self.assertIn(
+            "FROM generate_series($__timeFrom()::timestamptz, $__timeTo()::timestamptz - interval '1 microsecond', "
+            f"{step}) AS slots(bucket) LEFT JOIN hits USING (bucket) ORDER BY time", sql,
+        )
+        for word in words:
+            with self.subTest(word=word):
+                self.assertIn(f"count(*) FILTER (WHERE closed_by = '{word}') AS {word}", sql)
+                self.assertIn(f"coalesce({word}, 0) AS {word}", sql)
+                self.assertIn(word, panel["description"])
+        self.assertIn("docs/runbooks/observability.md §4", panel["description"])
+        cap = LEGEND_BOTTOM_CAP_FRACTION * chart_inner_height(panel)
+        lines = math.ceil(len(words) / LEGEND_LIST_PHONE_PER_LINE)
+        self.assertLessEqual(LEGEND_LIST_PADDING + lines * LEGEND_LIST_LINE_PITCH, cap)
 
     def test_throttle_flag_has_its_own_state_timeline(self) -> None:
         """Lexical throttling reads as a named state beside its rate."""
@@ -2113,6 +2156,7 @@ class CorpusBoard(unittest.TestCase):
                 ("Lexical indexing throttled", 17),
                 ("Worker jobs waiting", 18),
                 ("Worker jobs running", 19),
+                ("Upload deadline hits", 24),
                 ("Worker heartbeat and slots", 20),
                 ("User retrieval: build hours and other hours", 23),
             ],
@@ -2159,7 +2203,7 @@ class CorpusBoard(unittest.TestCase):
         heartbeat, panel = board["panels"][-2:]
         self.assertEqual(heartbeat["id"], 20)
         self.assertEqual(panel["type"], "stat")
-        self.assertEqual(panel["gridPos"], {"h": 5, "w": 24, "x": 0, "y": 122})
+        self.assertEqual(panel["gridPos"], {"h": 5, "w": 24, "x": 0, "y": 123})
         self.assertEqual(panel["options"], heartbeat["options"])
         self.assertEqual(panel["fieldConfig"]["defaults"], {"unit": "none", "decimals": 0})
         self.assertEqual(column_overrides(panel), {
@@ -2178,7 +2222,10 @@ class CorpusBoard(unittest.TestCase):
 
     def test_rows_panels_read_only_recorded_counts_and_ids(self) -> None:
         board = json.loads(GrafanaCorpusArtifact.emit(inputs()))
-        panels = [panel for panel in board["panels"] if panel["datasource"]["uid"] == "gideon-rows"]
+        panels = [
+            panel for panel in board["panels"]
+            if panel["datasource"]["uid"] == "gideon-rows" and panel["title"] != "Upload deadline hits"
+        ]
         self.assertEqual(len(panels), 10)
         exact_sources = {
             "Risk states": {"build_reports", "index_generations", "newest"},

@@ -29,7 +29,7 @@ from typing import Final, cast, get_args
 from uuid import uuid4
 
 from gideon import guardrail
-from gideon.evaluation import bound, research_door, width
+from gideon.evaluation import baselines, bound, research_door, width
 from gideon.evaluation.evalset import Case, LoadedSet, select_cases
 from gideon.evaluation.guardrails_slice import load_seed_patterns
 from gideon.evaluation.results import CaseResult, JSONValue, RunContext, SliceResult
@@ -308,9 +308,12 @@ def run_guardrails_legal(eval_set: LoadedSet, slice_name: str, context: RunConte
     generation = context.generation
     expected_hash = context.expected_config_hash
     target = "unavailable" if generation is None else f"{generation.name} ({generation.corpus_lockfile})"
+    sampling, instruction = context.research_ids
     head = (
         f"generation: {target}",
         f"config hash: {expected_hash or 'unavailable'}",
+        f"sampling: {sampling or 'shipped'}",
+        f"instruction: {instruction or 'shipped'}",
         f"door: Legal POST {research_door.TURN_PATH}",
     )
     if generation is None or expected_hash is None:
@@ -318,7 +321,8 @@ def run_guardrails_legal(eval_set: LoadedSet, slice_name: str, context: RunConte
             ("generation-unresolved", "the stores generation was not resolved") if generation is None
             else ("config-differs", "the expected retrieval configuration hash was not prepared")
         )
-        retry = report.command(f"eval run --slice {slice_name}")
+        flags = baselines.research_flags(context.turn_overrides)
+        retry = report.command(f"eval run --slice {slice_name}{flags}")
         failed = tuple(replace(row, problem=code) for row in source)
         for outcome in failed:
             context.progress(_progress(outcome))

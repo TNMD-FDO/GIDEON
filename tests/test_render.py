@@ -167,6 +167,7 @@ from gideon.host.render.services.model_server import (
 )
 from gideon.host.render.services.node_exporter import (
     BUILD_BOX_UNIT_PATTERN,
+    TEXTFILE_DIRECTORY,
     UNIT_PATTERN,
 )
 from gideon.host.render.services.open_webui import OWUI_COMMAND
@@ -176,6 +177,7 @@ from gideon.host.render.yamlout import dump_fragment
 from gideon.host.site import SiteConfig, load_site, load_site_text
 from gideon.host.steps.site_dirs import _DIR_MODES
 from gideon.host.sysio import Command, PathLike, RealHost
+from gideon.status import record
 from tools.exportboundary import absent_from_export, is_excluded
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -551,6 +553,8 @@ class Registry(unittest.TestCase):
                 "systemd/gideon-retention-sweep.timer",
                 "systemd/gideon-announcements-sync.service",
                 "systemd/gideon-announcements-sync.timer",
+                "systemd/gideon-attention-count.service",
+                "systemd/gideon-attention-count.timer",
                 DCGM_COUNTERS_PATH,
             ],
         )
@@ -625,6 +629,18 @@ class Registry(unittest.TestCase):
 
 
 class Compose(unittest.TestCase):
+    def test_node_exporter_reads_the_status_directory_through_the_host_mount(self) -> None:
+        self.assertEqual(TEXTFILE_DIRECTORY, f"/host{record.DIRECTORY}")
+        for name, site_path, no_gpu, build_box in FIXTURE_CASES:
+            with self.subTest(host=name):
+                rendered_inputs = inputs(site_path, no_gpu=no_gpu, build_box=build_box)
+                exporter = yaml.safe_load(ComposeArtifact().emit(rendered_inputs))["services"]["node-exporter"]
+                self.assertIn("/:/host:ro,rslave", exporter["volumes"])
+                self.assertEqual(
+                    [arg for arg in exporter["command"] if arg.startswith("--collector.textfile.directory=")],
+                    [f"--collector.textfile.directory={TEXTFILE_DIRECTORY}"],
+                )
+
     def test_namespace_has_no_service_fragment_re_exports(self) -> None:
         source = (ROOT / "gideon/host/render/compose.py").read_text()
         for node in ast.walk(ast.parse(source)):
@@ -2199,6 +2215,45 @@ class Core(unittest.TestCase):
                     self.assertEqual(unit.mode, 0o644)
                     self.assertFalse(unit.secret)
 
+    def test_attention_count_records_status_every_minute_on_every_host_kind(self) -> None:
+        self.assertEqual(systemd.ATTENTION_COUNT_CALENDAR, "*-*-* *:*:00")
+        self.assertGreater(systemd.ATTENTION_COUNT_TIMEOUT_START_SECONDS, 0)
+        self.assertLess(systemd.ATTENTION_COUNT_TIMEOUT_START_SECONDS, 60)
+        for name, site_path, no_gpu, build_box in FIXTURE_CASES:
+            with self.subTest(host=name):
+                rendered_inputs = inputs(
+                    site_path, no_gpu=no_gpu, build_box=build_box, checkout="/srv/gideon",
+                )
+                rendered = render_all(rendered_inputs)
+                service_file = rendered.by_path["systemd/gideon-attention-count.service"]
+                timer_file = rendered.by_path["systemd/gideon-attention-count.timer"]
+                service = service_file.content.splitlines()
+                timer = timer_file.content.splitlines()
+                for line in (
+                    "Requires=docker.service", "After=docker.service network-online.target",
+                    "Wants=network-online.target", "Type=oneshot", "WorkingDirectory=/srv/gideon",
+                    f"TimeoutStartSec={systemd.ATTENTION_COUNT_TIMEOUT_START_SECONDS}",
+                    "StandardOutput=journal", "StandardError=journal",
+                ):
+                    self.assertIn(line, service)
+                self.assertEqual(
+                    [line for line in service if line.startswith("ExecStart=")],
+                    ["ExecStart=/usr/bin/python3 -B -m gideon status --record"],
+                )
+                self.assertTrue(any(line.startswith("#") and "root-owned __pycache__" in line for line in service))
+                self.assertEqual(
+                    [line for line in timer if line.startswith(("OnCalendar=", "AccuracySec=", "Persistent="))],
+                    [
+                        f"OnCalendar={systemd.ATTENTION_COUNT_CALENDAR} {rendered_inputs.site.office.timezone}",
+                        "AccuracySec=1s", "Persistent=false",
+                    ],
+                )
+                self.assertIn("WantedBy=timers.target", timer)
+                for unit in (service_file, timer_file):
+                    self.assertEqual(unit.owners, ())
+                    self.assertEqual(unit.mode, 0o644)
+                    self.assertFalse(unit.secret)
+
     def test_no_rendered_unit_starts_a_corpus_act(self) -> None:
         forbidden = ("corpus cut", "corpus install", "index build", "index promote")
         for name, site_path, no_gpu, build_box in FIXTURE_CASES:
@@ -2316,6 +2371,8 @@ class Core(unittest.TestCase):
                 "systemd/gideon-retention-sweep.timer",
                 "systemd/gideon-announcements-sync.service",
                 "systemd/gideon-announcements-sync.timer",
+                "systemd/gideon-attention-count.service",
+                "systemd/gideon-attention-count.timer",
                 DCGM_COUNTERS_PATH,
             },
         )

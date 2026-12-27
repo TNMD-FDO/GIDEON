@@ -167,6 +167,10 @@ On a host that is not the build box but whose `gideon-registry` is still active,
 - `Secrets:` says either *the secrets on disk are the set's*, for a restore on the box that made the set, or *not the set's (a rebuilt box)*. In the latter case, decrypt the tarball with the office's age identity: `age -d -i <identity file kept off-box> <set>/secrets.tar.age | tar -x -C /etc/gideon`.
 - `Next:` lines, one command each, in order: `gideon apply`, then `gideon index build <collection> --lockfile <label>` for each generation the restore sent back to `building`, `gideon index promote <generation>` for each of those that was live, and `gideon backup run --full`.
 
+**After every restore, before apply**, run `gideon host provision --only disk-layout` and then `gideon host provision --only roots-wall`. An older set can restore the frontend's uploads directory with mode 0755. The first command restores root ownership and mode 0700. The second checks access under both roots without changing them.
+
+After `gideon restore --from target`, check the `stores:` row for the directories it removed. If a `backup-staging.fetch-<label>` or `backup-staging.replaced-<label>` directory remains, close it to other accounts. Keep the replaced copy until you verify recovery. Once verified, remove both directories or leave them closed. An open directory fails `roots-wall`. Follow [docs/runbooks/install-upgrade.md §4](install-upgrade.md#4-re-runs-and-refusals) and repeat the check.
+
 For the content-addressed store, restore compares the set's pinned listing with the live names and adds only objects the live store lacks, hashing each object it adds against its name. It never replaces a live object of that name, even when its size differs, and never deletes a live object. The `files:` row reports `data-bulk-cas: added N object(s), M left out`.
 
 A point-in-time restore past the chosen set's archive boundary also adds missing objects from the newest complete set in the same source that pins this store. If neither set pins the root, restore prints `data-bulk-cas: the set predates this root; the live store is left as it is` and runs no store copy.
@@ -250,7 +254,7 @@ This sequence rebuilds GIDEON on a replacement box from an off-box snapshot, and
 
    A `pre-restore-<ts>` set an earlier release took records an `archive_through` before its own backup's stop, so a restore of it ends recovery before consistency. Restore it only after its manifest's `archive_through` is corrected by hand to an instant after that backup's stop, as `pgbackrest info` prints it, and before the set's boundary commit, with the original manifest kept beside it.
 5. Decrypt the set's tarball over the fresh secrets with the **old** identity from the password manager, because the restored databases carry the old role passwords and the old secrets must be back before anything connects.
-6. Run `gideon apply`, then any `gideon index build` and `gideon index promote` the restore's `Next:` lines name, followed by `gideon backup run --full` and then `gideon backup drill`.
+6. Run the two provision commands in §4 before `gideon apply`, then any `gideon index build` and `gideon index promote` the restore's `Next:` lines name, followed by `gideon backup run --full` and then `gideon backup drill`.
 
 For the corpus's court coverage after these steps, follow `docs/runbooks/release-files.md §11`.
 

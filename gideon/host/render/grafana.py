@@ -82,10 +82,12 @@ API_RULE_TEMPLATE: Final = "grafana/provisioning/alerting/api-probe-rule.yaml.tm
 TURN_RULES_TEMPLATE: Final = "grafana/provisioning/alerting/turn-rules.yaml.tmpl"
 NIGHTLY_RULE_TEMPLATE: Final = "grafana/provisioning/alerting/nightly-run-rules.yaml.tmpl"
 ARCHIVE_RULE_TEMPLATE: Final = "grafana/provisioning/alerting/archive-push-rule.yaml.tmpl"
+MATTER_RULE_TEMPLATE: Final = "grafana/provisioning/alerting/matter-unowned-rule.yaml.tmpl"
 UPSTREAM_RULE_TEMPLATE: Final = "grafana/provisioning/alerting/upstream-watch-rule.yaml.tmpl"
 UPSTREAM_DELETE_TEMPLATE: Final = "grafana/provisioning/alerting/upstream-watch-delete.yaml.tmpl"
 UPSTREAM_RULE_UID: Final = "gideon-upstream-watch-notice"
 CONFLICTS_WALL_RULE_TEMPLATE: Final = "grafana/provisioning/alerting/conflicts-wall-rule.yaml.tmpl"
+UPLOAD_RULE_TEMPLATE: Final = "grafana/provisioning/alerting/upload-deadline-rule.yaml.tmpl"
 # The local break-glass administrator; the password is the generated
 # print-once secret `grafana_admin_password`.
 GRAFANA_ADMIN_USER: Final = "grafana-admin"
@@ -196,6 +198,10 @@ INCIDENT_REPEAT: Final = "8d"
 NOTIFICATION_LOG_RETENTION: Final = "8d"
 # exempt: schedule — a starting value for how long a conflicts-wall incident fires.
 INCIDENT_WINDOW_DAYS: Final = 7
+UPLOAD_DEADLINE_HITS_TABLE: Final = "upload_deadline_hits"
+# exempt: sampling window, longer than E74's deadline so an immediate retry
+# that hits the deadline again extends the same page.
+UPLOAD_DEADLINE_WINDOW_MINUTES: Final = 60
 # Matches the kind written by the turn service.
 CONFLICTS_WALL_DENIAL_KIND: Final = "conflicts_wall_denial"
 # The frontend creates knowledge-base ids with str(uuid4()).
@@ -227,6 +233,11 @@ TURN_SLO_PENDING_PERIOD: Final = "15m"
 # Matches the worker metrics series and its running status.
 WORKER_QUEUE_JOBS_METRIC: Final = "gideon_worker_queue_jobs"
 WORKER_DOING_STATUS: Final = "doing"
+# Copies of worker/metrics.py's runs counter and worker/reconcile.py's outcome for a read with no dropped rows.
+RECONCILE_RUNS_METRIC: Final = "gideon_worker_reconcile_runs_total"
+RECONCILE_COMPLETE_OUTCOME: Final = "complete"
+# exempt: sampling window matching the other liveness pages, 20 missed reads at E86's interval.
+RECONCILE_WINDOW_MINUTES: Final = 10
 # Matches the turn service's count and the labels for an unavailable live generation.
 TURNS_METRIC: Final = "gideon_turn_turns_total"
 TURN_FAILED_OUTCOME: Final = "failed"
@@ -463,9 +474,11 @@ class GrafanaRulesArtifact(Artifact):
         TURN_RULES_TEMPLATE,
         NIGHTLY_RULE_TEMPLATE,
         ARCHIVE_RULE_TEMPLATE,
+        MATTER_RULE_TEMPLATE,
         UPSTREAM_RULE_TEMPLATE,
         UPSTREAM_DELETE_TEMPLATE,
         CONFLICTS_WALL_RULE_TEMPLATE,
+        UPLOAD_RULE_TEMPLATE,
         PROFILE_FLOOR_RULE_TEMPLATE,
     )
 
@@ -480,8 +493,11 @@ class GrafanaRulesArtifact(Artifact):
         # still has a series.
         # The upstream rule belongs to the build box. Other hosts delete it
         # explicitly because file provisioning retains omitted rules.
+        # Every host records matters and reconciles their owners, so each renders the matter rule.
         # The incident rule renders where gideon-api does since only its turns write the rows.
+        # Every host has the worker and the hits table. Without gideon-api no upload opens and the count is zero.
         # Timer unit failed covers rendered timer services without their own failure page.
+        # The same reconcile rule covers every host since each runs the worker and the frontend.
         # Target down's exclusion of the engine job is one text on every host,
         # inert where no engine job exists.
         driver = inputs.lock.driver.tested
@@ -591,6 +607,10 @@ class GrafanaRulesArtifact(Artifact):
             if inputs.build_box
             else ""
         )
+        matter_rules = substitute_template(
+            inputs, MATTER_RULE_TEMPLATE,
+            {"timezone": inputs.site.office.timezone.replace("'", "''")},
+        ).removesuffix("\n")
         incident_rules = (
             substitute_template(
                 inputs,
@@ -604,6 +624,14 @@ class GrafanaRulesArtifact(Artifact):
             if api_enabled(inputs.no_gpu)
             else ""
         )
+        upload_rules = substitute_template(
+            inputs,
+            UPLOAD_RULE_TEMPLATE,
+            {
+                "upload_deadline_hits_table": UPLOAD_DEADLINE_HITS_TABLE,
+                "upload_deadline_window_minutes": UPLOAD_DEADLINE_WINDOW_MINUTES,
+            },
+        ).removesuffix("\n")
         rules = substitute_template(
             inputs,
             RULES_TEMPLATE,
@@ -617,6 +645,11 @@ class GrafanaRulesArtifact(Artifact):
                 "timer_failure_units": "|".join(_timer_failure_units(inputs)),
                 "timer_failed_window": TIMER_FAILED_WINDOW,
                 "timer_inactive_window": TIMER_INACTIVE_WINDOW,
+                "reconcile_runs_metric": RECONCILE_RUNS_METRIC,
+                "worker_job": WORKER_JOB_NAME,
+                "reconcile_complete_outcome": RECONCILE_COMPLETE_OUTCOME,
+                "reconcile_window_minutes": RECONCILE_WINDOW_MINUTES,
+                "reconcile_window_seconds": RECONCILE_WINDOW_MINUTES * 60,
                 "search_rules": search_rule,
                 "api_rules": api_rule,
                 "turn_rules": turn_rules,
@@ -625,7 +658,9 @@ class GrafanaRulesArtifact(Artifact):
                 "upstream_rules": upstream_rules,
                 "nightly_rules": nightly_rules,
                 "archive_rules": archive_rules,
+                "matter_rules": matter_rules,
                 "incident_rules": incident_rules,
+                "upload_rules": upload_rules,
                 "engine_job": ENGINE_JOB_NAME,
                 "opensearch_job": OPENSEARCH_JOB_NAME,
             },

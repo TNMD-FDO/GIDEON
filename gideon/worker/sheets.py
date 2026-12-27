@@ -32,6 +32,8 @@ def _cell_attrs(cell: table.CellSpan) -> dict[str, JSONValue]:
     }
     if cell.formula:
         attrs["formula"] = True
+    if cell.stored is not None:
+        attrs["formatted"] = True
     if cell.hidden:
         attrs["hidden"] = True
     if cell.merged_range is not None:

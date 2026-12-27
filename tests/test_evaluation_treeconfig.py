@@ -5,6 +5,7 @@ import json
 import subprocess
 import sys
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import get_args
@@ -43,6 +44,39 @@ class Readers(unittest.TestCase):
                         effective["query_plan"],
                     )
                     self.assertEqual(treeconfig.InProcessReader().read(request), expected)
+
+    def test_in_process_hashes_the_named_instruction_with_the_other_research_settings(self) -> None:
+        candidate = "legal-instruction-fictitious@1"
+        request = treeconfig.Request(None, True, 2, SAMPLING_IDS[-1], instruction=candidate)
+        retrieval = effective_config(request.overrides, reranker=request.reranker)
+        assert not isinstance(retrieval, OverrideRefusal)
+        research = effective_research_config(2, sampling=request.sampling, instruction=candidate)
+        self.assertEqual(treeconfig.IN_PROCESS.read(request), treeconfig.Answer(
+            turn_hash(retrieval, research), retrieval["query_plan"],
+        ))
+
+    def test_wire_preserves_the_four_key_bytes_and_appends_only_a_named_instruction(self) -> None:
+        self.reply(f"{HASH} on\n".encode())
+        request = treeconfig.Request(None, False)
+        original = b'{"overrides":null,"reranker":false,"thinking_budget":null,"sampling":null}'
+        self.assertEqual(self.reader.read(request), treeconfig.Answer(HASH, "on"))
+        self.assertEqual(self.host.run_bounded.call_args.kwargs["input"], original)
+        candidate = "legal-instruction-fictitious@1"
+        self.assertEqual(self.reader.read(replace(request, instruction=candidate)), treeconfig.Answer(HASH, "on"))
+        self.assertEqual(self.host.run_bounded.call_count, 2)
+        self.assertEqual(json.loads(self.host.run_bounded.call_args.kwargs["input"]), {
+            **json.loads(original), "instruction": candidate,
+        })
+
+    def test_older_tree_refusing_a_named_instruction_reports_the_read_problem_and_fix(self) -> None:
+        self.reply(b"", code=2)
+        result = self.reader.read(replace(self.request, instruction="legal-instruction-fictitious@1"))
+        self.assertIsInstance(result, Problem)
+        assert isinstance(result, Problem)
+        self.assertIn("exited 2", result.problem)
+        self.assertIn("onto main", result.fix)
+        self.assertIn("converge", result.fix.lower())
+        self.host.run_bounded.assert_called_once()
 
     def test_wire_answers_and_exact_child_request(self) -> None:
         self.assertEqual(set(get_args(treeconfig.RefusalState.__value__)),

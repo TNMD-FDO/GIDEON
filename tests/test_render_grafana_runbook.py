@@ -17,6 +17,7 @@ from gideon.host.render.grafana import (
     AUDIT_UNCONFIRMED_WINDOW_MINUTES,
     INCIDENT_REPEAT,
     INCIDENT_WINDOW_DAYS,
+    RECONCILE_WINDOW_MINUTES,
     TURN_SLO_MEASURES,
     GrafanaContactPointsArtifact,
     GrafanaCorpusArtifact,
@@ -29,6 +30,7 @@ from gideon.host.render.prometheus import PrometheusConfigArtifact
 from gideon.host.render.searxng import search_enabled
 from gideon.host.render.systemd import PROPOSALS_TALLY_CALENDAR
 from gideon.turn import caller, denial, measures
+from gideon.worker import reconcile
 
 OBSERVABILITY_RUNBOOK = ROOT / "docs/runbooks/observability.md"
 TILE_TABLE_HEADING = "### The tiles on *Services and probes*"
@@ -550,6 +552,29 @@ class RuleTable(unittest.TestCase):
         title_sets = {frozenset(rule.title for rule in render.rules) for render in self.renders}
         self.assertEqual(len(title_sets), 5)
         self.assertEqual(rule_table_findings(self.rows, self.renders), ())
+
+    def test_reconcile_row_and_evaluation_match_the_worker_and_rule(self) -> None:
+        groups = yaml.safe_load(GrafanaRulesArtifact().emit(inputs()))["groups"]
+        titles = {rule["uid"]: rule["title"] for group in groups for rule in group["rules"]}
+        title = titles["gideon-frontend-reconcile-stalled"]
+        text = OBSERVABILITY_RUNBOOK.read_text(encoding="utf-8")
+        rows, findings = markdown_table(text, SECTION_FOUR_HEADING)
+        self.assertEqual(findings, ())
+        _, fires_when, action = next(row.cells for row in rows if row.cells[0] == f"`{title}`")
+        self.assertIn(f"{RECONCILE_WINDOW_MINUTES} minutes", fires_when)
+        self.assertIn("`partial`", fires_when)
+        for reason in reconcile.RECONCILE_FAILURE_REASONS:
+            self.assertIn(f"`{reason}`", action)
+        self.assertIn("`gideon apply`", action)
+        self.assertIn(f"`{titles['gideon-postgres-down']}`", action)
+
+        section = text.split("## 7. ", 1)[1].split("\n## ", 1)[0]
+        [item] = [
+            line for line in section.splitlines()
+            if re.match(rf"^\d+\. \*\*{re.escape(title)}\.\*\* ", line)
+        ]
+        self.assertIn("`POST /api/v1/eval`", item)
+        self.assertIn("sends no page", item)
 
     def test_conflicts_wall_incident_row_matches_reasons_window_and_repeat(self) -> None:
         groups = yaml.safe_load(GrafanaRulesArtifact().emit(inputs()))["groups"]

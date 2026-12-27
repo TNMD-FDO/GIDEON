@@ -27,6 +27,7 @@ from gideon.host import (
     derivedstores,
     keptturns,
     secrets,
+    sessionadapter,
     sessionhook,
     stores,
 )
@@ -53,7 +54,7 @@ from gideon.host.render.services.open_webui import OpenWebuiService
 from gideon.host.render.services.postgres import PostgresService
 from gideon.host.render.worker import METRICS_SECRET_NAME, WORKER_SECRET_NAME
 from gideon.host.steps import command as command_step
-from gideon.host.steps import devwrappers, disk, services, site_dirs
+from gideon.host.steps import devwrappers, disk, services, session, site_dirs
 from gideon.improvement import candidatesfile, review
 from tools.cistack import program
 
@@ -165,6 +166,23 @@ class DecisionTests(unittest.TestCase):
             for payload in cases:
                 with self.subTest(expected=expected, payload=payload):
                     self.assertEqual(self.decision(payload), expected)
+
+    def test_mcp_servers(self) -> None:
+        self.check_rule("mcp-server", refused=[
+            call("mcp__fictitious__lookup", {"command": "pwd"}),
+            call("mcp__plugin_example_fictitious__lookup", {}),
+            call("mcp____lookup", {}),
+            call("mcp__fictitious", {}),
+            call("FutureMCPTool", {}),
+        ], allowed=[call("FictitiousTool", {"server": "fictitious"})])
+        for tool in ("ListMcpResourcesTool", "ReadMcpResourceTool", "ReadMcpResourceDirTool", "McpTaskCheck"):
+            self.check_rule("mcp-server", refused=[
+                call(tool, {"server": "fictitious"}),
+                call(tool, {}),
+                call(tool, {"server": ""}),
+                call(tool, {"server": ["fictitious"]}),
+            ], allowed=[])
+        self.assertEqual(self.decision(call("FictitiousTool", {"path": sessionhook.DRILL_ROOT})), "data-path")
 
     def test_search_patterns_and_glob_tails(self) -> None:
         drill_root = sessionhook.DRILL_ROOT
@@ -1741,7 +1759,39 @@ class DecisionTests(unittest.TestCase):
         self.assertIsNone(sessionhook.decide(command(f"stat fictitious-{{{allowed_choices}}}"), resolve=resolve))
 
 
+class ListedServerTests(unittest.TestCase):
+    @patch.object(sessionhook, "MCP_SERVERS", frozenset({"fictitious"}))
+    def test_exact_server_name_still_subject_to_path_rules(self) -> None:
+        for server, expected in (
+            ("fictitious", None),
+            ("another", "mcp-server"),
+            ("fictitious-extra", "mcp-server"),
+            ("Fictitious", "mcp-server"),
+        ):
+            self.check_call(f"mcp__{server}__lookup", {}, expected)
+            self.check_call("ReadMcpResourceTool", {"server": server}, expected)
+        self.check_call("mcp__fictitious__lookup", {"path": sessionhook.DRILL_ROOT}, "data-path")
+        self.check_call("ReadMcpResourceTool", {"server": "fictitious", "path": sessionhook.DRILL_ROOT}, "data-path")
+
+    def check_call(self, tool: str, inputs: dict[str, object], expected: str | None) -> None:
+        payload = call(tool, inputs)
+        event = {"tool": tool, "input": inputs, "sessionID": SESSION_ID, "directory": CWD}
+        for harness, translated in (
+            ("direct", payload),
+            ("codex", sessionadapter.translate("codex", payload)),
+            ("opencode", sessionadapter.translate("opencode", event)),
+        ):
+            with self.subTest(harness=harness, payload=payload):
+                self.assertEqual(sessionhook.decide(translated, resolve=resolve), expected)
+
+
 class OwnerTests(unittest.TestCase):
+    def test_release_mcp_list_starts_empty(self) -> None:
+        self.assertEqual(sessionhook.MCP_SERVERS, frozenset())
+
+    def test_proof_server_stays_unlisted(self) -> None:
+        self.assertNotIn(session._PROOF_SERVER, sessionhook.MCP_SERVERS)
+
     def test_reseed_family(self) -> None:
         self.assertEqual(sessionhook.FAMILY_ROOTS, (backupset.STAGING, sessionhook.OPENSEARCH_DATA_ROOT))
         self.assertEqual(sessionhook.OPENSEARCH_DATA_ROOT, opensearch.OPENSEARCH_DATA_ROOT)
@@ -2000,6 +2050,34 @@ class EntrypointTests(unittest.TestCase):
                             io_opened.assert_not_called()
                             os_opened.assert_not_called()
 
+    def test_mcp_refusal_shows_the_prefixed_server(self) -> None:
+        payload = call("mcp__fictitious__lookup", {})
+        with tempfile.TemporaryDirectory() as directory:
+            status, stdout, stderr = run_hook(json.dumps(payload), Path(directory) / "missing-log")
+        self.assertEqual((status, stdout), (2, ""))
+        self.assertIn("(mcp-server): This call reaches an MCP server the release's list does not name.", stderr)
+        self.assertIn("It matched fictitious.", stderr)
+        self.assertIn(sessionhook._MCP_FIX, stderr)
+        self.assertNotIn(sessionhook._FIX, stderr)
+
+    def test_mcp_refusal_and_journal_omit_the_carried_server(self) -> None:
+        payload = call("ReadMcpResourceTool!", {"server": "fictitious-private-marker"})
+        with tempfile.TemporaryDirectory() as directory, patch.object(sessionhook.socket, "socket") as factory:
+            journal = Path(directory) / "log"
+            sender = factory.return_value.__enter__.return_value
+            sender.sendto.side_effect = lambda message, _address: len(message)
+            status, stdout, stderr = run_hook(json.dumps(payload), journal)
+            self.assertEqual((status, stdout), (2, ""))
+            self.assertIn("(mcp-server)", stderr)
+            self.assertNotIn("It matched", stderr)
+            self.assertNotIn("fictitious-private-marker", stderr)
+            sender.sendto.assert_called_once_with(
+                f"<13>{sessionhook.HOOK_IDENTIFIER}: session={SESSION_ID} tool=ReadMcpResourceTool rule=mcp-server".encode(
+                    "ascii",
+                ),
+                str(journal),
+            )
+
     def test_review_refusal_says_that_the_command_shows_user_text(self) -> None:
         path = review.COMMAND_PATH
         with tempfile.TemporaryDirectory() as directory:
@@ -2233,7 +2311,9 @@ class EntrypointTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             journal = Path(directory) / "missing-log"
             payload = command(f"stat {backupset.FRONTEND_UPLOADS}/fictitious-private")
-            for stdin in (json.dumps(payload), "not json"):
+            lookup = call("mcp__fictitious__lookup", {})
+            resource = call("ReadMcpResourceTool", {"server": "fictitious", "uri": "fictitious://example"})
+            for stdin in (json.dumps(payload), json.dumps(lookup), json.dumps(resource), "not json"):
                 with self.subTest(stdin=stdin):
                     self.assertEqual(run_hook(stdin, journal, seat=False), (0, "", ""))
 
@@ -2242,6 +2322,7 @@ class EntrypointTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             program = root / sessionhook.HOOK_IDENTIFIER
+            listed = root / "listed-hook"
             journal = root / "missing-log"
             # The copy uses a temporary socket and install home, so no box path is contacted.
             source = SOURCE.read_text(encoding="utf-8")
@@ -2257,26 +2338,36 @@ class EntrypointTests(unittest.TestCase):
                 source = source.replace(line, f"{name}: Final = {replacement!r}")
             program.write_text(source, encoding="utf-8")
             program.chmod(0o755)
-            for payload, expected in (
-                (read(str(root / "fictitious-public"), str(root)), 0),
-                (command(f"gideon {path}", str(root)), 2),
+            # A second copy lists one fictitious server, so the pass arm is held on the file too.
+            prefix = "MCP_SERVERS: Final[frozenset[str]] = "
+            declaration = prefix + "frozenset()"
+            self.assertEqual(source.splitlines().count(declaration), 1)
+            listed.write_text(source.replace(declaration, prefix + "frozenset({'fictitious'})"), encoding="utf-8")
+            listed.chmod(0o755)
+            lookup = call("mcp__fictitious__lookup", {}, str(root))
+            for hook, payload, expected, word in (
+                (program, read(str(root / "fictitious-public"), str(root)), None, ""),
+                (program, command(f"gideon {path}", str(root)), "review", path),
+                (program, lookup, "mcp-server", "fictitious"),
+                (listed, lookup, None, ""),
+                (listed, call("mcp__another__lookup", {}, str(root)), "mcp-server", "another"),
             ):
-                with self.subTest(expected=expected):
+                with self.subTest(hook=hook.name, payload=payload):
                     result = subprocess.run(
-                        [str(program)], input=json.dumps(payload), cwd=root,
+                        [str(hook)], input=json.dumps(payload), cwd=root,
                         capture_output=True, text=True, check=False,
                     )
-                    self.assertEqual(result.returncode, expected, result.stderr)
+                    self.assertEqual(result.returncode, 0 if expected is None else 2, result.stderr)
                     self.assertEqual(result.stdout, "")
-                    if expected == 0:
+                    if expected is None:
                         self.assertEqual(result.stderr, "")
                     else:
-                        self.assertIn("(review)", result.stderr)
-                        self.assertIn(f"It matched {path}.", result.stderr)
+                        self.assertIn(f"({expected})", result.stderr)
+                        self.assertIn(f"It matched {word}.", result.stderr)
                         self.assertIn("The journal line was not written.", result.stderr)
 
             # Run the same copied program with fictitious kernel and account database ids.
-            # Both callers differ from root and the temporary install home's owner.
+            # All three callers differ from root and the temporary install home's owner.
             sessions_uid = root.stat().st_uid + 1
             runner = """
 import os
@@ -2297,17 +2388,20 @@ def lookup(uid):
 with patch.object(os, "getuid", return_value=int(caller)), patch.object(pwd, "getpwuid", side_effect=lookup):
     runpy.run_path(program, run_name="__main__")
 """
-            payload = command(f"stat {backupset.FRONTEND_UPLOADS}/fictitious-private", str(root))
-            # The third caller's record cannot be read, so it is fenced.
-            for caller, expected in ((sessions_uid, 2), (sessions_uid + 1, 0), (sessions_uid + 2, 2)):
-                with self.subTest(caller=caller):
-                    result = subprocess.run(
-                        [sys.executable, "-I", "-c", runner, str(program), account, str(sessions_uid), str(caller)],
-                        input=json.dumps(payload), cwd=root, capture_output=True, text=True, check=False,
-                    )
-                    self.assertEqual(result.returncode, expected, result.stderr)
-                    self.assertEqual(result.stdout, "")
-                    if expected == 2:
-                        self.assertIn("(data-path)", result.stderr)
-                    else:
-                        self.assertEqual(result.stderr, "")
+            for payload, rule in (
+                (command(f"stat {backupset.FRONTEND_UPLOADS}/fictitious-private", str(root)), "data-path"),
+                (lookup, "mcp-server"),
+            ):
+                # The third caller's record cannot be read, so it is fenced.
+                for caller, expected_status in ((sessions_uid, 2), (sessions_uid + 1, 0), (sessions_uid + 2, 2)):
+                    with self.subTest(caller=caller, rule=rule):
+                        result = subprocess.run(
+                            [sys.executable, "-I", "-c", runner, str(program), account, str(sessions_uid), str(caller)],
+                            input=json.dumps(payload), cwd=root, capture_output=True, text=True, check=False,
+                        )
+                        self.assertEqual(result.returncode, expected_status, result.stderr)
+                        self.assertEqual(result.stdout, "")
+                        if expected_status == 2:
+                            self.assertIn(f"({rule})", result.stderr)
+                        else:
+                            self.assertEqual(result.stderr, "")

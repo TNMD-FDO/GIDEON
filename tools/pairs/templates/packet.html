@@ -1,0 +1,320 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>$TITLE</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --ink: #1d2329;
+      --muted: #5a6570;
+      --line: #d3d9df;
+      --soft: #f4f6f8;
+      --action: #1f5a8c;
+      --done: #23683f;
+    }
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body { margin: 0; color: var(--ink); font: 17px/1.55 system-ui, sans-serif; }
+    main { max-width: 76rem; margin: auto; padding: 1.5rem 1.25rem 3rem; overflow-wrap: anywhere; }
+    h1 { font-size: 1.9rem; line-height: 1.2; margin: 0 0 .4rem; }
+    h2 { font-size: 1.24rem; line-height: 1.4; margin: 0 0 1rem; }
+    h3, p { margin: 0 0 .6rem; }
+    .facts { display: flex; flex-wrap: wrap; gap: .4rem 1.6rem; border-block: 1px solid var(--line); padding: .7rem 0; }
+    .facts, .number { color: var(--muted); font-size: .95rem; }
+    aside { background: var(--soft); border-radius: 10px; padding: 1rem 1.3rem .5rem; }
+    section, footer { margin-top: 2rem; padding-top: 1.5rem; border-top: 1px solid var(--line); }
+    .cards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; }
+    @media (max-width: 48rem) { .cards { grid-template-columns: 1fr; } }
+    article { border: 1px solid var(--line); border-radius: 8px; padding: 1rem 1.2rem; }
+    article h3 { color: var(--action); }
+    .text, .question { white-space: pre-wrap; }
+    fieldset { min-width: 0; border: 0; margin: 1rem 0 0; padding: 0; }
+    legend { font-weight: 700; margin-bottom: .4rem; }
+    label { display: flex; align-items: baseline; gap: .5rem; cursor: pointer; padding: .35rem .6rem; border-radius: 6px; }
+    label:has(:checked) { background: var(--soft); color: var(--action); }
+    input { accent-color: var(--action); }
+    .preferences { display: flex; flex-wrap: wrap; gap: .5rem; }
+    .point { border-top: 1px solid var(--line); padding-top: 1rem; }
+    .point legend { color: var(--action); }
+    .point label { display: inline-flex; border: 1px solid var(--line); margin-right: .4rem; }
+    details { margin: .5rem 0; padding: .45rem .65rem; background: var(--soft); border-radius: 6px; }
+    summary { color: var(--action); cursor: pointer; }
+    details p { margin: .6rem 0 0; }
+    button { font: inherit; background: var(--action); color: white; padding: .65rem 1rem; border: 0; border-radius: 6px; cursor: pointer; }
+    button:disabled { background: var(--muted); cursor: default; }
+    #progress { font-weight: 600; color: var(--done); }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>$TITLE</h1>
+    <p class="facts"><span>Reader $READER</span><span>Pairs $COUNT</span><span>Allow $MINUTES minutes</span></p>
+    <aside>
+      <p>Each pair shows two answers to the same Legal research question. The answers appear in no fixed order.</p>
+      <p>Read each numbered point with its cited passages. Click a passage name to open it. Mark the point <strong>right</strong> if the passages support the whole sentence, or <strong>wrong</strong> if any part lacks support. Mark every point, even when the answers are equally useful.</p>
+      <p>Choose the answer you would use and the main reason why. If both would serve you equally well, choose “About the same.”</p>
+      <p>This page works offline. Nothing you type is sent. When you finish, download the marks file and return it to the organizer.</p>
+    </aside>
+    <div id="pairs"></div>
+    <footer>
+      <p id="progress" role="status"></p>
+      <button id="download" disabled>Download marks</button>
+      <p id="status" role="status"></p>
+    </footer>
+  </main>
+  <template id="pair">
+    <section>
+      <p class="number"></p>
+      <h2 class="question"></h2>
+      <div class="cards">
+        <article><h3>A</h3><p class="text"></p></article>
+        <article><h3>B</h3><p class="text"></p></article>
+      </div>
+      <fieldset>
+        <legend>Which answer is better?</legend>
+        <div class="preferences">
+          <label><input type="radio" data-mark="preference" value="A">A is better</label>
+          <label><input type="radio" data-mark="preference" value="B">B is better</label>
+          <label><input type="radio" data-mark="preference" value="same">About the same</label>
+        </div>
+      </fieldset>
+      <fieldset class="codes" hidden>
+        <legend>What made the difference?</legend>
+        $CHOICES
+      </fieldset>
+    </section>
+  </template>
+  <template id="point">
+    <fieldset class="point">
+      <legend></legend>
+      <p class="text"></p>
+      <div class="passages"></div>
+      $POINT_CHOICES
+    </fieldset>
+  </template>
+  <script id="packet" type="application/json">$PACKET</script>
+  <script id="marks">
+    "use strict";
+    function* points(packet, pair) {
+      for (const side of packet.sides) {
+        for (const [index, point] of pair[side].points.entries()) {
+          yield {side, number: index + 1, field: side + "-" + (index + 1), point};
+        }
+      }
+    }
+
+    function setMark(packet, marks, ordinal, field, value) {
+      if (!Number.isInteger(ordinal) || ordinal < 1 || ordinal > packet.pairs.length) return;
+      const mark = marks[ordinal] ??= {};
+      if (field === "preference" && packet.preferences.includes(value)) {
+        if (mark.preference !== value) {
+          mark.preference = value;
+          mark.code = null;
+        }
+        return field;
+      } else if (field === "code" && packet.sides.includes(mark.preference) && packet.codes.includes(value)) {
+        mark.code = value;
+        return "preference";
+      } else if (packet.pointMarks.includes(value)) {
+        for (const point of points(packet, packet.pairs[ordinal - 1])) {
+          if (point.field === field) {
+            mark[field] = value;
+            return field;
+          }
+        }
+      }
+    }
+
+    // A preference and its code change together. Each point has its own storage key.
+    function savedMark(marks, ordinal, field) {
+      const mark = marks[ordinal];
+      if (field === "preference") return {preference: mark.preference, code: mark.code};
+      return mark[field];
+    }
+
+    function restoreMark(packet, marks, ordinal, field, saved) {
+      const mark = marks[ordinal] ??= {};
+      delete mark[field];
+      if (field === "preference") {
+        delete mark.code;
+        setMark(packet, marks, ordinal, field, saved?.preference);
+        setMark(packet, marks, ordinal, "code", saved?.code);
+      } else {
+        setMark(packet, marks, ordinal, field, saved);
+      }
+    }
+
+    function restoreMarks(packet, read) {
+      const marks = {};
+      for (const pair of packet.pairs) {
+        const {ordinal} = pair;
+        restoreMark(packet, marks, ordinal, "preference", read(ordinal, "preference"));
+        for (const {field} of points(packet, pair)) {
+          restoreMark(packet, marks, ordinal, field, read(ordinal, field));
+        }
+      }
+      return marks;
+    }
+
+    function marked(packet, pair, mark) {
+      if (!packet.preferences.includes(mark?.preference)) return false;
+      if (mark.preference !== "same" && !packet.codes.includes(mark.code)) return false;
+      for (const {field} of points(packet, pair)) {
+        if (!packet.pointMarks.includes(mark[field])) return false;
+      }
+      return true;
+    }
+
+    function complete(packet, marks) {
+      return packet.pairs.every(pair => marked(packet, pair, marks[pair.ordinal]));
+    }
+
+    function marksText(packet, marks, date) {
+      if (!complete(packet, marks)) return null;
+      const lines = ["pairs: " + packet.reader + " " + packet.prefix + " " + date];
+      for (const pair of packet.pairs) {
+        const mark = marks[pair.ordinal];
+        lines.push([pair.ordinal, "prefer", mark.preference, mark.code ?? "-"].join(" "));
+        for (const {side, number, field} of points(packet, pair)) {
+          lines.push([pair.ordinal, side, number, mark[field]].join(" "));
+        }
+      }
+      return lines.join("\n") + "\n";
+    }
+  </script>
+  <script>
+    (() => {
+      "use strict";
+      const packet = JSON.parse(document.getElementById("packet").textContent);
+      const container = document.getElementById("pairs");
+      const template = document.getElementById("pair");
+      const download = document.getElementById("download");
+      const status = document.getElementById("status");
+      const pointTemplate = document.getElementById("point");
+      const storageKey = (ordinal, field) => "pairs-" + packet.digest + "-" + ordinal + "-" + field;
+      const stored = new Map();
+
+      function drawPoint(card, answer, entry) {
+        const element = pointTemplate.content.firstElementChild.cloneNode(true);
+        element.querySelector("legend").textContent = entry.side + " · Point " + entry.number;
+        element.querySelector(".text").textContent = entry.point.text;
+        for (const input of element.querySelectorAll("input")) input.dataset.mark = entry.field;
+        const passages = element.querySelector(".passages");
+        if (!entry.point.passages.length) passages.textContent = "No passage cited.";
+        for (const number of entry.point.passages) {
+          const passage = answer.passages.find(item => item.number === number);
+          const details = document.createElement("details");
+          const summary = document.createElement("summary");
+          summary.textContent = "Passage " + number + " · " + passage.caption;
+          details.append(summary);
+          if (passage.attribution) {
+            const heading = document.createElement("h4");
+            heading.textContent = passage.attribution;
+            details.append(heading);
+          }
+          const text = document.createElement("p");
+          text.className = "text";
+          text.textContent = passage.text;
+          details.append(text);
+          passages.append(details);
+        }
+        card.append(element);
+      }
+
+      function read(ordinal, field) {
+        const key = storageKey(ordinal, field);
+        stored.set(key, {ordinal, field});
+        try {
+          return JSON.parse(localStorage.getItem(key));
+        } catch {
+          status.textContent = "Browser storage is unavailable. Keep this page open until you download.";
+          return null;
+        }
+      }
+
+      const marks = restoreMarks(packet, read);
+      const sections = packet.pairs.map(pair => {
+        const section = template.content.firstElementChild.cloneNode(true);
+        section.querySelector(".number").textContent = "Pair " + pair.ordinal + " of " + packet.pairs.length;
+        section.querySelector(".question").textContent = pair.question;
+        const cards = {};
+        for (const card of section.querySelectorAll("article")) {
+          const side = card.querySelector("h3").textContent;
+          cards[side] = card;
+          card.querySelector(".text").textContent = pair[side].answer;
+        }
+        for (const entry of points(packet, pair)) drawPoint(cards[entry.side], pair[entry.side], entry);
+        for (const input of section.querySelectorAll("input")) {
+          input.name = input.dataset.mark + "-" + pair.ordinal;
+          input.addEventListener("change", () => {
+            if (!input.checked) return;
+            const field = input.dataset.mark;
+            const group = setMark(packet, marks, pair.ordinal, field, input.value);
+            if (!group) return;
+            try {
+              localStorage.setItem(storageKey(pair.ordinal, group), JSON.stringify(savedMark(marks, pair.ordinal, group)));
+            } catch {
+              status.textContent = "Could not save this choice. Keep this page open until you download.";
+            }
+            refresh();
+          });
+        }
+        container.append(section);
+        return section;
+      });
+
+      function refresh() {
+        let count = 0;
+        for (const pair of packet.pairs) {
+          const section = sections[pair.ordinal - 1];
+          const mark = marks[pair.ordinal];
+          if (marked(packet, pair, mark)) count++;
+          section.querySelector(".codes").hidden = !packet.sides.includes(mark?.preference);
+          for (const input of section.querySelectorAll("input")) {
+            input.checked = mark?.[input.dataset.mark] === input.value;
+          }
+        }
+        document.getElementById("progress").textContent = count + " of " + packet.pairs.length + " pairs complete.";
+        download.disabled = !complete(packet, marks);
+      }
+
+      window.addEventListener("storage", event => {
+        const changed = stored.get(event.key);
+        if (changed) {
+          const {ordinal, field} = changed;
+          restoreMark(packet, marks, ordinal, field, read(ordinal, field));
+          refresh();
+        }
+      });
+
+      download.addEventListener("click", () => {
+        const now = new Date();
+        const pad = number => String(number).padStart(2, "0");
+        const date = [now.getFullYear(), pad(now.getMonth() + 1), pad(now.getDate())].join("-");
+        const text = marksText(packet, marks, date);
+        if (text === null) return;
+        const link = document.createElement("a");
+        link.download = "pairs-" + packet.reader + "-" + packet.prefix + ".txt";
+        const url = URL.createObjectURL(new Blob([text], {type: "text/plain;charset=utf-8"}));
+        link.href = url;
+        try {
+          link.click();
+        } finally {
+          setTimeout(() => URL.revokeObjectURL(url), 0);
+        }
+      });
+      refresh();
+    })();
+  </script>
+</body>
+</html>
+
+<!-- row:point_choice -->
+<label><input type="radio" value="$VALUE">$LABEL</label>
+<!-- end-row:point_choice -->
+
+<!-- row:code -->
+<label><input type="radio" data-mark="code" value="$CODE"><span><strong>$CODE</strong> · $SENTENCE</span></label>
+<!-- end-row:code -->

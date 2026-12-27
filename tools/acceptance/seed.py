@@ -11,6 +11,9 @@ from tools.acceptance.context import HarnessContext
 # A reserved TLD (RFC 2606): the VM's name resolves through manage_etc_hosts
 # and the site file names it; nothing outside the VM ever resolves it.
 ACCEPTANCE_DOMAIN: Final = "acceptance.invalid"
+# The administrator account a held run gives the session's own key; the
+# harness's stages use csa1 alone, which keeps the run's key.
+SESSION_ACCOUNT: Final = "csa2"
 SEED_FIX: Final = "Inspect ssh-keygen and cloud-localds output, then retry acceptance."
 
 
@@ -24,7 +27,8 @@ def _failure(detail: str, result: subprocess.CompletedProcess[str]) -> StageResu
     return StageResult("seed", False, f"{detail}: {command_detail(result)}", SEED_FIX)
 
 
-def _user_data(hostname: str, public_key: str) -> str:
+def _user_data(hostname: str, public_key: str, session_key: str = "") -> str:
+    second_key = f"ssh-ed25519 {session_key} session" if session_key else public_key
     document = {
         "hostname": hostname.split(".", 1)[0],
         "fqdn": hostname,
@@ -40,12 +44,12 @@ def _user_data(hostname: str, public_key: str) -> str:
                 "ssh_authorized_keys": [public_key],
             },
             {
-                "name": "csa2",
+                "name": SESSION_ACCOUNT,
                 "groups": ["sudo"],
                 "sudo": "ALL=(ALL) NOPASSWD:ALL",
                 "shell": "/bin/bash",
                 "lock_passwd": True,
-                "ssh_authorized_keys": [public_key],
+                "ssh_authorized_keys": [second_key],
             },
             {
                 "name": "gideon-backup",
@@ -97,7 +101,7 @@ def build(ctx: HarnessContext) -> StageResult:
     hostname = hostname_for(ctx.spec.vm_name)
     user_data = run_dir / "user-data"
     meta_data = run_dir / "meta-data"
-    ctx.host.write_text(user_data, _user_data(hostname, key), mode=0o644)
+    ctx.host.write_text(user_data, _user_data(hostname, key, ctx.spec.session_key), mode=0o644)
     ctx.host.write_text(meta_data, _meta_data(ctx.run_id, hostname), mode=0o644)
     result = ctx.host.run(
         ["cloud-localds", str(run_dir / "seed.iso"), str(user_data), str(meta_data)]

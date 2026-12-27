@@ -40,7 +40,7 @@ class Allowlist(unittest.TestCase):
     def test_entries_and_verdicts(self) -> None:
         entries = allowlist.ACCEPTED_TYPES
         self.assertTrue(entries)
-        self.assertEqual({entry.reader_key for entry in entries.values()}, READERS.keys() - {"filetype"})
+        self.assertEqual({entry.reader_key for entry in entries.values()}, READERS.keys() - {"filetype", "layout"})
         for key, entry in entries.items():
             with self.subTest(key=key):
                 self.assertEqual(entry.key, key)
@@ -72,7 +72,7 @@ class Allowlist(unittest.TestCase):
 
     def test_refusal_words_match_limits_and_child(self) -> None:
         reasons = allowlist.REFUSAL_REASONS
-        self.assertEqual(READER_REFUSAL_REASONS, reasons | {"undecodable", "damaged", "split"})
+        self.assertEqual(READER_REFUSAL_REASONS, reasons | {"undecodable", "damaged", "split", "models"})
         self.assertEqual(
             reasons,
             {reason for reason, code in REASON_CODES.items() if REASON_CODES["empty"] <= code <= REASON_CODES["unlisted"]},

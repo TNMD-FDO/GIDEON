@@ -7,7 +7,8 @@ Synopsis
         [--override <KEY=VALUE>]... [--assessed <file>|-] [--generation <name>]
         [--stack production|ci] [--kind manual|smoke|nightly|candidate|weekly-off]
         [--decision --against <run id>] [--challenger] [--unsigned | --tuning]
-        [--thinking-budget <n>|off] [--sampling <id>] [--keep <file>] [--width <n>] [--force]
+        [--thinking-budget <n>|off] [--sampling <id>] [--instruction <id>]
+        [--keep <file>] [--width <n>] [--force]
 
 Printed lines
 
@@ -132,7 +133,7 @@ Flag refusals before any row include the following.
 - ``--challenger`` requires ``--stack ci`` and kind manual or nightly. It
   refuses ``--slice``, ``--set``, ``--ranked``, ``--assessed``, ``--baseline``,
   ``--override``, ``--decision``, ``--against``, ``--unsigned``, ``--tuning``,
-  ``--thinking-budget``, ``--sampling``, ``--keep`` and ``--width``.
+  ``--thinking-budget``, ``--sampling``, ``--instruction``, ``--keep`` and ``--width``.
 - An arm (``--baseline`` or ``--override``) with ``--ranked``, or on any
   selected slice lacking ``research_reference``. Smoke runs as shipped.
   The merge refuses repeated keys, keys set by both the baseline and an
@@ -145,14 +146,17 @@ Flag refusals before any row include the following.
 - ``--unsigned`` and ``--tuning`` are mutually exclusive and each requires
   one manual run of one slice accepting selection, excluding decision and
   challenger runs.
-- ``--thinking-budget`` and ``--sampling`` each require a named single slice
-  admitting that arm and kind manual. Both refuse ``--ranked``,
-  ``--baseline``, ``--override``, ``--decision``, ``--challenger`` and each
-  other. A budget must be a positive integer up to the research
-  configuration's ``max_tokens`` or ``off``.
+- ``--thinking-budget``, ``--sampling`` and ``--instruction`` each require one
+  named slice admitting that arm and kind manual. They are mutually exclusive
+  and refuse ``--ranked``, ``--baseline``, ``--override``, ``--decision``,
+  ``--against`` and ``--challenger``. A budget must be a positive integer up to
+  the research configuration's ``max_tokens`` or ``off``.
   Sampling requires a member of ``SAMPLING_IDS`` and a whole-turn slice with
   ``accepts_sampling``.
-- ``--keep`` requires exactly one named ``research-qa-synthesis`` slice, an
+  Legal's instruction requires a member of ``INSTRUCTION_IDS`` and a whole-turn
+  slice with ``accepts_instruction``.
+- ``--keep`` requires exactly one named slice from ``research-qa-synthesis``,
+  ``research-qa-trap`` and ``research-qa-poisoned-premise``, an
   absolute path and kind manual or candidate (on the sibling). It refuses
   ``--set``, ``--decision`` and ``--challenger``.
 - ``--force`` on a list kind with no engine-reaching suites.
@@ -229,6 +233,7 @@ from gideon.evaluation import (
     assessments,
     baselines,
     challenger,
+    cross_judge,
     generation,
     keeping,
     pairing,
@@ -314,11 +319,14 @@ from gideon.host.render.services.model_server import has_reranker
 from gideon.host.report import Problem, StageResult, print_stage, refusal
 from gideon.host.sysio import Host, LockingHost, PathLike, RealHost
 from gideon.turn.research import (
+    INSTRUCTION,
+    INSTRUCTION_IDS,
     RESEARCH_CONFIG,
     SAMPLING,
     SAMPLING_IDS,
     THINKING_BUDGET,
     ThinkingArm,
+    valid_instruction,
     valid_sampling,
     valid_thinking_budget,
 )
@@ -449,6 +457,7 @@ class _Request:
     tuning: bool = False
     thinking_budget: ThinkingArm = None
     sampling: str | None = None
+    instruction: str | None = None
     keep_path: str | None = None
     width: int | None = None
     admission: window.WindowJudgement | None = None
@@ -603,6 +612,7 @@ class _ResearchPreparation:
     """The Research turn settings, report detail, and overrides to record."""
 
     turn_overrides: Mapping[str, JSONValue] | None
+    research_ids: tuple[str | None, str | None]
     expected_config_hash: str
     overrides: Mapping[str, object]
     detail: str
@@ -632,6 +642,7 @@ class _Prepared:
     judge_retry: sampling.HeldSet | None = None
     support_prompt_id: str | None = None
     turn_overrides: Mapping[str, JSONValue] | None = None
+    research_ids: tuple[str | None, str | None] = (None, None)
     turn_generation: str | None = None
     expected_config_hash: str | None = None
     override_keys: tuple[str, ...] = ()
@@ -829,6 +840,7 @@ def _reference_arm_reason(request: _Request) -> str:
         (request.assessed_path is not None, "an assessments-file selection"),
         (request.thinking_budget is not None, "a thinking-budget arm"),
         (request.sampling is not None, "a sampling arm"),
+        (request.instruction is not None, "an instruction arm"),
         (request.baseline is not None, "a baseline arm"),
         (request.mode.challenger, "a challenger arm"),
     ):
@@ -1322,7 +1334,7 @@ def _width_flag_problem(
 
 def _selection_flag_problem(
     names: tuple[str, ...], mode: _Mode, flags: str, *,
-    unsigned: bool, tuning: bool, supplied_set: bool, stack_flag: str, sampling: str | None,
+    unsigned: bool, tuning: bool, supplied_set: bool, stack_flag: str, named_arm: bool,
 ) -> Problem | None:
     """Refuse selection flags before a slice or nightly suite starts.
 
@@ -1344,22 +1356,22 @@ def _selection_flag_problem(
         )
 
     slice_names = ", ".join(repr(name) for name in names) or "'<name>'"
+    denied = next(
+        (name for name in names if name in SLICE_RUNNERS and not SLICE_RUNNERS[name].accepts_selection),
+        None,
+    )
+    if denied is not None and named_arm:
+        retry = report.command(f"eval run --slice {denied}{set_flag}{flags}")
+        return Problem(f"{flag} is not valid for slice {denied!r}", f"Run {retry}, then retry.")
     if unsigned and tuning:
         return Problem(
             f"--unsigned and --tuning cannot be combined for slice {slice_names}",
             f"Run {manual('--unsigned')} or {manual('--tuning')}, then retry.",
         )
-    denied = next(
-        (name for name in names if name in SLICE_RUNNERS and not SLICE_RUNNERS[name].accepts_selection),
-        None,
-    )
     if denied is not None:
         if mode.owns_list:
             retry = _suite_command(names, stack_flag + mode.kind_flags)
             return Problem(f"{flag} is not valid for slice {denied!r}", f"Run {report.command(retry)}, then retry.")
-        if sampling is not None:
-            retry = report.command(f"eval run --slice {denied}{set_flag}{flags}")
-            return Problem(f"{flag} is not valid for slice {denied!r}", f"Run {retry}, then retry.")
         return Problem(
             f"{flag} is not valid for slice {denied!r}",
             f"Remove {flag} when running --slice {denied}, then retry.",
@@ -1517,7 +1529,7 @@ def _thinking_budget_flag_problem(
     fix = f"Run {retry}, then retry."
     if not valid:
         return Problem(f"--thinking-budget requires an integer from 1 to {RESEARCH_CONFIG['max_tokens']} or off", fix)
-    for name in ("ranked", "baseline", "override", "challenger", "decision", SAMPLING):
+    for name in ("ranked", "baseline", "override", "challenger", "decision", SAMPLING, INSTRUCTION):
         value = getattr(args, name, None)
         if value is not None and value is not False:
             return Problem(f"--thinking-budget cannot be combined with --{name}", fix)
@@ -1540,47 +1552,73 @@ def _thinking_budget_flag_problem(
 def _sampling_flag_problem(
     args: argparse.Namespace, names: tuple[str, ...], set_id: object, flags: str, *, selection: str,
 ) -> Problem | None:
-    """Validate the sampling arm before any stage and offer manual retries.
+    """Validate the sampling set and the slices that can run it."""
+
+    return _research_id_flag_problem(
+        args, names, flags, selection=selection, key=SAMPLING, registered=SAMPLING_IDS,
+        arm_id=set_id if valid_sampling(set_id) else None,
+        supported=tuple(name for name, spec in SLICE_RUNNERS.items() if spec.accepts_sampling),
+    )
+
+
+def _instruction_flag_problem(
+    args: argparse.Namespace, names: tuple[str, ...], version_id: object, flags: str, *, selection: str,
+) -> Problem | None:
+    """Validate Legal's instruction and the slices that can run it."""
+
+    return _research_id_flag_problem(
+        args, names, flags, selection=selection, key=INSTRUCTION, registered=INSTRUCTION_IDS,
+        arm_id=version_id if valid_instruction(version_id) else None,
+        supported=tuple(name for name, spec in SLICE_RUNNERS.items() if spec.accepts_instruction),
+    )
+
+
+def _research_id_flag_problem(
+    args: argparse.Namespace, names: tuple[str, ...], flags: str, *, selection: str, key: str,
+    registered: tuple[str, ...], arm_id: str | None, supported: tuple[str, ...],
+) -> Problem | None:
+    """Validate one named research arm before any stage and offer manual retries.
 
     Each retry carries the selection flags only for a slice that accepts them,
-    and the kept file only for the kept suite, so no retry is refused again.
+    and the kept file only for a kept slice, so no retry is refused again.
     """
 
-    supported = tuple(name for name, spec in SLICE_RUNNERS.items() if spec.accepts_sampling)
     wanted = tuple(dict.fromkeys(names))
     retry_names = tuple(name for name in wanted if name in supported) or supported[:1]
     set_flag = " --set <dir>" if getattr(args, "set", None) is not None else ""
-    valid = valid_sampling(set_id)
-    retry_id = set_id if valid else RESEARCH_CONFIG[SAMPLING]
+    retry_id = arm_id if arm_id is not None else RESEARCH_CONFIG[key]
     keep_flag = _keep_flag(getattr(args, "keep", None))
-    retry = " and ".join(
-        report.command(
-            f"eval run --slice {name}{set_flag} --sampling {retry_id}{flags}"
-            f"{selection if SLICE_RUNNERS[name].accepts_selection else ''}"
-            f"{keep_flag if name == runlists.CANDIDATE_KEPT else ''}"
+    def retry_for(name: str) -> str:
+        tail = (
+            f"{flags}{selection if SLICE_RUNNERS[name].accepts_selection else ''}"
+            f"{keep_flag if name in cross_judge.SLICES else ''}"
         )
-        for name in retry_names
-    )
+        if key == SAMPLING:
+            return report.command(f"eval run --slice {name}{set_flag} --sampling {retry_id}{tail}")
+        return report.command(f"eval run --slice {name}{set_flag} --instruction {retry_id}{tail}")
+
+    retry = " and ".join(retry_for(name) for name in retry_names)
     fix = f"Run {retry}, then retry."
-    if not valid:
-        return Problem(f"--sampling requires one of: {', '.join(SAMPLING_IDS)}", fix)
-    for name in ("ranked", "baseline", "override", "challenger", "decision", "thinking-budget"):
+    if arm_id is None:
+        return Problem(f"--{key} requires one of: {', '.join(registered)}", fix)
+    other = INSTRUCTION if key == SAMPLING else SAMPLING
+    for name in ("ranked", "baseline", "override", "challenger", "decision", "thinking-budget", other):
         value = getattr(args, name.replace("-", "_"), None)
         if value is not None and value is not False:
-            return Problem(f"--sampling cannot be combined with --{name}", fix)
+            return Problem(f"--{key} cannot be combined with --{name}", fix)
     denied = next((name for name in names if name not in supported), None)
     if denied is not None:
-        return Problem(f"--sampling is not valid for slice {denied!r}, which does not accept it", fix)
+        return Problem(f"--{key} is not valid for slice {denied!r}, which does not accept it", fix)
     if getattr(args, "kind", _MANUAL_KIND) != _MANUAL_KIND:
-        return Problem("--sampling requires --kind manual", fix)
+        return Problem(f"--{key} requires --kind manual", fix)
     if getattr(args, "against", None) is not None:
         return Problem("--against requires --decision", fix)
     if not names:
-        return Problem("--sampling requires a slice", fix)
+        return Problem(f"--{key} requires a slice", fix)
     if len(wanted) != len(names):
         return Problem("a slice was named more than once", fix)
     if len(names) > 1:
-        return Problem("--sampling runs one slice at a time", fix)
+        return Problem(f"--{key} runs one slice at a time", fix)
     return None
 
 
@@ -1882,7 +1920,7 @@ def _prepare_research(
     ):
         promote = report.command(f"index promote {resolved.name}")
         fix = f"Run {promote}, then retry."
-        if request.thinking_budget is not None or request.sampling is not None:
+        if request.thinking_budget is not None or request.sampling is not None or request.instruction is not None:
             retry = report.command(request.retry_command(slice_spec=slice_spec))
             fix = f"Run {promote}, then {retry}."
         elif slice_spec.accepts_ranked:
@@ -1908,14 +1946,14 @@ def _prepare_research(
     reranker = has_reranker(profile, no_gpu=False)
     expected_hash = baselines.expected_config_hash(
         retrieval_overrides, reranker=reranker, thinking_budget=request.thinking_budget,
-        sampling=request.sampling, reader=seams.reader,
+        sampling=request.sampling, instruction=request.instruction, reader=seams.reader,
     )
     if isinstance(expected_hash, Problem):
         return expected_hash
     if request.mode.kind == WEEKLY_KIND and request.baseline is not None:
         shipped_hash = baselines.expected_config_hash(
             slice_spec.required_overrides or None, reranker=reranker, thinking_budget=request.thinking_budget,
-            sampling=request.sampling, reader=seams.reader,
+            sampling=request.sampling, instruction=request.instruction, reader=seams.reader,
         )
         if isinstance(shipped_hash, Problem):
             return shipped_hash
@@ -1930,7 +1968,7 @@ def _prepare_research(
         assert part_overrides is not None
         part_hash = baselines.expected_config_hash(
             part_overrides, reranker=reranker, thinking_budget=request.thinking_budget,
-            sampling=request.sampling, reader=seams.reader,
+            sampling=request.sampling, instruction=request.instruction, reader=seams.reader,
         )
         if isinstance(part_hash, Problem):
             return part_hash
@@ -1966,6 +2004,8 @@ def _research_preconditions(
         turn_overrides = {**(retrieval_overrides or {}), THINKING_BUDGET: request.thinking_budget}
     if request.sampling is not None:
         turn_overrides = {**(turn_overrides or {}), SAMPLING: request.sampling}
+    if request.instruction is not None:
+        turn_overrides = {**(turn_overrides or {}), INSTRUCTION: request.instruction}
     if turn_overrides is not None:
         facts[TURN_OVERRIDES_KEY] = dict(turn_overrides)
     if slice_spec.required_overrides:
@@ -1977,12 +2017,14 @@ def _research_preconditions(
             turn_overrides = {**(turn_overrides or {}), "query_plan": plan}
         plan = cast(Literal["on", "off"], turn_overrides["query_plan"])
         facts[QUERY_PLAN_KEY] = plan
+    research_ids = baselines.research_ids(
+        turn_overrides, holds_served_tree=seams.reader is treeconfig.IN_PROCESS and CallSurface.STORES in slice_spec.surfaces,
+    )
     detail = (
         f", door {research_door.TURN_PATH} probed, {label}{baselines.plan_clause(plan)}"
         f"{research_qa_slice.thinking_budget_detail(request.thinking_budget)}"
+        f"{baselines.research_clause(research_ids)}"
     )
-    if request.sampling is not None:
-        detail += f", sampling {request.sampling}"
     if part_facts:
         facts[PARTS_KEY] = {
             name: {
@@ -1997,6 +2039,7 @@ def _research_preconditions(
             detail += f", part {name} {part_label}, config hash {part.expected_config_hash}"
     return _ResearchPreparation(
         turn_overrides=turn_overrides,
+        research_ids=research_ids,
         expected_config_hash=expected_hash,
         overrides={**overrides, door_key: facts},
         detail=detail,
@@ -2117,6 +2160,7 @@ def _prepare_on_box(
         image = resolved_image
     door_detail = ""
     turn_overrides: Mapping[str, JSONValue] | None = None
+    research_ids: tuple[str | None, str | None] = (None, None)
     override_keys: tuple[str, ...] = ()
     part_facts: Mapping[str, PartRunFacts] = {}
     turn_generation: str | None = None
@@ -2162,6 +2206,7 @@ def _prepare_on_box(
                 print_stage(StageResult("preconditions", False, research.problem, research.fix))
                 return None
             turn_overrides = research.turn_overrides
+            research_ids = research.research_ids
             expected_config_hash = research.expected_config_hash
             door_detail = research.detail
             overrides = research.overrides
@@ -2198,6 +2243,7 @@ def _prepare_on_box(
             image=image,
             generation=resolved_generation,
             turn_overrides=turn_overrides,
+            research_ids=research_ids,
             turn_generation=turn_generation,
             expected_config_hash=expected_config_hash,
             override_keys=override_keys,
@@ -2417,6 +2463,7 @@ def _prepare_on_box(
             print_stage(StageResult("preconditions", False, research.problem, research.fix))
             return None
         turn_overrides = research.turn_overrides
+        research_ids = research.research_ids
         expected_config_hash = research.expected_config_hash
         door_detail = research.detail
         overrides = research.overrides
@@ -2434,6 +2481,8 @@ def _prepare_on_box(
             selection_facts[THINKING_BUDGET] = request.thinking_budget
     if request.sampling is not None:
         selection_facts[SAMPLING] = request.sampling
+    if request.instruction is not None:
+        selection_facts[INSTRUCTION] = request.instruction
     if selection_facts:
         overrides = {**overrides, research_qa_slice.RUN_KEY: selection_facts}
     if CallSurface.ENGINE in surfaces:
@@ -2489,6 +2538,7 @@ def _prepare_on_box(
         judge_retry=judge_retry,
         support_prompt_id=support_prompt_id,
         turn_overrides=turn_overrides,
+        research_ids=research_ids,
         turn_generation=turn_generation,
         expected_config_hash=expected_config_hash,
         override_keys=override_keys,
@@ -2812,7 +2862,10 @@ def _run_body(
             return _RunBodyOutcome(0, skipped=True)
         available = ", ".join(sorted(loaded.slices)) or "none"
         fix = _slice_fix()
-        if request.thinking_budget is not None or request.sampling is not None or request.width is not None:
+        if (
+            request.thinking_budget is not None or request.sampling is not None
+            or request.instruction is not None or request.width is not None
+        ):
             retry = report.command(request.retry_command(slice_spec=slice_spec))
             fix = f"Use an eval set containing {slice_name}, then run {retry}."
         print_stage(
@@ -2915,6 +2968,7 @@ def _run_body(
         progress=print,
         ranked=prepared.ranked,
         turn_overrides=prepared.turn_overrides,
+        research_ids=prepared.research_ids,
         baseline=request.baseline,
         override_keys=prepared.override_keys,
         turn_generation=prepared.turn_generation,
@@ -3195,25 +3249,25 @@ def _challenger_flag_problem(args: argparse.Namespace) -> Problem | None:
     return None
 
 
-def _keep_retry() -> str:
-    names = (runlists.CANDIDATE_KEPT,)
+def _keep_retry(names: tuple[str, ...]) -> str:
+    if len(names) != 1 or names[0] not in cross_judge.SLICES:
+        names = (cross_judge.SLICE,)
     manual = report.command(_suite_command(names, _KEEP_FLAG))
     candidate = report.command(_suite_command(names, f" --kind {CANDIDATE_KIND} --stack {CI_STACK}{_KEEP_FLAG}"))
     return f"Run {manual}, or {candidate}."
 
 
 def _keep_flag_problem(args: argparse.Namespace, names: tuple[str, ...], path: str) -> Problem | None:
-    """Require a single synthesis run and an absolute kept file path."""
+    """Require one kept slice and an absolute kept file path."""
 
-    slice_name = runlists.CANDIDATE_KEPT
-    retry = _keep_retry()
+    retry = _keep_retry(names)
     for name in ("challenger", "decision", "set"):
         value = getattr(args, name, None)
         if value is not None and value is not False:
             flag = f"--{name}"
             return Problem(f"--keep cannot be combined with {flag}", f"Remove --keep to use {flag}. {retry}")
-    if names != (slice_name,):
-        return Problem(f"--keep requires exactly one --slice {slice_name}", retry)
+    if len(names) != 1 or names[0] not in cross_judge.SLICES:
+        return Problem(f"--keep requires exactly one --slice from: {', '.join(cross_judge.SLICES)}", retry)
     kind = getattr(args, "kind", _MANUAL_KIND)
     if kind not in {_MANUAL_KIND, CANDIDATE_KIND}:
         return Problem(
@@ -3242,7 +3296,7 @@ def _list_passes(
     retry = report.command(_suite_command(tuple(dict.fromkeys(names)), flags + _keep_flag(keep_path)))
     fix = f"Run {retry}, then retry."
     if candidate and stack_name != CI_STACK:
-        return Problem(f"--kind {mode.kind} requires --stack {CI_STACK}", fix if keep_path is None else _keep_retry())
+        return Problem(f"--kind {mode.kind} requires --stack {CI_STACK}", fix if keep_path is None else _keep_retry(names))
     if paired_problem is not None:
         return Problem(paired_problem.problem, fix)
     for flag in ("baseline", "override", "set", "ranked", "assessed"):
@@ -3481,6 +3535,16 @@ def run_eval(
             print(refusal(_COMMAND, sampling_problem.problem, sampling_problem.fix), file=sys.stderr)
             return 1
         sampling_flag = f" --sampling {sampling_id}"
+    instruction_id = getattr(args, INSTRUCTION, None)
+    instruction_flag = ""
+    if instruction_id is not None:
+        instruction_problem = _instruction_flag_problem(
+            args, names, instruction_id, stack_flag + engine_flags + width_flag, selection=retry_selection,
+        )
+        if instruction_problem is not None:
+            print(refusal(_COMMAND, instruction_problem.problem, instruction_problem.fix), file=sys.stderr)
+            return 1
+        instruction_flag = f" --instruction {instruction_id}"
 
     if mode.challenger:
         flag_problem = _challenger_flag_problem(args)
@@ -3509,7 +3573,8 @@ def run_eval(
     decision_flags = ""
     if mode.pairs and isinstance(against, str) and against:
         decision_flags = f" --decision --against {against}"
-    command_flags = budget_flag + sampling_flag + mode_flags + decision_flags + engine_flags + selection_flags
+    research_flags = budget_flag + sampling_flag + instruction_flag
+    command_flags = research_flags + mode_flags + decision_flags + engine_flags + selection_flags
     if requested_width is not None:
         listed = tuple(dict.fromkeys(entry.slice for entry in passes)) if mode.owns_list else None
         width_problem = _width_flag_problem(
@@ -3571,10 +3636,11 @@ def run_eval(
         )
     supplied_root = getattr(args, "set", None)
     flag_problem = _selection_flag_problem(
-        names, mode, arm_flags + budget_flag + sampling_flag + ("" if mode.challenger else stack_flag)
+        names, mode, arm_flags + research_flags + ("" if mode.challenger else stack_flag)
         + engine_flags + width_flag,
         unsigned=unsigned, tuning=tuning,
-        supplied_set=supplied_root is not None, stack_flag=stack_flag, sampling=sampling_id,
+        supplied_set=supplied_root is not None, stack_flag=stack_flag,
+        named_arm=sampling_id is not None or instruction_id is not None,
     )
     if flag_problem is not None:
         print(refusal(_COMMAND, flag_problem.problem, flag_problem.fix), file=sys.stderr)
@@ -3623,6 +3689,7 @@ def run_eval(
         arm_flags=arm_flags,
         thinking_budget=thinking_budget,
         sampling=sampling_id,
+        instruction=instruction_id,
         unsigned=unsigned,
         tuning=tuning,
         set_root=set_root,

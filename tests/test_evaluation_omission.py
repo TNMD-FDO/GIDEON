@@ -201,10 +201,10 @@ class OmissionCounts(unittest.TestCase):
         self.assertEqual(omission.shares(pooled), (1 / 4, 2 / 4))
 
         self.assertEqual(omission.report_lines((
-            omission.CaseCounts("fictional-answered", answered, depth, scoped=False, abstained=False),
-            omission.CaseCounts("fictional-abstained", abstained, depth, scoped=True, abstained=True),
-            omission.CaseCounts("fictional-more-gold", more_gold, depth, scoped=True, abstained=False),
-        )), (
+            omission.CaseCounts("fictional-answered", answered, depth, scoped=False, abstained=False, route=None),
+            omission.CaseCounts("fictional-abstained", abstained, depth, scoped=True, abstained=True, route="alpha"),
+            omission.CaseCounts("fictional-more-gold", more_gold, depth, scoped=True, abstained=False, route="alpha"),
+        ), vocabulary=("alpha", "empty")), (
             f"{omission.DEFINITION_ID} depth {depth}",
             "omission all: counted gold 4, out of scope 0, court unknown 0, absent from pool 1, "
             "absent from final set 2, within depth 1, beyond depth 0, under the floor 0, "
@@ -215,9 +215,47 @@ class OmissionCounts(unittest.TestCase):
             "omission scoped: counted gold 3, out of scope 0, court unknown 0, absent from pool 1, "
             "absent from final set 2, within depth 1, beyond depth 0, under the floor 0, "
             "pool share 0.333333, final set share 0.666667",
+            omission.pooled_line("route alpha", [more_gold]),
+            omission.pooled_line("route empty", []),
+            omission.pooled_line("route no-route", [answered]),
             "omission abstained 1: counted gold 3, absent from pool 1, within depth 1, "
             "beyond depth 1, under the floor 1, ids fictional-abstained",
+            "omission route turns: alpha answered 1 abstained 1, empty answered 0 abstained 0, "
+            "no-route answered 1 abstained 0",
         ))
+
+    def test_routes_partition_all_eight_counts_and_pool_their_own_gold(self) -> None:
+        first = Counts(counted_gold=1, out_of_scope=1, absent_from_pool=1, absent_from_final_set=1)
+        second = Counts(counted_gold=3, court_unknown=1, absent_from_final_set=2,
+                        outside_final_set_within_depth=1, outside_final_set_beyond_depth=1,
+                        outside_final_set_under_floor=1)
+        third = Counts(counted_gold=2)
+        cases = (
+            omission.CaseCounts("one", first, 1, True, False, "beta"),
+            omission.CaseCounts("two", second, 1, True, False, "alpha"),
+            omission.CaseCounts("three", third, 1, False, False, None),
+            omission.CaseCounts("four", third, 1, False, False, "beta"),
+            omission.CaseCounts("stopped", first, 1, True, True, "alpha"),
+        )
+        lines = omission.report_lines(iter(cases), vocabulary=("beta", "alpha"))
+        self.assertEqual(lines[4:7], (
+            omission.pooled_line("route beta", [first, third]),
+            omission.pooled_line("route alpha", [second]),
+            omission.pooled_line("route no-route", [third]),
+        ))
+        self.assertEqual(lines[-1], "omission route turns: beta answered 2 abstained 0, "
+                         "alpha answered 1 abstained 1, no-route answered 1 abstained 0")
+
+        def tallies(line: str) -> list[int]:
+            return [int(item.split()[-1]) for item in line.split(", ")[:len(fields(Counts))]]
+
+        self.assertEqual([sum(column) for column in zip(*map(tallies, lines[4:7]), strict=True)], tallies(lines[1]))
+
+    def test_foreign_route_refused_even_on_abstention(self) -> None:
+        for abstained in (False, True):
+            case = omission.CaseCounts("fictional", Counts(), 1, False, abstained, "foreign")
+            with self.subTest(abstained=abstained), self.assertRaises(ValueError):
+                omission.report_lines([case], vocabulary=("alpha",))
 
     def test_abstention_with_only_an_unscored_tail_match(self) -> None:
         scored = coordinate(0, 10)

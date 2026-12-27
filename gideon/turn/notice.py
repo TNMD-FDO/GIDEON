@@ -66,6 +66,8 @@ _MESSAGE_TOO_LONG: Final = (
 EXISTENCE_SCOPE: Final = "Not finding a holding here is not evidence that none exists."
 VERIFYING_PLACEHOLDER: Final = "[verifying…]"
 REMOVAL_NOTICE: Final = "[A sentence has been removed. Legal could not confirm it against the passages it found.]"
+# Leads an uploaded passage's citation and chip when its document shows no agreed name.
+MATTER_DOCUMENT: Final = "Matter document"
 # Follows a full-form citation showing a reporter cite with no computed page.
 UNPINCITEABLE_LINE: Final = "(pincite unavailable — no page data for this text)"
 NOTHING_SURVIVES_NOTICE: Final = (

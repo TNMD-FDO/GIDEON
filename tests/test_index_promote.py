@@ -16,17 +16,21 @@ from typing import Any
 from unittest.mock import patch
 from uuid import UUID
 
-from derivedstores_fake import empty_store_secrets, matters_generation
+from derivedstores_fake import LayoutStores, empty_store_secrets, matters_generation
 from forms_harness import assert_logs_fix, command_form
 from test_corpus_install import HOLDINGS, NOW, ROOT, SITE_PATH
 from test_derivedstores import os_reply, q_reply
 from test_engine_verify import models_text
+from test_index_bindingcheck import DOC, KB, CensusHost
+from test_index_matters import ROOT as MATTERS_ROOT
+from test_index_matters import SITE_PATH as MATTERS_SITE
 from test_index_record import LABEL, NAME, RENDERED, SPACE, row_for
 from test_index_report import report_for
 from test_index_treatment import treatment_for
 
 from gideon.host import (
     backuplock,
+    backupset,
     derivedstores,
     models,
     report,
@@ -34,7 +38,17 @@ from gideon.host import (
     stack,
     worker,
 )
-from gideon.host.index import buildreport, generations, lexical, promote, record, sample
+from gideon.host.index import (
+    build,
+    buildreport,
+    generations,
+    guards,
+    lexical,
+    matters,
+    promote,
+    record,
+    sample,
+)
 from gideon.host.render.ci import CI_ROOT, CI_SECRETS_DIR, CI_STACK, PRODUCTION_STACK
 from gideon.host.render.opensearch import (
     OPENSEARCH_PASSWORD_SECRET_NAME,
@@ -88,6 +102,7 @@ class FakeHost(RealHost):
         self.room = {"reserved_chunks": 0, "release_count": 0, "holds": []}
         self.site_text = (ROOT / "config/site.example.yaml").read_text() + "\nhardware_profile: 1x1v-1d\n"
         self.model_text = models_text()
+        self.stores: LayoutStores | None = None
         self.sibling_job: tuple[int, str] | None = None
         self.euid = 0
         self.files = dict(empty_store_secrets())
@@ -168,6 +183,10 @@ class FakeHost(RealHost):
         self.calls.append((command, input))
         if command == worker.psql_argv(self.directory):
             return self.psql(command, input)
+        if self.stores is not None:
+            reply = self.stores.result(command, input, self.directory, files=self.files)
+            assert reply is not None
+            return reply
         if command == stack.exec_argv(self.directory, OPENSEARCH_SERVICE_NAME, "curl", "-s", "-S", "-K", "-"):
             config = dict(line.split(" = ", 1) for line in input.splitlines())
             method = json.loads(config["request"])
@@ -184,7 +203,10 @@ class FakeHost(RealHost):
 
     def psql(self, argv: list[str], sql: str) -> subprocess.CompletedProcess[str]:
         data: object
-        if "WHERE queue_name = :'v_queue'" in sql:
+        if "binding_switch_asks" in sql:
+            event = "switch ask"
+            data = 0
+        elif "WHERE queue_name = :'v_queue'" in sql:
             event = "sibling-job"
             job = self.sibling_job
             data = job[0] if job is not None and job[1] in {"todo", "doing"} else ""
@@ -285,6 +307,156 @@ class FakeHost(RealHost):
         return subprocess.CompletedProcess(argv, 0, q_reply({"result": True}), "")
 
 
+class SwitchHost(CensusHost):
+    """Keep the promotion marks and the document's queue beside the matters stores."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        profile = build.selected_profile(self, MATTERS_ROOT, MATTERS_SITE, promote.COMMAND_PATH)
+        assert not isinstance(profile, report.Problem) and profile.embedding_space is not None
+        self.space = profile.embedding_space.id
+        self.name = matters.generation_name(self.space)
+        self.rows[self.name] = matters_generation(self.space, "built")
+        self.marks: set[tuple[str, str]] = set()
+        self.jobs: list[tuple[str, str]] = []
+        self.pending = (KB, DOC)
+        self.rows_by_read["bindings"] = [[KB, DOC, "pending", 1]]
+        self.locks: list[str] = []
+        self.promoted_at = "2099-03-01T08:30:00.000001+00:00"
+
+    def geteuid(self) -> int:
+        return 0
+
+    def listdir(self, path: PathLike) -> list[str]:
+        return []
+
+    def mkdir(self, path: PathLike, *, mode: int = 0o755, parents: bool = False, exist_ok: bool = False) -> None:
+        assert path == backuplock.LOCK_DIR
+
+    def take_lock(self, path: PathLike, text: str) -> str | None:
+        self.locks.append(os.fspath(path))
+        return None
+
+    def release_lock(self, path: PathLike) -> None:
+        self.locks.remove(os.fspath(path))
+
+    def run(
+        self, argv: Command, *, check: bool = False, input: str | None = None,
+        cwd: PathLike | None = None, env: Mapping[str, str] | None = None,
+        timeout: float | None = None, passthrough: bool = False,
+    ) -> subprocess.CompletedProcess[str]:
+        assert input is not None
+        # A production matters retry holds the backup lock beside the corpus lock, as a restore's check does.
+        assert self.locks == [backuplock.CORPUS_LOCK.path, backuplock.BACKUP_LOCK.path]
+        if list(argv) == worker.psql_argv(RENDERED):
+            if "binding_switch_asks" in input:
+                live = self.rows[self.name]
+                assert live.state == "live" and live.promoted_at is not None
+                assert worker.bind("v_name", self.name) in input
+                assert "ON CONFLICT (gen_id, promoted_at) DO NOTHING" in input
+                key = self.name, live.promoted_at
+                if key in self.marks:
+                    return subprocess.CompletedProcess(list(argv), 0, "null", "")
+                self.marks.add(key)
+                self.jobs.append(self.pending)
+                self.stores.events.append("switch ask")
+                return subprocess.CompletedProcess(list(argv), 0, "1", "")
+            if "row_to_json(generation) FROM public.index_generations" in input and "WHERE gen_id =" in input:
+                assert worker.bind("v_name", self.name) in input
+                self.stores.events.append("candidate")
+                return subprocess.CompletedProcess(list(argv), 0, json.dumps(asdict(self.rows[self.name])), "")
+        try:
+            return super().run(argv, input=input)
+        finally:
+            if "promotion_outcome" in input and self.rows[self.name].state == "live":
+                self.rows[self.name] = replace(self.rows[self.name], promoted_at=self.promoted_at)
+
+
+class MattersPromotion(unittest.TestCase):
+    """A live retry finishes only the asks owed by that precise promotion."""
+
+    def setUp(self) -> None:
+        previous = secrets.current_directory()
+        self.addCleanup(secrets.select_directory, previous)
+        self.host = SwitchHost()
+        self.addCleanup(self.assertEqual, self.host.locks, [])
+        self.enterContext(patch.object(guards, "read_resident", return_value=guards.Residents((), 0, {})))
+
+    def invoke(self, expected: int) -> str:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = promote.run_index_promote(
+                argparse.Namespace(gen=self.host.name, stack=None), host=self.host, rendered_dir=RENDERED,
+                checkout=MATTERS_ROOT, site_path=MATTERS_SITE, run_gates=self.fail,
+            )
+        self.assertEqual((code, err.getvalue()), (expected, ""), out.getvalue())
+        self.assertNotIn("gates:", out.getvalue())
+        self.assertFalse(self.host.locks)
+        return out.getvalue()
+
+    def test_alias_failure_after_the_flip_leaves_a_pending_pair_for_the_live_retry(self) -> None:
+        self.host.fail_event = f"{OPENSEARCH_SERVICE_NAME} POST /_aliases"
+        failed = self.invoke(1)
+        self.assertIn("switch: refuse", failed)
+        self.assertIn(report.command(f"index promote {self.host.name}"), failed)
+        self.assertEqual(self.host.rows[self.host.name].state, "live")
+        self.assertFalse(self.host.jobs)
+        self.assertFalse(self.host.marks)
+        self.host.fail_event = None
+        self.assertIn("live", self.invoke(0))
+        self.assertEqual(self.host.jobs, [self.host.pending])
+        for store in (OPENSEARCH_SERVICE_NAME, QDRANT_SERVICE_NAME):
+            self.assertEqual(self.host.stores.aliases[store]["matters"], (self.host.name,))
+        self.assertEqual(self.host.stores.events.count("record switch"), 1)
+
+    def test_production_retry_carries_the_restore_mark_and_accepts_a_single_row_made_live(self) -> None:
+        """A restore's mark makes the retry check the points, and a repaired single row is a success."""
+        made_live = matters.EnsureResult(self.host.name, "made-live")
+        with patch.object(matters, "ensure_generation", return_value=made_live) as ensure:
+            out = self.invoke(0)
+        self.assertEqual(ensure.call_args.kwargs["unchecked_marker"], backupset.UNCHECKED_MATTERS_MARKER)
+        self.assertTrue(ensure.call_args.kwargs["finish_switch"])
+        self.assertIn("switch: ok", out)
+        self.assertIn(report.next_step("backup run --full"), out)
+
+    def test_completed_switch_reasks_nothing_but_another_promotion_in_the_second_does(self) -> None:
+        first = self.invoke(0)
+        self.assertIn("switched", first)
+        self.assertIn(report.next_step("backup run --full"), first)
+        self.assertEqual(self.host.jobs, [self.host.pending])
+        self.host.jobs.clear()
+        self.assertIn("live", self.invoke(0))
+        self.assertFalse(self.host.jobs)
+        first_time = self.host.promoted_at
+        self.host.promoted_at = "2099-03-01T08:30:00.000002+00:00"
+        self.host.rows[self.host.name] = matters_generation(self.host.space)
+        held = matters_generation("fixture-held-space")
+        self.host.rows[held.gen_id] = held
+        self.host.kill_after = "record switch"
+        self.assertIn("interrupted", self.invoke(1))
+        self.assertEqual(self.host.rows[self.host.name].state, "live")
+        self.assertFalse(self.host.jobs)
+        self.assertEqual(self.host.marks, {(self.host.name, first_time)})
+        self.invoke(0)
+        self.assertEqual(self.host.jobs, [self.host.pending])
+        self.assertEqual(self.host.marks, {(self.host.name, first_time), (self.host.name, self.host.promoted_at)})
+
+    def test_incomplete_pass_refuses_at_switch_and_records_asked_jobs(self) -> None:
+        self.host.rows_by_read["bindings"] = [[KB, DOC, "indexed", 2]]
+        output = self.invoke(1)
+        self.assertIn("switch: refuse", output)
+        self.assertIn("filling", output)
+        self.assertIn("1 fills asked", output)
+        self.assertIn(report.command(f"index promote {self.host.name}"), output)
+        self.assertEqual(self.host.rows[self.host.name].counts["fill_asked"], 1)
+        self.assertNotIn("record switch", self.host.stores.events)
+        self.assertFalse(self.host.marks)
+        out = self.invoke(1)
+        self.assertIn("candidate: ok", out)
+        self.assertIn("fill: jobs", out)
+        self.assertIn("0 of 1 indexed bindings whole", out)
+
+
 class Promote(unittest.TestCase):
     def setUp(self) -> None:
         self.previous_secrets = secrets.current_directory()
@@ -320,20 +492,21 @@ class Promote(unittest.TestCase):
             self.after_gates()
         return self.gate_code
 
-    def run_promote(self, name: str | None = None) -> tuple[int, str, str]:
+    def run_promote(self, name: str | None = None, *, stack_name: str | None = None) -> tuple[int, str, str]:
         out, err = io.StringIO(), io.StringIO()
         before_locks = dict(self.host.locks)
         attempts = len(self.host.lock_paths)
         releases = len(self.host.releases)
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = promote.run_index_promote(
-                argparse.Namespace(gen=self.host.name if name is None else name), run_gates=self.run_gates,
+                argparse.Namespace(gen=self.host.name if name is None else name, stack=stack_name), run_gates=self.run_gates,
                 host=self.host, rendered_dir=RENDERED, checkout=CHECKOUT, clock=lambda: NOW,
             )
         # Every return, successful or refused, must leave only pre-existing holders.
         self.assertEqual(self.host.locks, before_locks)
         expected = [path for path in self.host.lock_paths[attempts:] if path not in before_locks]
-        self.assertEqual(self.host.releases[releases:], expected)
+        # Locks release in reverse order of acquisition.
+        self.assertEqual(self.host.releases[releases:], expected[::-1])
         return code, out.getvalue(), err.getvalue()
 
     def refuse(self, stage: str, phrase: str, *, name: str | None = None) -> str:
@@ -359,20 +532,153 @@ class Promote(unittest.TestCase):
         assert profile is not None
         return profile.chunk_guards.serving_ceiling_chunks
 
-    def test_matters_refuses_at_preconditions_before_locks_or_reads(self) -> None:
-        matter = matters_generation("fictitious-matter-space", "live")
-        self.host.rows[matter.gen_id] = matter
-        before = copy.deepcopy((self.host.rows, self.host.targets))
-        code, out, err = self.run_promote(matter.gen_id)
-        self.assertEqual((code, err), (1, ""))
-        self.assertEqual(out.splitlines(), [
-            f"preconditions: refuse — {matter.gen_id}: matters generations are managed by apply "
-            f"Fix: Run {report.command('apply')} to create and level the matters generation.",
-        ])
+    def release_space(self) -> models.EmbeddingSpace:
+        profile = build.selected_profile(self.host, CHECKOUT, SITE_PATH, promote.COMMAND_PATH)
+        assert not isinstance(profile, report.Problem) and profile.embedding_space is not None
+        return profile.embedding_space
+
+    def release_row(self, state: str = "live") -> record.GenerationRow:
+        return matters_generation(self.release_space().id, state)
+
+    def test_other_layout_names_retirement_on_the_selected_stack(self) -> None:
+        name = matters.generation_name("fixture-earlier-space")
+        for selected in (PRODUCTION_STACK, CI_STACK):
+            with self.subTest(stack=selected):
+                self.host = FakeHost(sibling=selected == CI_STACK)
+                code, out, err = self.run_promote(name, stack_name=selected)
+                self.assertEqual((code, err), (1, ""), out)
+                suffix = " --stack ci" if selected == CI_STACK else ""
+                self.assertIn(report.command(f"index retire {name}{suffix}"), out)
+                self.assertNotIn("candidate", self.host.events)
+
+    def test_absent_failed_and_retired_release_need_setup_on_their_own_stack(self) -> None:
+        for selected in (PRODUCTION_STACK, CI_STACK):
+            for state in (None, "failed", "retired"):
+                with self.subTest(stack=selected, state=state):
+                    self.host = FakeHost(sibling=selected == CI_STACK)
+                    name = self.release_row().gen_id
+                    if state:
+                        self.host.rows[name] = self.release_row(state)
+                    code, out, err = self.run_promote(name, stack_name=selected)
+                    self.assertEqual((code, err), (1, ""), out)
+                    self.assertIn("candidate: refuse", out)
+                    self.assertIn(state or "not recorded", out)
+                    self.assertIn("tools.cistack up" if selected == CI_STACK else report.command("apply"), out)
+                    self.assertFalse(self.host.requests)
+
+    def test_matters_requires_root_and_a_finished_production_reseed(self) -> None:
+        name = self.release_row().gen_id
+        self.host.euid = 1
+        code, _, err = self.run_promote(name, stack_name=CI_STACK)
+        self.assertEqual(code, 2)
+        self.assertIn(f"index promote {name} --stack ci", err)
+        self.assertFalse(self.host.lock_paths)
+        self.host.euid = 0
+        self.host.reseed_entries.append(derivedstores.OPENSEARCH_RESEED_ASIDE.name)
+        code, out, _ = self.run_promote(name)
+        self.assertEqual(code, 1)
+        self.assertIn("reseed", out)
+        self.assertEqual(self.host.reseed_locks, [{backuplock.CORPUS_LOCK.path}])
+        self.assertFalse(self.host.calls)
+
+    def test_production_matters_refuses_while_a_restore_holds_the_backup_lock(self) -> None:
+        """A check between a restore's hold and its recovery would read the stores before them."""
+        name = self.release_row().gen_id
+        self.host.locks[backuplock.BACKUP_LOCK.path] = "fictitious restore holder"
+        code, out, err = self.run_promote(name)
+        self.assertEqual((code, err), (1, ""), out)
+        self.assertIn("preconditions: refuse", out)
+        self.assertEqual(self.host.lock_paths, [backuplock.CORPUS_LOCK.path, backuplock.BACKUP_LOCK.path])
+        self.assertFalse(self.host.calls)
+
+    def test_sibling_matters_job_and_engine_lock_refuse_before_candidate(self) -> None:
+        for busy in (True, False):
+            with self.subTest(busy=busy):
+                self.host = FakeHost(sibling=True)
+                name = self.release_row().gen_id
+                if busy:
+                    self.host.sibling_job = (81, "doing")
+                else:
+                    self.host.lock_error = True
+                code, out, err = self.run_promote(name, stack_name=CI_STACK)
+                self.assertEqual((code, err), (1, ""), out)
+                self.assertIn("job 81" if busy else "engine lock", out)
+                self.assertIn(report.command(f"index promote {name} --stack ci"), out)
+                self.assertNotIn("candidate", self.host.events)
+
+    def test_sibling_refusals_for_profile_record_and_secret_keep_the_sibling_retry(self) -> None:
+        for failure in ("profile", "candidate", "secret"):
+            with self.subTest(failure=failure):
+                self.host = FakeHost(sibling=True)
+                row = self.release_row()
+                self.host.rows[row.gen_id] = row
+                if failure == "profile":
+                    self.host.model_text = "fictitious: invalid"
+                elif failure == "candidate":
+                    self.host.failures["candidate"] = 3
+                else:
+                    del self.host.files[str(Path(CI_SECRETS_DIR) / QDRANT_SECRET_NAME)]
+                code, out, err = self.run_promote(row.gen_id, stack_name=CI_STACK)
+                self.assertEqual((code, err), (1, ""), out)
+                self.assertIn(report.command(f"index promote {row.gen_id} --stack ci"), out)
+                self.assertNotIn("backup-restore", out)
+                for words in report.command_runs(out):
+                    self.assertIn("--stack", words)
+                    self.assertIn(CI_STACK, words)
+                self.assertFalse(self.host.requests)
+
+    def test_sibling_matters_uses_its_stores_secrets_and_switch_ask(self) -> None:
+        self.host = FakeHost(sibling=True)
+        row = self.release_row()
+        name = row.gen_id
+        self.host.rows[name] = row
+        self.host.stores = LayoutStores()
+        code, out, err = self.run_promote(name, stack_name=CI_STACK)
+        self.assertEqual((code, err), (1, ""), out)
+        self.assertIn("tools.cistack down --wipe", out)
+        self.assertIn("tools.cistack up", out)
+        self.assertIn(report.command("index build caselaw --sample"), out)
+        self.assertIn(report.command("index promote <generation> --stack ci"), out)
+        self.assertEqual(self.host.lock_paths, [backuplock.ENGINE_LOCK.path])
+        self.assertFalse(self.host.reseed_locks)
+        for secret in (OPENSEARCH_PASSWORD_SECRET_NAME, QDRANT_SECRET_NAME):
+            self.assertIn(str(Path(CI_SECRETS_DIR) / secret), self.host.reads)
+        self.host.stores.indices[name] = matters.INDEX_BODY
+        body = matters.collection_body(self.release_space().dimensions)
+        self.host.stores.collections[name] = {
+            "config": {"params": {"vectors": body.pop("vectors")}, **body},
+            "payload_schema": {
+                field: {"data_type": schema} if isinstance(schema, str) else {"data_type": schema["type"], "params": schema}
+                for field, schema in matters.PAYLOAD_INDEXES.items()
+            },
+        }
+        code, out, err = self.run_promote(name, stack_name=CI_STACK)
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn("outside every backup set", out)
+        self.assertIn("switch ask", self.host.events)
+        self.assertFalse(self.gates)
+
+    def test_stack_mismatch_refuses_before_locks_and_prints_the_matching_corpus_form(self) -> None:
+        sibling = sample.sample_name(NAME)
+        fix = report.command(f"index promote {sibling} --stack ci")
+        for name, requested in ((sibling, PRODUCTION_STACK), (NAME, CI_STACK)):
+            with self.subTest(name=name):
+                code, out, err = self.run_promote(name, stack_name=requested)
+                self.assertEqual((code, err), (1, ""))
+                self.assertIn("preconditions: refuse", out)
+                self.assertIn(fix, out)
+                self.assertNotIn(report.command(f"index promote {NAME} "), out)
         self.assertEqual(self.host.lock_paths, [])
-        self.assertEqual(self.host.reads, [])
-        self.assertEqual(self.host.calls, [])
-        self.assert_untouched(before)
+        self.assertFalse(self.host.calls)
+
+    def test_explicit_corpus_stack_runs_the_same_gates_on_its_own_record(self) -> None:
+        for selected in (PRODUCTION_STACK, CI_STACK):
+            with self.subTest(stack=selected):
+                self.host = FakeHost(sibling=selected == CI_STACK)
+                code, out, err = self.run_promote(stack_name=selected)
+                self.assertEqual((code, err), (0, ""), out)
+                self.assertEqual(self.gates[-1].stack, selected)
+                self.assertEqual(self.host.rows[self.host.name].state, "live")
 
     def test_memory_row_counts_every_collection_between_aliases_and_gates(self) -> None:
         """Promotion uses exact store counts and finishes every other job read first."""

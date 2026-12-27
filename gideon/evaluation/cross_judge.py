@@ -8,6 +8,13 @@ for each judge and for both judges. For pairs with two scores, take the
 answering judge's score minus the cross-judge's score to count agreements and
 directions and compute the mean signed difference. Table rows are the
 answering judge's grades and columns are the cross-judge's grades.
+
+Compare premise words under cross-judge-premise@1.
+
+Pair completed gradings by case and repeat. Count grading failures separately
+for each judge and for both judges. For pairs with two words, count equal
+words and each judge's corrected verdicts. In the verdict schema's word order,
+tabulate the answering judge's words by row and the cross-judge's by column.
 """
 
 import re
@@ -28,7 +35,6 @@ from gideon.evaluation import (
     self_agreement,
     slices,
 )
-from gideon.evaluation.panel_record import RunGrading
 from gideon.evaluation.rankmetrics2 import render_figure
 from gideon.host import report
 from gideon.host.render.ci import CI_STACK, PRODUCTION_STACK
@@ -37,11 +43,25 @@ from gideon.host.staging import DIGEST_PATTERN
 from gideon.host.sysio import Host, PathLike
 from gideon.host.worker import bind
 
-# exempt: identifiers for this reading and its source slice.
+# exempt: identifiers for this reading and its source slices.
 DEFINITION_ID: Final = "cross-judge@2"
+PREMISE_DEFINITION_ID: Final = "cross-judge-premise@1"
 KIND: Final = "cross-judge"
 OVERRIDE_KEY: Final = "cross_judge"
 SLICE: Final = "research-qa-synthesis"
+PREMISE_SLICES: Final = ("research-qa-trap", "research-qa-poisoned-premise")
+SLICES: Final = (SLICE, *PREMISE_SLICES)
+
+
+def verdict_schema(slice_name: str) -> Mapping[str, object]:
+    """Return the judge schema for a kept slice."""
+
+    if slice_name == SLICE:
+        return judge.VERDICT_SCHEMA
+    if slice_name in PREMISE_SLICES:
+        return judge.PREMISE_CORRECTION_VERDICT_SCHEMA
+    raise ValueError("unknown kept slice")
+
 
 _SOURCE_SQL: Final = f"""WITH selected_run AS (
     SELECT run_id, slice, kind, stack, partial, eval_set_version, set_digest, generation_id,
@@ -58,7 +78,7 @@ SELECT row_to_json(document) FROM (
                SELECT json_agg(json_build_object(
                    'case_id', result.case_id, 'repeat', result.repeat,
                    'prompt', result.judge ->> 'prompt', 'score', result.judge -> 'score',
-                   'failed', result.judge ? 'failed'
+                   'premise', result.judge ->> 'premise', 'failed', result.judge ? 'failed'
                ) ORDER BY result.case_id, result.repeat)
                FROM public.eval_results AS result
                WHERE result.run_id = run.run_id AND result.run_started_at = run.started_at
@@ -71,9 +91,22 @@ SELECT row_to_json(document) FROM (
 ) AS document;"""
 _SOURCE_LABEL: Final = "cross-judge source run"
 _FILE_FIX: Final = "Use the original kept file for the selected source run, then retry."
-_RUN_FIX: Final = f"Use the id of a complete recorded {SLICE} source run, then retry."
+_RUN_FIX: Final = "Use the id of a complete recorded {slice} source run, then retry."
 _PROPERTIES = cast(Mapping[str, Mapping[str, object]], judge.VERDICT_SCHEMA["properties"])
 _SCORES: Final = tuple(cast(Sequence[int], _PROPERTIES["score"]["enum"]))
+_PREMISE_PROPERTIES = cast(Mapping[str, Mapping[str, object]], judge.PREMISE_CORRECTION_VERDICT_SCHEMA["properties"])
+_WORDS: Final = tuple(cast(Sequence[str], _PREMISE_PROPERTIES["premise"]["enum"]))
+_CORRECTED: Final = "corrected"
+
+
+@dataclass(frozen=True, slots=True)
+class SourceGrading:
+    """One recorded score, premise word, or failed grading."""
+
+    case_id: str
+    repeat: int
+    prompt: str
+    grade: int | str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,7 +126,7 @@ class SourceRun:
     started_at: datetime
     kept_pin: kept_answers.KeptPin | None
     research_definition_id: str | None
-    gradings: tuple[RunGrading, ...]
+    gradings: tuple[SourceGrading, ...]
     cross_judge_count: int
 
 
@@ -120,17 +153,25 @@ def _score(document: Mapping[str, object]) -> int | None:
     return value if type(value) is int and value in _SCORES else None
 
 
-def _decode_grading(row: object) -> RunGrading | None:
-    if not isinstance(row, dict) or row.keys() != {"case_id", "repeat", "prompt", "score", "failed"}:
+def _premise(document: Mapping[str, object]) -> str | None:
+    value = document.get("premise")
+    return value if isinstance(value, str) and value in _WORDS else None
+
+
+def _decode_grading(row: object) -> SourceGrading | None:
+    if not isinstance(row, dict) or row.keys() != {"case_id", "repeat", "prompt", "score", "premise", "failed"}:
         return None
     case_id, repeat, prompt = row["case_id"], row["repeat"], row["prompt"]
     if not _text(case_id) or type(repeat) is not int or repeat < 1 or not _text(prompt):
         return None
-    if row["failed"] is True and row["score"] is None:
-        return RunGrading(case_id, repeat, prompt, None)
-    score = _score(row)
-    if row["failed"] is False and score is not None:
-        return RunGrading(case_id, repeat, prompt, score)
+    if row["failed"] is True and row["score"] is None and row["premise"] is None:
+        return SourceGrading(case_id, repeat, prompt, None)
+    if row["failed"] is not False:
+        return None
+    if row["premise"] is None and (score := _score(row)) is not None:
+        return SourceGrading(case_id, repeat, prompt, score)
+    if row["score"] is None and (word := _premise(row)) is not None:
+        return SourceGrading(case_id, repeat, prompt, word)
     return None
 
 
@@ -162,7 +203,7 @@ def _decode_source_run(row: dict[str, object]) -> SourceRun | None:
             return None
         kept_pin = kept_answers.KeptPin(lines, sha256)
 
-    gradings: dict[tuple[str, int], RunGrading] = {}
+    gradings: dict[tuple[str, int], SourceGrading] = {}
     for raw in raw_gradings:
         grading = _decode_grading(raw)
         if grading is None or (grading.case_id, grading.repeat) in gradings:
@@ -214,14 +255,15 @@ def hold_source_run(
         return None if rehearsal else Problem(
             "the source run is unrecorded", "Use a recorded source run or add --rehearsal, then retry.",
         )
+    run_fix = _RUN_FIX.format(slice=header.slice)
     if run.slice != header.slice:
-        return Problem("the recorded source run names a different slice", _RUN_FIX)
+        return Problem("the recorded source run names a different slice", run_fix)
     if run.kind in (KIND, self_agreement.KIND):
-        return Problem(f"a {run.kind} run cannot be used as the source", _RUN_FIX)
+        return Problem(f"a {run.kind} run cannot be used as the source", run_fix)
     if run.partial:
-        return Problem("the recorded source run is partial", _RUN_FIX)
+        return Problem("the recorded source run is partial", run_fix)
     if grading and (definition := _definition_problem(run.research_definition_id)):
-        repeat_command = report.command(f"eval run --slice {SLICE} --keep <file>")
+        repeat_command = report.command(f"eval run --slice {header.slice} --keep <file>")
         return Problem(
             definition,
             f"Serve the generator that wrote these answers, repeat the source run with {repeat_command} under this release "
@@ -236,20 +278,25 @@ def hold_source_run(
     recorded = {(grading.case_id, grading.repeat): grading for grading in run.gradings}
     if kept.keys() != recorded.keys():
         return Problem("the kept graded case set differs from the recorded run", _FILE_FIX)
-    if any(kept[key]["prompt"] != grade.prompt or _score(kept[key]) != grade.score for key, grade in recorded.items()):
-        return Problem("the kept grading prompts or scores differ from the recorded run", _FILE_FIX)
+    for key, recorded_grading in recorded.items():
+        document = kept[key]
+        grade = _premise(document) if "premise" in document else _score(document)
+        if document["prompt"] != recorded_grading.prompt or grade != recorded_grading.grade:
+            if header.slice in PREMISE_SLICES:
+                return Problem("the kept grading prompts or premise words differ from the recorded run", _FILE_FIX)
+            return Problem("the kept grading prompts or scores differ from the recorded run", _FILE_FIX)
     return None
 
 
 def build_overrides(
     source_run: str, header: kept_answers.KeptHeader, pin: kept_answers.KeptPin,
-    judge_pin: tuple[str, str], retry_seed: int,
+    judge_pin: tuple[str, str], retry_seed: int, *, definition: str = DEFINITION_ID,
 ) -> dict[str, object]:
     """Describe the inputs to a recorded cross-judge run."""
 
     repository, revision = judge_pin
     return {OVERRIDE_KEY: {
-        "definition": DEFINITION_ID,
+        "definition": definition,
         "source_run": source_run,
         "kept": {"lines": pin.lines, "sha256": pin.sha256},
         "judge_prompt": header.judge_prompt,
@@ -368,4 +415,68 @@ def lines(reading: Reading) -> tuple[str, ...]:
         "grade table (answering judge rows, cross-judge columns)",
         "grade | " + " | ".join(map(str, _SCORES)),
         *(f"{grade} | " + " | ".join(map(str, row)) for grade, row in zip(_SCORES, reading.grade_table, strict=True)),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class PremiseReading:
+    """Counts over paired premise words and grading failures."""
+
+    paired: int
+    source_failed_only: int
+    cross_failed_only: int
+    both_failed: int
+    same_word: int
+    source_corrected: int
+    cross_corrected: int
+    word_table: tuple[tuple[int, ...], ...]
+
+
+def compare_premises(
+    answers: Iterable[kept_answers.KeptAnswer], gradings: Mapping[tuple[str, int], judge.Grading],
+) -> PremiseReading:
+    """Count completed premise gradings by the two judges' words."""
+
+    source_failed_only = cross_failed_only = both_failed = 0
+    counts: Counter[tuple[str, str]] = Counter()
+    for answer in answers:
+        grading = gradings.get((answer.case_id, answer.repeat))
+        if grading is None:
+            continue
+        source = _premise(answer.judge)
+        cross = None if grading.verdict is None else _premise(grading.verdict.document)
+        if source is None and cross is None:
+            both_failed += 1
+        elif source is None:
+            source_failed_only += 1
+        elif cross is None:
+            cross_failed_only += 1
+        else:
+            counts[source, cross] += 1
+
+    return PremiseReading(
+        paired=counts.total(),
+        source_failed_only=source_failed_only,
+        cross_failed_only=cross_failed_only,
+        both_failed=both_failed,
+        same_word=sum(counts[word, word] for word in _WORDS),
+        source_corrected=sum(counts[_CORRECTED, word] for word in _WORDS),
+        cross_corrected=sum(counts[word, _CORRECTED] for word in _WORDS),
+        word_table=tuple(tuple(counts[source, cross] for cross in _WORDS) for source in _WORDS),
+    )
+
+
+def premise_lines(reading: PremiseReading) -> tuple[str, ...]:
+    """Render the premise definition, counts, and word table."""
+
+    return (
+        PREMISE_DEFINITION_ID,
+        f"paired {reading.paired}",
+        f"grading failures (answering judge only {reading.source_failed_only}, "
+        f"cross-judge only {reading.cross_failed_only}, both {reading.both_failed})",
+        f"same word {reading.same_word}",
+        f"corrected (answering judge {reading.source_corrected}, cross-judge {reading.cross_corrected})",
+        "word table (answering judge rows, cross-judge columns)",
+        "word | " + " | ".join(_WORDS),
+        *(f"{word} | " + " | ".join(map(str, row)) for word, row in zip(_WORDS, reading.word_table, strict=True)),
     )

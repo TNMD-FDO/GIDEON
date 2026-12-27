@@ -10,7 +10,9 @@ from typing import BinaryIO, ClassVar, Final
 
 from .limits import LimitExceeded
 
-TABLE_WIRE_VERSION: Final = 1
+# exempt: identity of the table wire and the stored number's plain decimal grammar.
+TABLE_WIRE_VERSION: Final = 2
+_STORED: Final = re.compile(r"0|-?(?:[1-9][0-9]*(?:\.[0-9]*[1-9])?|0\.[0-9]*[1-9])")
 CELL_TYPES: Final = frozenset({"text", "number", "date", "time", "datetime", "boolean", "error"})
 SHEET_STATES: Final = frozenset({"visible", "hidden", "very_hidden"})
 _RANGE: Final = re.compile(r"([A-Z]+)([1-9][0-9]*)(?::([A-Z]+)([1-9][0-9]*))?")
@@ -42,6 +44,7 @@ class Cell:
     text: str = field(repr=False)
     type: str
     formula: bool = False
+    stored: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,6 +62,7 @@ class SheetEnd:
     hidden_columns: tuple[int, ...] = ()
     formulas_without_cache: int = 0
     drawings_not_read: int = 0
+    formats_not_rendered: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,6 +74,7 @@ class Closing:
     formulas_without_cache: int
     sheets_not_read: int
     drawings_not_read: int
+    formats_not_rendered: int
 
 
 Record = Header | Sheet | Row | SheetEnd | Closing
@@ -84,6 +89,7 @@ class CellSpan:
     formula: bool
     hidden: bool = False
     merged_range: str | None = None
+    stored: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,8 +169,13 @@ class TableWriter:
         self._budget = _Budget(ceiling_bytes)
 
     def write(self, record: Record) -> None:
+        data = asdict(record)
+        if isinstance(record, Row):
+            for cell in data["cells"]:
+                if cell["stored"] is None:
+                    del cell["stored"]
         line = (json.dumps(
-            {"kind": record.kind, **asdict(record)},
+            {"kind": record.kind, **data},
             ensure_ascii=False, separators=(",", ":"),
         ) + "\n").encode("utf-8")
         self._budget.charge_wire(len(line))
@@ -186,13 +197,22 @@ def _canonical(text: object) -> bool:
     return isinstance(text, str) and bool(text) and text == cell_text(text)
 
 
-def _valid_cell(cell: Cell) -> bool:
-    return (
+def _decode_cell(data: object) -> Cell:
+    if not isinstance(data, dict):
+        raise TableError
+    if "stored" in data:
+        stored = data["stored"]
+        if data["type"] != "number" or not isinstance(stored, str) or not _STORED.fullmatch(stored):
+            raise TableError
+    cell = Cell(**data)
+    if not (
         _positive(cell.column)
         and _canonical(cell.text)
         and isinstance(cell.type, str) and cell.type in CELL_TYPES
         and type(cell.formula) is bool
-    )
+    ):
+        raise TableError
+    return cell
 
 
 def _decode(line: bytes) -> Record:
@@ -220,11 +240,10 @@ def _decode(line: bytes) -> Record:
         elif kind == Row.kind:
             if not isinstance(data["cells"], list):
                 raise TableError
-            data["cells"] = tuple(Cell(**cell) for cell in data["cells"])
+            data["cells"] = tuple(_decode_cell(cell) for cell in data["cells"])
             row = Row(**data)
             if (
                 _positive(row.number) and type(row.hidden) is bool
-                and all(_valid_cell(cell) for cell in row.cells)
                 and all(left.column < right.column for left, right in pairwise(row.cells))
             ):
                 return row
@@ -238,6 +257,7 @@ def _decode(line: bytes) -> Record:
                 all(isinstance(value, str) for value in end.merged_ranges)
                 and all(_positive(value) for value in end.hidden_columns)
                 and _natural(end.formulas_without_cache) and _natural(end.drawings_not_read)
+                and "formats_not_rendered" in data and _natural(end.formats_not_rendered)
             ):
                 return end
         elif kind == Closing.kind:
@@ -287,7 +307,7 @@ class _Text:
             pieces.extend(("\t" * tabs, cell.text))
             position += tabs
             end = position + len(cell.text)
-            cells.append(CellSpan(cell.column, position, end, cell.type, cell.formula))
+            cells.append(CellSpan(cell.column, position, end, cell.type, cell.formula, stored=cell.stored))
             position = end
             previous = cell.column
         row_start, row_end = self.paragraph("".join(pieces))
@@ -358,10 +378,11 @@ def assemble(source: BinaryIO, ceiling_bytes: int) -> Table:
     text = _Text()
     sheets: list[SheetSpan] = []
     rows_read = cells_read = formulas_without_cache = sheets_not_read = drawings_not_read = 0
+    formats_not_rendered = 0
     for record in records:
         if isinstance(record, Closing):
             expected = Closing(len(sheets), rows_read, cells_read,
-                               formulas_without_cache, sheets_not_read, drawings_not_read)
+                               formulas_without_cache, sheets_not_read, drawings_not_read, formats_not_rendered)
             if record != expected or next(records, None) is not None:
                 raise TableError
             return Table(_SEPARATOR.join(text.parts), tuple(sheets), record)
@@ -372,8 +393,12 @@ def assemble(source: BinaryIO, ceiling_bytes: int) -> Table:
             name = text.paragraph(record.name)
         rows: list[RowSpan] = []
         previous = 0
+        unstored_numbers = 0
         for line in records:
             if isinstance(line, SheetEnd):
+                if line.formats_not_rendered > unstored_numbers:
+                    raise TableError
+                formats_not_rendered += line.formats_not_rendered
                 sheets.append(SheetSpan(record.position, name, record.state, _layout(rows, line)))
                 formulas_without_cache += line.formulas_without_cache
                 drawings_not_read += line.drawings_not_read
@@ -384,6 +409,7 @@ def assemble(source: BinaryIO, ceiling_bytes: int) -> Table:
             previous = line.number
             rows_read += 1
             cells_read += len(line.cells)
+            unstored_numbers += sum(cell.type == "number" and cell.stored is None for cell in line.cells)
             if line.cells:
                 rows.append(text.row(line))
         else:

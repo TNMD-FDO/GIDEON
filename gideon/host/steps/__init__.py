@@ -545,6 +545,7 @@ def _registered_steps() -> tuple[Step, ...]:
     from gideon.host.steps.nvidia import NvidiaDriverStep, NvidiaToolkitStep
     from gideon.host.steps.platform import PlatformStep
     from gideon.host.steps.proxy import EgressProxyStep
+    from gideon.host.steps.rootswall import RootsWallStep
     from gideon.host.steps.services import GhRunnerStep, KvmStep, RegistryStep
     from gideon.host.steps.session import SessionHookStep
     from gideon.host.steps.site_dirs import (
@@ -583,6 +584,7 @@ def _registered_steps() -> tuple[Step, ...]:
         SessionHookStep(),
         DevWrappersStep(),
         DevAccountStep(),
+        RootsWallStep(),
     )
 
 

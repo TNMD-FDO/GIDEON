@@ -10,6 +10,7 @@ from dataclasses import astuple, replace
 from pathlib import Path
 from unittest.mock import patch
 
+import httpx
 import psycopg
 from test_worker_caselaw import _CapturedConnection
 from test_worker_lexical import configuration
@@ -26,6 +27,8 @@ TENANT = "fictitious-tenant"
 OTHER = "session:fictitious-chat"
 SPACE = "fictitious-embedding-space"
 NAME = f"{matterslayout.COLLECTION_NAME}__m{matterslayout.LAYOUT_NUMBER}__{SPACE}"
+CANDIDATE = binding.Generation(NAME, SPACE, "building")
+PREVIOUS = binding.Generation(f"{matterslayout.COLLECTION_NAME}__m{matterslayout.LAYOUT_NUMBER + 1}__{SPACE}", SPACE, "live")
 JOB_ID = 17
 SLICES = ("FICTITIOUS_CHUNK_SENTINEL", "FICTITIOUS_CHUNK_SENTINEL", "Fictitious third chunk")
 TEXT = "\n".join(SLICES)
@@ -68,12 +71,12 @@ class FakeVectorStore:
         self.events.append("upsert")
         self.rows.update({(name, point.id): point for point in points})
 
-    def count(self, name: str, terms: Mapping[str, str]) -> int:
+    def count(self, name: str, terms: Mapping[str, str], *, absent: bool = False) -> int:
         self.events.append("dense count")
         return sum(gen == name and all(point.payload.get(key) == value for key, value in terms.items())
                    for (gen, _), point in self.rows.items())
 
-    def delete_matching(self, name: str, terms: Mapping[str, str]) -> None:
+    def delete_matching(self, name: str, terms: Mapping[str, str], *, absent: bool = False) -> None:
         self.events.append("dense delete")
         for key, point in list(self.rows.items()):
             if key[0] == name and all(point.payload.get(field) == value for field, value in terms.items()):
@@ -93,12 +96,12 @@ class FakeLexicalStore:
         self.rows.update({(name, identifier): fields for identifier, fields in documents})
         return len(documents)
 
-    def count(self, name: str, terms: Mapping[str, str]) -> int:
+    def count(self, name: str, terms: Mapping[str, str], *, absent: bool = False) -> int:
         self.events.append("lexical count")
         return sum(gen == name and all(fields.get(key) == value for key, value in terms.items())
                    for (gen, _), fields in self.rows.items())
 
-    def delete_matching(self, name: str, terms: Mapping[str, str]) -> None:
+    def delete_matching(self, name: str, terms: Mapping[str, str], *, absent: bool = False) -> None:
         self.events.append("lexical delete")
         for key, fields in list(self.rows.items()):
             if key[0] == name and all(fields.get(field) == value for field, value in terms.items()):
@@ -115,7 +118,8 @@ class FakeRecord:
         self.states = {(TENANT, DOC_ID): "pending", (OTHER, DOC_ID): "pending"}
         self.document_row: binding.Document | None = binding.Document("ready", DIGEST)
         self.chunk_rows = chunks_for()
-        self.generations = [binding.Generation(NAME, SPACE)]
+        self.generation_rows = [binding.Generation(NAME, SPACE, "live")]
+        self.settled: list[str] = []
         self.homes = {NAME: (matterslayout.COLLECTION_NAME, SPACE)}
         self.ledger: dict[tuple[str, str, str], dense.LedgerRow] = {}
         self.ledger_reads: list[tuple[str, tuple[dense.EmbeddingKey, ...]]] = []
@@ -133,11 +137,9 @@ class FakeRecord:
         self.events.append("chunks")
         return self.chunk_rows
 
-    def live_generation(self) -> binding.Generation:
-        self.events.append("live")
-        if len(self.generations) != 1:
-            raise binding.BindingFailure("not-live")
-        return self.generations[0]
+    def generations(self) -> tuple[binding.Generation, ...]:
+        self.events.append("generations")
+        return tuple(self.generation_rows)
 
     def ledger_rows(self, space: str, pairs: Sequence[dense.EmbeddingKey]) -> tuple[dense.LedgerRow, ...]:
         self.events.append("ledger read")
@@ -173,18 +175,18 @@ class FakeRecord:
         return tuple(sorted(tenant for (tenant, document), state in self.states.items()
                             if document == doc_id and tenant != kb_id and state == "indexed"))
 
-    def settle(self, generation: binding.Generation, kb_id: str, doc_id: str, chunks: Sequence[chunker.NewChunk]) -> None:
+    def settle(self, space: str, kb_id: str, doc_id: str, chunks: Sequence[chunker.NewChunk]) -> None:
+        self.settled.append(space)
         survivors = self.survivors(kb_id, doc_id)
         departing = {binding.point_id(chunk.chunk_id, kb_id): chunk.chunk_id for chunk in chunks}
         for key, row in list(self.ledger.items()):
-            if (key[0] != generation.embedding_space or row.header_hash != header.BARE_HEADER_HASH
-                    or self.homes[row.gen_id] != (matterslayout.COLLECTION_NAME, generation.embedding_space)
+            if (key[0] != space or row.header_hash != header.BARE_HEADER_HASH
+                    or self.homes[row.gen_id] != (matterslayout.COLLECTION_NAME, space)
                     or row.point_id not in departing):
                 continue
             if survivors:
                 survivor_id = binding.point_id(departing[row.point_id], survivors[0])
-                assert (generation.gen_id, survivor_id) in self.vector_store.rows
-                self.ledger[key] = replace(row, gen_id=generation.gen_id, point_id=survivor_id)
+                self.ledger[key] = replace(row, point_id=survivor_id)
             else:
                 del self.ledger[key]
         self.events.append("settle commit")
@@ -260,6 +262,20 @@ class BindJob(unittest.TestCase):
     def run_bind(self, kb_id: str = TENANT, doc_id: str = DOC_ID) -> binding.BindingCounts | None:
         return binding.bind(self.configuration, kb_id, doc_id, JOB_ID, self.record, self.vectors, self.lexical, self.embedder)
 
+    def run_fill(self, kb_id: str = TENANT) -> binding.BindingCounts | None:
+        return binding.fill(self.configuration, kb_id, DOC_ID, JOB_ID, self.record, self.vectors, self.lexical, self.embedder)
+
+    def start_build(self) -> None:
+        self.record.generation_rows = [PREVIOUS, CANDIDATE]
+        self.record.homes[PREVIOUS.gen_id] = (matterslayout.COLLECTION_NAME, SPACE)
+
+    def start_build_with_indexed_bindings(self) -> None:
+        self.start_build()
+        for tenant in (TENANT, OTHER):
+            self.record.states[tenant, DOC_ID] = "indexed"
+            binding.write_binding(PREVIOUS.gen_id, SPACE, tenant, DOC_ID, self.record.chunk_rows, TEXT,
+                                  self.record, self.vectors, self.lexical, self.embedder)
+
     def run_unbind(self, kb_id: str = TENANT, doc_id: str = DOC_ID) -> bool | None:
         return binding.unbind(self.configuration, kb_id, doc_id, JOB_ID, self.record, self.vectors, self.lexical)
 
@@ -310,9 +326,9 @@ class BindJob(unittest.TestCase):
         self.assertEqual(len(self.lexical.rows), 2 * len(SLICES))
         self.assertEqual(self.embedder.calls, [tuple(dict.fromkeys(SLICES))])
         self.assertEqual(len(self.record.ledger), len(set(SLICES)))
-        self.assertEqual(self.events.count("live"), 2)
+        self.assertEqual(self.events.count("generations"), 2)
         self.assertEqual(self.events.count("mark"), 2)
-        self.assertEqual(self.events[:13], ["state", "document", "live", "chunks", "present", "ledger read", "embed", "upsert",
+        self.assertEqual(self.events[:13], ["state", "document", "generations", "chunks", "present", "ledger read", "embed", "upsert",
                                             "ledger commit", "lexical index", "dense count", "lexical count", "mark"])
         pairs = tuple(dict.fromkeys((chunk.content_hash, header.BARE_HEADER_HASH) for chunk in self.record.chunk_rows))
         self.assertEqual(self.record.ledger_reads, [(SPACE, pairs)] * 2)
@@ -507,13 +523,75 @@ class BindJob(unittest.TestCase):
         self.assertFalse(self.lexical.rows)
 
     def test_missing_or_multiple_live_rows_and_layout_or_space_mismatch(self) -> None:
-        for generations in ([], [binding.Generation(NAME, SPACE)] * 2,
-                            [binding.Generation(f"{matterslayout.COLLECTION_NAME}__m{matterslayout.LAYOUT_NUMBER + 1}__{SPACE}", SPACE)]):
-            self.record.generations = generations
-            self.assert_refused("not-live")
-        self.record.generations = [binding.Generation(NAME, "another-fictitious-space")]
+        for generations in ([], [CANDIDATE], [PREVIOUS], [PREVIOUS, PREVIOUS, CANDIDATE]):
+            with self.subTest(generations=generations):
+                self.record.generation_rows = generations
+                self.assert_refused("not-live")
+        self.record.generation_rows = [binding.Generation(NAME, "another-fictitious-space", "live")]
         self.assert_refused("space-mismatch")
         self.assertNotIn("chunks", self.events)
+
+        self.start_build()
+        self.assertIsNotNone(self.run_bind())
+        self.assertEqual(self.record.states[TENANT, DOC_ID], "indexed")
+        self.assertEqual({name for name, _ in self.vectors.rows}, {NAME})
+        self.assertEqual({name for name, _ in self.lexical.rows}, {NAME})
+
+    def test_fill_copies_every_indexed_binding_from_the_ledger_without_a_mark(self) -> None:
+        """Reuses the prior layout's vectors for each tenant in the same space."""
+        self.start_build_with_indexed_bindings()
+        self.embedder.calls.clear()
+        self.vectors.retrievals.clear()
+        self.events.clear()
+        for tenant in (TENANT, OTHER):
+            with self.subTest(tenant=tenant), self.assertLogs(binding.logger, "INFO") as logs:
+                counts = self.run_fill(tenant)
+                assert counts is not None
+                self.assertEqual((counts.copied, counts.embedded), (len(SLICES), 0))
+                self.assertEqual(self.record.states[tenant, DOC_ID], "indexed")
+                self.assertIn(f"fill job_id={JOB_ID} doc_id={DOC_ID}", logs.output[0])
+                self.assertIn(f"copied={len(SLICES)}", logs.output[0])
+                self.assertNotIn(tenant, logs.output[0])
+                for chunk in self.record.chunk_rows:
+                    point = binding.point_id(chunk.chunk_id, tenant)
+                    key = binding.point_key(chunk.chunk_id, tenant)
+                    self.assertEqual(self.vectors.rows[NAME, point], self.vectors.rows[PREVIOUS.gen_id, point])
+                    self.assertEqual(self.lexical.rows[NAME, key], self.lexical.rows[PREVIOUS.gen_id, key])
+        self.assertFalse(self.embedder.calls)
+        self.assertNotIn("mark", self.events)
+        self.assertEqual([name for name, _ in self.vectors.retrievals], [PREVIOUS.gen_id, NAME])
+        self.assertEqual({row.gen_id for row in self.record.ledger.values()}, {NAME})
+
+    def test_fill_skips_stale_requests_before_reading_chunks(self) -> None:
+        ready = self.record.document_row
+        for state, document, target in (
+            ("pending", ready, CANDIDATE), ("removing", ready, CANDIDATE),
+            ("indexed", binding.Document("processing", None), CANDIDATE),
+            ("indexed", ready, replace(CANDIDATE, state="live")),
+        ):
+            with self.subTest(state=state, document=document, target=target), self.assertLogs(binding.logger, "INFO") as logs:
+                self.record.states[TENANT, DOC_ID] = state
+                self.record.document_row = document
+                self.record.generation_rows = [target]
+                self.assertIsNone(self.run_fill())
+                self.assertIn("fill job_id=", logs.output[0])
+                self.assertEqual(self.record.states[TENANT, DOC_ID], state)
+        self.assertNotIn("chunks", self.events)
+        self.assertFalse(self.vectors.rows)
+        self.assertFalse(self.lexical.rows)
+
+    def test_fill_needs_no_live_generation_and_can_resume_after_build(self) -> None:
+        self.record.generation_rows = [replace(PREVIOUS, state="building"), CANDIDATE]
+        self.record.states[TENANT, DOC_ID] = "indexed"
+        counts = self.run_fill()
+        assert counts is not None
+        self.assertEqual((counts.embedded, counts.dense, counts.lexical), (len(SLICES),) * 3)
+        self.record.generation_rows = [replace(CANDIDATE, state="built")]
+        self.lexical.rows.clear()
+        counts = self.run_fill()
+        assert counts is not None
+        self.assertEqual((counts.present, counts.lexical), (len(SLICES), len(SLICES)))
+        self.assertNotIn("mark", self.events)
 
     def test_text_pipeline_and_chunk_bound_refusals(self) -> None:
         self.path.unlink()
@@ -590,7 +668,7 @@ class BindJob(unittest.TestCase):
         self.assertEqual(self.record.ledger_reads[0][0], space)
         self.assertFalse(self.vectors.retrievals)
         self.assertEqual(self.record.states[TENANT, DOC_ID], "pending")
-        self.assertNotIn("live", self.events)
+        self.assertNotIn("generations", self.events)
         self.assertNotIn("mark", self.events)
 
     def assert_unbind_refused(self, reason: str) -> None:
@@ -625,7 +703,7 @@ class BindJob(unittest.TestCase):
                 self.assertNotIn((tenant, DOC_ID), self.record.states)
                 self.assertEqual(self.vectors.rows, expected_vectors)
                 self.assertEqual(self.lexical.rows, expected_lexical)
-                self.assertEqual(self.events, ["state", "live", "chunks", "survivors", "settle commit", "dense delete",
+                self.assertEqual(self.events, ["state", "generations", "chunks", "survivors", "settle commit", "dense delete",
                                                "lexical delete", "dense count", "lexical count", "delete binding"])
                 self.assertEqual(len(output.output), 1)
                 self.assertIn("dense=0 lexical=0 removed=True", output.output[0])
@@ -734,15 +812,91 @@ class BindJob(unittest.TestCase):
 
     def test_unbind_checks_the_live_generation_and_space_before_settlement(self) -> None:
         self.record.states[TENANT, DOC_ID] = "removing"
-        self.record.generations = []
-        self.assert_unbind_refused("not-live")
-        self.record.generations = [binding.Generation(f"{matterslayout.COLLECTION_NAME}__m{matterslayout.LAYOUT_NUMBER + 1}__{SPACE}", SPACE)]
-        self.assert_unbind_refused("not-live")
-        self.record.generations = [binding.Generation(NAME, "another-fictitious-space")]
-        self.assert_unbind_refused("space-mismatch")
-        self.configuration = replace(self.configuration, embed_space=None, embed_model=None, embed_dimensions=None)
+        for generations in ([], [CANDIDATE], [PREVIOUS, PREVIOUS, CANDIDATE]):
+            with self.subTest(generations=generations):
+                self.record.generation_rows = generations
+                self.assert_unbind_refused("not-live")
+        self.start_build()
+        configured = self.configuration
+        self.configuration = replace(configured, embed_space=None, embed_model=None, embed_dimensions=None)
         self.assert_unbind_refused("local")
+        self.configuration = configured
         self.assertNotIn("settle commit", self.events)
+        self.assertTrue(self.run_unbind())
+        self.assertEqual(self.record.settled, [SPACE])
+
+    def test_unbind_beside_another_layouts_live_row_alone_clears_it(self) -> None:
+        self.record.states[TENANT, DOC_ID] = "removing"
+        self.record.generation_rows = [PREVIOUS]
+        self.assertTrue(self.run_unbind())
+        self.assertNotIn((TENANT, DOC_ID), self.record.states)
+        self.assertEqual(self.record.settled, [SPACE])
+
+    def test_bind_and_unbind_during_fill_leave_only_the_owed_points_in_both_stores(self) -> None:
+        """Binds added during a build land there, and removals clear both layouts."""
+        self.start_build_with_indexed_bindings()
+        self.assertIsNotNone(self.run_fill())
+        added = "fictitious-new-tenant"
+        self.record.states[added, DOC_ID] = "pending"
+        self.assertIsNotNone(self.run_bind(added))
+        self.record.states[TENANT, DOC_ID] = "removing"
+        self.assertTrue(self.run_unbind())
+        self.assertIsNone(self.run_fill())
+        self.assertIsNotNone(self.run_fill(OTHER))
+        self.assertEqual(self.record.states, {(OTHER, DOC_ID): "indexed", (added, DOC_ID): "indexed"})
+        expected = [(PREVIOUS.gen_id, OTHER), (NAME, OTHER), (NAME, added)]
+        self.assertEqual(set(self.vectors.rows), {
+            (name, binding.point_id(chunk.chunk_id, tenant))
+            for name, tenant in expected for chunk in self.record.chunk_rows
+        })
+        self.assertEqual(set(self.lexical.rows), {
+            (name, binding.point_key(chunk.chunk_id, tenant))
+            for name, tenant in expected for chunk in self.record.chunk_rows
+        })
+        self.assertEqual(self.record.settled, [SPACE])
+        for row in self.record.ledger.values():
+            self.assertIn((row.gen_id, row.point_id), self.vectors.rows)
+
+    def test_unbind_keeps_the_ledger_home_until_a_missing_survivor_is_filled(self) -> None:
+        self.start_build()
+        self.record.states[TENANT, DOC_ID] = "indexed"
+        self.assertIsNotNone(self.run_fill())
+        # One text is still homed in the previous layout, the other in the candidate.
+        key, row = next(iter(self.record.ledger.items()))
+        self.record.ledger[key] = replace(row, gen_id=PREVIOUS.gen_id)
+        homes = {key: row.gen_id for key, row in self.record.ledger.items()}
+        self.record.states[OTHER, DOC_ID] = "indexed"
+        self.record.states[TENANT, DOC_ID] = "removing"
+        self.assertTrue(self.run_unbind())
+        self.assertFalse(self.vectors.rows)
+        self.assertEqual(len(self.record.ledger), len(set(SLICES)))
+        self.assertEqual({key: row.gen_id for key, row in self.record.ledger.items()}, homes)
+        for row in self.record.ledger.values():
+            self.assertIn(row.point_id, {binding.point_id(chunk.chunk_id, OTHER) for chunk in self.record.chunk_rows})
+        counts = self.run_fill(OTHER)
+        assert counts is not None
+        self.assertEqual(counts.embedded, len(SLICES))
+        for row in self.record.ledger.values():
+            self.assertIn((row.gen_id, row.point_id), self.vectors.rows)
+
+    def test_unbind_requires_zero_in_every_generation_and_accepts_collected_stores(self) -> None:
+        self.start_build()
+        gone = replace(PREVIOUS, gen_id=PREVIOUS.gen_id + "-gone", embedding_space=SPACE + "-gone", state="retired")
+        self.record.generation_rows.append(gone)
+        self.record.states[TENANT, DOC_ID] = "removing"
+        for store in (self.vectors, self.lexical):
+            with self.subTest(store=store), patch.object(store, "count", side_effect=[0, 1]):
+                self.assert_unbind_refused("count-mismatch")
+
+        def collected(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(404)
+
+        vectors = dense.HttpxVectorStore(self.configuration, transport=httpx.MockTransport(collected))
+        self.addCleanup(vectors.close)
+        lexical_store = lexical.HttpxStore(self.configuration, transport=httpx.MockTransport(collected))
+        self.addCleanup(lexical_store.close)
+        self.assertTrue(binding.unbind(self.configuration, TENANT, DOC_ID, JOB_ID, self.record, vectors, lexical_store))
+        self.assertNotIn((TENANT, DOC_ID), self.record.states)
 
     def test_unbind_settles_only_matters_bare_rows_in_the_live_space(self) -> None:
         self.assertIsNotNone(self.run_bind())
@@ -755,15 +909,26 @@ class BindJob(unittest.TestCase):
         self.record.homes[corpus_home] = ("caselaw", SPACE)
         other_header = header.header_hash("Fictitious header")
         other_hash = hashlib.sha256(b"fictitious corpus text").hexdigest()
+        self.record.generation_rows.extend([
+            replace(PREVIOUS, state="retired"), binding.Generation(other_generation, other_space, "failed"),
+        ])
+        self.vectors.rows[other_generation, identifier] = self.vectors.rows[NAME, identifier]
+        key = binding.point_key(chunk.chunk_id, TENANT)
+        self.lexical.rows[other_generation, key] = self.lexical.rows[NAME, key]
+        self.record.ledger[other_space, chunk.content_hash, header.BARE_HEADER_HASH] = dense.LedgerRow(
+            chunk.content_hash, header.BARE_HEADER_HASH, other_generation, identifier,
+        )
         untouched = {
-            (other_space, chunk.content_hash, header.BARE_HEADER_HASH): dense.LedgerRow(chunk.content_hash, header.BARE_HEADER_HASH, other_generation, identifier),
             (SPACE, chunk.content_hash, other_header): dense.LedgerRow(chunk.content_hash, other_header, NAME, identifier),
             (SPACE, other_hash, header.BARE_HEADER_HASH): dense.LedgerRow(other_hash, header.BARE_HEADER_HASH, corpus_home, identifier),
         }
         self.record.ledger.update(untouched)
         self.record.states[TENANT, DOC_ID] = "removing"
         self.assertTrue(self.run_unbind())
+        self.assertFalse(self.vectors.rows)
+        self.assertFalse(self.lexical.rows)
         self.assertEqual(self.record.ledger, untouched)
+        self.assertCountEqual(self.record.settled, [SPACE, other_space])
 
 
 class RecordAdapter(unittest.TestCase):
@@ -788,8 +953,8 @@ class RecordAdapter(unittest.TestCase):
         self.assertEqual(self.record.state(TENANT, DOC_ID), "pending")
         self.connection.rows = [("ready", DIGEST)]
         self.assertEqual(self.record.document(DOC_ID), binding.Document("ready", DIGEST))
-        self.connection.rows = [(NAME, SPACE)]
-        self.assertEqual(self.record.live_generation(), binding.Generation(NAME, SPACE))
+        self.connection.rows = [(NAME, SPACE, "live")]
+        self.assertEqual(self.record.generations(), (binding.Generation(NAME, SPACE, "live"),))
         chunks = chunks_for()
         self.connection.rows = [astuple(chunk) for chunk in chunks]
         self.assertEqual(self.record.chunks(DOC_ID), chunks)
@@ -806,7 +971,7 @@ class RecordAdapter(unittest.TestCase):
         self.assertFalse(self.record.mark_indexed(TENANT, DOC_ID))
         self.assertEqual(self.connection.statements, [
             (binding.STATE_SQL, (TENANT, DOC_ID)), (binding.DOCUMENT_SQL, (DOC_ID,)),
-            (binding.LIVE_SQL, (matterslayout.COLLECTION_NAME,)), (binding.CHUNKS_SQL, (DOC_ID,)),
+            (binding.GENERATIONS_SQL, (matterslayout.COLLECTION_NAME,)), (binding.CHUNKS_SQL, (DOC_ID,)),
             (dense.LEDGER_ROWS_SQL, (SPACE, matterslayout.COLLECTION_NAME, [ledger.content_hash], [ledger.header_hash])),
             (dense.LEDGER_INSERT_SQL, (ledger.content_hash, ledger.header_hash, ledger.point_id, ledger.gen_id)),
             (dense.LEDGER_MATTERS_REHOME_SQL, (rehome.gen_id, rehome.point_id, rehome.content_hash, rehome.header_hash, rehome.gen_id)),
@@ -820,18 +985,13 @@ class RecordAdapter(unittest.TestCase):
         self.assertIn("AND state = 'pending' RETURNING", binding.MARK_SQL)
         self.assertIn("indexed_at = now()", binding.MARK_SQL)
 
-    def test_missing_or_multiple_generations_and_mixed_pipeline_refuse(self) -> None:
-        for rows in ([], [(NAME, SPACE)] * 2):
-            self.connection.rows = list(rows)
-            with self.assertRaisesRegex(binding.BindingFailure, "not-live"):
-                self.record.live_generation()
+    def test_mixed_pipeline_refuses(self) -> None:
         chunks = chunks_for()
         self.connection.rows = [astuple(chunks[0]), astuple(replace(chunks[1], pipeline="another-pipeline"))]
         with self.assertRaisesRegex(binding.BindingFailure, "invalid"):
             self.record.chunks(DOC_ID)
 
     def test_survivor_lock_and_rehome_or_delete_share_one_transaction(self) -> None:
-        generation = binding.Generation(NAME, SPACE)
         chunks = chunks_for()
         hashes = [chunk.content_hash for chunk in chunks]
         departing = [binding.point_id(chunk.chunk_id, TENANT) for chunk in chunks]
@@ -839,7 +999,7 @@ class RecordAdapter(unittest.TestCase):
         replacements = [binding.point_id(chunk.chunk_id, survivor) for chunk in chunks]
         for rows, statement in (
             ([(survivor,), (OTHER,)], (binding.SETTLE_REHOME_SQL, (
-                NAME, hashes, departing, replacements, header.BARE_HEADER_HASH, SPACE, matterslayout.COLLECTION_NAME,
+                hashes, departing, replacements, header.BARE_HEADER_HASH, SPACE, matterslayout.COLLECTION_NAME,
             ))),
             ([], (binding.SETTLE_DELETE_SQL, (
                 hashes, departing, header.BARE_HEADER_HASH, SPACE, matterslayout.COLLECTION_NAME,
@@ -849,11 +1009,12 @@ class RecordAdapter(unittest.TestCase):
                 self.connection.rows = list(rows)
                 self.connection.statements.clear()
                 before = self.connection.commits
-                self.record.settle(generation, TENANT, DOC_ID, chunks)
+                self.record.settle(SPACE, TENANT, DOC_ID, chunks)
                 self.assertEqual(self.connection.statements, [(binding.SURVIVORS_SQL, (DOC_ID, TENANT)), statement])
                 self.assertEqual(self.connection.commits, before + 1)
         self.assertIn("doc_id = %s AND kb_id <> %s AND state = 'indexed'", binding.SURVIVORS_SQL)
         self.assertIn('ORDER BY kb_id COLLATE "C" FOR SHARE', binding.SURVIVORS_SQL)
+        self.assertNotIn("gen_id =", binding.SETTLE_REHOME_SQL.split(" FROM ")[0])
         for sql in (binding.SETTLE_REHOME_SQL, binding.SETTLE_DELETE_SQL):
             # The ledger's key reaches each row; the departing point and the matters home guard it.
             self.assertIn("e.content_hash = points.content_hash AND e.header_hash = %s AND e.embedding_space = %s", sql)
@@ -870,7 +1031,7 @@ class RecordAdapter(unittest.TestCase):
             execute(statement, parameters)
 
         with patch.object(self.connection, "execute", side_effect=refused), self.assertRaises(binding.BindingFailure) as raised:
-            self.record.settle(binding.Generation(NAME, SPACE), TENANT, DOC_ID, chunks_for())
+            self.record.settle(SPACE, TENANT, DOC_ID, chunks_for())
         self.assertEqual(raised.exception.reason, "database")
         self.assertEqual(self.connection.commits, 0)
         self.assertEqual(self.connection.rollbacks, 1)

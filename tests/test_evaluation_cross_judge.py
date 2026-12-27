@@ -2,12 +2,13 @@
 
 import json
 from collections.abc import Sequence
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
 from datetime import UTC, datetime
 from unittest import TestCase
 from uuid import UUID
 
 from test_evaluation_record import READER_PSQL, RENDERED, FakeHost, read_psql_set
+from test_judge import PREMISE_CORRECTION_PROMPT
 
 from gideon.evaluation import (
     cross_judge,
@@ -33,6 +34,26 @@ REASON = "Fictitious reason about the moon court."
 DETAIL = "Fictitious grading failure detail."
 RUN = str(UUID(int=200))
 SOURCE_START = datetime(2099, 1, 2, 17, tzinfo=UTC)
+
+
+def _words() -> tuple[str, ...]:
+    properties = PREMISE_CORRECTION_PROMPT.schema["properties"]
+    assert isinstance(properties, dict)
+    return tuple(properties["premise"]["enum"])
+
+
+def _premise_grading(word: str | None) -> judge.Grading:
+    prompt = PREMISE_CORRECTION_PROMPT.id
+    if word is None:
+        return judge.Grading(prompt, failure=judge.Failure("request-failed", DETAIL))
+    return judge.Grading(prompt, verdict=judge.Verdict({"premise": word, "reason": REASON}))
+
+
+def _premise_answer(case: int, repeat: int, word: str | None) -> kept_answers.KeptAnswer:
+    return replace(
+        _answer(case, repeat, None), case_id=f"{cross_judge.PREMISE_SLICES[0]}-{case:03d}",
+        judge=judge.render_judge(_premise_grading(word)),
+    )
 
 
 def _grading(score: int | None) -> judge.Grading:
@@ -65,7 +86,7 @@ def source_document(answers: Sequence[kept_answers.KeptAnswer], pin: kept_answer
         "research_definition_id": research_qa_slice.DEFINITION_ID,
         "gradings": [
             {"case_id": answer.case_id, "repeat": answer.repeat, "prompt": answer.judge["prompt"],
-             "score": answer.judge.get("score"), "failed": "failed" in answer.judge}
+             "score": answer.judge.get("score"), "premise": answer.judge.get("premise"), "failed": "failed" in answer.judge}
             for answer in answers
         ],
         "cross_judge_count": 3,
@@ -87,7 +108,7 @@ class SourceRunRead(TestCase):
         self.assertEqual(source.kept_pin, pin)
         self.assertEqual(source.research_definition_id, document["research_definition_id"])
         self.assertEqual(source.cross_judge_count, document["cross_judge_count"])
-        self.assertEqual(tuple((g.case_id, g.repeat, g.prompt, g.score) for g in source.gradings), (
+        self.assertEqual(tuple((g.case_id, g.repeat, g.prompt, g.grade) for g in source.gradings), (
             (answers[0].case_id, 2, PROMPT, 0), (answers[1].case_id, 1, PROMPT, None),
         ))
         [(argv, sql)] = host.calls
@@ -96,7 +117,7 @@ class SourceRunRead(TestCase):
         self.assertEqual(read_psql_set(sql.splitlines()[0], "source_run"), RUN)
         for fragment in (
             "WHERE run_id = :'source_run'::uuid", "result.run_started_at = run.started_at",
-            "result.judge ->> 'prompt'", "result.judge -> 'score'",
+            "result.judge ->> 'prompt'", "result.judge -> 'score'", "result.judge ->> 'premise'",
             f"overrides -> '{research_qa_slice.RUN_KEY}' ->> '{slices.DEFINITION_KEY}' AS research_definition_id",
         ):
             self.assertIn(fragment, sql)
@@ -114,7 +135,9 @@ class SourceRunRead(TestCase):
     def test_malformed_rows_and_reader_errors_refuse_without_values(self) -> None:
         pin = kept_answers.pin(b"fictional kept file\n")
         document = source_document((_answer(901, 1, 0),), pin)
-        invalid_grading = {"case_id": "research-qa-901", "repeat": 1, "prompt": PROMPT, "score": True, "failed": False}
+        invalid_grading = {
+            "case_id": "research-qa-901", "repeat": 1, "prompt": PROMPT, "score": True, "premise": None, "failed": False,
+        }
         invalid_definitions: tuple[object, ...] = (False, 1, 1.5, [], {})
         for row in (
             {**document, "kept_lines": None}, {**document, "kept_sha256": DETAIL}, {**document, "partial": 0},
@@ -135,6 +158,74 @@ class SourceRunRead(TestCase):
             "cross-judge source run read failed (exit 17)", record.reader_logs_fix(RENDERED),
         ))
         self.assertIsNone(cross_judge.read_source_run(FakeHost(), RENDERED, RUN))
+
+    def test_grading_requires_one_valid_grade_or_a_failure_with_neither(self) -> None:
+        document = source_document((), None)
+        word = _words()[0]
+        properties = judge.VERDICT_SCHEMA["properties"]
+        assert isinstance(properties, dict)
+        scores = properties["score"]["enum"]
+        score = scores[0]
+        base = {"case_id": "fictional-case", "repeat": 1, "prompt": PREMISE_CORRECTION_PROMPT.id}
+        for number, premise, failed in (
+            (score, word, False), (None, None, False), (score, None, True), (None, word, True),
+            (score, word, True), (None, DETAIL, False), (None, [], False), (None, True, False),
+            (None, "", False), (None, DETAIL, True), (None, word, 0), (None, None, 1),
+            (max(scores) + 1, None, False), (False, word, False), (score, DETAIL, False), (None, word, None),
+        ):
+            with self.subTest(score=number, premise=premise, failed=failed):
+                grading = {**base, "score": number, "premise": premise, "failed": failed}
+                host = FakeHost(stdout=json.dumps({**document, "gradings": [grading]}) + "\n")
+                self.assertEqual(cross_judge.read_source_run(host, RENDERED, RUN), Problem(
+                    "cross-judge source run row is invalid", record.reader_logs_fix(RENDERED),
+                ))
+
+    def test_premise_source_holds_words_failures_and_retries_on_the_original_slice(self) -> None:
+        words = _words()
+        answers = tuple(_premise_answer(i, 1, word) for i, word in enumerate((*words, None), 901))
+        pin = kept_answers.pin(b"fictional premise file\n")
+        prompt = PREMISE_CORRECTION_PROMPT.id
+        for name in cross_judge.PREMISE_SLICES:
+            with self.subTest(slice=name):
+                header = kept_answers.KeptHeader(
+                    kept_answers.FORMAT, RUN, name, prompt, "0.0.0-fictional", "example/fictional-generator", "a1" * 20,
+                )
+                document = {**source_document(answers, pin), "slice": name}
+                source = cross_judge.read_source_run(FakeHost(stdout=json.dumps(document) + "\n"), RENDERED, RUN)
+                assert isinstance(source, cross_judge.SourceRun), source
+                self.assertEqual(tuple(g.grade for g in source.gradings), (*words, None))
+                self.assertIsNone(cross_judge.hold_source_run(source, header, answers, pin, rehearsal=False, grading=True))
+                for changed in (
+                    _premise_answer(901, 1, words[1]), _premise_answer(901, 1, None),
+                    replace(answers[0], judge={**answers[0].judge, "prompt": DETAIL}),
+                ):
+                    problem = cross_judge.hold_source_run(
+                        source, header, (changed, *answers[1:]), pin, rehearsal=False, grading=True,
+                    )
+                    assert isinstance(problem, Problem), problem
+                    self.assertEqual(problem.problem, "the kept grading prompts or premise words differ from the recorded run")
+                    self.assertNotIn(DETAIL, repr(problem))
+                for refused in (replace(source, partial=True), replace(source, research_definition_id=None)):
+                    problem = cross_judge.hold_source_run(refused, header, answers, pin, rehearsal=False, grading=True)
+                    assert isinstance(problem, Problem), problem
+                    self.assertIn(name, problem.fix)
+                    self.assertNotIn(cross_judge.SLICE, problem.fix)
+
+    def test_overrides_change_only_the_requested_definition(self) -> None:
+        header = kept_answers.KeptHeader(
+            kept_answers.FORMAT, RUN, cross_judge.PREMISE_SLICES[0], PREMISE_CORRECTION_PROMPT.id,
+            "0.0.0-fictional", "example/fictional-generator", "a1" * 20,
+        )
+        pin = kept_answers.pin(b"fictional premise file\n")
+        judge_pin = ("example/fictional-judge", "b2" * 20)
+        default = cross_judge.build_overrides(RUN, header, pin, judge_pin, 42)
+        premise = cross_judge.build_overrides(
+            RUN, header, pin, judge_pin, 42, definition=cross_judge.PREMISE_DEFINITION_ID,
+        )
+        inputs = default[cross_judge.OVERRIDE_KEY]
+        assert isinstance(inputs, dict)
+        self.assertEqual(inputs["definition"], cross_judge.DEFINITION_ID)
+        self.assertEqual(premise, {cross_judge.OVERRIDE_KEY: {**inputs, "definition": cross_judge.PREMISE_DEFINITION_ID}})
 
     def test_definition_hold_requires_the_first_stripped_id_or_later_only_for_grading(self) -> None:
         answers = (_answer(901, 1, 0),)
@@ -196,6 +287,59 @@ class SourceRunRead(TestCase):
                 assert isinstance(problem, Problem), problem
                 self.assertEqual(problem.problem, f"a {self_agreement.KIND} run cannot be used as the source")
                 self.assertEqual(problem.fix, f"Use the id of a complete recorded {cross_judge.SLICE} source run, then retry.")
+
+
+class ComparePremises(TestCase):
+    def test_word_counts_and_table_pair_by_case_and_repeat_and_exclude_failures(self) -> None:
+        words = _words()
+        first, second = (word for word in words if word != "corrected")
+        pairs = (
+            ("corrected", "corrected"), ("corrected", first), ("corrected", first),
+            (first, "corrected"), (second, second), (second, first),
+            (None, "corrected"), ("corrected", None), (first, None), (None, None),
+        )
+        answers = tuple(_premise_answer(901 + i // 2, 1 + i % 2, source) for i, (source, _) in enumerate(pairs))
+        gradings = {
+            (answer.case_id, answer.repeat): _premise_grading(cross)
+            for answer, (_, cross) in zip(answers, pairs, strict=True)
+        }
+        reading = cross_judge.compare_premises((*reversed(answers), _premise_answer(999, 1, first)), gradings)
+
+        rows = {
+            "corrected": {"corrected": 1, first: 2},
+            first: {"corrected": 1},
+            second: {first: 1, second: 1},
+        }
+        table = tuple(tuple(rows[source].get(cross, 0) for cross in words) for source in words)
+        self.assertEqual(reading, cross_judge.PremiseReading(
+            paired=6, source_failed_only=1, cross_failed_only=2, both_failed=1,
+            same_word=2, source_corrected=3, cross_corrected=2, word_table=table,
+        ))
+        lines = cross_judge.premise_lines(reading)
+        self.assertEqual(lines, (
+            cross_judge.PREMISE_DEFINITION_ID,
+            "paired 6",
+            "grading failures (answering judge only 1, cross-judge only 2, both 1)",
+            "same word 2",
+            "corrected (answering judge 3, cross-judge 2)",
+            "word table (answering judge rows, cross-judge columns)",
+            "word | " + " | ".join(words),
+            *(f"{word} | " + " | ".join(map(str, row)) for word, row in zip(words, table, strict=True)),
+        ))
+        for private in (QUESTION, REFERENCE, ANSWER, CAPTION, PASSAGE, REASON, DETAIL, answers[0].message_id, answers[0].case_id):
+            self.assertNotIn(private, "\n".join(lines))
+            self.assertNotIn(private, repr(reading))
+        with self.assertRaises(FrozenInstanceError):
+            reading.paired = 7  # type: ignore[misc]
+
+    def test_all_failed_pairs_have_an_empty_word_table(self) -> None:
+        answer = _premise_answer(901, 1, None)
+        reading = cross_judge.compare_premises((answer,), {(answer.case_id, answer.repeat): _premise_grading(None)})
+        words = _words()
+        self.assertEqual(reading, cross_judge.PremiseReading(
+            paired=0, source_failed_only=0, cross_failed_only=0, both_failed=1,
+            same_word=0, source_corrected=0, cross_corrected=0, word_table=((0,) * len(words),) * len(words),
+        ))
 
 
 class CompareGrades(TestCase):

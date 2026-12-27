@@ -28,9 +28,12 @@ either ``text`` for a 200 or a plain-text ``body`` for a 4xx or 5xx refusal.
 Without a script the stub returns one fixed sentence. The route requires the
 bearer from ``STUB_EXTRACTION_KEY``. Each call writes a separate
 ``verdicts/process-<id>.json`` recording ``key_matched``, ``content_type``,
-``byte_count``, ``sha256``, ``status``, ``file_id``, and ``boundary`` before responding.
+``byte_count``, ``sha256``, ``status``, ``file_id``, ``boundary``, and ``name_matched`` before responding.
 Only a UUID-shaped prefix of X-Filename survives, or null, and the next
-character's class (underscore, dot, end, or other).
+character's class (underscore, dot, end, or other). ``name_matched`` says whether
+the header's percent-decoded remainder after an underscore equals the synthetic
+name staged in ``scripts/process-name.txt``, false with none staged; the name
+itself is compared in memory and never written.
 """
 
 import hashlib
@@ -41,7 +44,7 @@ import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote_to_bytes, urlsplit
 
 PORT = 8000
 # The origin the result pages are linked under: the frontend's loader validates
@@ -113,6 +116,18 @@ def _process_reply() -> tuple[int, bytes, str]:
         return status, text.encode(), "text/plain; charset=utf-8"
     except (OSError, ValueError, TypeError, KeyError):
         return 500, b"unreadable process script\n", "text/plain; charset=utf-8"
+
+
+def _process_name_matched(header: str, boundary: str) -> bool:
+    """Compare the header's name with the staged synthetic upload name."""
+
+    if boundary != "underscore":
+        return False
+    try:
+        expected = (TURN_DIR / "scripts" / "process-name.txt").read_bytes()
+    except OSError:
+        return False
+    return unquote_to_bytes(header[37:]) == expected
 
 
 class StubHandler(BaseHTTPRequestHandler):
@@ -372,11 +387,13 @@ class StubHandler(BaseHTTPRequestHandler):
         else:
             status, response, content_type = 401, b"unauthorized\n", "text/plain; charset=utf-8"
 
-        file_id, boundary = _process_filename(self.headers.get("X-Filename", "")[:37])
+        filename = self.headers.get("X-Filename", "")
+        file_id, boundary = _process_filename(filename)
         record = {
             "key_matched": key_matched,
             "file_id": file_id,
             "boundary": boundary,
+            "name_matched": _process_name_matched(filename, boundary),
             "content_type": self.headers.get("Content-Type"),
             "byte_count": len(raw_body),
             "sha256": hashlib.sha256(raw_body).hexdigest(),

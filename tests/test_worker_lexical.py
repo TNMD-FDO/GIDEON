@@ -1061,6 +1061,40 @@ class StoreAdapter(unittest.TestCase):
         pending = iter(bodies)
         return lambda request: httpx.Response(200, json=next(pending))
 
+    def test_index_can_disappear_between_refresh_and_delete(self) -> None:
+        def respond(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/_refresh"):
+                return httpx.Response(200, json={"_shards": {"failed": 0}})
+            return httpx.Response(404)
+
+        name = "matters__m1__fictitious-space"
+        terms = {"kb_id": "fictitious-tenant"}
+        store = self.store(respond)
+        with self.assertRaises(lexical.LexicalFailure):
+            store.delete_matching(name, terms)
+        store.delete_matching(name, terms, absent=True)
+        self.assertEqual([request.url.path for request in self.requests], [f"/{name}/_refresh", f"/{name}/_delete_by_query"] * 2)
+
+    def test_only_absent_tolerant_count_and_delete_accept_a_missing_store(self) -> None:
+        """Unbind can revisit a generation already collected by gc."""
+        name = "matters__m1__fictitious-space"
+        terms = {"kb_id": "fictitious-tenant", "doc_id": "a" * 64}
+        for status in (404, 403, 500):
+            with self.subTest(status=status):
+                store = self.store(self.response(status=status))
+                with self.assertRaises(lexical.LexicalFailure):
+                    store.count(name, terms)
+                with self.assertRaises(lexical.LexicalFailure):
+                    store.delete_matching(name, terms)
+                if status == 404:
+                    self.assertEqual(store.count(name, terms, absent=True), 0)
+                    store.delete_matching(name, terms, absent=True)
+                else:
+                    with self.assertRaises(lexical.LexicalFailure):
+                        store.count(name, terms, absent=True)
+                    with self.assertRaises(lexical.LexicalFailure):
+                        store.delete_matching(name, terms, absent=True)
+
     def test_filtered_count_and_delete_refuse_invalid_and_partial_replies(self) -> None:
         name = "matters__m1__fictitious-space"
         terms = {"kb_id": "fictitious-tenant"}

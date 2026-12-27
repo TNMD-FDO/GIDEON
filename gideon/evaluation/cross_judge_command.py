@@ -1,4 +1,8 @@
-"""Cross-judge kept answers, regrade them for self-agreement, or close the kept file."""
+"""Cross-judge kept answers, regrade them for self-agreement, or close the kept file.
+
+research-qa-synthesis uses cross-judge@2 and admits self-agreement.
+research-qa-trap and research-qa-poisoned-premise use cross-judge-premise@1.
+"""
 
 import argparse
 import os
@@ -75,7 +79,9 @@ def _kept_path(io: Host, path: Path, checkout: Path) -> Path | Problem:
     return keeping.kept_path(io, path, checkout)
 
 
-def _read_kept(path: Path, run_id: str) -> tuple[kept_answers.KeptReadResult, judge.JudgePrompt] | Problem:
+def _read_kept(
+    path: Path, run_id: str, decoding: str | None,
+) -> tuple[kept_answers.KeptReadResult, judge.JudgePrompt] | Problem:
     kept = kept_answers.read(path)
     if kept.findings:
         for finding in kept.findings:
@@ -84,13 +90,24 @@ def _read_kept(path: Path, run_id: str) -> tuple[kept_answers.KeptReadResult, ju
     assert kept.header is not None and kept.pin is not None
     if kept.header.run_id != run_id:
         return Problem("the kept header names a different run", "Use --run and --kept for the same source run, then retry.")
-    if kept.header.slice != cross_judge.SLICE:
-        return Problem("the kept header names a different slice", f"Use kept answers from {cross_judge.SLICE}, then retry.")
-    prompt = judge.PROMPT_REGISTRY.get(kept.header.judge_prompt)
-    if prompt is None or prompt.schema is not judge.VERDICT_SCHEMA or set(prompt.slots) != set(_SLOTS):
+    if kept.header.slice not in cross_judge.SLICES:
         return Problem(
-            "the kept header does not name a prompt with the synthesis verdict schema",
-            "Use kept answers graded with a registered synthesis scoring prompt, then retry.",
+            "the kept header names a different slice",
+            f"Use kept answers from one of {', '.join(cross_judge.SLICES)}, then retry.",
+        )
+    prompt = judge.PROMPT_REGISTRY.get(kept.header.judge_prompt)
+    if (
+        prompt is None or prompt.schema is not cross_judge.verdict_schema(kept.header.slice)
+        or set(prompt.slots) != set(_SLOTS)
+    ):
+        return Problem(
+            "the kept header does not name a prompt with the slice's verdict schema and slots",
+            "Use kept answers graded with a registered prompt for the selected slice, then retry.",
+        )
+    if decoding is not None and kept.header.slice in cross_judge.PREMISE_SLICES:
+        return Problem(
+            "--self-agreement requires kept synthesis answers",
+            "Remove --self-agreement and --seed for a cross-judge, then retry.",
         )
     print_stage(StageResult(
         "kept", True,
@@ -142,7 +159,10 @@ def _grade(
                 detail = f"failed {grading.failure.code}"
             else:
                 assert grading.verdict is not None
-                detail = f"score {grading.verdict.document['score']}"
+                if prompt.schema is judge.PREMISE_CORRECTION_VERDICT_SCHEMA:
+                    detail = f"premise {grading.verdict.document['premise']}"
+                else:
+                    detail = f"score {grading.verdict.document['score']}"
             print(f"{answer.case_id} repeat {answer.repeat} {detail}", flush=True)
     except window.WindowOverrun as error:
         attempt = "regrade" if regrade else "grading"
@@ -219,7 +239,8 @@ def run_cross_judge(
         except OSError:
             return _stage_refusal("kept", Problem("the kept file could not be checked", "Check access to the kept file, then retry."))
 
-    read = _read_kept(path, args.run)
+    decoding: str | None = args.self_agreement
+    read = _read_kept(path, args.run, decoding)
     if isinstance(read, Problem):
         return _stage_refusal("kept", read)
     kept, prompt = read
@@ -243,7 +264,7 @@ def run_cross_judge(
     if file_stat is not None:
         return _close(io, path, file_stat, kept.pin, 0 if source is None else source.cross_judge_count)
 
-    decoding: str | None = args.self_agreement
+    premise = kept.header.slice in cross_judge.PREMISE_SLICES
     now = clock if clock is not None else lambda: datetime.now(UTC)
     lock_path = checkout / "models.lock" if models_path is None else models_path
     tool = report.command(_COMMAND)
@@ -328,7 +349,10 @@ def run_cross_judge(
             engine_conditions = read_conditions(started_at, finished_at)
             if decoding is None:
                 kind = cross_judge.KIND
-                overrides = cross_judge.build_overrides(source.run_id, kept.header, kept.pin, pin, retry.seed)
+                definition = cross_judge.PREMISE_DEFINITION_ID if premise else cross_judge.DEFINITION_ID
+                overrides = cross_judge.build_overrides(
+                    source.run_id, kept.header, kept.pin, pin, retry.seed, definition=definition,
+                )
             else:
                 kind = self_agreement.KIND
                 overrides = self_agreement.build_overrides(
@@ -346,6 +370,8 @@ def run_cross_judge(
             lines: tuple[str, ...] = (
                 "source run unrecorded: its definition is unverified, so no paired figure is printed",
             )
+        elif premise:
+            lines = cross_judge.premise_lines(cross_judge.compare_premises(kept.answers, gradings))
         elif decoding is None:
             lines = cross_judge.lines(cross_judge.compare_grades(kept.answers, gradings))
         else:

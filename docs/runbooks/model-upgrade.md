@@ -216,3 +216,21 @@ The preview's `Services apply would recreate:` row should name exactly `gideon-g
 ## 13. The record
 
 Keep the decision run's ID and verdict from its recorded row, each cross-judge run's ID, the `engine_verify` event, the pull request's comments recording the applied commit and any failure by ID and figures, and the release note. Record IDs, classes, counts, and figures only; do not put prompts or answers in a pull request comment or operational record.
+
+## 14. A blind reading of two generators' kept answers
+
+Who: The developer keeps both runs. A CSA with root builds and distributes the pages and takes in the marks. Attorneys or CSAs read the pairs.\
+Command: Run the builder and intake from the checkout on the GPU host.\
+Failure: Stop on a refusal, follow the printed fix and check the run IDs and file pins before retrying.
+
+Report the counts to the developer. The reading decides nothing about the upgrade.
+
+1. While the incumbent is serving, run `sudo python3 -B -m gideon eval run --slice research-qa-synthesis --keep "<incumbent kept file>"` from the checkout that pins it. While the candidate is serving, run `sudo python3 -B -m gideon eval run --slice research-qa-synthesis --keep "<candidate kept file>"` from the proposal checkout. Use the same evaluation set and stack for both. Give each run a new absolute file path outside every checkout, the install directory and backup roots. Save each `record` run ID with its `keep` line count and SHA-256. Reuse a matching pinned run if its file is still open.
+
+2. Build once per reader with `sudo python3 -B -m tools.pairs.packets --incumbent "<incumbent kept file>" --candidate "<candidate kept file>" --reader "<role id>" --seed "<seed>" --out "<output directory>" --key "<key directory>/key.json"`. Use the same integer seed for everyone. To limit the sitting, add the same positive `--pairs <n>` each time. Readers get the same cases with order and sides drawn for their role IDs. Give each reader an empty output directory outside the checkout and a fresh key path in a separate, root-owned directory of mode `0700` outside the checkout.
+
+3. The CSA sends each reader **only** their `packet.html`. Keep the order key at `<key directory>/key.json` under root's control. It identifies the generator on each side. The reader opens the page offline, marks every cited point, chooses a preference for each pair and gives a reason for every preference except "About the same". Have the reader return the downloaded `pairs-<reader>-<prefix>.txt` privately to the CSA.
+
+4. Check the returned file against that reader's key with `sudo python3 -B -m tools.pairs.intake "<key directory>/key.json" "<marks file>" --record "<marks record>" --dry-run`. If the proposed counts check out, run `sudo python3 -B -m tools.pairs.intake "<key directory>/key.json" "<marks file>" --record "<marks record>"`. Use one marks record for all readers. Report preferences, reasons, side A share and points wrong by reader and pooled, with agreement over shared pairs. For a rehearsal, add `--rehearsal` to the build and both intake commands. The summary excludes rehearsal marks from every reading.
+
+5. Close both kept files after the last build and once any judges and regrades using them are done. The intake needs only the key and marks, so closing can proceed while readers work. From an install directory that reads format 3, run `gideon eval cross-judge --close --run "<incumbent run id>" --kept "<incumbent kept file>"` and then `gideon eval cross-judge --close --run "<candidate run id>" --kept "<candidate kept file>"`. If the install directory predates format 3, use the proposal checkout form in section 10 for each run.

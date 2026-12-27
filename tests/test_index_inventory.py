@@ -156,6 +156,49 @@ class Inventory(unittest.TestCase):
         self.assertEqual(len(host.calls), 3)
         self.assertEqual(host.calls[-1][1], worker.bind("v_name", corpus.gen_id) + "\n" + buildreport.READ_REPORT_SQL)
 
+    def test_fill_reasons_in_order_on_the_listing_and_named_inventory(self) -> None:
+        """A stored pass explains what holds the switch without another census."""
+        counts = {
+            "fill_indexed": 11, "fill_whole": 8, "fill_asked": 3, "fill_jobs": 2,
+            "fill_build_busy": 1, "fill_room_refused": 1, "fill_dense_deleted": 4, "fill_lexical_deleted": 5,
+            "fill_checked_at": 42,
+        }
+        for changes, reason in (
+            ({}, "busy"), ({"fill_build_busy": 0}, "room refused"),
+            ({"fill_room_refused": 0}, "deleted"), ({"fill_dense_deleted": 0}, "deleted"),
+            ({"fill_lexical_deleted": 0}, "jobs"), ({"fill_jobs": 0}, "jobs"),
+            ({"fill_asked": 0, "fill_whole": counts["fill_indexed"]}, "whole"),
+        ):
+            counts.update(changes)
+            for state in ("building", "built"):
+                with self.subTest(reason=reason, state=state, counts=counts.copy()):
+                    host = FakeHost()
+                    row = replace(matters_generation("fictitious-space", state), counts=counts)
+                    host.generation_rows = (row,)
+                    code, out, err = run_report(host, row.gen_id)
+                    self.assertEqual((code, err), (0, ""))
+                    self.assertEqual(len(host.calls), 2)
+                    lines = out.splitlines()
+                    fill, = [line for line in lines if line.startswith("fill:")]
+                    self.assertTrue(fill.startswith(f"fill: {reason}"), fill)
+                    self.assertIn(f"{counts['fill_whole']} of {counts['fill_indexed']} indexed bindings whole", fill)
+                    self.assertIn(f"{counts['fill_asked']} fills asked", fill)
+                    self.assertIn(f"{counts['fill_jobs']} jobs outstanding", fill)
+                    self.assertIn("checked 1970-01-01T00:00:42+00:00", fill)
+                    self.assertTrue(any(line.startswith(row.gen_id) and line.endswith(f"; {fill}") for line in lines))
+                    self.assertGreater(lines.index(fill), lines.index(f"inventory {row.gen_id}"))
+
+    def test_only_upload_candidates_with_a_check_show_fill(self) -> None:
+        counts = {"fill_checked_at": 42}
+        for row in (matters_generation("fictitious-space"), replace(live_for(), counts=counts, state="built", promoted_at=None),
+                    *(replace(matters_generation("fictitious-space", state), counts=counts) for state in ("live", "failed", "retired"))):
+            with self.subTest(state=row.state, name=row.gen_id):
+                host = FakeHost()
+                host.generation_rows = (row,)
+                code, out, err = run_report(host, row.gen_id)
+                self.assertEqual((code, err), (0, ""))
+                self.assertNotIn("fill:", out)
+
     def test_named_matters_inventory_never_reads_a_build_report(self) -> None:
         for state in ("building", "live", "retired"):
             with self.subTest(state=state):

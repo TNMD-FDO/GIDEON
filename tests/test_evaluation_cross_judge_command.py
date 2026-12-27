@@ -20,7 +20,12 @@ import test_evaluation_cross_judge as fixture
 from forms_harness import assert_logs_fix, command_form, host_without_units
 from test_engine_verify import completed, models_text, ps_output, site_text
 from test_evaluation_record import read_psql_set
-from test_judge import engine_output, valid_content
+from test_judge import (
+    PREMISE_CORRECTION_PROMPT,
+    engine_output,
+    premise_correction_content,
+    valid_content,
+)
 from test_preflight import FakeHost
 from test_turn_notice import STATUTES_FORMS
 
@@ -167,6 +172,10 @@ def _reply(score: int) -> subprocess.CompletedProcess[str]:
     return completed(REQUEST, stdout=engine_output(valid_content(score=score, reason=fixture.REASON)))
 
 
+def _premise_reply(word: str) -> subprocess.CompletedProcess[str]:
+    return completed(REQUEST, stdout=engine_output(premise_correction_content(premise=word, reason=fixture.REASON)))
+
+
 def _psql_values(sql: str) -> dict[str, str]:
     values = {}
     for line in sql.splitlines():
@@ -269,6 +278,17 @@ class CrossJudgeCommand(unittest.TestCase):
 
     def _grade_for_record(self, *flags: str) -> tuple[int, str, str]:
         return self._invoke("--judge", self.host.pin.repo, *flags)
+
+    def _premise_answers(self, name: str) -> tuple[kept_answers.KeptAnswer, ...]:
+        words = fixture._words()[:len(self.answers)]
+        return tuple(
+            replace(answer, case_id=f"{name}-{index:03d}", judge=judge.render_judge(fixture._premise_grading(word)))
+            for index, (answer, word) in enumerate(zip(self.answers, words, strict=True), 901)
+        )
+
+    def _use_premise(self, name: str) -> None:
+        self.header = replace(self.header, slice=name, judge_prompt=PREMISE_CORRECTION_PROMPT.id)
+        self.answers = self._premise_answers(name)
 
     def _serve_answering_generator(self) -> None:
         self.host = EngineHost(snapshot=sampling.THINKING_SAMPLING)
@@ -377,17 +397,50 @@ class CrossJudgeCommand(unittest.TestCase):
         self.assertEqual(self.host.calls, [])
 
     def test_kept_run_slice_and_prompt_mismatches_refuse_before_the_engine(self) -> None:
+        mismatch = "the slice's verdict schema and slots"
+        registered = "registered prompt for the selected slice"
+        premise = PREMISE_CORRECTION_PROMPT.id
         for header, run_id, detail, fix in (
             (self.header, "fictional-unrelated-run", "different run", "for the same source run"),
-            (replace(self.header, slice="fictional-other-slice"), fixture.RUN, "different slice", cross_judge.SLICE),
-            (replace(self.header, judge_prompt="fictional-prompt@1"), fixture.RUN, "synthesis verdict schema", "registered synthesis scoring prompt"),
-            (replace(self.header, judge_prompt="premise-correction@1"), fixture.RUN, "synthesis verdict schema", "registered synthesis scoring prompt"),
+            (replace(self.header, slice="fictional-other-slice"), fixture.RUN, "different slice", ", ".join(cross_judge.SLICES)),
+            (replace(self.header, judge_prompt="fictional-prompt@1"), fixture.RUN, mismatch, registered),
+            (replace(self.header, judge_prompt=premise), fixture.RUN, mismatch, registered),
+            (replace(self.header, slice=cross_judge.PREMISE_SLICES[0]), fixture.RUN, mismatch, registered),
         ):
             with self.subTest(header=header, run_id=run_id):
                 self.path.unlink(missing_ok=True)
-                answers = tuple(replace(answer, judge={**answer.judge, "prompt": header.judge_prompt}) for answer in self.answers)
+                if header.judge_prompt == premise:
+                    answers = self._premise_answers(cross_judge.PREMISE_SLICES[0])
+                else:
+                    answers = tuple(replace(answer, judge={**answer.judge, "prompt": header.judge_prompt}) for answer in self.answers)
                 kept_answers.write(self.path, header, answers)
-                self.assert_stage_refusal(self._rehearse(run_id=run_id), "kept", detail, fix)
+                result = self._rehearse(run_id=run_id)
+                self.assert_stage_refusal(result, "kept", detail, fix)
+                self.assertEqual(len(result[1].splitlines()), 1)
+        self.assertEqual(self.host.calls, [])
+        self.assertEqual(self.host.lock_events, [])
+
+    def test_registered_prompt_with_the_right_schema_but_wrong_slots_refuses_at_kept(self) -> None:
+        prompt = judge.PROMPT_REGISTRY[self.header.judge_prompt]
+        kept_answers.write(self.path, self.header, self.answers)
+        with patch.dict(judge.PROMPT_REGISTRY, {prompt.id: replace(prompt, slots=prompt.slots[:-1])}):
+            result = self._rehearse()
+        self.assert_stage_refusal(result, "kept", "schema and slots", "registered prompt")
+        self.assertEqual(len(result[1].splitlines()), 1)
+        self.assertEqual(self.host.calls, [])
+
+    def test_premise_self_agreement_refuses_once_at_kept_before_the_record(self) -> None:
+        for name in cross_judge.PREMISE_SLICES:
+            self._use_premise(name)
+            self.path.unlink(missing_ok=True)
+            kept_answers.write(self.path, self.header, self.answers)
+            for decoding in self_agreement.DECODINGS:
+                with self.subTest(slice=name, decoding=decoding):
+                    result = self._rehearse("--self-agreement", decoding, "--seed", "23")
+                    self.assert_stage_refusal(
+                        result, "kept", "--self-agreement requires kept synthesis answers", "Remove --self-agreement and --seed",
+                    )
+                    self.assertEqual(len(result[1].splitlines()), 1)
         self.assertEqual(self.host.calls, [])
         self.assertEqual(self.host.lock_events, [])
 
@@ -735,6 +788,100 @@ class CrossJudgeCommand(unittest.TestCase):
         self.assertEqual(sql.count("INSERT INTO eval_results"), len(self.answers))
         self.assertIn(fixture.REASON, sql)
         self.assert_lock_released()
+
+    def test_premise_run_records_one_comparison_with_both_pins_and_the_words(self) -> None:
+        name = cross_judge.PREMISE_SLICES[0]
+        self._use_premise(name)
+        pin = self._recorded_source(slice=name)
+        commit = tuple(git_argv(self.checkout, "rev-parse", "HEAD"))
+        status = tuple(git_argv(self.checkout, "status", "--porcelain"))
+        self.host.files[str(self.checkout / ".git")] = "fictional marker"
+        self.host.commands[commit] = completed(commit, stdout="90" * 20 + "\n")
+        self.host.commands[status] = completed(status)
+        words = fixture._words()
+        replies = (words[0], words[-1])
+        self.host.replies.extend(map(_premise_reply, replies))
+        with (
+            patch.object(record, "write_rows", wraps=record.write_rows) as write,
+            patch.object(cross_judge, "premise_lines", wraps=cross_judge.premise_lines) as render,
+        ):
+            code, stdout, stderr = self._grade_for_record()
+
+        self.assertEqual((code, stderr), (0, ""), stdout + stderr)
+        self.assertTrue(stdout.endswith("verdict pass\n"))
+        self.assertIn(cross_judge.PREMISE_DEFINITION_ID, stdout.splitlines())
+        self.assertNotIn(cross_judge.DEFINITION_ID, stdout.splitlines())
+        self.assertIn("same word 1", stdout.splitlines())
+        self.assertEqual([line for line in stdout.splitlines() if " repeat " in line], [
+            f"{answer.case_id} repeat {answer.repeat} premise {word}"
+            for answer, word in zip(self.answers, replies, strict=True)
+        ])
+        self.assertEqual(len(self.host.requests), len(self.answers))
+        for request in self.host.requests:
+            messages = request["messages"]
+            assert isinstance(messages, list)
+            self.assertEqual(messages[0], {"role": "system", "content": PREMISE_CORRECTION_PROMPT.system})
+        render.assert_called_once()
+        self.assert_no_kept_text(repr(render.call_args.args[0]))
+        write.assert_called_once()
+        _, _, run, rows = write.call_args.args
+        self.assertEqual((run.kind, run.slice, run.verdict), (cross_judge.KIND, name, "pass"))
+        self.assertEqual(run.overrides, {cross_judge.OVERRIDE_KEY: {
+            "definition": cross_judge.PREMISE_DEFINITION_ID, "source_run": fixture.RUN,
+            "kept": {"lines": pin.lines, "sha256": pin.sha256}, "judge_prompt": self.header.judge_prompt,
+            "judge": {"repo": self.host.pin.repo, "revision": self.host.pin.revision},
+            "generator": {"repo": self.header.generator_repo, "revision": self.header.generator_revision},
+            "retry_seed": sampling.DEFAULT_SEED,
+        }})
+        self.assert_no_kept_text(repr(run))
+        for row, answer, word in zip(rows, self.answers, replies, strict=True):
+            self.assertEqual((row.run_id, row.case_id, row.repeat), (run.run_id, answer.case_id, answer.repeat))
+            self.assertEqual(row.judge, {"prompt": self.header.judge_prompt, "premise": word, "reason": fixture.REASON})
+            self.assert_no_kept_text(repr(row))
+        sql = self.host.statements[-1][1]
+        self.assertEqual(sql.count("INSERT INTO eval_runs"), 1)
+        self.assertEqual(sql.count("INSERT INTO eval_results"), len(self.answers))
+        self.assert_lock_released()
+
+    def test_premise_self_grade_refuses_but_rehearsal_reads_the_words_without_writing(self) -> None:
+        self._serve_answering_generator()
+        self._use_premise(cross_judge.PREMISE_SLICES[1])
+        self._recorded_source(slice=self.header.slice)
+        self.assert_stage_refusal(
+            self._grade_for_record(), "preconditions", "running judge is the generator that wrote these answers",
+            "Serve a different judge pin",
+        )
+        self.assertEqual(self.host.calls, [READER, PS, LOCATE, INSPECT])
+        self.assert_lock_released()
+        source_reply = self.host.source_reply
+        self.host = EngineHost()
+        self.host.source_reply = source_reply
+        self.host.replies.extend(_premise_reply(str(answer.judge["premise"])) for answer in self.answers)
+        code, stdout, stderr = self._rehearse()
+        self.assertEqual((code, stderr), (0, ""), stdout + stderr)
+        self.assertIn("rehearsal with the answering generator as judge", stdout)
+        self.assertIn("record: ok — skipped for rehearsal", stdout)
+        self.assertIn(cross_judge.PREMISE_DEFINITION_ID, stdout.splitlines())
+        self.assertIn(f"same word {len(self.answers)}", stdout.splitlines())
+        self.assertNotIn(WRITER, self.host.calls)
+        self.conditions.assert_not_called()
+        self.assertTrue(self.path.exists())
+        self.assert_lock_released()
+
+    def test_close_checks_the_premise_pin_and_removes_the_file_before_the_engine(self) -> None:
+        self._use_premise(cross_judge.PREMISE_SLICES[1])
+        pin = self._recorded_source(slice=self.header.slice)
+        original = self.path.read_bytes()
+        self.path.write_bytes(original.replace(b"\n", b"\r\n"))
+        self.assert_stage_refusal(self._invoke("--close"), "read", "does not match the recorded pin", "original kept file")
+        self.assertTrue(self.path.exists())
+        self.path.write_bytes(original)
+        code, stdout, stderr = self._invoke("--close")
+        self.assertEqual((code, stderr), (0, ""), stdout + stderr)
+        self.assertIn(f"removed kept file ({pin.lines} lines, SHA-256 {pin.sha256})", stdout)
+        self.assertFalse(self.path.exists())
+        self.assertEqual(self.host.calls, [READER, READER])
+        self.assertEqual(self.host.lock_events, [])
 
     def test_partial_run_records_only_gradings_completed_before_the_deadline(self) -> None:
         self._recorded_source()

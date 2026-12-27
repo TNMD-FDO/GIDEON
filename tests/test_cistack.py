@@ -1,5 +1,6 @@
 """Contracts for the CI sibling stack tool."""
 
+import argparse
 import ast
 import contextlib
 import hashlib
@@ -40,7 +41,7 @@ from test_render import artifact_source_files, trial_inputs
 from test_render_ci import inputs
 
 from gideon.cli import build_parser
-from gideon.evaluation import datafile, treeconfig
+from gideon.evaluation import baselines, datafile, treeconfig
 from gideon.evaluation import sample as evaluation_sample
 from gideon.host import cas, nogpu, owui, report, siblingtree, worker
 from gideon.host import stack as host_stack
@@ -119,6 +120,7 @@ from gideon.host.secrets import PRODUCTION_SECRETS_DIR, EnsureResult
 from gideon.host.siblingtree import PUSH_TREE_NAME, TREES_HOME
 from gideon.host.steps.command import INSTALL_HOME
 from gideon.host.sysio import BoundedOutputHost, Command, PathLike, RealHost
+from gideon.turn.research import INSTRUCTION, RESEARCH_CONFIG
 from gideon.worker import corpuscheck
 from tools.cistack import cli, program
 from tools.cistack import run as cistack_run
@@ -2433,6 +2435,46 @@ class LockedRun(unittest.TestCase):
                 self.assertEqual(code, 0)
                 harness.assert_called_once_with([*words, "--stack", CI_STACK, "-"], host=host, checkout=self.checkout)
                 self.assertNotIn(self.lock, host.locks)
+
+    def test_eval_run_carries_the_instruction_to_the_body_and_sibling_request(self) -> None:
+        version = str(RESEARCH_CONFIG[INSTRUCTION])
+        digest = "a" * 64
+        requests: list[bytes] = []
+
+        class ConfigHost(HarnessHost):
+            def run_bounded(
+                self, argv: Command, *, input: bytes, limit: int, timeout: float,
+            ) -> subprocess.CompletedProcess[bytes]:
+                requests.append(input)
+                return subprocess.CompletedProcess(list(argv), 0, f"{digest} on\n".encode(), b"")
+
+        host = ConfigHost()
+
+        def converge(sibling: cistack_run.CiStack, io: HarnessHost, **_: object) -> int:
+            io.mount(sibling.checkout)
+            return 0
+
+        def evaluate(args: argparse.Namespace, *, reader: treeconfig.SiblingReader, **_: object) -> int:
+            self.assertEqual(args.instruction, version)
+            self.assertEqual(baselines.expected_config_hash(
+                None, reranker=True, instruction=args.instruction, reader=reader,
+            ), digest)
+            return 0
+
+        with (
+            patch.object(cistack_run, "_up_stages", side_effect=converge),
+            patch.object(cistack_run.evaluation_command, "run_eval", side_effect=evaluate) as body,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            code = cli.main([
+                "eval-run", "--checkout", str(self.checkout), "--slice", "judgments", "--instruction", version,
+            ], host=host, site_path=SITE_PATH)
+        self.assertEqual(code, 0)
+        body.assert_called_once()
+        request, = requests
+        self.assertEqual(json.loads(request), {
+            "overrides": None, "reranker": True, "thinking_budget": None, "sampling": None, "instruction": version,
+        })
 
     def test_eval_run_constructs_the_reader_after_the_first_mount_and_names_runs_on_skewed_mounts(self) -> None:
         reader_type = treeconfig.SiblingReader

@@ -20,9 +20,16 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from acceptancewrap_harness import BOOT, _AcceptanceFixture, wait_for
+from acceptancewrap_harness import (
+    BOOT,
+    SWEEP,
+    _AcceptanceFixture,
+    _WorktreeFixture,
+    wait_for,
+)
 from conftest import disable_git_auto_maintenance
 from test_boxstate import (
+    ACCEPTANCE_STARTS,
     CONTAINER_ID,
     COUNT_SINCE,
     MINUTE,
@@ -39,7 +46,7 @@ from test_boxstate import (
     sudo_start,
 )
 from test_evaluation_set import _case, _write
-from test_harnesswrap import FORMS
+from test_harnesswrap import FORMS, RELEASE_INSTRUCTION
 from test_siblingtree import (
     HARNESS_FORMS,
     PROGRAM_REFUSALS,
@@ -51,6 +58,7 @@ from test_siblingtree import (
 
 from gideon.evaluation import datafile, evalset
 from gideon.host import (
+    acceptancewrap,
     boxstate,
     harnesswrap,
     logs,
@@ -192,7 +200,7 @@ class WrapperTests(unittest.TestCase):
                       "journal-starts": (), "nightly-rows": (), "containers": (), "rendered": (),
                       "log-counts": (self.service, "--since", COUNT_SINCE),
                       "nightly-stop": ("--until", TIMER_UNTIL.strftime("%Y-%m-%d %H:%M")), "nightly-start": (),
-                      "acceptance": ("v9875.4.3-rc.1",)}
+                      "acceptance": ACCEPTANCE_STARTS[0]}
         self.valid.update({verb: form[0] for verb, form in FORMS.items()})
         self.lock_paths = tuple(str(self.root / f"example-{index}.lock") for index in range(len(wrappers.LOCK_PATHS)))
         self.journal_log = self.root / "journal-called"
@@ -297,6 +305,21 @@ class WrapperTests(unittest.TestCase):
                 self.assertTrue(document["bytecode"])
                 self.assertFalse(document["user_site"])
                 self.assertFalse(self.planted.exists())
+
+    def test_eval_wrappers_check_the_instruction_by_path(self) -> None:
+        spec = self.specs["eval-run"]
+        words = ("--slice", "judgments", "--instruction", RELEASE_INSTRUCTION)
+        result = self.invoke(spec, *words)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(json.loads(result.stdout)["args"], ["eval", "run", *words])
+
+        sibling = self.specs["ci-eval-run"]
+        source = self.valid["ci-eval-run"]
+        self.assert_refused(sibling, self.invoke(sibling, *source, "--instruction", RELEASE_INSTRUCTION),
+                            "caller has no resolvable non-root sudo account")
+        for wrapper, prefix in ((spec, ()), (sibling, source)):
+            with self.subTest(wrapper=wrapper.name):
+                self.assert_refused(wrapper, self.invoke(wrapper, *prefix, "--instruction", "fictional/path"), "arguments")
 
     def test_unreadable_harness_text_has_a_provision_fix(self) -> None:
         with patch.object(harnesswrap, "__file__", str(self.root)), self.assertRaises(StepFailure) as raised:
@@ -801,7 +824,14 @@ class WrapperTests(unittest.TestCase):
     def test_acceptance_text_refuses_before_tools_in_isolation(self) -> None:
         spec = self.specs["acceptance"]
         (self.caller / "yaml.py").write_text(f"from pathlib import Path\nPath({str(self.planted)!r}).touch()\n")
-        self.assert_refused(spec, self.invoke(spec, *self.valid[spec.grammar]), "caller has no resolvable non-root sudo account")
+        tag, tree, release = ACCEPTANCE_STARTS
+        for words in (tag, tree, (*tree, "--until", "boot"), release):
+            with self.subTest(words=words):
+                self.assert_refused(spec, self.invoke(spec, *words), "caller has no resolvable non-root sudo account")
+        for invalid in ((*tree, "--keep"), (*tree, "--until", "services"), (*tree, "--dry-run"),
+                      (*tree, *release), (*release, "--until", "boot"), ("--release", tag[0])):
+            with self.subTest(words=invalid):
+                self.assert_refused(spec, self.invoke(spec, *invalid), "arguments")
         result = subprocess.run([sys.executable, "-I", str(self.wrapper), "--out", "/example"],
                                 cwd=self.caller, env={"PYTHONPATH": str(self.caller), "PATH": str(self.caller)},
                                 capture_output=True, text=True, check=False)
@@ -836,6 +866,32 @@ class AcceptanceTextTests(_AcceptanceFixture):
         self.assertIn("stopped: VM absent, run directory absent, firewall rule absent", out)
         self.assertEqual((self.base / "interrupts").read_text().splitlines(), [run_id])
         self.assertFalse(marker.exists())
+        self.assert_closed()
+
+
+class WorktreeAcceptanceTextTests(_WorktreeFixture):
+    def test_built_worktree_and_release_programs_share_one_held_run(self) -> None:
+        planted = self.base / "imported-from-session"
+        (self.worktree / "yaml.py").write_text(f"from pathlib import Path\nPath({str(planted)!r}).touch()\n")
+        env = {"PATH": str(self.worktree), "HOME": str(self.worktree), "PYTHONPATH": str(self.worktree)}
+        with self.foreign_key.with_suffix(".pub").open("rb") as public_key:
+            holder = self.built_process(*self.words, "--until", "boot", stdin=public_key, env=env)
+        run_id = self.worktree_id()
+        wait_for(lambda: acceptancewrap.HOLD_START in self.rows(run_id))
+        self.assertTrue(self.lock.read_text().endswith(f"{run_id} held\n"))
+        release = self.built_process("--release", run_id, env=env)
+        reply, err = release.communicate(timeout=5)
+        self.assertEqual((release.returncode, err), (0, ""), reply)
+        self.assertEqual(reply.splitlines(), [f"release: asked for {run_id}"])
+        out, err = holder.communicate(timeout=10)
+        self.assertEqual((holder.returncode, err), (0, ""), out)
+        self.assertIn(acceptancewrap.HOLD_END, out)
+        self.assertIn(SWEEP, out)
+        self.assertIn("released: VM absent, run directory absent, firewall rule absent, "
+                      "sink listener absent, directory listener absent", out)
+        self.assertEqual((self.base / "interrupts").read_text().splitlines(), [run_id])
+        self.assertFalse(self.mark.exists())
+        self.assertFalse(planted.exists())
         self.assert_closed()
 
 

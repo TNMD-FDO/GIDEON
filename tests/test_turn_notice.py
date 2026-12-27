@@ -118,6 +118,10 @@ def assert_no_green_state(case: unittest.TestCase, text: str) -> None:
 
 
 class TurnNotice(unittest.TestCase):
+    def test_unnamed_matter_document_label(self) -> None:
+        self.assertEqual(notice.MATTER_DOCUMENT, "Matter document")
+        self._assert_notice_constraints(notice.MATTER_DOCUMENT)
+
     def _assert_notice_constraints(self, text: str) -> None:
         self.assertNotRegex(text, r"(?i)@|\b(?:contact|call|e-?mail|phone|chat|general|assistant)\b")
         self.assertNotRegex(text, r"(?<!\d)(?:\+?1[ .-]?)?(?:\(\d{3}\)[ .-]?|\d{3}[ .-]?)?\d{3}[ .-]?\d{4}(?!\d)")

@@ -35,6 +35,7 @@ class Request:
     reranker: bool
     thinking_budget: ThinkingArm = None
     sampling: str | None = None
+    instruction: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,7 +55,7 @@ class InProcessReader:
     def read(self, request: Request) -> Reading:
         value = answer(
             request.overrides, reranker=request.reranker, thinking_budget=request.thinking_budget,
-            sampling=request.sampling,
+            sampling=request.sampling, instruction=request.instruction,
         )
         return value.state if isinstance(value, OverrideRefusal) else Answer(*value)
 
@@ -71,11 +72,14 @@ class SiblingReader:
         self._answers: dict[bytes, Reading] = {}
 
     def read(self, request: Request) -> Reading:
+        payload: dict[str, object] = {
+            "overrides": request.overrides, "reranker": request.reranker,
+            "thinking_budget": request.thinking_budget, "sampling": request.sampling,
+        }
+        if request.instruction is not None:
+            payload["instruction"] = request.instruction
         try:
-            wire = json.dumps({
-                "overrides": request.overrides, "reranker": request.reranker,
-                "thinking_budget": request.thinking_budget, "sampling": request.sampling,
-            }, default=_mapping_value, separators=(",", ":"), allow_nan=False).encode("utf-8")
+            wire = json.dumps(payload, default=_mapping_value, separators=(",", ":"), allow_nan=False).encode("utf-8")
         except (TypeError, ValueError, RecursionError):
             return Problem("the turn configuration request could not be encoded", _FIX)
         if wire not in self._answers:

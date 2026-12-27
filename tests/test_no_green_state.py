@@ -216,7 +216,7 @@ class RenderedTurnText(unittest.TestCase):
         earlier = prior_turn_messages(fixture.history, {1: fixture_findings(fixture.history[1].text)})
         for support_level in ("ok", "thin"):
             messages = prompt.legal_messages(
-                fixture.question, fixture.hits, fixture.provenance, support_level=support_level, prior_messages=earlier,
+                fixture.question, fixture.hits, fixture.provenance, version=prompt.LEGAL_INSTRUCTION_2, support_level=support_level, prior_messages=earlier,
             )
             for index, message in enumerate(messages):
                 with self.subTest(support_level=support_level, index=index, role=message["role"]):

@@ -22,7 +22,7 @@ from gideon.turn.generation import MATTERS_COLLECTION, matters_generation_name
 from gideon.turn.matterquery import Tenants
 from gideon.turn.passagevalue import MatterPassage
 from gideon.turn.states import CREDENTIAL_EMPTY, StageWord, State, TurnFailure
-from gideon.worker import sheets, upload
+from gideon.worker import pdflayout, sheets, upload
 
 SPACE = EmbeddingSpace("fixture-embed", "fixture-repository", "fixture-space", len(VECTOR))
 QUERY = EmbeddedQuery(SPACE.repository, (tuple(VECTOR), (0.7, 0.8)))
@@ -323,8 +323,10 @@ class MatterLegs(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((raised.exception.state, raised.exception.word), ("store_reply_invalid", word))
 
     def test_section_vocabulary_matches_both_upload_builders(self) -> None:
-        _, sections, _, _ = upload._text_output(self.secret, Mock(), Mock())
-        self.assertEqual(matterlegs.UPLOAD_SECTION_TYPES, {*sheets.UPLOAD_SECTION_TYPES, *(s.section_type for s in sections)})
+        _, sections, _, _ = upload._text_output(self.secret, None, Mock(), Mock())
+        self.assertEqual(matterlegs.UPLOAD_SECTION_TYPES, {
+            *sheets.UPLOAD_SECTION_TYPES, *(s.section_type for s in sections), *pdflayout.PDF_SECTION_TYPES,
+        })
 
     def test_both_entries_require_a_keyword_only_tenant_set(self) -> None:
         for entry in (matterlegs.search, matterlegs.fetch):

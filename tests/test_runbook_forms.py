@@ -33,6 +33,8 @@ LONG_FORM_ENTRIES = (
     ("model-upgrade.md", "sudo python3 -B -m gideon eval run --slice guardrails --decision", "the decision runs against the proposal checkout"),
     ("model-upgrade.md", "sudo python3 -B -m gideon eval run --slice general-smoke", "the smoke run sits beside the proposal decision"),
     ("model-upgrade.md", "sudo python3 -B -m gideon eval run --slice research-qa-synthesis --keep \"<kept file>\"", "the proposal checkout keeps the incoming synthesis answers"),
+    ("model-upgrade.md", 'sudo python3 -B -m gideon eval run --slice research-qa-synthesis --keep "<incumbent kept file>"', "keep the incumbent answers from the checkout serving that generator"),
+    ("model-upgrade.md", 'sudo python3 -B -m gideon eval run --slice research-qa-synthesis --keep "<candidate kept file>"', "keep the candidate answers from the checkout serving that generator"),
     ("model-upgrade.md", "Restore the incoming model from the proposal checkout with `sudo python3 -B -m gideon apply`", "the proposal checkout restores its model after cross-judging"),
     ("model-upgrade.md", "verify the restored engine with `sudo python3 -B -m gideon engine verify`", "the restored incoming engine is verified from the proposal checkout"),
     ("model-upgrade.md", "run `sudo python3 -B -m gideon eval cross-judge --run \"<run id>\" --kept \"<kept file>\" --judge \"<repository>\"` from that checkout", "the comparison checkout's lock pins the other family's judge"),
@@ -442,6 +444,22 @@ class CommittedTree(unittest.TestCase):
             cursor = position + len(command) + 2
         close = '`gideon eval cross-judge --close --run "<run id>" --kept "<kept file>"`'
         self.assertEqual("\n".join(lines[panel[0]:panel[1]]).count(close), 1)
+
+    def test_model_upgrade_blind_pairs_commands_in_order(self) -> None:
+        lines = (ROOT / RUNBOOKS / "model-upgrade.md").read_text(encoding="utf-8").splitlines()
+        bounds = _section(lines, 14)
+        assert bounds is not None
+        section = "\n".join(lines[bounds[0]:bounds[1]])
+        commands = re.findall(r"`((?:sudo python3 -B -m |gideon eval )[^\n`]+)`", section)
+        self.assertEqual(commands, [
+            'sudo python3 -B -m gideon eval run --slice research-qa-synthesis --keep "<incumbent kept file>"',
+            'sudo python3 -B -m gideon eval run --slice research-qa-synthesis --keep "<candidate kept file>"',
+            'sudo python3 -B -m tools.pairs.packets --incumbent "<incumbent kept file>" --candidate "<candidate kept file>" --reader "<role id>" --seed "<seed>" --out "<output directory>" --key "<key directory>/key.json"',
+            'sudo python3 -B -m tools.pairs.intake "<key directory>/key.json" "<marks file>" --record "<marks record>" --dry-run',
+            'sudo python3 -B -m tools.pairs.intake "<key directory>/key.json" "<marks file>" --record "<marks record>"',
+            'gideon eval cross-judge --close --run "<incumbent run id>" --kept "<incumbent kept file>"',
+            'gideon eval cross-judge --close --run "<candidate run id>" --kept "<candidate kept file>"',
+        ])
 
 
 class SeededTrees(unittest.TestCase):

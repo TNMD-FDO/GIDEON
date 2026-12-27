@@ -82,6 +82,7 @@ ROLE_SPECS: Final[tuple[RoleSpec, ...]] = (
     RoleSpec("gideon_upload", "postgres_gideon_upload_password"),
     RoleSpec("gideon_ro_sibling", "postgres_gideon_ro_sibling_password"),
     RoleSpec("gideon_retention"),
+    RoleSpec("gideon_owners"),
     RoleSpec(OWUI_READER_ROLE, "postgres_gideon_ro_owui_password", no_login=True),
 )
 DATABASE_SPECS: Final[tuple[DatabaseSpec, ...]] = (
@@ -93,7 +94,7 @@ DATABASE_SPECS: Final[tuple[DatabaseSpec, ...]] = (
         connect_roles=(
             "gideon_audit", "gideon_ro_metrics", "gideon_eval", "gideon_worker",
             "gideon_ro_turn", "gideon_ro_session", "gideon_keeper", "gideon_upload",
-            "gideon_ro_sibling", "gideon_retention",
+            "gideon_ro_sibling", "gideon_retention", "gideon_owners",
         ),
         temporary_roles=("gideon_worker",),
     ),

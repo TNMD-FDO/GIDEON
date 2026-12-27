@@ -606,25 +606,34 @@ class HttpxStore:
     def _filter_query(terms: Mapping[str, str]) -> dict[str, Any]:
         return {"query": {"bool": {"filter": [{"term": {key: value}} for key, value in terms.items()]}}}
 
-    def count(self, name: str, terms: Mapping[str, str]) -> int:
+    def count(self, name: str, terms: Mapping[str, str], *, absent: bool = False) -> int:
         """Read the count of documents matching every field term."""
 
-        value = self._json(self._request("POST", f"/{name}/_count", json=self._filter_query(terms)))
+        response = self._request("POST", f"/{name}/_count", absent=absent, json=self._filter_query(terms))
+        if response.status_code == 404:
+            return 0
+        value = self._json(response)
         count = value.get("count")
         if type(count) is not int or count < 0:
             raise LexicalFailure("store", error="InvalidCount")
         self._check_shards(value)
         return count
 
-    def delete_matching(self, name: str, terms: Mapping[str, str]) -> None:
+    def delete_matching(self, name: str, terms: Mapping[str, str], *, absent: bool = False) -> None:
         """Delete matching documents, every acknowledged write visible first, and refresh before returning."""
 
         # The delete searches refreshed segments, and it skips its own refresh when it deletes
         # nothing, so a write whose refresh never ran would survive it and a later count alike.
-        self._check_shards(self._json(self._request("POST", f"/{name}/_refresh")))
-        value = self._json(self._request(
-            "POST", f"/{name}/_delete_by_query", params={"refresh": "true"}, json=self._filter_query(terms),
-        ))
+        refresh = self._request("POST", f"/{name}/_refresh", absent=absent)
+        if refresh.status_code == 404:
+            return
+        self._check_shards(self._json(refresh))
+        response = self._request(
+            "POST", f"/{name}/_delete_by_query", absent=absent, params={"refresh": "true"}, json=self._filter_query(terms),
+        )
+        if response.status_code == 404:
+            return
+        value = self._json(response)
         if value.get("failures") != [] or value.get("timed_out") is not False:
             raise LexicalFailure("store", error="IncompleteDelete")
 

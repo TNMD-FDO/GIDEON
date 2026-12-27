@@ -29,6 +29,8 @@ POLL_SECONDS: Final = 0.25
 
 _PIPELINE_PATTERN = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
 _END_WORDS: Final = get_args(EndWord)
+# The section words the turn log writes: case law's, and the upload builders' words outside them.
+_SECTION_WORDS: Final = frozenset(SECTION_TYPES) | {"heading", "body", "table", "caption"}
 _SIBLINGS_SQL: Final = """(SELECT json_agg(json_build_object(
                       'cluster_id', s.cluster_id, 'reporter_cites', s.reporter_cites,
                       'caption', s.case_name, 'precedential', s.precedential,
@@ -263,7 +265,7 @@ def _displayed_chunk_row(row: dict[str, object]) -> tuple[str, DisplayedChunkRow
     chunk_id, section_type, opinion_row = row["chunk_id"], row["section_type"], row["opinion"]
     if (
         not isinstance(chunk_id, str) or DIGEST_PATTERN.fullmatch(chunk_id) is None
-        or not isinstance(section_type, str) or section_type not in SECTION_TYPES
+        or not isinstance(section_type, str) or section_type not in _SECTION_WORDS
     ):
         return None
     siblings = _sibling_rows(row["siblings"])
@@ -377,7 +379,7 @@ def _turn_row(row: dict[str, object]) -> TurnRow | None:
     if (
         not all(type(value) is int and value >= 0 for value in values)
         or not isinstance(sections, dict)
-        or not all(section in SECTION_TYPES and type(count) is int and count >= 0 for section, count in sections.items())
+        or not all(section in _SECTION_WORDS and type(count) is int and count >= 0 for section, count in sections.items())
     ):
         return None
     displayed_hits = _displayed_hit_rows(hits)

@@ -44,7 +44,7 @@ from gideon.turn.answer import (
 from gideon.turn.heading import HEADING_RULE
 from gideon.turn.history import USER_ROLE, HistoryEntry
 from gideon.turn.objects import CitationReading
-from gideon.turn.prompt import repair_messages
+from gideon.turn.prompt import LEGAL_INSTRUCTION_2, repair_messages
 from gideon.turn.research import ANALYSIS_REPAIR, RELEASE_UNIT, RESEARCH_CONFIG
 
 PARAGRAPH_CONFIG = MappingProxyType({**RESEARCH_CONFIG, RELEASE_UNIT: "paragraph"})
@@ -1268,7 +1268,7 @@ class FreeCitationHold(unittest.TestCase):
             {"analysis_rule": ["figure"], "free_citation": ["bare_marker"]},
         )
         messages = [{"role": "system", "content": "Fictitious system."}]
-        self.assertEqual(len(repair_messages(messages, draft, (pending,))), 3)
+        self.assertEqual(len(repair_messages(messages, draft, (pending,), version=LEGAL_INSTRUCTION_2)), 3)
 
     def test_an_untagged_exact_object_the_sentence_rule_cuts_holds_every_fragment(self) -> None:
         draft = "The fictitious filing fell under Fed. R. Civ. P. 12."

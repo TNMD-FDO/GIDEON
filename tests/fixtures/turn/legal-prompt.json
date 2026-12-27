@@ -1,4 +1,18 @@
 {
+  "matter_headings": [
+    ["Fictitious ledger.csv", "heading", "Fictitious ledger.csv | Matter document | Heading"],
+    ["Fictitious ledger.csv", "table", "Fictitious ledger.csv | Matter document | Table"],
+    ["Fictitious ledger.csv", "unknown", "Fictitious ledger.csv | Matter document"],
+    ["Fictitious brief.pdf", "body", "Fictitious brief.pdf | Matter document"],
+    ["Fictitious brief.pdf", "caption", "Fictitious brief.pdf | Matter document | Caption"],
+    ["Fictitious brief.pdf", "footnote", "Fictitious brief.pdf | Matter document | Footnote"],
+    [null, "heading", "Matter document | Heading"],
+    [null, "table", "Matter document | Table"],
+    [null, "unknown", "Matter document"],
+    [null, "body", "Matter document"],
+    [null, "caption", "Matter document | Caption"],
+    [null, "footnote", "Matter document | Footnote"]
+  ],
   "history": [
     {
       "role": "user",

@@ -155,6 +155,7 @@ VERBS: Final = {
             ),
             "--thinking-budget": re.compile(r"[0-9]{1,6}|off"),
             "--sampling": re.compile(r"card-thinking@1|card-instruct@1|card-instruct-no-penalty@1"),
+            "--instruction": re.compile(r"legal-instruction(?:-[a-z0-9]+){0,4}@[1-9][0-9]{0,2}"),
             "--generation": re.compile(
                 r"(caselaw)__corpus-[0-9]{4}-[0-9]{2}-[0-9]{2}__[a-z0-9]+(?:-[a-z0-9]+)*(?:__sample)?"
             ),

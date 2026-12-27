@@ -35,6 +35,7 @@ from gideon.evaluation.rankmetrics2 import (
 from gideon.evaluation.results import CaseResult, JSONValue, RunContext, SliceResult
 from gideon.host import report
 from gideon.host.report import Problem
+from gideon.turn.plan import PLAN_INTENTS
 
 PROBLEMS: Final[frozenset[str]] = frozenset({
     "generation-unresolved", "record-unreachable", "turn-failed", "turn-cut",
@@ -471,7 +472,7 @@ def run_judgments(eval_set: LoadedSet, slice_name: str, context: RunContext) -> 
             counts = _count_omission(reply, ranked, relevant, courts_by_source)
             scoped = reply.scope_courts is not None
             abstained = reply.support_level == "none"
-            omission_cases.append(omission.CaseCounts(case_id, counts, reply.stage2_depth, scoped, abstained))
+            omission_cases.append(omission.CaseCounts(case_id, counts, reply.stage2_depth, scoped, abstained, reply.route))
             omission_metrics = omission.row_mapping(
                 counts, depth=reply.stage2_depth, scoped=scoped,
                 scope_out_of_corpus=bool(reply.scope_out_of_corpus), abstained=abstained,
@@ -489,6 +490,7 @@ def run_judgments(eval_set: LoadedSet, slice_name: str, context: RunContext) -> 
             "top_ten": [list(entry) for entry in ranked[:HOLE_DEPTH]] if clean_ranking else None,
             "foreign_ranked": len(foreign),
             "omission": omission_metrics,
+            "route": reply.route if reply is not None else None,
             **failure,
         }
         judge = None
@@ -527,7 +529,7 @@ def run_judgments(eval_set: LoadedSet, slice_name: str, context: RunContext) -> 
         )
         harvest_without_gold = " ".join(case_id for case_id in harvest_ids if not relevant_by_query[case_id])
         omission_lines = (
-            *omission.report_lines(omission_cases, extra_pooled_lines=(harvest_line,)),
+            *omission.report_lines(omission_cases, vocabulary=PLAN_INTENTS, extra_pooled_lines=(harvest_line,)),
             omission.out_of_corpus_line(out_of_corpus),
             f"omission harvest with no relevant gold: {harvest_without_gold or 'none'}",
         )

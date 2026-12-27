@@ -19,7 +19,6 @@ class State(StrEnum):
     OVERRIDE_NOT_ALLOWED = "override_not_allowed"
     OVERRIDE_INVALID = "override_invalid"
     STAGE_NOT_BUILT = "stage_not_built"
-    KB_IDS_NOT_BUILT = "kb_ids_not_built"
     NO_LIVE_GENERATION = "no_live_generation"
     AMBIGUOUS_GENERATION = "ambiguous_generation"
     GENERATION_NOT_READABLE = "generation_not_readable"
@@ -54,9 +53,9 @@ ReasonWord = Literal["generation", "repository", "width", "listing"]
 RequestWord = Literal[
     "message", "message_id", "parent_message_id", "history", "kb_ids", "session_token",
     "stop_after", "evidence", "overrides", "generation",
-    "thinking_budget", "repair_thinking", "analysis_repair", "release_unit", "sampling",
+    "thinking_budget", "repair_thinking", "analysis_repair", "release_unit", "sampling", "instruction",
     "leg_limit", "pool_cap", "reservations.exact_object", "reservations.controlling", "reservations.matter", "exact_object_cap",
-    "rrf.k", "collapse", "dense.rescore", "dense.oversampling", "boilerplate_weight", "query_plan", "amendment_search",
+    "rrf.k", "collapse", "dense.rescore", "dense.oversampling", "boilerplate_weight", "query_plan", "query_plan.message_legs", "amendment_search",
     "rerank.stage1", "rerank.stage2", "stage2_depth", "rerank.semaphore", "rerank.timeout_s", "final_k",
     "hierarchy.mode", "hierarchy.weights", "final_reserved_controlling", "final_reserved_matter", "final_reserved_exact_object",
     "per_document_cap", "per_hit_chunks",
@@ -76,7 +75,6 @@ _ERRORS: Final[dict[State, tuple[HTTPStatus, str | None]]] = {
     State.OVERRIDE_NOT_ALLOWED: (HTTPStatus.BAD_REQUEST, "The override is not allowed."),
     State.OVERRIDE_INVALID: (HTTPStatus.BAD_REQUEST, "The override value is invalid."),
     State.STAGE_NOT_BUILT: (HTTPStatus.NOT_IMPLEMENTED, "The requested turn stage is unavailable."),
-    State.KB_IDS_NOT_BUILT: (HTTPStatus.NOT_IMPLEMENTED, "Knowledge-base retrieval is unavailable."),
     State.NO_LIVE_GENERATION: (HTTPStatus.SERVICE_UNAVAILABLE, notice.SEARCH_UNAVAILABLE),
     State.AMBIGUOUS_GENERATION: (HTTPStatus.SERVICE_UNAVAILABLE, "The collection has multiple live generations."),
     State.GENERATION_NOT_READABLE: (HTTPStatus.CONFLICT, "The named generation cannot be read."),

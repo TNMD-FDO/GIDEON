@@ -426,9 +426,14 @@ class Client:
         return _required_text(body, "api_key", "/api/v1/auths/api_key")
 
     def users_all(self) -> tuple[User, ...]:
-        body = _as_mapping(self._checked("GET", "/api/v1/users/all"), "/api/v1/users/all")
-        values = _as_list(body.get("users"), "/api/v1/users/all")
-        return tuple(_user(value, "/api/v1/users/all") for value in values)
+        path = "/api/v1/users/all"
+
+        def reading() -> Iterator[tuple[object, list[User]]]:
+            body = _as_mapping(self._checked("GET", path), path)
+            values = _as_list(body.get("users"), path)
+            yield body.get("total"), [_user(value, path) for value in values]
+
+        return _whole_listing(path, reading)
 
     def update_role(self, user_id: str, role: str) -> User:
         _validate_role(role)
@@ -572,14 +577,58 @@ class Client:
             page += 1
 
     def knowledge_all(self) -> tuple[Knowledge, ...]:
-        return tuple(
-            Knowledge(
-                id=_required_text(item, "id", _KNOWLEDGE_PATH),
-                name=_required_text(item, "name", _KNOWLEDGE_PATH),
-                user_id=_required_text(item, "user_id", _KNOWLEDGE_PATH),
-            )
-            for item in self.paged_items(_KNOWLEDGE_PATH)
-        )
+        return _whole_listing(_KNOWLEDGE_PATH, self._knowledge_pages)
+
+    def _knowledge_pages(self) -> Iterator[tuple[object, list[Knowledge]]]:
+        page = 1
+        while True:
+            body = _as_mapping(self._checked("GET", f"{_KNOWLEDGE_PATH}?page={page}"), _KNOWLEDGE_PATH)
+            items = _as_list(body.get("items"), _KNOWLEDGE_PATH)
+            rows = []
+            for value in items:
+                item = _as_mapping(value, _KNOWLEDGE_PATH)
+                rows.append(Knowledge(
+                    id=_required_text(item, "id", _KNOWLEDGE_PATH),
+                    name=_required_text(item, "name", _KNOWLEDGE_PATH),
+                    user_id=_required_text(item, "user_id", _KNOWLEDGE_PATH),
+                ))
+            yield body.get("total"), rows
+            if not items:
+                return
+            page += 1
+
+
+def _whole_listing[T: (User, Knowledge)](
+    path: str, read: Callable[[], Iterator[tuple[object, list[T]]]],
+) -> tuple[T, ...]:
+    """A moving listing can repeat a row. Retry one inconsistent reading from the start."""
+
+    for _ in range(2):
+        distinct: dict[str, T] = {}
+        issue = ""
+        total: int | None = None
+        for reported, rows in read():
+            if type(reported) is not int or reported < 0:
+                issue = "a page lacks a valid total"
+                total = None
+            elif total is not None and reported != total:
+                # A row removed or added mid-walk shifts later pages, so the
+                # walk can miss a row while its count still meets the last total.
+                issue = "the total moved during the walk"
+                total = reported
+            else:
+                total = reported
+            for row in rows:
+                if distinct.setdefault(row.id, row) != row:
+                    issue = "repeated rows disagree"
+        if not issue and len(distinct) == total:
+            return tuple(distinct.values())
+
+    expected = total if total is not None else "unavailable"
+    raise OwuiError(
+        f"Open WebUI {path} listing: {len(distinct)} distinct ids, reported total {expected} "
+        f"({issue or 'counts disagree'}).",
+    )
 
 
 def _response_socket(

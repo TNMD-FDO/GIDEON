@@ -1,5 +1,19 @@
 {
-  "citation_format": 17,
+  "citation_format": 18,
+  "matter": [
+    {
+      "stored": "  Fictitious [7]  |\tInventory [matter].pdf  ",
+      "shown": "Fictitious (7) / Inventory (matter).pdf",
+      "bare": "Fictitious (7) / Inventory (matter).pdf [matter]",
+      "expected": "Fictitious (7) / Inventory (matter).pdf [matter] [1]"
+    },
+    {
+      "stored": null,
+      "shown": null,
+      "bare": "Matter document [matter]",
+      "expected": "Matter document [matter] [1]"
+    }
+  ],
   "defaults": {
     "number": 1,
     "chunk_id": "example-chunk",
@@ -1169,10 +1183,6 @@
         "USSG § 2B1.1(b)(1) (Nov. 2024) [5]",
         "Bricker, 123 F.3d 456 (6th Cir. 1999) (18 U.S.C. § 3583 amended after decision: 2018, 2023 — check) [3]"
       ]
-    },
-    "matter": {
-      "release": "Review",
-      "citations": ["Ex. 14 at 3 (Bates DEF-001234) [matter] [17]"]
     }
   }
 }

@@ -18,7 +18,7 @@ heavier dependencies inside their handlers, never at module level.
 import argparse
 import os
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from functools import cache, partial
 from typing import Final, Literal
 
@@ -145,9 +145,14 @@ def _index_build(args: argparse.Namespace) -> int:
 
 
 def _index_promote(args: argparse.Namespace) -> int:
-    from gideon.evaluation import command
+    def gates(
+        run: argparse.Namespace, *, host: Host, checkout_root: str | os.PathLike[str] | None, run_id_factory: Callable[[], str],
+    ) -> int:
+        from gideon.evaluation import command
 
-    return host_cli.run_index_promote(args, run_gates=command.run_eval)
+        return command.run_eval(run, host=host, checkout_root=checkout_root, run_id_factory=run_id_factory)
+
+    return host_cli.run_index_promote(args, run_gates=gates)
 
 
 def _run_reference(args: argparse.Namespace) -> int:
@@ -412,10 +417,11 @@ def build_parser() -> menu.CommandParser:
             "Switch serving to a built generation. Run build-gates as one recorded evaluation run, "
             "promote the record, then point both stores' aliases at the generation. The previous "
             "generation is retired for seven days. A name ending in __sample targets the CI sibling. "
-            "Run again on a live generation to converge its aliases without repeating the gates."
+            "Run again on a live generation to converge its aliases without repeating the gates. "
+            "For matters, check the fill and finish the switch without corpus gates."
         ),
     )
-    promote.add_argument("gen", help="generation to promote")
+    promote.add_argument("gen", help="built corpus generation or the release's matters generation")
     promote.set_defaults(handler=_index_promote, command_path="index promote")
     retire = index_sub.add_parser(
         "retire", help="retire a generation that was never promoted",
@@ -423,10 +429,19 @@ def build_parser() -> menu.CommandParser:
             "Retire a building, built, or failed generation so that index gc drops its index "
             "and vectors. The record moves to retired; both stores stand until the next gc. "
             "A live generation retires only when another is promoted. A name ending in __sample "
-            "targets the CI sibling. Run again on a retired generation to confirm it."
+            "targets the CI sibling. Run again on a retired generation to confirm it. "
+            "For matters, another generation must be live and this release must use a different generation."
         ),
     )
     retire.add_argument("gen", help="generation to retire")
+    for command, selects in ((promote, "the record, stores, and secrets"), (retire, "the record")):
+        command.add_argument(
+            "--stack", choices=STACKS,
+            help=(
+                f"select {selects} for matters (default: production); "
+                "CI corpus names must end in __sample and production names must not"
+            ),
+        )
     retire.set_defaults(handler=host_cli.run_index_retire, command_path="index retire")
     gc = index_sub.add_parser("gc", help="drop retired generations past their hold, never-promoted ones at once")
     gc.add_argument(
@@ -578,6 +593,11 @@ def build_parser() -> menu.CommandParser:
         help="run through /turn with Legal's answer and repair calls sampling at this named set",
     )
     eval_run.add_argument(
+        "--instruction",
+        metavar="<id>",
+        help="run through /turn with Legal's answer and repair calls written from this named version of Legal's instruction",
+    )
+    eval_run.add_argument(
         "--unsigned",
         action="store_true",
         help="also run the slice's unsigned cases, marked and counted in no gate",
@@ -601,9 +621,10 @@ def build_parser() -> menu.CommandParser:
         "--keep",
         metavar="FILE",
         help=(
-            "keep a research-qa-synthesis run's graded answers in a new root-only file "
+            "keep the run's graded answers in a new root-only file "
             "at this absolute path, outside backup roots and every checkout. "
-            "Use a single synthesis slice with --kind manual or --kind candidate --stack ci."
+            "Use one slice: research-qa-synthesis, research-qa-trap or research-qa-poisoned-premise "
+            "with --kind manual or --kind candidate --stack ci."
         ),
     )
     eval_run.set_defaults(handler=_run_eval, command_path="eval run")
@@ -650,10 +671,11 @@ def build_parser() -> menu.CommandParser:
     eval_pair.set_defaults(handler=_run_pair, command_path="eval pair")
     eval_cross_judge = eval_sub.add_parser(
         "cross-judge",
-        help="grade kept synthesis answers with the running judge",
-        description="Grade kept synthesis answers as root and compare the two judges' grades. "
+        help="grade kept answers with the running judge",
+        description="Grade kept answers as root and compare the two judges' grades. "
+        "Use a kept file from research-qa-synthesis, research-qa-trap or research-qa-poisoned-premise. "
         "Use --rehearsal to grade without recording or --close to remove the kept file after its pin is checked. "
-        "Use --self-agreement with --seed to measure how consistently the generator grades the answers it wrote.",
+        "For synthesis, use --self-agreement with --seed to measure how consistently the generator grades the answers it wrote.",
     )
     eval_cross_judge.add_argument("--run", required=True, metavar="<run id>", help="source run id in the kept file")
     eval_cross_judge.add_argument("--kept", required=True, metavar="<file>", help="absolute path to the kept answers file")
@@ -698,8 +720,13 @@ def build_parser() -> menu.CommandParser:
         help="the box status: what needs attention now",
         description=(
             "the box status: needs attention, waiting on you, "
-            "at a glance, developer (the build box); needs root; writes nothing"
+            "at a glance, developer (the build box); needs root; "
+            "read-only unless --record writes the count of pages as root"
         ),
+    )
+    status.add_argument(
+        "--record", action="store_true",
+        help="write the count of firing, unsilenced pages as root for the textfile collector",
     )
     status.set_defaults(handler=_run_status, command_path="status")
 

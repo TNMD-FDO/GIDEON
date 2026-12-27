@@ -49,6 +49,7 @@ services:
     pid: "host"
     command:
       - "--path.rootfs=/host"
+      - "--collector.textfile.directory=/host/run/gideon-textfile"
       - "--collector.systemd"
       - "--collector.systemd.unit-include=^(gideon-registry|actions\\.runner\\..+|gideon-.*)\\.service$"
     volumes:
@@ -447,7 +448,7 @@ services:
       - "gideon"
     mem_limit: 4000000000
   gideon-generator:
-    image: "ghcr.io/tnmd-fdo/vllm-openai@sha256:d825baf9ce4b1b6bfc5ecc7b79880c7e6748c65a72d697ce3d47607aafa84c6e"
+    image: "ghcr.io/tnmd-fdo/vllm-openai@sha256:690e6f539ad5745f0637f6eb0aff180733778e80c3a15fbed66952b131456aa2"
     restart: "unless-stopped"
     environment:
       VLLM_USE_DEEP_GEMM: "0"
@@ -494,6 +495,7 @@ services:
       - "--reasoning-parser"
       - "qwen3"
       - "--no-enable-prefix-caching"
+      - "--no-enable-extensible-kv-cache"
     devices:
       - "nvidia.com/gpu=GPU-11111111-1111-1111-1111-111111111111"
     volumes:
@@ -514,7 +516,7 @@ services:
       - "integration"
     mem_limit: 32000000000
   gideon-embed:
-    image: "ghcr.io/tnmd-fdo/vllm-openai@sha256:d825baf9ce4b1b6bfc5ecc7b79880c7e6748c65a72d697ce3d47607aafa84c6e"
+    image: "ghcr.io/tnmd-fdo/vllm-openai@sha256:690e6f539ad5745f0637f6eb0aff180733778e80c3a15fbed66952b131456aa2"
     restart: "unless-stopped"
     environment:
       HF_HUB_OFFLINE: "1"
@@ -579,7 +581,7 @@ services:
       - "internal"
     mem_limit: 16000000000
   gideon-rerank-2:
-    image: "ghcr.io/tnmd-fdo/vllm-openai@sha256:d825baf9ce4b1b6bfc5ecc7b79880c7e6748c65a72d697ce3d47607aafa84c6e"
+    image: "ghcr.io/tnmd-fdo/vllm-openai@sha256:690e6f539ad5745f0637f6eb0aff180733778e80c3a15fbed66952b131456aa2"
     restart: "unless-stopped"
     environment:
       HF_HUB_OFFLINE: "1"

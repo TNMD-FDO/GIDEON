@@ -67,6 +67,7 @@ _CHILD_ROWS = {
     ("host", "provision"): report.StageResult("provision", True, "The child provisioned the fixture.", ""),
     ("preflight",): report.StageResult("preflight", True, "The child checked the fixture.", ""),
     ("apply",): report.StageResult("apply", True, "The child applied the fixture.", ""),
+    ("worker", "verify"): report.StageResult("run", True, "The worker ran the fixture job.", ""),
     ("engine", "verify"): report.StageResult("engine-verify", True, "The child verified the engine fixture.", ""),
 }
 _CHILD_REFUSAL = report.StageResult("apply", False, "The fixture child refused.", "Inspect the example input.")
@@ -154,6 +155,7 @@ def rollback_fixture(
     scripts: dict[tuple[str, ...], tuple[StreamLine, ...]] = {
         _RESTORE_ARGS: (("stdout", report.stage_line(restore_row)), *(("stdout", line) for line in next_lines)),
         ("apply",): (("stdout", report.stage_line(_CHILD_ROWS[("apply",)])),),
+        ("worker", "verify"): (("stdout", report.stage_line(_CHILD_ROWS[("worker", "verify")])),),
     }
     host = StreamingUpgradeHost(
         scripts=scripts,
@@ -279,6 +281,24 @@ class UpgradeProgress(unittest.TestCase):
                 if resumed:
                     self.assertIn("checkout already at", out.getvalue())
                     self.assertIn("reused pre-", out.getvalue())
+
+    def test_worker_timeout_row_stops_upgrade_before_engine_verify(self) -> None:
+        timeout = report.StageResult(
+            "run", False, "worker job did not finish before the bound; the worker may be busy",
+            "Inspect the fixture queue.",
+        )
+        host = StreamingUpgradeHost(
+            scripts={("worker", "verify"): (("stdout", report.stage_line(timeout)),)},
+            failing_child="worker verify",
+        )
+        self.assertEqual(self.run_upgrade(host), 1)
+        self.assertEqual(host.streamed[-1], ((PYTHON, "-m", "gideon", "worker", "verify"), CHECKOUT))
+        screen = Screen(self.stdout.getvalue())
+        visible = " ".join(" ".join(screen.lines).split())
+        self.assertIn(timeout.detail, visible)
+        self.assertIn("upgrade stopped at worker-verify", visible)
+        self.assertIn("worker verify failed (exit 1)", visible)
+        self.assertNotIn("engine-verify", visible)
 
     def test_parent_and_child_refusals_hold_the_parent_stage_through_audit_and_clear(self) -> None:
         for stage, detail in (
@@ -512,7 +532,7 @@ class UpgradeProgress(unittest.TestCase):
                     self.assertEqual(err.getvalue(), "")
                     self.assertEqual(host.streamed, [
                         ((PYTHON, "-m", "gideon", *args), CHECKOUT)
-                        for args in (("render",), _RESTORE_ARGS, ("apply",), ("engine", "verify"))
+                        for args in (("render",), _RESTORE_ARGS, ("apply",), ("worker", "verify"), ("engine", "verify"))
                     ])
                     self.assertIn(((PYTHON, "-m", "gideon", "--version"), CHECKOUT, False), host.calls)
 
@@ -543,7 +563,7 @@ class UpgradeProgress(unittest.TestCase):
                     positions = {(frame[1], done) for frame, done in zip(frames, counts, strict=True)}
                     self.assertEqual(positions, {(name, index) for index, name in enumerate(stages)})
                     transcript = "\n".join(screen.lines)
-                    for row in (_RESTORE_ROW, _CHILD_ROWS[("apply",)]):
+                    for row in (_RESTORE_ROW, _CHILD_ROWS[("apply",)], _CHILD_ROWS[("worker", "verify")]):
                         expected = strip_sgr(drawn_output(report.stage_line(row), width, colour=colour))
                         self.assertEqual(transcript.count(expected), 1)
                     top = next(index for index, line in enumerate(screen.lines) if line.startswith("┌"))
@@ -568,7 +588,7 @@ class UpgradeProgress(unittest.TestCase):
                 self.assertEqual(tuple(row.name for row in rows), upgrade.ROLLBACK_STAGES)
                 self.assertEqual(starts, [(row.name, index) for index, row in enumerate(rows)])
                 self.assertEqual(host.streamed, [])
-                expected_children = [("apply",), ("engine", "verify")]
+                expected_children = [("apply",), ("worker", "verify"), ("engine", "verify")]
                 if path == "restoring":
                     expected_children[:0] = [("render",), _RESTORE_ARGS]
                 self.assertEqual(

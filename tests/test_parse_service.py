@@ -27,7 +27,7 @@ from unittest.mock import DEFAULT, patch
 
 from gideon.parse import allowlist, health, protocol, server, settings
 from gideon.parse.__main__ import SOCKET_MODE, install_stop_handlers, main
-from gideon.parse.child import CHILD_STATUS, OUTPUT_FILE
+from gideon.parse.child import CHILD_STATUS, INPUT_FILE, LIMITS_FILE, OUTPUT_FILE
 from gideon.parse.client import ParseFailure, parse
 from gideon.parse.limits import (
     BOUND_REASONS,
@@ -122,7 +122,7 @@ class ReaderRefusals(unittest.TestCase):
             "cancelled", "pages", "nesting", "invalid", "reader", "local",
             "undecodable", "empty",
             "media", "case-file", "database", "disk-image", "program",
-            "encrypted", "zeros", "unlisted", "damaged", "split", "members",
+            "encrypted", "zeros", "unlisted", "damaged", "split", "members", "models",
         )
         self.assertEqual(
             dict(REASON_CODES), dict(zip(reasons, range(1, len(reasons) + 1), strict=True))
@@ -134,7 +134,7 @@ class ReaderRefusals(unittest.TestCase):
                 "local": 84, "undecodable": 85, "empty": 86,
                 "media": 87, "case-file": 88, "database": 89, "disk-image": 90,
                 "program": 91, "encrypted": 92, "zeros": 93, "unlisted": 94,
-                "damaged": 95, "split": 96, "members": 97,
+                "damaged": 95, "split": 96, "members": 97, "models": 98,
             },
         )
         self.assertEqual(
@@ -153,7 +153,7 @@ class ReaderRefusals(unittest.TestCase):
                 self.assertEqual(protocol.decode_response(frame), response)
 
     def test_refusal_exception_accepts_only_reader_refusal_reasons(self) -> None:
-        self.assertEqual(READER_REFUSAL_REASONS, allowlist.REFUSAL_REASONS | {"undecodable", "damaged", "split"})
+        self.assertEqual(READER_REFUSAL_REASONS, allowlist.REFUSAL_REASONS | {"undecodable", "damaged", "split", "models"})
         for reason in READER_REFUSAL_REASONS:
             with self.subTest(reason=reason):
                 refusal = ReaderRefusal(reason)
@@ -642,6 +642,20 @@ class ParseService(unittest.TestCase):
                 self._bound(
                     "refusal", TEST_LIMITS, reason, payload=reason.encode("ascii")
                 )
+
+    def test_layout_child_without_snapshots_refuses_models_before_decode(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / INPUT_FILE).write_bytes(b"fictitious input")
+            (root / LIMITS_FILE).write_text(json.dumps(asdict(TEST_LIMITS)), encoding="ascii")
+            child = subprocess.run(
+                [sys.executable, "-B", "-m", "gideon.parse.child", READERS["layout"]],
+                cwd=root, env={"PYTHONPATH": str(ROOT), settings.HUB_OFFLINE_ENV: settings.HUB_OFFLINE_VALUE},
+                capture_output=True, check=False,
+            )
+            self.assertEqual(child.returncode, CHILD_STATUS["models"])
+            self.assertEqual((child.stdout, child.stderr), (b"", b""))
+            self.assertFalse((root / OUTPUT_FILE).exists())
 
     def test_damaged_refusal_from_a_child_reaches_the_client_without_an_output(self) -> None:
         with running_server() as root:
@@ -1231,6 +1245,7 @@ class ParseHealth(unittest.TestCase):
 class StandardLibraryBoundary(unittest.TestCase):
     THIRD_PARTY = {
         "converter.py": {"docling"},
+        "layout.py": {"docling_core"},
         "pdf.py": {"docling_parse", "pypdfium2"},
     }
 
@@ -1263,7 +1278,8 @@ class StandardLibraryBoundary(unittest.TestCase):
                                 else {alias.name for alias in node.names}
                             )
                             self.assertEqual(modules - siblings, set())
-                            self.assertNotIn("converter", modules)
+                            if source != package / "layout.py":
+                                self.assertNotIn("converter", modules)
                             continue
                         assert node.module is not None
                         names = {node.module.split(".", 1)[0]}

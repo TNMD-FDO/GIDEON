@@ -88,6 +88,7 @@ from test_research_qa_slice import (
     UNANSWERABLE,
     ResearchQAHost,
     _coordinate,
+    _reported_case,
     _set,
     _synthesis_case,
     signed_must_cite,
@@ -99,6 +100,7 @@ from gideon.evaluation import (
     answer_gates,
     challenger,
     command,
+    cross_judge,
     decision,
     evalset,
     judge,
@@ -169,7 +171,10 @@ from gideon.host.render.services.prometheus import PROMETHEUS_LOOPBACK_ADDRESS
 from gideon.host.render.stackroots import CI_ROOT, CI_STACK, PRODUCTION_STACK
 from gideon.host.sysio import Host, PathLike
 from gideon.turn import config as turn_config
+from gideon.turn import research as turn_research
 from gideon.turn.research import (
+    INSTRUCTION,
+    INSTRUCTION_IDS,
     RESEARCH_CONFIG,
     SAMPLING,
     SAMPLING_IDS,
@@ -180,6 +185,7 @@ from gideon.turn.research import (
 from tools.exportboundary import absent_from_export
 
 ROOT = Path(__file__).resolve().parents[1]
+LOCAL_RESEARCH_DETAIL = f", sampling {RESEARCH_CONFIG[SAMPLING]}, instruction {RESEARCH_CONFIG[INSTRUCTION]}"
 EVALUATION = ROOT / "gideon" / "evaluation"
 RESEARCH_QA_CASES_PATH = Path("eval/sets/eval-v1/research-qa/harvest.jsonl")
 
@@ -1410,8 +1416,10 @@ class Command(unittest.TestCase):
                 })
                 preconditions, = (line for line in stdout.splitlines() if line.startswith("preconditions: ok — "))
                 head, = (line for line in stdout.splitlines() if line.startswith(f"{name}: {counted} counted,"))
-                self.assertTrue(preconditions.endswith(f"door {command.research_door.TURN_PATH} probed, {label}"), preconditions)
-                self.assertTrue(head.endswith(f"door {command.research_door.TURN_PATH}, config hash {expected_hash}, {label}"), head)
+                self.assertTrue(preconditions.endswith(
+                    f"door {command.research_door.TURN_PATH} probed, {label}{LOCAL_RESEARCH_DETAIL}"
+                ), preconditions)
+                self.assertTrue(head.endswith(f"door {command.research_door.TURN_PATH}, config hash {expected_hash}, {label}{LOCAL_RESEARCH_DETAIL}"), head)
                 self.assertNotIn(", plan ", stdout)
 
     def test_clean_lookup_run_prints_the_bound_for_its_counted_cases(self) -> None:
@@ -1950,6 +1958,7 @@ def _invoke_engine_command(
     run_id_factory: Callable[[], str] | None = None,
     flags: tuple[str, ...] = (),
     research_probe: Mock | None = None,
+    reader: treeconfig.Reader | None = None,
 ) -> tuple[int, str, str, dict[str, list[Any]]]:
     observed: dict[str, list[Any]] = {
         "contexts": [],
@@ -1992,6 +2001,8 @@ def _invoke_engine_command(
         "--kind", kind, *set_args, *flags,
     ]
     run_kwargs = _run_kwargs(host, checkout=checkout)
+    if reader is not None:
+        run_kwargs["reader"] = reader
     if run_id_factory is not None:
         run_kwargs["run_id_factory"] = run_id_factory
     if rendered_dir is not None:
@@ -2406,10 +2417,11 @@ class KeepRefusals(unittest.TestCase):
 
     def test_incompatible_flags_refuse_on_stderr_before_any_stage(self) -> None:
         synthesis = ("--slice", SYNTHESIS)
-        one_synthesis = f"--keep requires exactly one --slice {SYNTHESIS}"
+        one_slice = f"--keep requires exactly one --slice from: {', '.join(cross_judge.SLICES)}"
         for flags, path, problem in (
-            (("--slice", RETRIEVAL), self.path, one_synthesis),
-            ((*synthesis, "--slice", RETRIEVAL), self.path, one_synthesis),
+            (("--slice", RETRIEVAL), self.path, one_slice),
+            ((*synthesis, "--slice", RETRIEVAL), self.path, one_slice),
+            (("--slice", TRAP, "--slice", POISONED_PREMISE), self.path, one_slice),
             ((*synthesis, "--decision", "--against", RUN_ID), self.path, "--keep cannot be combined with --decision"),
             (("--challenger", "--stack", CI_STACK), self.path, "--keep cannot be combined with --challenger"),
             ((*synthesis, "--set", "<dir>"), self.path, "--keep cannot be combined with --set"),
@@ -2438,13 +2450,13 @@ class KeepRefusals(unittest.TestCase):
         candidate = ("--kind", command.CANDIDATE_KIND)
         sibling = ("--stack", CI_STACK)
         synthesis = ("--slice", kept)
-        one_synthesis = f"--keep requires exactly one --slice {kept}"
+        one_slice = f"--keep requires exactly one --slice from: {', '.join(cross_judge.SLICES)}"
         for flags, path, problem in (
             (synthesis, self.path, "--kind candidate requires --stack ci"),
-            (sibling, self.path, one_synthesis),
-            ((*sibling, "--slice", RETRIEVAL), self.path, one_synthesis),
-            ((*sibling, *synthesis, *synthesis), self.path, one_synthesis),
-            ((*sibling, *synthesis, "--slice", RETRIEVAL), self.path, one_synthesis),
+            (sibling, self.path, one_slice),
+            ((*sibling, "--slice", RETRIEVAL), self.path, one_slice),
+            ((*sibling, *synthesis, *synthesis), self.path, one_slice),
+            ((*sibling, *synthesis, "--slice", RETRIEVAL), self.path, one_slice),
             ((*sibling, *synthesis), Path(self.path.name), "--keep requires an absolute path"),
             ((*sibling, *synthesis, "--set", "<dir>"), self.path, "--keep cannot be combined with --set"),
             ((*sibling, *synthesis, "--decision", "--against", RUN_ID), self.path, "--keep cannot be combined with --decision"),
@@ -2461,6 +2473,25 @@ class KeepRefusals(unittest.TestCase):
                 manual, retry = (build_parser().parse_args(argv) for argv in report.command_runs(fix))
                 self.assertEqual((manual.kind, manual.stack, manual.slice, manual.keep), ("manual", PRODUCTION_STACK, [kept], "<file>"))
                 self.assertEqual((retry.kind, retry.stack, retry.slice, retry.keep), (command.CANDIDATE_KIND, CI_STACK, [kept], "<file>"))
+
+    def test_premise_flag_and_stack_refusals_offer_both_retries_for_the_requested_slice(self) -> None:
+        for name in cross_judge.PREMISE_SLICES:
+            for flags, path, problem in (
+                ((), self.path.name, "--keep requires an absolute path"),
+                (("--kind", command.CANDIDATE_KIND), str(self.path), "--kind candidate requires --stack ci"),
+            ):
+                with self.subTest(name=name, flags=flags):
+                    code, stdout, stderr = _invoke(
+                        ["eval", "run", "--slice", name, "--keep", path, *flags], **_run_kwargs(EvalHost()),
+                    )
+                    self.assertEqual((code, stdout), (1, ""))
+                    detail, fix = stderr.split(" Fix: ")
+                    self.assertEqual(detail, f"gideon eval run: {problem}")
+                    manual, candidate = (build_parser().parse_args(argv) for argv in report.command_runs(fix))
+                    self.assertEqual((manual.kind, manual.stack), ("manual", PRODUCTION_STACK))
+                    self.assertEqual((candidate.kind, candidate.stack), (command.CANDIDATE_KIND, CI_STACK))
+                    for retry in (manual, candidate):
+                        self.assertEqual((retry.slice, retry.keep), ([name], "<file>"))
 
     def test_path_refusals_follow_root_and_site_checks_and_precede_the_window(self) -> None:
         self.path.write_bytes(b"Fictitious existing bytes.")
@@ -2506,21 +2537,27 @@ class KeepRefusals(unittest.TestCase):
                 self.assertNotIn(str(path), stdout)
 
     def test_root_refusal_reprints_the_keep_placeholder_before_checking_the_path(self) -> None:
-        host = EvalHost(effective_uid=1000)
-        with (
-            patch.object(command, "load_set_with_courts", return_value=evalset.EvalSetLoadResult(loaded=self.loaded)),
-            patch.object(keeping, "new_kept_path") as path_check,
-        ):
-            code, stdout, stderr = _invoke(
-                ["eval", "run", "--slice", SYNTHESIS, "--keep", str(self.path)], **_run_kwargs(host),
+        self.assertEqual(cross_judge.SLICES, (SYNTHESIS, TRAP, POISONED_PREMISE))
+        for name in cross_judge.SLICES:
+            loaded = self.loaded if name == SYNTHESIS else _set(
+                _reported_case(1, category=name.removeprefix("research-qa-")), slice_name=name,
             )
-        self.assertEqual((code, stderr), (1, ""))
-        _, preconditions = stdout.splitlines()
-        detail, fix = preconditions.split(" Fix: ", 1)
-        self.assertEqual(detail, "preconditions: refuse — root privileges are required")
-        self.assertIn(f"eval run --slice {SYNTHESIS} --keep <file>", fix)
-        self.assertNotIn(str(self.path), stdout)
-        path_check.assert_not_called()
+            host = EvalHost(effective_uid=1000)
+            with (
+                self.subTest(name=name),
+                patch.object(command, "load_set_with_courts", return_value=evalset.EvalSetLoadResult(loaded=loaded)),
+                patch.object(keeping, "new_kept_path") as path_check,
+            ):
+                code, stdout, stderr = _invoke(
+                    ["eval", "run", "--slice", name, "--keep", str(self.path)], **_run_kwargs(host),
+                )
+                self.assertEqual((code, stderr), (1, ""))
+                _, preconditions = stdout.splitlines()
+                detail, fix = preconditions.split(" Fix: ", 1)
+                self.assertEqual(detail, "preconditions: refuse — root privileges are required")
+                self.assertIn(f"eval run --slice {name} --keep <file>", fix)
+                self.assertNotIn(str(self.path), stdout)
+                path_check.assert_not_called()
 
 
 class KeptRuns(unittest.TestCase):
@@ -6172,6 +6209,65 @@ class SamplingFlags(unittest.TestCase):
         parser = build_parser()
         return [parser.parse_args(shlex.split(retry)) for retry in commands]
 
+    def test_each_instruction_flag_refusal_offers_a_parseable_manual_retry(self) -> None:
+        version = str(RESEARCH_CONFIG[INSTRUCTION])
+        unknown = "legal-instruction-fictitious-unregistered@1"
+        selected = ("--slice", SYNTHESIS)
+        other = ("--slice", "guardrails-legal")
+        cases = (
+            (unknown, selected, f"--instruction requires one of: {', '.join(INSTRUCTION_IDS)}", (SYNTHESIS,)),
+            (version, (), "--instruction requires a slice", (RETRIEVAL,)),
+            (version, ("--slice", "judgments"), "--instruction is not valid for slice 'judgments'", (RETRIEVAL,)),
+            (version, (*selected, *selected), "a slice was named more than once", (SYNTHESIS,)),
+            (version, (*selected, *other), "--instruction runs one slice at a time", (SYNTHESIS, other[1])),
+            (version, (*selected, "--against", RUN_ID), "--against requires --decision", (SYNTHESIS,)),
+            (version, (*other, "--tuning"), "--tuning is not valid for slice 'guardrails-legal'", (other[1],)),
+            *((version, (*selected, "--kind", kind), "--instruction requires --kind manual", (SYNTHESIS,))
+              for kind in ("smoke", "nightly", command.CANDIDATE_KIND, command.WEEKLY_KIND)),
+            *((version, (*selected, *conflict), f"--instruction cannot be combined with {conflict[0]}", (SYNTHESIS,))
+              for conflict in (
+                  ("--ranked", "/tmp/fictitious-ranked-list", "--tuning"), ("--baseline", "off"),
+                  ("--override", "collapse=off"), ("--challenger",),
+                  ("--thinking-budget", "off"), ("--sampling", SAMPLING_IDS[0]), ("--decision", "--against", RUN_ID),
+              )),
+        )
+        for value, flags, detail, names in cases:
+            with self.subTest(value=value, flags=flags):
+                host = ChallengerHost()
+                with patch.object(command.stacks.secrets, "select_directory") as select_directory:
+                    code, stdout, stderr = _invoke(
+                        ["eval", "run", "--stack", CI_STACK, "--instruction", value, *flags], **_run_kwargs(host),
+                    )
+                self.assertEqual((code, stdout), (1, ""), stderr)
+                self.assertNotIn(unknown, stderr)
+                self.assertNotIn("/tmp/fictitious-ranked-list", stderr)
+                select_directory.assert_not_called()
+                self.assertEqual((host.calls, host.reads, host.exists_calls, host.lock_records), ([], [], [], []))
+
+                if "--thinking-budget" in flags or "--sampling" in flags:
+                    args = build_parser().parse_args(["eval", "run", "--instruction", value, *flags])
+                    problem = command._instruction_flag_problem(args, (SYNTHESIS,), value, "", selection="")
+                    assert problem is not None
+                    self.assertEqual(problem.problem, detail)
+                    retry, = self.parse_retries(problem.fix)
+                    self.assertEqual((retry.instruction, retry.sampling, retry.thinking_budget), (version, None, None))
+                    conflict = "--thinking-budget" if "--thinking-budget" in flags else "--sampling"
+                    self.assertIn(f"{conflict} cannot be combined with --instruction", stderr)
+                    reverse, = self.parse_retries(stderr)
+                    self.assertIsNone(reverse.instruction)
+                    self.assertEqual(getattr(reverse, conflict[2:].replace("-", "_")), flags[-1])
+                    continue
+                self.assertIn(detail, stderr)
+                retries = self.parse_retries(stderr)
+                self.assertEqual([retry.slice for retry in retries], [[name] for name in names])
+                expected_id = RESEARCH_CONFIG[INSTRUCTION] if value == unknown else value
+                for retry in retries:
+                    self.assertEqual((retry.kind, retry.stack, retry.instruction), ("manual", CI_STACK, expected_id))
+                    self.assertEqual((retry.ranked, retry.baseline, retry.override, retry.thinking_budget, retry.against),
+                                     (None, None, None, None, None))
+                    self.assertFalse(retry.challenger or retry.decision)
+                    self.assertEqual(retry.tuning, "--tuning" in flags and SLICE_RUNNERS[retry.slice[0]].accepts_selection)
+
     def test_each_sampling_flag_refusal_offers_a_parseable_manual_retry(self) -> None:
         set_id = "card-instruct@1"
         unknown = "fictitious-private-sampling-id"
@@ -6234,6 +6330,52 @@ class SamplingFlags(unittest.TestCase):
         retry, = self.parse_retries(problem.fix)
         self.assertEqual((retry.slice, retry.thinking_budget, retry.sampling), ([SYNTHESIS], None, set_id))
 
+    def test_each_instruction_retry_keeps_only_the_flags_its_slice_accepts(self) -> None:
+        version = str(RESEARCH_CONFIG[INSTRUCTION])
+        cases = (
+            (("--instruction", "fictitious-instruction@1", "--keep", "/root/fictitious-answers.jsonl"), {SYNTHESIS: (False, True)}),
+            (("--instruction", version, "--tuning", "--slice", "guardrails-legal"),
+             {SYNTHESIS: (True, False), "guardrails-legal": (False, False)}),
+        )
+        for flags, expected in cases:
+            with self.subTest(flags=flags):
+                host = ChallengerHost()
+                code, stdout, stderr = _invoke(["eval", "run", "--slice", SYNTHESIS, *flags], **_run_kwargs(host))
+                self.assertEqual((code, stdout, host.calls), (1, "", []), stderr)
+                self.assertNotIn("fictitious-answers", stderr)
+                retries = self.parse_retries(stderr)
+                for retry in retries:
+                    self.assertEqual(retry.instruction, version)
+                self.assertEqual(
+                    {retry.slice[0]: (retry.tuning, retry.keep is not None) for retry in retries}, expected,
+                )
+
+    def test_invalid_sampling_preserves_the_kept_slice_and_path_placeholder(self) -> None:
+        for name in cross_judge.SLICES:
+            with self.subTest(name=name):
+                code, stdout, stderr = _invoke([
+                    "eval", "run", "--slice", name, "--sampling", "fictitious-sampling@1",
+                    "--keep", "/root/fictitious-answers.jsonl",
+                ], **_run_kwargs(ChallengerHost()))
+                self.assertEqual((code, stdout), (1, ""))
+                self.assertIn("--sampling requires one of", stderr)
+                retry, = self.parse_retries(stderr)
+                self.assertEqual((retry.slice, retry.keep, retry.sampling), ([name], "<file>", RESEARCH_CONFIG[SAMPLING]))
+
+    def test_invalid_instruction_preserves_the_kept_slice_and_path_placeholder(self) -> None:
+        for name in cross_judge.SLICES:
+            with self.subTest(name=name):
+                code, stdout, stderr = _invoke([
+                    "eval", "run", "--slice", name, "--instruction", "fictitious-instruction@1",
+                    "--keep", "/root/fictitious-answers.jsonl",
+                ], **_run_kwargs(ChallengerHost()))
+                self.assertEqual((code, stdout), (1, ""))
+                self.assertIn("--instruction requires one of", stderr)
+                retry, = self.parse_retries(stderr)
+                self.assertEqual(
+                    (retry.slice, retry.keep, retry.instruction), ([name], "<file>", RESEARCH_CONFIG[INSTRUCTION]),
+                )
+
     def test_each_sampling_retry_keeps_only_the_flags_its_slice_accepts(self) -> None:
         set_id = "card-instruct@1"
         cases = (
@@ -6251,6 +6393,45 @@ class SamplingFlags(unittest.TestCase):
                 self.assertEqual(
                     {retry.slice[0]: (retry.tuning, retry.keep is not None) for retry in retries}, expected,
                 )
+
+    def test_instruction_facts_and_served_ids_follow_the_reader_and_slice(self) -> None:
+        version = str(RESEARCH_CONFIG[INSTRUCTION])
+        for name in ("guardrails-legal", planted_slice.SLICE_NAME):
+            for sibling, named in ((False, False), (False, True), (True, False), (True, True)):
+                with self.subTest(slice=name, sibling=sibling, named=named):
+                    host = EvalHost()
+                    peer = Mock()
+                    digest = turn_hash(turn_config.RETRIEVAL_CONFIG)
+                    peer.run_bounded.return_value = subprocess.CompletedProcess([], 0, f"{digest} on\n".encode(), b"")
+                    reader = treeconfig.SiblingReader(peer, ROOT) if sibling else treeconfig.IN_PROCESS
+                    flags = ("--instruction", version) if named else ()
+                    with patch.object(command, "has_reranker", return_value=True):
+                        code, stdout, stderr, observed = _invoke_engine_command(
+                            host, slice_name=name, stack_name=PRODUCTION_STACK, kind="manual", flags=flags, reader=reader,
+                        )
+                    self.assertEqual((code, stderr), (0, ""), stdout)
+                    context, = observed["contexts"]
+                    local = not sibling and name == "guardrails-legal"
+                    sampling = RESEARCH_CONFIG[SAMPLING] if local else None
+                    instruction = version if named or local else None
+                    self.assertEqual(context.research_ids, (sampling, instruction))
+                    detail = next(row for row in stdout.splitlines() if row.startswith("preconditions: ok"))
+                    self.assertIn(f", sampling {sampling or 'shipped'}, instruction {instruction or 'shipped'}", detail)
+                    if sibling:
+                        request = json.loads(peer.run_bounded.call_args.kwargs["input"])
+                        self.assertEqual(request.get(INSTRUCTION), version if named else None)
+                    if not named:
+                        continue
+                    self.assertEqual(context.turn_overrides, {INSTRUCTION: version})
+                    sql, = (payload for _, payload in host.calls if payload is not None and "INSERT INTO eval_runs" in payload)
+                    line = next(line for line in sql.splitlines() if line.startswith("\\set overrides "))
+                    facts = json.loads(read_psql_set(line, "overrides"))
+                    self.assertEqual(facts[research_qa_slice.RUN_KEY], {INSTRUCTION: version})
+                    key = SLICE_RUNNERS[name].door_facts_key
+                    assert key is not None
+                    self.assertEqual(facts[key][TURN_OVERRIDES_KEY], {INSTRUCTION: version})
+                    if name == "guardrails-legal":
+                        self.assertIn("reference reason: run uses an instruction arm", stdout.splitlines())
 
     def test_legal_guardrails_record_only_the_sampling_id_and_skip_the_reference(self) -> None:
         set_id = RESEARCH_CONFIG[SAMPLING]
@@ -6530,7 +6711,7 @@ class SelectionFlags(unittest.TestCase):
                 code, stdout, stderr, _ = self.run_results(host, response, *flags)
                 self.assertEqual((code, stderr), (0, ""), stdout)
                 row, = (line for line in stdout.splitlines() if line.startswith("preconditions: ok — "))
-                self.assertTrue(row.endswith(f"door {command.research_door.TURN_PATH} probed, {label}"), row)
+                self.assertTrue(row.endswith(f"door {command.research_door.TURN_PATH} probed, {label}{LOCAL_RESEARCH_DETAIL}"), row)
                 sql, = (payload for _, payload in host.calls if payload is not None and "INSERT INTO eval_runs" in payload)
                 line = next(line for line in sql.splitlines() if line.startswith("\\set overrides "))
                 facts = json.loads(read_psql_set(line, "overrides"))["research"]
@@ -6669,14 +6850,17 @@ class SelectionFlags(unittest.TestCase):
 
     def assert_registered_runner_selection(
         self, flag: str, expected: tuple[str, ...], *, thinking_budget: int | None = None, sampling: str | None = None,
+        instruction: str | None = None,
     ) -> tuple[ResearchQAHost, str]:
         host = EvalHost()
         kwargs = _run_kwargs(host)
-        if sampling is not None:
+        if sampling is not None or instruction is not None:
+            key, value = (SAMPLING, sampling) if sampling is not None else (INSTRUCTION, instruction)
+            assert value is not None
             research = ResearchQAHost()
-            research.overrides = {SAMPLING: sampling}
-            research.config_hash = turn_hash(research.config, {**RESEARCH_CONFIG, SAMPLING: sampling})
-            override_flags = ("--sampling", sampling)
+            research.overrides = {key: value}
+            research.config_hash = turn_hash(research.config, {**RESEARCH_CONFIG, key: value})
+            override_flags = (f"--{key}", value)
         elif thinking_budget is None:
             research = ResearchQAHost(command.baselines.BASELINES["off"])
             override_flags = ("--baseline", "off")
@@ -6773,6 +6957,24 @@ class SelectionFlags(unittest.TestCase):
         assert isinstance(body, dict)
         self.assertNotIn("stop_after", body)
         self.assertEqual(body["overrides"], {THINKING_BUDGET: budget})
+
+    def test_tuning_with_instruction_hashes_and_sends_the_arm(self) -> None:
+        version = "legal-instruction-fictitious@1"
+        with patch.object(turn_research, "INSTRUCTION_IDS", (*INSTRUCTION_IDS, version)):
+            research, sql = self.assert_registered_runner_selection("--tuning", (self.counted,), instruction=version)
+        line = next(line for line in sql.splitlines() if line.startswith("\\set overrides "))
+        facts = json.loads(read_psql_set(line, "overrides"))
+        self.assertEqual(facts[research_qa_slice.RUN_KEY], {
+            "definition": research_qa_slice.DEFINITION_ID, "tuning": True, INSTRUCTION: version,
+        })
+        self.assertEqual(facts["research"][CONFIG_HASH_KEY], research.config_hash)
+        self.assertNotEqual(research.config_hash, turn_hash(research.config))
+        self.assertEqual(facts["research"][TURN_OVERRIDES_KEY], {INSTRUCTION: version})
+        request, = research.requests
+        body = request["body"]
+        assert isinstance(body, dict)
+        self.assertNotIn("stop_after", body)
+        self.assertEqual(body["overrides"], {INSTRUCTION: version})
 
     def test_tuning_with_sampling_hashes_and_sends_the_arm(self) -> None:
         set_id = "card-instruct@1"

@@ -20,6 +20,11 @@ from gideon.host.steps import (
     apt_install,
 )
 from gideon.host.steps.disk import DATA_MOUNT
+from gideon.host.steps.runnerdaemon import (
+    SUBID_FILES,
+    SubordinateRange,
+    read_subordinate_ranges,
+)
 from gideon.host.steps.site_dirs import ETC_GIDEON
 from gideon.host.sysio import Host, LstatHost
 
@@ -93,12 +98,18 @@ def _accounts(host: Host) -> tuple[list[tuple[str, PasswdEntry]], list[_Group]]:
     return users, groups
 
 
-def _process_ids(host: Host, account: PasswdEntry | None, groups: set[int]) -> set[int]:
-    """Read the kernel's credentials once, refusing unsafe live credentials."""
+@dataclass(slots=True)
+class _ProcessIds:
+    used: set[int] = field(default_factory=set)
+    account_live: bool = False
+    stale_groups: set[int] = field(default_factory=set)
+    foreign_pid: str | None = None
 
-    used = set()
-    stale_groups = set()
-    foreign_pid = None
+
+def _process_ids(host: Host, account: PasswdEntry | None, groups: set[int]) -> _ProcessIds:
+    """Collect every live id and the account's own processes in one pass."""
+
+    live = _ProcessIds()
     fix = _fix("Repair root's access to /proc and its process credentials")
     try:
         pids = host.listdir("/proc")
@@ -125,11 +136,12 @@ def _process_ids(host: Host, account: PasswdEntry | None, groups: set[int]) -> s
         except (KeyError, ValueError) as exc:
             raise StepFailure(f"cannot read complete credentials for process {pid}", fix) from exc
         live_groups = set(gids + supplementary)
-        used.update(uids)
-        used.update(live_groups)
+        live.used.update(uids)
+        live.used.update(live_groups)
         if account is None or account.uid not in uids:
             continue
-        stale_groups.update(live_groups - groups)
+        live.account_live = True
+        live.stale_groups.update(live_groups - groups)
         user_slice = f"/user.slice/user-{account.uid}.slice"
         paths = [
             location
@@ -139,18 +151,64 @@ def _process_ids(host: Host, account: PasswdEntry | None, groups: set[int]) -> s
             if (hierarchy == "0" and controllers == "") or "name=systemd" in controllers.split(",")
         ]
         if not any(location == user_slice or location.startswith(user_slice + "/") for location in paths):
-            foreign_pid = pid
-    if stale_groups:
+            live.foreign_pid = pid
+    return live
+
+
+def _account_ranges(host: Host, uid: int) -> dict[str, list[SubordinateRange]]:
+    owners = {SESSIONS_ACCOUNT, str(uid)}
+    ranges = {}
+    for path in SUBID_FILES:
+        try:
+            entries = read_subordinate_ranges(host, path)
+        except ValueError as exc:
+            raise StepFailure(str(exc), _fix(f"Repair the subordinate ranges in {path}")) from exc
+        owned = [entry for entry in entries if entry.owner in owners]
+        if owned:
+            ranges[path] = owned
+    return ranges
+
+
+def _refuse_uid_keyed(ranges: dict[str, list[SubordinateRange]], uid: int) -> None:
+    """Refuse a line keyed by the uid, which usermod's removal by name never matches.
+
+    Called only after the live-id check over every owned range, so a person
+    deletes the line only once no process still maps its ids.
+    """
+
+    for path, entries in ranges.items():
+        if any(entry.owner == str(uid) for entry in entries):
+            raise StepFailure(
+                f"{SESSIONS_ACCOUNT}'s uid {uid} owns a subordinate range in {path}, "
+                "which usermod cannot remove",
+                _fix(f"Delete each line beginning {uid}: from {path} by hand"),
+            )
+
+
+def _check_live_ids(live: _ProcessIds, ranges: dict[str, list[SubordinateRange]]) -> None:
+    # A lingering user manager alone makes usermod refuse a deletion.
+    if ranges and (live.account_live or any(
+        entry.start <= identity <= entry.end
+        for entries in ranges.values()
+        for entry in entries
+        for identity in live.used
+    )):
         raise StepFailure(
-            f"live processes under {SESSIONS_ACCOUNT} still hold removed group ids {', '.join(map(str, sorted(stale_groups)))}",
+            f"cannot remove {SESSIONS_ACCOUNT}'s subordinate ranges while the account or a subordinate id is in use",
+            _fix(f"Run sudo loginctl disable-linger {SESSIONS_ACCOUNT}, "
+                 f"then sudo loginctl terminate-user {SESSIONS_ACCOUNT}"),
+        )
+    if live.stale_groups:
+        raise StepFailure(
+            f"live processes under {SESSIONS_ACCOUNT} still hold removed group ids "
+            f"{', '.join(map(str, sorted(live.stale_groups)))}",
             _fix(f"Terminate the account's sessions and user manager with sudo loginctl terminate-user {SESSIONS_ACCOUNT}"),
         )
-    if foreign_pid is not None:
+    if live.foreign_pid is not None:
         raise StepFailure(
-            f"process {foreign_pid} holds {SESSIONS_ACCOUNT}'s uid outside its user slice",
+            f"process {live.foreign_pid} holds {SESSIONS_ACCOUNT}'s uid outside its user slice",
             _fix(f"Recreate {SESSIONS_ACCOUNT} under another unused uid by hand, preserving its seat"),
         )
-    return used
 
 
 def _traversal_check(host: Host, root: Path, uid: int, gid: int) -> None:
@@ -190,6 +248,7 @@ class _State:
     gid: int
     create: bool
     missing_tools: list[str]
+    ranges: dict[str, list[SubordinateRange]] = field(default_factory=dict)
     lock_password: bool = False
     foreign_groups: list[str] = field(default_factory=list)
     home_drift: bool = False
@@ -224,8 +283,9 @@ def _findings(context: ProvisionContext) -> _State:
     allowed_groups = {group.gid for group in memberships}
     if account is not None:
         allowed_groups.add(account.gid)
-    used = _process_ids(host, account, allowed_groups)
+    live = _process_ids(host, account, allowed_groups)
     if account is None:
+        used = live.used.copy()
         used.update(user.uid for _, user in users)
         used.update(group.gid for group in groups)
         uid = next((candidate for candidate in range(_MIN_UID, _MAX_UID + 1) if candidate not in used), None)
@@ -235,6 +295,11 @@ def _findings(context: ProvisionContext) -> _State:
     else:
         state = _State(account.uid, account.gid, False, missing_tools)
 
+    state.ranges = _account_ranges(host, state.uid)
+    _check_live_ids(live, state.ranges)
+    _refuse_uid_keyed(state.ranges, state.uid)
+    if state.ranges:
+        state.findings.append(_drift(f"{SESSIONS_ACCOUNT} holds subordinate ranges in {', '.join(state.ranges)}"))
     if missing_tools:
         state.findings.append(_drift(f"ACL tools missing: {', '.join(missing_tools)}"))
     if state.create:
@@ -284,6 +349,23 @@ def _findings(context: ProvisionContext) -> _State:
     return state
 
 
+def _remove_ranges(host: Host, state: _State) -> None:
+    """Delete only the recorded allocations and verify both files before lingering."""
+
+    argv = ["usermod"]
+    for path, option in zip(SUBID_FILES, ("--del-subuids", "--del-subgids"), strict=True):
+        for entry in state.ranges.get(path, []):
+            argv.extend([option, f"{entry.start}-{entry.end}"])
+    _run(host, [*argv, SESSIONS_ACCOUNT], fix=_fix(f"Repair subordinate range removal for {SESSIONS_ACCOUNT}"))
+    remaining = _account_ranges(host, state.uid)
+    if remaining:
+        paths = ", ".join(remaining)
+        raise StepFailure(
+            f"{SESSIONS_ACCOUNT} still holds a subordinate range in {paths}",
+            _fix(f"Inspect and correct {SESSIONS_ACCOUNT}'s ranges in {paths}"),
+        )
+
+
 class DevAccountStep(Step):
     """Create the restricted account used for development sessions."""
 
@@ -302,7 +384,11 @@ class DevAccountStep(Step):
                                _fix("Repair the failed account or filesystem read"))
         if state.findings:
             return state.findings[0]
-        return CheckResult(Disposition.CONVERGED, f"{SESSIONS_ACCOUNT} is restricted at both walled roots", "")
+        return CheckResult(
+            Disposition.CONVERGED,
+            f"{SESSIONS_ACCOUNT} is restricted at both walled roots and holds no subordinate range",
+            "",
+        )
 
     def apply(self, context: ProvisionContext) -> str | None:
         host = context.host
@@ -322,11 +408,19 @@ class DevAccountStep(Step):
                 _run(host, ["useradd", "--uid", str(state.uid), "--gid", str(state.gid),
                             "--home-dir", str(HOME), "--create-home", "--key", f"HOME_MODE={HOME_MODE:04o}",
                             "--shell", SHELL, SESSIONS_ACCOUNT], fix=fix)
+                # useradd can allocate new ranges even when both files were empty.
+                state.ranges = _account_ranges(host, state.uid)
+                if state.ranges:
+                    created = PasswdEntry(state.uid, state.gid, str(HOME), SHELL)
+                    _check_live_ids(_process_ids(host, created, {state.gid}), state.ranges)
+                    _refuse_uid_keyed(state.ranges, state.uid)
             if state.lock_password:
                 _run(host, ["passwd", "--lock", SESSIONS_ACCOUNT], fix=_fix(f"Lock the password for {SESSIONS_ACCOUNT}"))
             for group in state.foreign_groups:
                 _run(host, ["gpasswd", "--delete", SESSIONS_ACCOUNT, group],
                      fix=_fix(f"Remove {SESSIONS_ACCOUNT} from group {group}"))
+            if state.ranges:
+                _remove_ranges(host, state)
             if state.home_drift:
                 host.mkdir(HOME, mode=HOME_MODE, exist_ok=True)
                 host.chown(HOME, state.uid, state.gid)
@@ -346,9 +440,11 @@ class DevAccountStep(Step):
             raise StepFailure(f"cannot provision {SESSIONS_ACCOUNT}: {exc}",
                               _fix("Repair the failed account, ACL, or filesystem operation")) from exc
         announcement = (
-            f"{SESSIONS_ACCOUNT} exists and is refused traversal at {DATA_MOUNT} and {ETC_GIDEON}. "
+            f"{SESSIONS_ACCOUNT} holds no subordinate range and is refused traversal at {DATA_MOUNT} and {ETC_GIDEON}. "
             "A person must set up its development seat."
         )
         if state.foreign_groups:
             announcement += f" Removed groups {', '.join(state.foreign_groups)}. Running sessions keep those groups until they end."
+        if state.ranges:
+            announcement += f" Removed subordinate ranges from {', '.join(state.ranges)}."
         return announcement

@@ -7,6 +7,7 @@ from gideon.turn.config import OverrideRefusal, effective_config
 from gideon.turn.fusion import LegHit, PinnedHit, PoolEntry, fuse
 from gideon.turn.latercopy import LaterCopy, substitute
 from gideon.turn.matterlegs import MatterSeat
+from gideon.turn.plan import PLAN_MAX_SUB_QUERIES
 from gideon.turn.tier import Jurisdiction, authority_tier
 
 JURISDICTION = Jurisdiction(("fixture-scotus",), ("fixture-circuit",), (), ())
@@ -220,6 +221,24 @@ class Fusion(unittest.TestCase):
                 hit, _ = legs[name]
                 self.assertEqual((entry.chunk_id, rank), (hit.chunk_id, hit.rank))
                 self.assertAlmostEqual(entry.score, 1 / (rrf_k + hit.rank))
+
+    def test_message_and_planned_legs_have_equal_voice(self) -> None:
+        shared = LegHit("fixture-shared", 2, "fixture-shared-cluster", False, "fixture-scotus", "published")
+        legs = {
+            name: (replace(shared, chunk_id=f"fixture-{name}", dupe_cluster=f"fixture-cluster-{name}", rank=1), shared)
+            for kind in ("dense", "lexical")
+            for name in (kind, *(f"{kind}_{index}" for index in range(1, PLAN_MAX_SUB_QUERIES + 1)))
+        }
+        rrf_k = 5
+        result = fuse(legs, tier_for=tier_for, rrf_k=rrf_k, boilerplate_weight=1, collapse=False, pool_cap=len(legs) + 1)
+
+        first, *singles = result.entries
+        self.assertEqual(first.chunk_id, shared.chunk_id)
+        self.assertEqual(dict(first.leg_ranks), dict.fromkeys(legs, shared.rank))
+        self.assertAlmostEqual(first.score, len(legs) / (rrf_k + shared.rank))
+        self.assertEqual({entry.chunk_id for entry in singles}, {hit.chunk_id for hit, _ in legs.values()})
+        for entry in singles:
+            self.assertAlmostEqual(entry.score, 1 / (rrf_k + 1))
 
     def test_collapse_keeps_the_higher_ranked_member_before_applying_the_cap(self) -> None:
         legs = CROSS_LEG_CLUSTER

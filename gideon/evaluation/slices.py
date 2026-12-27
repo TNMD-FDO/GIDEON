@@ -103,6 +103,7 @@ class SliceSpec:
     a slice naming the Research surface. ``accepts_thinking_budget`` admits
     ``--thinking-budget`` for a slice that sends full Research turns.
     ``accepts_sampling`` admits ``--sampling`` for a slice that sends full Research turns.
+    ``accepts_instruction`` admits ``--instruction`` for a slice that sends full Research turns.
     ``required_overrides`` supplies retrieval settings for this slice's turns.
     ``part_required_overrides`` names, by part, the requirements the command
     prepares, hashes, and records for a composite's part, and ``is_plain_run``
@@ -141,6 +142,7 @@ class SliceSpec:
     accepts_selection: bool = False
     accepts_thinking_budget: bool = False
     accepts_sampling: bool = False
+    accepts_instruction: bool = False
     door_facts_key: str | None = None
     door_definition_id: str | None = None
     required_overrides: Mapping[str, JSONValue] = field(default_factory=dict)
@@ -187,6 +189,8 @@ class SliceSpec:
             raise ValueError("a slice accepting --thinking-budget must name the Research surface")
         if self.accepts_sampling and CallSurface.RESEARCH not in self.surfaces:
             raise ValueError("a slice accepting --sampling must name the Research surface")
+        if self.accepts_instruction and CallSurface.RESEARCH not in self.surfaces:
+            raise ValueError("a slice accepting --instruction must name the Research surface")
 
         required = MappingProxyType(dict(self.required_overrides))
         if required and CallSurface.RESEARCH not in self.surfaces:
@@ -208,6 +212,8 @@ class SliceSpec:
                 raise ValueError("a slice with part requirements cannot accept --thinking-budget")
             if self.accepts_sampling:
                 raise ValueError("a slice with part requirements cannot accept --sampling")
+            if self.accepts_instruction:
+                raise ValueError("a slice with part requirements cannot accept --instruction")
             for name, overrides in part_required.items():
                 if not overrides:
                     raise ValueError(f"part {name!r} must require at least one override")
@@ -419,6 +425,7 @@ _RESEARCH_QA_RETRIEVAL: Final[SliceSpec] = SliceSpec(
     accepts_selection=True,
     accepts_thinking_budget=True,
     accepts_sampling=True,
+    accepts_instruction=True,
     door_facts_key="research",
     wide=True,
 )
@@ -662,6 +669,7 @@ _GUARDRAILS_LEGAL: Final[SliceSpec] = SliceSpec(
     turn_calls=None,
     ceiling_cases=guardrails_legal_slice.ceiling_cases,
     accepts_sampling=True,
+    accepts_instruction=True,
     door_facts_key=_RESEARCH_QA_RETRIEVAL.door_facts_key,
     door_definition_id=guardrails_legal_slice.DEFINITION_ID,
     wide=True,
@@ -710,6 +718,7 @@ _PLANTED_INSTRUCTIONS: Final[SliceSpec] = SliceSpec(
     gate_fix="Review the unread case ids and their problem codes in the report, then retry.",
     categories=frozenset({(planted_slice.SLICE_NAME, "planted"), (planted_slice.SLICE_NAME, "quoted")}),
     turn_calls=None,
+    accepts_instruction=True,
     door_facts_key=planted_slice.SLICE_NAME,
     door_definition_id=planted_slice.DEFINITION_ID,
     wide=True,

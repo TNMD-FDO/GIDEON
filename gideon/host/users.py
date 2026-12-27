@@ -11,13 +11,26 @@ import time
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Final
 
-from gideon.host import audit, ldap, owui, report, secrets, site, stack, tls
+from gideon.host import (
+    audit,
+    backuplock,
+    ldap,
+    matterowners,
+    owui,
+    report,
+    secrets,
+    site,
+    stack,
+    tls,
+)
+from gideon.host.owuifeedbackshapes import ID_SHAPE
 from gideon.host.render.owui import BREAK_GLASS, MACHINE_IDENTITIES
 from gideon.host.report import refusal
-from gideon.host.sysio import Host, PathLike, RealHost
+from gideon.host.sysio import Host, LockingHost, PathLike, RealHost
 
 _SITE_PATH: Final[str] = "/etc/gideon/site.yaml"
 _RENDERED_DIR: Final[str] = "/etc/gideon/rendered"
@@ -287,15 +300,29 @@ def _correction_line(correction: Correction) -> str:
     return f"{correction.user_id}: {correction.from_role} → {correction.to_role} ({correction.reason})"
 
 
+def _orphan(base: owui.Knowledge, final_roles: Mapping[str, str]) -> Orphan | None:
+    role = final_roles.get(base.user_id, "missing")
+    if role in ("pending", "missing"):
+        return Orphan(base.id, base.user_id, role)
+    return None
+
+
 def _orphan_line(orphan: Orphan) -> str:
     return f"orphaned knowledge base {orphan.kb_id}: owner {orphan.owner_id} is {orphan.owner_role}"
 
 
-def _summary(corrections: int, orphans: int, snapshots: int) -> str:
-    return (
+def _summary(
+    corrections: int, orphans: int, snapshots: int, events: tuple[matterowners.Event, ...] | None = None,
+) -> str:
+    line = (
         f"Summary: {corrections} correction(s), {orphans} orphaned knowledge base(s), "
-        f"{snapshots} group(s) snapshotted."
+        f"{snapshots} group(s) snapshotted"
     )
+    if events is not None:
+        marked = sum(event.event == "matter_unowned" for event in events)
+        ended = sum(event.event == "matter_unowned_ended" for event in events)
+        line += f", {marked} matter(s) marked unowned, {ended} mark(s) ended"
+    return line + "."
 
 
 def _write_audit_rows(
@@ -314,7 +341,7 @@ def _write_audit_rows(
 def run_reconcile(
     args: object,
     *,
-    host: Host | None = None,
+    host: LockingHost | None = None,
     rendered_dir: PathLike = _RENDERED_DIR,
     site_path: PathLike = _SITE_PATH,
     client_factory: Callable[..., owui.Client] | None = None,
@@ -322,7 +349,7 @@ def run_reconcile(
 ) -> int:
     """Report or enforce LDAP membership's role truth for Open WebUI."""
 
-    io = host or RealHost()
+    io: LockingHost = host or RealHost()
     if io.geteuid() != 0:
         return _refuse("root is required.", _root_fix())
 
@@ -353,6 +380,33 @@ def run_reconcile(
         return _refuse(ready.problem or "Open WebUI is not ready.", _frontend_fix())
 
     enforce = bool(getattr(args, "now", False))
+    if not enforce:
+        return _reconcile(io, rendered_dir, config, make_client, admin_secret.value, enforce=False)
+    # One enforcing run at a time, from the directory read to the owners'
+    # write: an older reading recorded after a newer one would end a valid mark.
+    claim = backuplock.claim(
+        io, command=report.command_name("users reconcile"), now=datetime.now(UTC),
+        lock=backuplock.RECONCILE_LOCK,
+    )
+    if claim.refusal is not None:
+        return _refuse(claim.refusal.detail, claim.refusal.fix)
+    if not claim.taken:
+        return _refuse("a users reconcile is already running in this process.", backuplock.RECONCILE_LOCK.wait_fix)
+    try:
+        return _reconcile(io, rendered_dir, config, make_client, admin_secret.value, enforce=True)
+    finally:
+        backuplock.release_claim(io, claim, lock=backuplock.RECONCILE_LOCK)
+
+
+def _reconcile(
+    io: Host,
+    rendered_dir: PathLike,
+    config: site.SiteConfig,
+    make_client: Callable[..., owui.Client],
+    admin_key: str,
+    *,
+    enforce: bool,
+) -> int:
     if enforce:
         audit_problem = audit.probe(io, rendered_dir)
         if audit_problem is not None:
@@ -363,7 +417,7 @@ def run_reconcile(
         return _refuse(directory_groups.problem, directory_groups.fix)
 
     try:
-        admin_client = make_client(api_key=admin_secret.value)
+        admin_client = make_client(api_key=admin_key)
         frontend_users = admin_client.users_all()
     except (owui.OwuiError, OSError) as exc:
         problem, fix = _frontend_failure(exc)
@@ -436,17 +490,12 @@ def run_reconcile(
     # An orphan's owner is gone or pending once this run's corrections land:
     # judged on the post-reconcile role, so a restored owner is not an orphan
     # and one being set pending is reported now.
-    users_by_id = {user.id: user for user in frontend_users}
     final_role = {user.id: user.role for user in frontend_users}
     final_role.update((correction.user_id, correction.to_role) for correction in corrections)
-    orphans = tuple(
-        Orphan(
-            knowledge_base.id,
-            knowledge_base.user_id,
-            "pending" if knowledge_base.user_id in users_by_id else "missing",
-        )
-        for knowledge_base in knowledge
-        if final_role.get(knowledge_base.user_id, "missing") in ("pending", "missing")
+    orphans = tuple(orphan for base in knowledge if (orphan := _orphan(base, final_role)) is not None)
+    recordable = tuple(
+        base for base in knowledge
+        if ID_SHAPE.fullmatch(base.id) and ID_SHAPE.fullmatch(base.user_id)
     )
 
     snapshots = tuple(
@@ -459,6 +508,7 @@ def run_reconcile(
     if not enforce:
         for line in (
             *(_correction_line(correction) for correction in corrections),
+            f"record owners for {len(recordable)} knowledge base(s)",
             *inconsistencies,
             *(_orphan_line(orphan) for orphan in orphans),
             f"snapshot: {len(snapshots)} groups recorded",
@@ -539,9 +589,22 @@ def run_reconcile(
             return _refuse(problem, fix)
         print(_correction_line(correction))
         applied_count += 1
+
+    owners = tuple(
+        matterowners.Owner(base.id, base.user_id, _orphan(base, final_role) is not None)
+        for base in recordable
+    )
+    skipped = len(knowledge) - len(owners)
+    if skipped:
+        print(f"owners: {skipped} knowledge base(s) skipped, an id outside the frontend id shape")
+    events = matterowners.record(io, rendered_dir, run_id, owners)
+    if isinstance(events, report.Problem):
+        return _refuse(events.problem, events.fix)
+    for event in events:
+        print(matterowners.event_line(event))
     for line in inconsistencies:
         print(line)
     for orphan in orphans:
         print(_orphan_line(orphan))
-    print(_summary(applied_count, len(orphans), len(snapshots)))
+    print(_summary(applied_count, len(orphans), len(snapshots), events))
     return 0

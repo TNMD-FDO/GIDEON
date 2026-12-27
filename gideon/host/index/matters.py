@@ -8,7 +8,7 @@ from typing import Literal
 
 from gideon.host import derivedstores, models, report
 from gideon.host.corpus.snapshots import retry_fix
-from gideon.host.index import aliases, bindingcheck, build, record
+from gideon.host.index import aliases, bindingcheck, build, guards, record, room
 from gideon.host.index.generations import valid_generation_name
 from gideon.host.index.matterslayout import (
     COLLECTION_NAME,
@@ -49,10 +49,12 @@ class EnsureResult:
     """The generation's convergence outcome and any refusal."""
 
     name: str | None
-    outcome: Literal["created", "made-live", "live", "building", "held", "refused"]
+    outcome: Literal["created", "made-live", "live", "building", "filling", "switched", "held", "refused"]
     problem: Problem | None = None
     points: bindingcheck.BindingReport | None = None
     held_problem: Problem | None = None
+    candidate: bindingcheck.CandidatePass | None = None
+    ci: bool = False
 
     @property
     def clause(self) -> str:
@@ -64,11 +66,29 @@ class EnsureResult:
             "made-live": "made live",
             "live": "live, aliases converged",
             "building": "building, another generation is live",
+            "filling": "filling",
+            "switched": "switched, aliases converged",
             "held": "held, points unchecked",
             "refused": "refused",
         }[self.outcome]
         if self.points is not None:
             detail += f"; {bindingcheck.binding_clause(self.points)}"
+        if self.candidate is not None:
+            counts = self.candidate.report
+            indexed = counts.whole + counts.short + counts.over
+            detail += (
+                f"; {counts.whole} of {indexed} indexed bindings whole, {counts.short} short, {counts.over} over, "
+                f"{counts.dense_deleted + counts.lexical_deleted} points deleted, "
+                f"{self.candidate.fills} fills asked, {self.candidate.jobs} jobs outstanding"
+            )
+        if self.outcome == "filling":
+            if self.held_problem is not None:
+                detail += f"; {self.held_problem.problem}"
+            if self.candidate is None:
+                detail += "; 0 fills asked"
+            detail += f"; run {_promote_command(self.name, self.ci)} when room is available and the jobs finish"
+        elif self.outcome == "switched" and self.candidate is not None:
+            detail += f"; {self.candidate.report.asked} binding jobs asked"
         return f"{subject}: {detail}"
 
 
@@ -193,7 +213,7 @@ def _ensure_stores(
         )
         if problem is not None:
             return problem
-    if state == "building":
+    if state in ("building", "built"):
         info = derivedstores.qdrant_collection_info(host, rendered_dir, key, name)
         if isinstance(info, Problem):
             return info
@@ -205,6 +225,120 @@ def _ensure_stores(
     return None
 
 
+def _promote_command(name: str | None, ci: bool) -> str:
+    path = f"index promote {name}" if name else "index promote <generation>"
+    return report.command(path + (" --stack ci" if ci else ""))
+
+
+def _admit(
+    host: Host, rendered_dir: PathLike, name: str, live: str | None, limits: models.ChunkGuards, command_path: str,
+) -> guards.GuardVerdict | Problem | None:
+    """Reserve the exact live size or, with none live, the room promised to uploads."""
+
+    answer = ""
+    while True:
+        resident = guards.read_resident(host, rendered_dir, candidate=name, command_path=command_path)
+        if isinstance(resident, Problem):
+            return resident
+        if live is not None:
+            if live not in resident.store_points:
+                return Problem(f"{live}: live point count unavailable", f"Check Qdrant and rerun {report.command(command_path)}.")
+            chunks = resident.store_points[live]
+        else:
+            chunks = next((row.reserved for row in resident.rows if row.reserved is not None), 0) or 0
+        if not chunks:
+            return None
+        # The entire source is measured, so no sample extrapolation is needed.
+        projection = guards.ChunkProjection(ready=1, chunked=1, chunks=chunks, projected=chunks)
+        verdict = guards.judge_guard(projection, limits, resident.rows, candidate=name)
+        if verdict.kind == "refused":
+            return verdict
+        if answer == "room":
+            break
+        reply = room.admit_build(
+            host, rendered_dir, name, verdict.chunks_to_hold, verdict.ceiling,
+            resident.store_points, resident.release_count, command_path=command_path,
+        )
+        if isinstance(reply, Problem):
+            return reply
+        if reply == "moved" and answer == "moved":
+            break
+        answer = reply
+        if answer not in ("room", "moved"):
+            return None
+    return Problem(f"{name}: search room moved during the guard", f"Run {report.command(command_path)} again to count the current room.")
+
+
+def _candidate(
+    host: Host, rendered_dir: PathLike, name: str, state: str, live: str | None,
+    limits: models.ChunkGuards, command_path: str, *, ci: bool, retry: str, repair_fix: str | None,
+) -> bindingcheck.CandidatePass | EnsureResult | Problem:
+    """Record a waiting pass or switch a whole candidate under the serving ceiling."""
+
+    def waiting(
+        reason: Problem | None, candidate: bindingcheck.CandidatePass | None, *, busy: bool = False,
+    ) -> EnsureResult | Problem:
+        figures = bindingcheck.fill_figures(candidate, room_refused=reason is not None and not busy, build_busy=busy)
+        written = record.write_fill(host, rendered_dir, name, figures, command_path=command_path)
+        if isinstance(written, Problem):
+            return written
+        return EnsureResult(name, "filling", candidate=candidate, held_problem=reason, ci=ci)
+
+    def blocked(
+        verdict: guards.GuardVerdict | guards.PromotionVerdict | Problem, candidate: bindingcheck.CandidatePass | None,
+    ) -> EnsureResult | Problem:
+        if isinstance(verdict, Problem):
+            # read_resident distinguishes a competing job from a failed room read.
+            if not verdict.problem.endswith(" is queued or running"):
+                return verdict
+            return waiting(Problem(verdict.problem, f"Wait for the build job to finish, then run {retry} again."), candidate, busy=True)
+        counted = guards.counted_text(verdict.counted)
+        figures = f"{counted}; serving ceiling {verdict.ceiling}"
+        if isinstance(verdict, guards.GuardVerdict):
+            figures += f"; projected chunks {verdict.projection.projected}, build refusal {verdict.refusal}"
+        fix = f"Check the resident collections: {counted}. "
+        if any(row.state == "retired" for row in verdict.counted):
+            sweep = report.command("index gc --stack ci" if ci else "index gc")
+            fix += f"Run {sweep} after the retirement hold to free retired generations. "
+        fix += guards.matters_fix(host, rendered_dir, verdict.counted, command_path=command_path)
+        fix += f"Select a larger hardware_profile, then run {retry} again."
+        if live is None and repair_fix is not None:
+            fix += f" {repair_fix}"
+        elif live is None and not ci:
+            fix += (
+                f" To go back, run {report.command('upgrade --rollback')} or follow docs/runbooks/backup-restore.md §4 "
+                "with the release that reads the held generation."
+            )
+        return waiting(Problem(f"{verdict.reason}; {figures}", fix), candidate)
+
+    if state == "building":
+        admission = _admit(host, rendered_dir, name, live, limits, command_path)
+        if admission is not None:
+            return blocked(admission, None)
+    checked = bindingcheck.check_candidate(host, rendered_dir, name, command_path=command_path)
+    if isinstance(checked, Problem):
+        return checked
+    if not checked.whole:
+        return waiting(None, checked)
+    written = record.write_fill(host, rendered_dir, name, bindingcheck.fill_figures(checked), command_path=command_path)
+    if isinstance(written, Problem):
+        return written
+    resident = guards.read_resident(host, rendered_dir, candidate=name, command_path=command_path)
+    if isinstance(resident, Problem):
+        return blocked(resident, checked)
+    verdict = guards.judge_promotion(resident.rows, limits)
+    if verdict.kind == "refused":
+        return blocked(verdict, checked)
+    if state == "building":
+        built = record.make_matters_built(host, rendered_dir, name, command_path=command_path)
+        if isinstance(built, Problem):
+            return built
+    promoted = record.promote_generation(host, rendered_dir, name, COLLECTION_NAME, command_path=command_path)
+    if isinstance(promoted, Problem):
+        return promoted
+    return checked
+
+
 def ensure_generation(
     host: Host, rendered_dir: PathLike, checkout: Path, site_path: PathLike, *, command_path: str = "apply",
     profile: models.HardwareProfile | None = None,
@@ -212,6 +346,7 @@ def ensure_generation(
     repair_fix: str | None = None,
     carry_check: bool = False,
     unchecked_marker: Path | None = None,
+    finish_switch: bool = False,
 ) -> EnsureResult:
     """Check the release's building generation before it can serve, then converge its aliases."""
 
@@ -266,14 +401,6 @@ def ensure_generation(
         if len(matching) != 1 or (row.gen_id, row.inputs_hash, row.embedding_space) != (name, digest, space.id):
             return refuse(Problem(f"{name}: generation identity differs", state_fix))
         state = row.state
-    if state == "building" and not live:
-        # A held layout may still own all the points. There is no cross-layout fill.
-        for other in matters_rows:
-            if other.state == "building" and other.gen_id != name:
-                return refuse(Problem(
-                    f"{name}: another matters generation is building ({other.gen_id}) and none is live",
-                    f"Run {report.command('index report')} and restore the release matching the held generation.",
-                ))
     if not matching:
         written = record.write_matters_building(
             host, rendered_dir, name, digest, space.id, command_path=command_path,
@@ -282,20 +409,32 @@ def ensure_generation(
             return refuse(written)
         state = written.state
         created = written.outcome == "created"
-    if state not in ("building", "live"):
+    if state not in ("building", "built", "live"):
         return refuse(Problem(f"{name}: generation is {state}", state_fix))
 
     problem = _ensure_stores(host, rendered_dir, name, state, space.dimensions, command_path, repair_fix=repair_fix)
     if problem is not None:
         return refuse(problem)
-    outcome: Literal["created", "made-live", "live", "building"] = "live"
-    serving = name
-    if state == "building" and live:
-        # The new layout waits for its fill; the recorded live generation keeps serving.
-        serving, outcome = live[0].gen_id, "building"
-        problem = _live_presence(host, rendered_dir, serving, repair_fix or _absent_fix(retry))
-        if problem is not None:
-            return refuse(problem)
+    outcome: Literal["created", "made-live", "live", "switched"] = "live"
+    candidate: bindingcheck.CandidatePass | None = None
+    ci = retry_command is not None or "--stack ci" in command_path
+    beside = any(row.gen_id != name and row.state in ("building", "live") for row in matters_rows)
+    if state == "built" or (state == "building" and beside):
+        previous = live[0].gen_id if live else None
+        if previous is not None:
+            problem = _live_presence(host, rendered_dir, previous, repair_fix or _absent_fix(retry))
+            if problem is not None:
+                return refuse(problem)
+        result = _candidate(
+            host, rendered_dir, name, state, previous, selected.chunk_guards, command_path,
+            ci=ci, retry=retry_command or retry, repair_fix=repair_fix,
+        )
+        if isinstance(result, Problem):
+            return refuse(result)
+        if isinstance(result, EnsureResult):
+            return result
+        candidate = result
+        outcome = "switched"
     elif state == "building":
         checked = bindingcheck.repair(host, rendered_dir, name, command_path=command_path)
         if isinstance(checked, Problem):
@@ -312,7 +451,11 @@ def ensure_generation(
             return refuse(Problem(f"{name}: generation is {promoted.state}", state_fix))
         outcome = "created" if created else "made-live"
 
+    switching = outcome == "switched" or (finish_switch and state == "live")
+
     def unfinished(problem: Problem) -> EnsureResult:
+        if switching:
+            return EnsureResult(name, "refused", replace(problem, fix=f"Run {_promote_command(name, ci)} again."), candidate=candidate)
         # Once this run has made the generation live, a plain apply would skip
         # the check and the ask, so only the repair finishes what is owed.
         if points is None:
@@ -331,26 +474,33 @@ def ensure_generation(
     if isinstance(targets, Problem):
         return unfinished(replace(targets, problem=f"{name}: could not read store aliases"))
     lexical = aliases.point_alias(
-        host, rendered_dir, "lexical", collection, serving, targets.lexical, command_path=command_path,
+        host, rendered_dir, "lexical", collection, name, targets.lexical, command_path=command_path,
     )
     if isinstance(lexical, Problem):
         return unfinished(replace(lexical, problem=f"{name}: could not point the lexical alias"))
     dense = aliases.point_alias(
-        host, rendered_dir, "dense", collection, serving, targets.dense, command_path=command_path,
+        host, rendered_dir, "dense", collection, name, targets.dense, command_path=command_path,
     )
     if isinstance(dense, Problem):
         return unfinished(replace(dense, problem=f"{name}: could not point the dense alias"))
-    if points is not None:
+    if switching:
+        jobs = bindingcheck.switch_ask(host, rendered_dir, name, command_path=command_path)
+        if isinstance(jobs, Problem):
+            return unfinished(jobs)
+        if candidate is not None and jobs is not None:
+            candidate = replace(candidate, report=replace(candidate.report, asked=jobs))
+    elif points is not None:
         asked = bindingcheck.ask(host, rendered_dir, points, command_path=_REPAIR_PATH)
         if isinstance(asked, Problem):
             return unfinished(asked)
         points = asked
-        if unchecked_marker is not None:
-            try:
-                host.unlink(unchecked_marker, missing_ok=True)
-            except OSError as exc:
-                return refuse(Problem(
-                    f"{name}: could not clear the unchecked mark ({type(exc).__name__})",
-                    "Check that /etc/gideon is writable.",
-                ))
-    return EnsureResult(name, outcome, points=points)
+    if (points is not None or switching) and unchecked_marker is not None:
+        try:
+            host.unlink(unchecked_marker, missing_ok=True)
+        except OSError as exc:
+            problem = Problem(
+                f"{name}: could not clear the unchecked mark ({type(exc).__name__})",
+                "Check that /etc/gideon is writable.",
+            )
+            return unfinished(problem) if switching else refuse(problem)
+    return EnsureResult(name, outcome, points=points, candidate=candidate)

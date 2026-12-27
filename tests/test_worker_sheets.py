@@ -48,7 +48,7 @@ def _workbook() -> table.Table:
             table.Cell(1, "2027-04-05", "date"), table.Cell(2, "00:07:08.125", "time"),
         )),
         table.SheetEnd(),
-        table.Closing(3, 4, 8, 0, 1, 0),
+        table.Closing(3, 4, 8, 0, 1, 0, 0),
     )
 
 
@@ -111,7 +111,7 @@ class SheetSections(unittest.TestCase):
             table.Header(), table.Sheet(1, None, "visible", True),
             table.Row(4, False, (table.Cell(3, "invented first", "text"),)),
             table.Row(9, False, (table.Cell(1, "invented next", "text"),)),
-            table.SheetEnd(), table.Closing(1, 2, 2, 0, 0, 0),
+            table.SheetEnd(), table.Closing(1, 2, 2, 0, 0, 0, 0),
         )
         text, spans, anchors = sheets.build(assembled, replace(_PIPELINE, chunk_target=1), len)
         self.assert_tiles(text, spans)
@@ -182,6 +182,25 @@ class SheetAnchors(unittest.TestCase):
                 serialized = json.dumps(dict(anchor.attrs))
                 for value in (*names, *values):
                     self.assertNotIn(value, serialized)
+
+    def test_formatted_anchor_has_only_the_flag_and_shown_offsets(self) -> None:
+        """The stored number stays off the row anchor; only a flag marks the cell."""
+        assembled = _assemble(
+            table.Header(), table.Sheet(1, None, "visible", True),
+            table.Row(1, False, (
+                table.Cell(1, "1,234.50", "number", stored="1234.501"),
+                table.Cell(2, "7", "number"),
+            )),
+            table.SheetEnd(), table.Closing(1, 1, 2, 0, 0, 0, 0),
+        )
+        text, _, anchors = sheets.build(assembled, _PIPELINE, len)
+        anchor, = anchors
+        self.assertEqual(text, "1,234.50\t7")
+        self.assertEqual(anchor.attrs["cells"], [
+            {"column": 1, "start": 0, "end": 8, "type": "number", "formatted": True},
+            {"column": 2, "start": 9, "end": 10, "type": "number"},
+        ])
+        self.assertNotIn("1234.501", json.dumps(dict(anchor.attrs)))
 
     def test_shared_document_writer_keeps_nested_json_and_anchor_ids(self) -> None:
         _, _, anchors = sheets.build(_workbook(), _PIPELINE, len)

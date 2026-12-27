@@ -83,6 +83,27 @@ def recorded_detail_readings(checked: Iterable[hold.CheckedSentence]) -> list[di
 
 
 class DetailRule(unittest.TestCase):
+    def test_matter_details_come_from_the_passage_and_its_shown_name(self) -> None:
+        """The shown name and the span support details for their own tag."""
+        base = fictitious_hit()
+        name = citation.matter_name("Fictitious Beacon [418]")
+        text = "The fictitious inventory lists 837 lanterns."
+        hit = replace(
+            base, authority_tier="matter", section_type="table", case_name=name,
+            court_form=None, decided_date=None, docket=None, reporter_cites=(),
+            span=citation.CanonicalSpan(base.chunk_id, base.doc_id, 0, len(text), text),
+        )
+        evidence = freeform.build_citation_evidence(
+            (), kinds.read_user_details("", ()), hits=((hit, ()),),
+        )
+        facts = evidence.detail_evidence
+        self.assertTrue(details.holds_name(name, facts.records[1].names))
+        self.assertIn(details.NumberValue(Decimal(418)), facts.records[1].values)
+        self.assertIn(details.NumberValue(Decimal(837)), facts.passages[1])
+        for value in (hit, evidence, facts, facts.records[1]):
+            for private in (name, text):
+                self.assertNotIn(private, repr(value))
+
     def test_recorded_readings_on_whole_lines(self) -> None:
         fixture = json.loads(DETAIL_RULE_FIXTURE.read_text(encoding="utf-8"))
         self.assertEqual(fixture["version"], details.DETAIL_RULE)

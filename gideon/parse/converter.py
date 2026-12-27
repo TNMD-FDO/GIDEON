@@ -7,7 +7,7 @@ from pathlib import Path
 from time import perf_counter
 from typing import Any, Literal
 
-from .limits import Limits
+from .limits import LAYOUT_THREADS, Limits
 from .settings import (
     HUB_OFFLINE_ENV,
     HUB_OFFLINE_VALUE,
@@ -71,13 +71,19 @@ def _ocr_state(converter: Any) -> bool:
     return enabled
 
 
-def load_converter(view: Path) -> tuple[Any, float, float]:
-    """Load both PDF models and return the converter, import seconds and load seconds."""
+def load_converter(
+    view: Path, *, table_model: bool = True, budget: int | None = None,
+) -> tuple[Any, float, float]:
+    """Load the offline PDF pipeline and return the converter, import seconds and load seconds."""
 
     if os.environ.get(HUB_OFFLINE_ENV) != HUB_OFFLINE_VALUE:
         raise ConverterError("offline")
     start = perf_counter()
     try:
+        from docling.datamodel.accelerator_options import (  # type: ignore[import-not-found]
+            AcceleratorDevice,
+            AcceleratorOptions,
+        )
         from docling.datamodel.base_models import InputFormat  # type: ignore[import-not-found]
         from docling.datamodel.pipeline_options import PdfPipelineOptions  # type: ignore[import-not-found]
         from docling.document_converter import DocumentConverter, PdfFormatOption  # type: ignore[import-not-found]
@@ -85,6 +91,10 @@ def load_converter(view: Path) -> tuple[Any, float, float]:
         imported = perf_counter()
         options = PdfPipelineOptions(
             artifacts_path=view,
+            accelerator_options=AcceleratorOptions(device=AcceleratorDevice.CPU, num_threads=LAYOUT_THREADS),
+            layout_batch_size=1,  # A failed batch should cost only the page that failed.
+            do_table_structure=table_model,
+            document_timeout=budget,
             do_ocr=False,
             enable_remote_services=False,
             allow_external_plugins=False,

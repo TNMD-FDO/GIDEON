@@ -16,8 +16,8 @@ slice's required settings to an arm and refuses conflicting values.
 ``override_flag`` reprints one value as a flag that reads back to it, and
 ``arm_flags`` rebuilds a recorded arm's flags
 when the merge reproduces its set. ``expected_config_hash`` checks the set
-for the selected profile and includes the run's ``thinking_budget`` and
-``sampling`` in the research config. ``effective_query_plan`` reads the plan word
+for the selected profile and includes the run's ``thinking_budget``, ``sampling``,
+and ``instruction`` in the research config. ``effective_query_plan`` reads the plan word
 with the reranker present to admit overrides for either stack membership.
 ``query_plan_on`` reads whether that word is on. ``baseline_label`` names the
 baseline and any override keys in the run's stage detail and reports.
@@ -33,7 +33,7 @@ from typing import Final, Literal
 
 import gideon.evaluation.treeconfig as treeconfig
 from gideon.host.report import Problem
-from gideon.turn.research import ThinkingArm
+from gideon.turn.research import INSTRUCTION, RESEARCH_CONFIG, SAMPLING, ThinkingArm
 
 BASELINES: Final[Mapping[str, Mapping[str, str | int]]] = MappingProxyType({
     "off": MappingProxyType({
@@ -175,6 +175,38 @@ def plan_clause(plan: Literal["on", "off"] | None) -> str:
     return "" if plan is None else f", plan {plan}"
 
 
+def research_ids(
+    turn_overrides: Mapping[str, object] | None, holds_served_tree: bool,
+) -> tuple[str | None, str | None]:
+    """Name explicit arms and use local defaults only when the run checks the served tree against this checkout."""
+
+    overrides = turn_overrides or {}
+    defaults = RESEARCH_CONFIG if holds_served_tree else {}
+    sampling = overrides.get(SAMPLING, defaults.get(SAMPLING))
+    instruction = overrides.get(INSTRUCTION, defaults.get(INSTRUCTION))
+    return (
+        sampling if isinstance(sampling, str) else None,
+        instruction if isinstance(instruction, str) else None,
+    )
+
+
+def research_clause(ids: tuple[str | None, str | None]) -> str:
+    """Append both research settings to a run label."""
+
+    sampling, instruction = ids
+    return f", sampling {sampling or 'shipped'}, instruction {instruction or 'shipped'}"
+
+
+def research_flags(turn_overrides: Mapping[str, object] | None) -> str:
+    """Rebuild only the sampling and instruction flags the run supplied."""
+
+    sampling, instruction = research_ids(turn_overrides, holds_served_tree=False)
+    flags = "" if sampling is None else f" --sampling {shlex.quote(sampling)}"
+    if instruction is not None:
+        flags += f" --instruction {shlex.quote(instruction)}"
+    return flags
+
+
 def effective_query_plan(
     overrides: Mapping[str, object] | None, *, reader: treeconfig.Reader = treeconfig.IN_PROCESS,
 ) -> Literal["on", "off"] | None | Problem:
@@ -197,11 +229,11 @@ def query_plan_on(
 
 def expected_config_hash(
     overrides: Mapping[str, object] | None, *, reranker: bool, thinking_budget: ThinkingArm = None,
-    sampling: str | None = None, reader: treeconfig.Reader = treeconfig.IN_PROCESS,
+    sampling: str | None = None, instruction: str | None = None, reader: treeconfig.Reader = treeconfig.IN_PROCESS,
 ) -> str | Problem:
     """Return the hash the checkout expects, or a content-free override refusal."""
 
-    effective = reader.read(treeconfig.Request(overrides, reranker, thinking_budget, sampling))
+    effective = reader.read(treeconfig.Request(overrides, reranker, thinking_budget, sampling, instruction))
     if isinstance(effective, Problem):
         return effective
     if isinstance(effective, str):

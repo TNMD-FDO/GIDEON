@@ -220,6 +220,12 @@ def bind(context: procrastinate.JobContext, kb_id: str, doc_id: str) -> None:
     _binding_task(context, kb_id, doc_id, "bind")
 
 
+def fill(context: procrastinate.JobContext, kb_id: str, doc_id: str) -> None:
+    """Fill one indexed binding outside the worker's event loop."""
+
+    _binding_task(context, kb_id, doc_id, "fill")
+
+
 def unbind(context: procrastinate.JobContext, kb_id: str, doc_id: str) -> None:
     """Remove one matter binding outside the worker's event loop."""
 
@@ -228,7 +234,7 @@ def unbind(context: procrastinate.JobContext, kb_id: str, doc_id: str) -> None:
 
 
 def _binding_task(
-    context: procrastinate.JobContext, kb_id: str, doc_id: str, operation: Literal["bind", "unbind"],
+    context: procrastinate.JobContext, kb_id: str, doc_id: str, operation: Literal["bind", "unbind", "fill"],
 ) -> bool | None:
     job_id = context.job.id
     started = time.monotonic()
@@ -239,7 +245,7 @@ def _binding_task(
                 raise binding.BindingFailure("invalid")
             binding.validate_arguments(kb_id, doc_id)
             configuration = settings.load_settings()
-            if configuration.embed_space is None or (operation == "bind" and (
+            if configuration.embed_space is None or (operation != "unbind" and (
                 configuration.embed_model is None or configuration.embed_dimensions is None
             )):
                 raise binding.BindingFailure("local")
@@ -249,7 +255,7 @@ def _binding_task(
             clients.append(vector_store)
             lexical_store = lexical_build.HttpxStore(configuration)
             clients.append(lexical_store)
-            if operation == "bind":
+            if operation != "unbind":
                 embedder = gideon.worker.dense.HttpxEmbedder(cast(str, configuration.embed_model),
                                                             cast(int, configuration.embed_dimensions), configuration)
                 clients.append(embedder)
@@ -260,8 +266,9 @@ def _binding_task(
                        else binding.store_failure(exc))
             binding.log_failure(operation, job_id, doc_id, failure, time.monotonic() - started)
             raise failure from None
-        if operation == "bind":
-            binding.bind(configuration, kb_id, doc_id, job_id, record, vector_store, lexical_store, embedder)
+        if operation != "unbind":
+            write = binding.bind if operation == "bind" else binding.fill
+            write(configuration, kb_id, doc_id, job_id, record, vector_store, lexical_store, embedder)
             return None
         return binding.unbind(configuration, kb_id, doc_id, job_id, record, vector_store, lexical_store)
     finally:
@@ -467,6 +474,13 @@ def register_tasks(app: procrastinate.App, *, reader_configured: bool = False) -
         pass_context=True,
         retry=False,
     )(upload)
+    app.task(
+        name=binding.FILL_TASK,
+        queue=binding.BINDING_QUEUE,
+        priority=binding.FILL_PRIORITY,
+        pass_context=True,
+        retry=False,
+    )(fill)
     app.task(
         name=binding.BIND_TASK,
         queue=binding.BINDING_QUEUE,

@@ -19,7 +19,7 @@ from gideon.host.steps import (
     StepFailure,
     apt_install,
 )
-from gideon.host.sysio import CompletedText, LstatHost
+from gideon.host.sysio import CompletedText, Host, LstatHost
 
 CONTEXT_NAME = "gideon-runner"
 STORE_DIRECTORY = "/data/runner-docker"
@@ -55,7 +55,7 @@ WantedBy=default.target
 _ACCOUNT = "gh-runner"
 _UNIT = "docker.service"
 _PACKAGES = ("uidmap", "docker-ce-rootless-extras")
-_SUBID_FILES = ("/etc/subuid", "/etc/subgid")
+SUBID_FILES = ("/etc/subuid", "/etc/subgid")
 _SUBID_COUNT = 65536
 _LINGER = f"/var/lib/systemd/linger/{_ACCOUNT}"
 _DAEMON_FILE = ".config/docker/daemon.json"
@@ -120,10 +120,35 @@ def _require(result: CheckResult) -> None:
 
 
 @dataclass(frozen=True)
-class _Range:
+class SubordinateRange:
     owner: str
     start: int
     end: int  # inclusive
+
+
+def read_subordinate_ranges(host: Host, path: str) -> list[SubordinateRange]:
+    """Read one subordinate-id file, treating absence as empty and reporting errors by path."""
+
+    try:
+        contents = host.read_text(path)
+    except FileNotFoundError:
+        return []
+    except (OSError, UnicodeError) as exc:
+        raise ValueError(f"cannot read {path}") from exc
+
+    entries = []
+    try:
+        for line in contents.splitlines():
+            if not line.strip():
+                continue
+            owner, first, count = line.split(":")
+            start, length = int(first), int(count)
+            if not owner or start < 0 or length <= 0 or start + length > 2**32 - 1:
+                raise ValueError
+            entries.append(SubordinateRange(owner, start, start + length - 1))
+    except ValueError as exc:
+        raise ValueError(f"invalid subordinate range in {path}") from exc
+    return entries
 
 
 @dataclass(frozen=True)
@@ -134,35 +159,10 @@ class _Ranges:
 
 
 def _ranges(context: ProvisionContext, account: PasswdEntry) -> _Ranges:
-    files: dict[str, list[_Range]] = {}
-    for path in _SUBID_FILES:
-        try:
-            contents = context.host.read_text(path)
-        except FileNotFoundError:
-            contents = ""
-        except (OSError, UnicodeError):
-            return _Ranges(CheckResult(Disposition.UNFIXABLE, f"cannot read {path}", _RANGE_FIX), (), None)
-        try:
-            entries = []
-            for line in contents.splitlines():
-                if not line.strip():
-                    continue
-                owner, first, count = line.split(":")
-                start, length = int(first), int(count)
-                if not owner or start < 0 or length <= 0 or start + length > 2**32 - 1:
-                    raise ValueError
-                entries.append(_Range(owner, start, start + length - 1))
-            files[path] = entries
-        except ValueError:
-            return _Ranges(
-                CheckResult(
-                    Disposition.UNFIXABLE,
-                    f"invalid subordinate range in {path}",
-                    _RANGE_FIX,
-                ),
-                (),
-                None,
-            )
+    try:
+        files = {path: read_subordinate_ranges(context.host, path) for path in SUBID_FILES}
+    except ValueError as exc:
+        return _Ranges(CheckResult(Disposition.UNFIXABLE, str(exc), _RANGE_FIX), (), None)
     all_ranges = [entry for entries in files.values() for entry in entries]
     owners = {_ACCOUNT, str(account.uid)}
     for entry in all_ranges:
@@ -740,7 +740,7 @@ def _add_ranges(daemon: _Daemon) -> None:
         )
     argv = ["usermod"]
     for path, flag in zip(
-        _SUBID_FILES, ("--add-subuids", "--add-subgids"), strict=True
+        SUBID_FILES, ("--add-subuids", "--add-subgids"), strict=True
     ):
         if path in ranges.missing:
             argv.extend([flag, f"{start}-{end}"])

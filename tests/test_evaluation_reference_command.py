@@ -40,7 +40,7 @@ from gideon.host import releasetag, report
 from gideon.host.index.generations import generation_name
 from gideon.host.index.sample import sample_name
 from gideon.host.sysio import Command, PathLike
-from gideon.turn.research import SAMPLING, THINKING_BUDGET
+from gideon.turn.research import INSTRUCTION, RESEARCH_CONFIG, SAMPLING, THINKING_BUDGET
 from tools.exportboundary import absent_from_export
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -783,6 +783,7 @@ class ResearchWriting(unittest.TestCase):
 
     def test_each_arm_and_case_selection_refuses(self) -> None:
         self.plant_reference(self.live["gen_id"])
+        instruction = {INSTRUCTION: RESEARCH_CONFIG[INSTRUCTION]}
         sampling = {SAMPLING: "card-instruct@1"}
         for name, extras in (
             ("baseline", {self.door_key: {**self.door_facts, "baseline": "fictitious-baseline"}}),
@@ -790,6 +791,10 @@ class ResearchWriting(unittest.TestCase):
             ("thinking budget", {
                 self.door_key: {**self.door_facts, slices.TURN_OVERRIDES_KEY: {THINKING_BUDGET: "off"}},
                 research_qa_slice.RUN_KEY: {**self.run_facts, THINKING_BUDGET: "off"},
+            }),
+            ("instruction", {
+                self.door_key: {**self.door_facts, slices.TURN_OVERRIDES_KEY: instruction},
+                research_qa_slice.RUN_KEY: {**self.run_facts, **instruction},
             }),
             ("sampling", {
                 self.door_key: {**self.door_facts, slices.TURN_OVERRIDES_KEY: sampling},

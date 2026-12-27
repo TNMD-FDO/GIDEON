@@ -22,6 +22,10 @@ SOURCE = Path(sessionadapter.__file__)
 FIXTURE = Path(__file__).parent / "fixtures/sessionadapter/codex-on-failure-block.json"
 
 
+def prefixed_call() -> dict[str, object]:
+    return test_sessionhook.call("mcp__fictitious__lookup", {"query": "fictitious", "options": [1, "two"]})
+
+
 def codex_call(payload: object) -> object:
     if not isinstance(payload, dict):
         return payload
@@ -100,6 +104,7 @@ class TranslationTests(unittest.TestCase):
         for payload in (
             test_sessionhook.command("stat fictitious-file", "/fictitious-workdir"),
             test_sessionhook.call("fictitious-tool", {"target_path": "fictitious-file"}),
+            prefixed_call(),
         ):
             with self.subTest(payload=payload):
                 self.assertEqual(
@@ -137,6 +142,17 @@ def opencode_message(tool: str, inputs: object, directory: str = test_sessionhoo
 
 
 class OpenCodeTranslationTests(unittest.TestCase):
+    def test_registry_names_and_the_mcp_rule(self) -> None:
+        # OpenCode's registry leaves the hook unable to tell which tools came from an MCP server.
+        for tool, path, expected in (
+            ("fictitious_mcp_lookup", "fictitious-file", "mcp-server"),
+            ("fictitious_lookup", "fictitious-file", None),
+            ("fictitious_lookup", sessionhook.DRILL_ROOT, "data-path"),
+        ):
+            with self.subTest(tool=tool, path=path):
+                payload = sessionadapter.translate("opencode", opencode_message(tool, {"path": path}))
+                self.assertEqual(sessionhook.decide(payload, resolve=test_sessionhook.resolve), expected)
+
     def test_shell_workdir(self) -> None:
         fields = {"command": "stat fictitious-file", "persistent": False, "source_path": "fictitious-source"}
         directory = test_sessionhook.CWD
@@ -405,6 +421,16 @@ class PathTests(unittest.TestCase):
                 result = run_adapter(self.program, self.stdin[word], *words)
                 self.assert_outcome(result, "block", word)
                 self.assertEqual(result.stderr.decode().strip(), sessionadapter._REFUSAL)
+
+    def test_codex_prefixed_call_reaches_the_installed_hook(self) -> None:
+        copy_program(test_sessionhook.SOURCE, self.hook, {
+            "INSTALL_HOME": (sessionhook.INSTALL_HOME, str(self.root)),
+            "SYSLOG_SOCKET": (sessionhook.SYSLOG_SOCKET, str(self.root / "missing-log")),
+        })
+        result = run_adapter(self.program, json.dumps(prefixed_call()).encode("utf-8"), "codex")
+        self.assert_outcome(result, "block", "codex")
+        self.assertTrue(result.stderr.startswith(f"{sessionhook.HOOK_IDENTIFIER} (mcp-server):".encode("ascii")))
+        self.assertIn(b"It matched fictitious.", result.stderr)
 
     def test_real_hook_passes_another_account(self) -> None:
         copy_program(test_sessionhook.SOURCE, self.hook, {

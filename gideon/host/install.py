@@ -1,11 +1,9 @@
 """The ordered receiving-office install command.
 
-Install is composition: every phase is an existing command run in-process,
-each printing its own rows, followed by one phase row here.  The engine verify
-runner receives an in-process ``observe`` callback so its rows can gate install;
-install refuses to go live when that gate fails, and its failed audit row names
-the phase.  Re-running it on a live box is safe because each nested command is
-idempotent.
+Install runs nine phases. Each nested command prints its own rows followed by
+one phase row here. Worker verify gates install on its exit code, and engine
+verify supplies its rows through an in-process ``observe`` callback. A refusal
+at either gate stops install and names the failed phase in the audit row.
 """
 
 import argparse
@@ -26,9 +24,12 @@ from gideon.host import (
     preflight,
     report,
     site,
+    stack,
     users,
+    worker,
 )
 from gideon.host import audit as audit_module
+from gideon.host.render.worker import WORKER_SERVICE_NAME
 from gideon.host.report import StageResult, print_stage, refusal
 from gideon.host.stages import site_problem
 from gideon.host.sysio import Host, LockingHost, PathLike, ReadBytesHost, RealHost
@@ -81,6 +82,9 @@ _PHASES: Final[tuple[_Phase, ...]] = (
         argparse.Namespace(command_path="users reconcile", now=True),
     ),
     _Phase(
+        "worker-verify", "worker verify", argparse.Namespace(command_path="worker verify")
+    ),
+    _Phase(
         "engine-verify", "engine verify", argparse.Namespace(command_path="engine verify")
     ),
     _Phase(
@@ -107,6 +111,9 @@ def _default_runners(
         "reconcile": lambda child: users.run_reconcile(
             child, host=io, site_path=site_path, rendered_dir=rendered_dir
         ),
+        "worker-verify": lambda child: worker.run_worker_verify(
+            child, host=io, rendered_dir=rendered_dir
+        ),
         "engine-verify": lambda child: engine.run_engine_verify(
             child,
             host=io,
@@ -132,6 +139,19 @@ def _phase_result(phase: _Phase, code: int) -> StageResult:
         f"{phase.command_path} refused (exit {code})",
         f"Run {report.command(phase.command_path)}, correct its refusal, "
         "then re-run install.",
+    )
+
+
+def _worker_result(phase: _Phase, code: int, rendered_dir: PathLike) -> StageResult:
+    if code == 0:
+        return _phase_result(phase, code)
+    return StageResult(
+        phase.name,
+        False,
+        f"{phase.command_path} refused (exit {code})",
+        f"Do not go live. Run {stack.logs_fix(rendered_dir, WORKER_SERVICE_NAME)}, "
+        f"then run {report.command(phase.command_path)} by hand. "
+        "When it passes, re-run install.",
     )
 
 
@@ -204,7 +224,7 @@ def run_install(
     runners: Mapping[str, Runner] | None = None,
     audit: Any | None = None,
 ) -> int:
-    """Run install's eight ordered phases; exit 0 iff every phase is ok."""
+    """Run nine phases, gating on worker verify and engine verify; exit 0 iff all are ok."""
 
     del args
     io = host or RealHost()
@@ -240,7 +260,10 @@ def run_install(
 
     for phase in _PHASES:
         started = time.monotonic()
-        if phase.name == "engine-verify":
+        if phase.name == "worker-verify":
+            code = phase_runners[phase.name](phase.child)
+            result = show(_worker_result(phase, code, rendered_dir))
+        elif phase.name == "engine-verify":
             # A fresh child per run carries the observer, so the shared phase table
             # is never mutated and the gate row is judged from this run's rows alone.
             observed: list[StageResult] = []

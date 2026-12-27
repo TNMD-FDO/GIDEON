@@ -651,6 +651,27 @@ class ClientOverLoopback(unittest.TestCase):
         self.assertEqual(context.server_hostname, "grafana.example.invalid")
 
 
+class AlertList(unittest.TestCase):
+    """A partial alert list cannot establish how many pages are firing."""
+
+    def test_get_alerts_requires_a_classifiable_entry_even_after_a_valid_one(self) -> None:
+        client = grafana.Client("http://127.0.0.1/grafana")
+        valid = {"labels": {}, "annotations": {}, "status": {"state": "active"}}
+        for entry in (
+            "private", {}, {"labels": {"class": "page"}, "annotations": {}},
+            {**valid, "labels": []}, {**valid, "annotations": None},
+            {**valid, "status": {}}, {**valid, "status": {"state": 42}},
+        ):
+            connection = canned_grafana_connection(200, [valid, entry])
+            with self.subTest(entry=entry), patch.object(client, "_connection", return_value=connection):
+                with self.assertRaises(GrafanaError) as caught:
+                    client.get_alerts()
+                self.assertEqual(caught.exception.problem, "Grafana returned an invalid alert list.")
+                self.assertIn("apply", caught.exception.fix)
+        with patch.object(client, "_connection", return_value=canned_grafana_connection(200, [])):
+            self.assertEqual(client.get_alerts(), ())
+
+
 class SignIn(unittest.TestCase):
     """One credential check over a fake HTTP transport, with no body text returned."""
 

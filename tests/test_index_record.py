@@ -18,7 +18,7 @@ from typing import Literal
 
 from gideon.host import caselaw, report, stack, worker
 from gideon.host.corpus.record import database_fix
-from gideon.host.index import matters
+from gideon.host.index import bindingcheck, matters
 from gideon.host.index.generations import GenerationInputs, generation_name
 from gideon.host.index.record import (
     BuildingOutcome,
@@ -29,6 +29,7 @@ from gideon.host.index.record import (
     RetirementOutcome,
     demote_generation,
     hold_matters,
+    make_matters_built,
     make_matters_live,
     promote_generation,
     read_cited_opinions,
@@ -41,6 +42,7 @@ from gideon.host.index.record import (
     read_scope,
     retire_generation,
     write_building,
+    write_fill,
     write_footprint,
     write_gold,
     write_matters_building,
@@ -320,6 +322,101 @@ class MattersWriter(unittest.TestCase):
                     self.assertIsInstance(result, Problem)
                     assert isinstance(result, Problem)
                     self.assertIn(report.command("apply"), result.fix)
+                    self.assertEqual(len(host.calls), 1)
+
+    def test_build_completion_sets_all_three_times_on_the_building_matters_row(self) -> None:
+        """The build hold ends with the guarded change to built."""
+        row = matters_row()
+        built = replace(row, state="built", lexical_built_at=row.created_at, dense_built_at=row.created_at, built_at=row.created_at)
+        host = FakeHost(stdout=json.dumps(asdict(built)))
+        self.assertEqual(make_matters_built(host, RENDERED, row.gen_id), built)
+        self.assertEqual(len(host.calls), 1)
+        argv, sql = host.calls[0]
+        self.assertEqual(argv, worker.psql_argv(RENDERED))
+        assert sql is not None
+        self.assertTrue(sql.startswith(worker.bind("v_name", row.gen_id)))
+        self.assertIn("UPDATE public.index_generations", sql)
+        self.assertIn("SET state = 'built', lexical_built_at = now(), dense_built_at = now(), built_at = now()", sql)
+        # psql would print the update's command tag after the row, which the row parser refuses.
+        self.assertIn("\\set QUIET on\n", sql)
+        self.assertIn("WHERE gen_id = :'v_name' AND collection = 'matters' AND state = 'building'", sql)
+        self.assertNotIn("promoted_at", sql)
+        self.assertNotIn("counts =", sql)
+        for invalid in (row, replace(built, built_at=None), replace(built, dense_built_at=None)):
+            with self.subTest(invalid=invalid):
+                host = FakeHost(stdout=json.dumps(asdict(invalid)))
+                self.assertIsInstance(make_matters_built(host, RENDERED, row.gen_id), Problem)
+
+    def test_fill_merges_integer_counts_with_the_database_clock_on_both_candidate_states(self) -> None:
+        """One reading carries the indexed totals, store cleanup and outstanding work."""
+        row = matters_row()
+        counts = bindingcheck.BindingReport(
+            tenants=2, whole=7, short=2, over=1, stalled=3, unbound=4, dense_unkeyed=8, lexical_unkeyed=9,
+            dense_deleted=11, lexical_deleted=12, agrees=False, matters=(),
+        )
+        candidate = bindingcheck.CandidatePass(counts, fills=2, jobs=5, whole=False)
+        figures = {
+            "fill_indexed": counts.whole + counts.short + counts.over,
+            "fill_whole": counts.whole, "fill_short": counts.short, "fill_over": counts.over,
+            "fill_unbound": counts.unbound, "fill_dense_unkeyed": counts.dense_unkeyed,
+            "fill_lexical_unkeyed": counts.lexical_unkeyed, "fill_dense_deleted": counts.dense_deleted,
+            "fill_lexical_deleted": counts.lexical_deleted, "fill_asked": candidate.fills, "fill_jobs": candidate.jobs,
+            "fill_room_refused": 0, "fill_build_busy": 0,
+        }
+        built = replace(row, state="built", lexical_built_at=row.created_at, dense_built_at=row.created_at, built_at=row.created_at)
+        for target, reading, refused, busy in (
+            (row, candidate, False, False), (built, candidate, True, False), (row, None, True, False), (row, None, False, True),
+        ):
+            with self.subTest(state=target.state, refused=refused, busy=busy):
+                expected = figures.copy() if reading else dict.fromkeys(figures, 0)
+                expected.update(fill_room_refused=int(refused), fill_build_busy=int(busy))
+                written = replace(target, counts={"unrelated": 27, **expected, "fill_checked_at": 12345})
+                host = FakeHost(stdout=json.dumps(asdict(written)))
+                result = write_fill(host, RENDERED, row.gen_id, bindingcheck.fill_figures(reading, room_refused=refused, build_busy=busy))
+                self.assertEqual(result, written)
+                self.assertEqual(len(host.calls), 1)
+                argv, sql = host.calls[0]
+                self.assertEqual(argv, worker.psql_argv(RENDERED))
+                assert sql is not None
+                self.assertTrue(sql.startswith(worker.bind("v_name", row.gen_id) + "\n"))
+                payload = json.loads(sql.splitlines()[1].removeprefix("\\set v_figures '").removesuffix("'"))
+                self.assertEqual(payload, expected)
+                self.assertTrue(all(type(value) is int for value in payload.values()))
+                self.assertIn("counts = counts || :'v_figures'::jsonb", sql)
+                self.assertIn("\\set QUIET on\n", sql)
+                self.assertIn("'fill_checked_at', floor(extract(epoch FROM clock_timestamp()))::bigint", sql)
+                self.assertIn("WHERE gen_id = :'v_name' AND collection = 'matters' AND state IN ('building', 'built')", sql)
+                self.assertNotIn("SET state", sql)
+
+    def test_candidate_writes_refuse_other_names_missing_rows_wrong_states_and_broken_psql(self) -> None:
+        row = matters_row()
+        for figures in ({}, {"unrelated": 1}, {"fill_whole": -1}, {"fill_whole": True}):
+            host = FakeHost()
+            with self.subTest(figures=figures):
+                self.assertIsInstance(write_fill(host, RENDERED, row.gen_id, figures), Problem)
+                self.assertFalse(host.calls)
+        def refused_room(host: FakeHost, rendered_dir: PathLike, name: str) -> GenerationRow | Problem:
+            return write_fill(host, rendered_dir, name, bindingcheck.fill_figures(None, room_refused=True))
+
+        for write in (make_matters_built, refused_room):
+            for name in (NAME, "invalid/name"):
+                host = FakeHost()
+                with self.subTest(write=write, name=name):
+                    result = write(host, RENDERED, name)
+                    self.assertIsInstance(result, Problem)
+                    self.assertFalse(host.calls)
+            for host in (
+                FakeHost(), FakeHost(stdout="bad"), FakeHost(stdout=json.dumps(asdict(row_for()))),
+                FakeHost(stdout=json.dumps(asdict(replace(row, state="live", promoted_at=row.created_at)))),
+                FakeHost(stdout=json.dumps(asdict(replace(row, state="retired", retired_at=row.created_at)))),
+                FakeHost(stdout=json.dumps(asdict(replace(row, state="failed", failure_reason="store")))),
+                FakeHost(stdout=json.dumps(asdict(row))), FakeHost(code=3, stderr="fictitious diagnostic"),
+                FakeHost(code=127), FakeHost(error=FileNotFoundError()),
+            ):
+                with self.subTest(write=write, stdout=host.stdout, code=host.code):
+                    result = write(host, RENDERED, row.gen_id)
+                    self.assertIsInstance(result, Problem)
+                    self.assertNotIn("fictitious diagnostic", repr(result))
                     self.assertEqual(len(host.calls), 1)
 
     def test_retire_and_demote_accept_matters_names(self) -> None:

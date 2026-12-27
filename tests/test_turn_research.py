@@ -2,11 +2,16 @@
 
 import unittest
 from types import MappingProxyType
+from unittest.mock import patch
 
+from gideon.turn import research
 from gideon.turn.config import RETRIEVAL_CONFIG, config_hash
 from gideon.turn.research import (
     ADMITTED_VALUES,
     ANALYSIS_REPAIR,
+    INSTRUCTION,
+    INSTRUCTION_IDS,
+    INSTRUCTION_PATTERN,
     RELEASE_UNIT,
     RELEASE_UNITS,
     REPAIR_THINKING,
@@ -19,6 +24,7 @@ from gideon.turn.research import (
     thinking_arm,
     turn_hash,
     valid_analysis_repair,
+    valid_instruction,
     valid_release_unit,
     valid_sampling,
     valid_thinking_budget,
@@ -32,7 +38,7 @@ class TurnResearch(unittest.TestCase):
         self.assertEqual(set(RESEARCH_CONFIG), {
             "tag_grammar", "release_unit", "repair_bound", "max_tokens", "evidence_order",
             "history_form", "analysis_marker", "chip_document", "nested_citations", "thinking_budget", "repair_thinking",
-            ANALYSIS_REPAIR, "sampling",
+            ANALYSIS_REPAIR, "sampling", "instruction",
         })
         self.assertIsInstance(RESEARCH_CONFIG, MappingProxyType)
         self.assertEqual(ADMITTED_VALUES.keys(), RESEARCH_CONFIG.keys())
@@ -41,7 +47,9 @@ class TurnResearch(unittest.TestCase):
             with self.subTest(key=key):
                 value = RESEARCH_CONFIG[key]
                 if callable(admitted):
-                    self.assertIn(key, {"max_tokens", THINKING_BUDGET, REPAIR_THINKING, ANALYSIS_REPAIR, SAMPLING, RELEASE_UNIT})
+                    self.assertIn(key, {
+                        "max_tokens", THINKING_BUDGET, REPAIR_THINKING, ANALYSIS_REPAIR, SAMPLING, INSTRUCTION, RELEASE_UNIT,
+                    })
                     self.assertTrue(admitted(value))
                 else:
                     self.assertEqual(admitted, (value,))
@@ -152,6 +160,40 @@ class TurnResearch(unittest.TestCase):
                 self.assertEqual(effective, {**RESEARCH_CONFIG, SAMPLING: set_id})
                 self.assertEqual(turn_hash(RETRIEVAL_CONFIG, effective) == release_hash, set_id == RESEARCH_CONFIG[SAMPLING])
 
+    def test_instruction_defaults_to_the_release_and_admits_only_registered_ids(self) -> None:
+        """Hold Legal's instruction key to the registered versions."""
+        self.assertEqual(RESEARCH_CONFIG[INSTRUCTION], "legal-instruction@2")
+        for version_id in INSTRUCTION_IDS:
+            with self.subTest(version_id=version_id):
+                self.assertIsNotNone(INSTRUCTION_PATTERN.fullmatch(version_id))
+                self.assertTrue(valid_instruction(version_id))
+                self.assertIsNone(check_research_config({**RESEARCH_CONFIG, INSTRUCTION: version_id}))
+        invalid: tuple[object, ...] = (None, True, 1, [], "", "legal-instruction-fictitious@1")
+        for value in invalid:
+            with self.subTest(value=value):
+                self.assertFalse(valid_instruction(value))
+                self.assertEqual(check_research_config({**RESEARCH_CONFIG, INSTRUCTION: value}), INSTRUCTION)
+
+    def test_instruction_override_follows_registration_and_changes_the_turn_hash(self) -> None:
+        """Cover the release key and an eval version in the turn hash."""
+        released = RESEARCH_CONFIG[INSTRUCTION]
+        assert valid_instruction(released)
+        baseline = turn_hash(RETRIEVAL_CONFIG)
+        previous = dict(RESEARCH_CONFIG)
+        del previous[INSTRUCTION]
+        self.assertNotEqual(baseline, turn_hash(RETRIEVAL_CONFIG, previous))
+        self.assertEqual(baseline, turn_hash(RETRIEVAL_CONFIG, effective_research_config(None, instruction=released)))
+
+        candidate = "legal-instruction-fictitious@1"
+        self.assertFalse(valid_instruction(candidate))
+        with patch.object(research, "INSTRUCTION_IDS", (*INSTRUCTION_IDS, candidate)):
+            self.assertTrue(valid_instruction(candidate))
+            effective = effective_research_config(None, instruction=candidate)
+            self.assertIsNone(check_research_config(effective))
+            self.assertEqual(effective, {**RESEARCH_CONFIG, INSTRUCTION: candidate})
+            self.assertNotEqual(baseline, turn_hash(RETRIEVAL_CONFIG, effective))
+        self.assertEqual(effective_research_config(None)[INSTRUCTION], released)
+
     def test_effective_research_config_merges_analysis_repair_alone_and_with_thinking(self) -> None:
         """Apply E57 independently of the two thinking overrides."""
         self.assertEqual(effective_research_config(None, analysis_repair="on"), {**RESEARCH_CONFIG, ANALYSIS_REPAIR: "on"})
@@ -214,6 +256,6 @@ class TurnResearch(unittest.TestCase):
             - {
                 "tag_grammar", "release_unit", "repair_bound", "max_tokens",
                 "history_form", "evidence_order", "chip_document", "analysis_marker", THINKING_BUDGET,
-                REPAIR_THINKING, "nested_citations", ANALYSIS_REPAIR, SAMPLING,
+                REPAIR_THINKING, "nested_citations", ANALYSIS_REPAIR, SAMPLING, INSTRUCTION,
             },
         )

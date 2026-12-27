@@ -18,7 +18,7 @@ When retrieval finds no support, the stream goes directly from `retrieve` to `an
 | `name` | String | The short display name for the passage. |
 | `citation` | String | The server-rendered citation for the passage. An answer's citation entries can use a different form or include a pinpoint reference. |
 | `document` | String | The passage text. |
-| `attribution` | String | The passage's case name, court, year, authority tier, and section as shown to the model. |
+| `attribution` | String | The source heading shown to the model. For case law it includes the case name, court, year, authority tier, and section when available. |
 | `risk_state` | String or `null` | `negative` or `caution` when the passage has a treatment signal. |
 | `risk_parenthetical` | String or `null` | The rendered treatment parenthetical. |
 | `badges` | Array of strings | The applicable badge keys in display order. The array can be empty. |
@@ -32,6 +32,16 @@ The two risk fields are `null` together when there is no signal to display. When
 The `citation` field still includes the displayed badges. The `bare_citation` field can be an empty string when the record supplies no case name, reporter citation, or docket number.
 
 The panel is `null` for frozen evidence, when treatment display is off, or when the generation has no recorded treatment or was built without pattern signals, since then no citing language was read. When the server reads treatment for an `unchecked` case, the passage carries a panel and both risk fields are `null`.
+
+### Matter passages
+
+Use `payload.authority_tier` to identify a matter passage. Its value is `matter`. The `seat` field records how the passage was selected. A reserved seat gives `matter`, and selection by score gives `score`. In the payload, `case` equals `doc_id` and `writing` equals `section_type`, one of `heading`, `body`, `table`, `caption`, `footnote`, or `unknown`.
+
+The server shows the file name when all files for the document agree on it and a granted matter has a file-backed binding. In the displayed name, square brackets become parentheses, vertical bars become slashes, and whitespace runs become single spaces. When the name is unavailable, the server uses `Matter document`.
+
+For example, passage 3 from a table in `Inventory.txt` has `name` equal to `Inventory.txt [3]`, `citation` equal to `Inventory.txt [matter] [3]`, and `bare_citation` equal to `Inventory.txt [matter]`. The full and short forms are identical and carry no page number.
+
+The `attribution` joins the displayed file name when available, `Matter document`, and the section's label, `Heading`, `Table`, `Caption`, or `Footnote`, with a vertical bar surrounded by spaces. A `body` or `unknown` section adds no label. An unnamed passage therefore starts with `Matter document`. The `badges` array is empty. The fields `risk_state`, `risk_parenthetical`, `writing_label`, and `treatment_panel` are all `null`.
 
 ## Badges
 

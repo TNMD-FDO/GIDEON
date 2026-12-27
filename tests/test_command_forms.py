@@ -524,6 +524,8 @@ _BOUND_VALUES: Mapping[str, Mapping[str, str]] = {
     "gideon/host/corpus/artifacts.py": {"command_path": "corpus install"},
     "gideon/host/corpus/install.py": {"COMMAND_PATH": "corpus install"},
     "gideon/host/index/inventory.py": {"row.collection": _COLLECTION},
+    # The shared stack selector renders the same arguments for promote and retire.
+    "gideon/host/index/promote.py": {"command": "index promote"},
     "gideon/host/index/retire.py": {"collection": _COLLECTION},
 }
 # Some writers supply explicit command arguments immediately after the renderer call.

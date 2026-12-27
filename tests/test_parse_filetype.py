@@ -337,7 +337,10 @@ class FileTypes(unittest.TestCase):
         self.assertIs(load_reader(READERS[allowlist.ACCEPTED_TYPES["pdf"].reader_key]), pdf.read_path)
         reader = load_reader(READERS["filetype"])
         self.assertIs(reader, filetype.read_path)
-        self.assertEqual(set(READERS), {"filetype", *(entry.reader_key for entry in allowlist.ACCEPTED_TYPES.values())})
+        # The layout reader is a second pass over an accepted PDF, never a type's own reader.
+        self.assertEqual(set(READERS), {
+            "filetype", "layout", *(entry.reader_key for entry in allowlist.ACCEPTED_TYPES.values()),
+        })
         output = self.root / "output"
         cases = (*TYPE_CASES, *WORKBOOK_TYPE_CASES)
         for case in cases:

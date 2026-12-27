@@ -4,6 +4,7 @@ import codecs
 import json
 import logging
 import re
+import unicodedata
 from collections.abc import Awaitable, Callable, Iterable, Iterator
 from contextlib import aclosing
 from dataclasses import dataclass
@@ -12,6 +13,7 @@ from functools import partial
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final
+from urllib.parse import unquote_to_bytes
 
 import anyio
 from psycopg import AsyncConnection
@@ -90,7 +92,7 @@ ROOM_TEXT: Final = (
 UNAVAILABLE_TEXT: Final = "GIDEON could not store this file."
 
 OPEN_SQL: Final = "SELECT * FROM public.upload_open(%s, %s)"
-OPEN_FILE_SQL: Final = "SELECT * FROM public.upload_open_file(%s, %s, %s)"
+OPEN_FILE_SQL: Final = "SELECT * FROM public.upload_open_file(%s, %s, %s, %s)"
 STATE_SQL: Final = "SELECT * FROM public.upload_state(%s)"
 EXPIRE_SQL: Final = "SELECT * FROM public.upload_expire(%s)"
 _LOG = logging.getLogger(__name__)
@@ -99,19 +101,35 @@ _FILENAME_HEADER: Final = b"x-filename"
 _FILE_ID = re.compile(rb"([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})[_.]?")
 
 
-def _file_id(headers: Iterable[tuple[bytes, bytes]]) -> str | None:
-    """Keep only the frontend's UUID and check its boundary before discarding the name."""
-    prefix = None
+# exempt: the pinned frontend's file name limit, shared with the owui_files check.
+FILE_NAME_LIMIT: Final = 255
+# UUID and separator, then up to four UTF-8 bytes per character, each percent-encoded.
+_HEADER_LIMIT: Final = 37 + FILE_NAME_LIMIT * 4 * 3
+
+
+def _file_id(headers: Iterable[tuple[bytes, bytes]]) -> tuple[str | None, str | None]:
+    """Read the frontend UUID even when its optional name is unusable."""
+    header = None
     for name, value in headers:
         if name.lower() == _FILENAME_HEADER:
-            if prefix is not None:
-                return None
-            # exempt: the pinned frontend's 36-character file id and the character after it,
-            # a contract fact re-read at a frontend pin bump.
-            prefix = value[:37]
-    if prefix is None or (match := _FILE_ID.fullmatch(prefix)) is None:
-        return None
-    return match[1].decode("ascii")
+            if header is not None:
+                return None, None
+            header = value
+    if header is None or (match := _FILE_ID.fullmatch(header[:37])) is None:
+        return None, None
+    file_id = match[1].decode("ascii")
+    if len(header) > _HEADER_LIMIT or header[36:37] != b"_":
+        return file_id, None
+    try:
+        decoded = unquote_to_bytes(header[37:]).decode("utf-8")
+    except UnicodeDecodeError:
+        return file_id, None
+    if any(unicodedata.category(char) == "Cc" for char in decoded):
+        return file_id, None
+    filename = unicodedata.normalize("NFC", decoded).strip()
+    if not filename or len(filename) > FILE_NAME_LIMIT:
+        return file_id, None
+    return file_id, filename
 
 
 class ProcessFailure(Exception):
@@ -259,7 +277,7 @@ class ProcessEndpoint:
         self._connect = AsyncConnection.connect if connect is None else connect
         self._sleep = anyio.sleep if sleep is None else sleep
 
-    async def _document(self, sha256: str, file_id: str | None) -> _DocumentState:
+    async def _document(self, sha256: str, file_id: str | None, filename: str | None) -> _DocumentState:
         record = self._settings.upload_record
         if record is None:
             raise ProcessFailure("settings")
@@ -276,7 +294,7 @@ class ProcessEndpoint:
             if file_id is None:
                 row = await _row(connection, OPEN_SQL, (sha256, DEADLINE_SECONDS))
             else:
-                row = await _row(connection, OPEN_FILE_SQL, (sha256, DEADLINE_SECONDS, file_id))
+                row = await _row(connection, OPEN_FILE_SQL, (sha256, DEADLINE_SECONDS, file_id, filename))
             doc_id, status, reason, canonical, deadline = row
             if not isinstance(doc_id, str) or _HASH.fullmatch(doc_id) is None:
                 raise ProcessFailure("record")
@@ -313,7 +331,7 @@ class ProcessEndpoint:
             root = self._settings.upload_store_root
             if root is None:
                 raise ProcessFailure("settings")
-            file_id = _file_id(scope.get("headers", ()))
+            file_id, filename = _file_id(scope.get("headers", ()))
             stored = await _store_body(Request(scope, receive), root)
             if isinstance(stored, gideon.host.cas.SizeLimitExceeded):
                 await PlainTextResponse(TOO_LARGE_TEXT, status_code=413)(scope, receive, capture)
@@ -322,7 +340,7 @@ class ProcessEndpoint:
                 raise ProcessFailure("store")
 
             async def work() -> None:
-                state = await self._document(stored, file_id)
+                state = await self._document(stored, file_id, filename)
                 if state.canonical is not None:
                     await _send_text(root, state.canonical, capture)
                 else:

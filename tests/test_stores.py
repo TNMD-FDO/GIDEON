@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import call, patch
 
+from gideon.api import process
 from gideon.evaluation import (
     cross_judge,
     panel_record,
@@ -40,7 +41,15 @@ from gideon.improvement import keptfeedback
 from gideon.parse.allowlist import RECHECKED_REASONS, REFUSAL_REASONS
 from gideon.parse.limits import BOUND_REASONS
 from gideon.parse.members import MEMBER_REASONS
-from gideon.worker import binding, latercopies, room, sectionauthors, sheets, upload
+from gideon.worker import (
+    binding,
+    latercopies,
+    pdflayout,
+    room,
+    sectionauthors,
+    sheets,
+    upload,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
 RENDERED = "/etc/gideon/rendered"
@@ -156,6 +165,12 @@ MIGRATIONS = {
     f"{ROOT}/migrations/0077_document_members.sql": (ROOT / "migrations/0077_document_members.sql").read_text(),
     f"{ROOT}/migrations/0078_binding_reopen.sql": (ROOT / "migrations/0078_binding_reopen.sql").read_text(),
     f"{ROOT}/migrations/0079_keeping_switches.sql": (ROOT / "migrations/0079_keeping_switches.sql").read_text(),
+    f"{ROOT}/migrations/0080_upload_deadline_hits.sql": (ROOT / "migrations/0080_upload_deadline_hits.sql").read_text(),
+    f"{ROOT}/migrations/0081_layout_sections.sql": (ROOT / "migrations/0081_layout_sections.sql").read_text(),
+    f"{ROOT}/migrations/0082_binding_fill.sql": (ROOT / "migrations/0082_binding_fill.sql").read_text(),
+    f"{ROOT}/migrations/0083_matter_owners.sql": (ROOT / "migrations/0083_matter_owners.sql").read_text(),
+    f"{ROOT}/migrations/0084_case_law_only_rows.sql": (ROOT / "migrations/0084_case_law_only_rows.sql").read_text(),
+    f"{ROOT}/migrations/0085_owui_file_names.sql": (ROOT / "migrations/0085_owui_file_names.sql").read_text(),
     f"{ROOT}/migrations/README.md": "not a migration",
 }
 
@@ -175,10 +190,13 @@ SESSION_PASSWORD_RESET = (
 RETENTION_PASSWORD_RESET = (
     f"ALTER ROLE gideon_retention PASSWORD NULL VALID UNTIL '{_PASSWORDLESS_VALID_UNTIL}';\n"
 )
+OWNERS_PASSWORD_RESET = (
+    f"ALTER ROLE gideon_owners PASSWORD NULL VALID UNTIL '{_PASSWORDLESS_VALID_UNTIL}';\n"
+)
 CONNECT_GRANT = (
     "GRANT CONNECT ON DATABASE gideon TO gideon_audit, gideon_ro_metrics, "
     "gideon_eval, gideon_worker, gideon_ro_turn, gideon_ro_session, gideon_keeper, gideon_upload, "
-    "gideon_ro_sibling, gideon_retention;\n"
+    "gideon_ro_sibling, gideon_retention, gideon_owners;\n"
 )
 OWUI_CONNECT_GRANT = f"GRANT CONNECT ON DATABASE openwebui TO {OWUI_READER_ROLE};\n"
 TEMPORARY_GRANT = "GRANT TEMPORARY ON DATABASE gideon TO gideon_worker;\n"
@@ -336,7 +354,7 @@ class Converge(unittest.TestCase):
             (
                 "openwebui", "gideon", "gideon_audit", "gideon_ro_metrics", "gideon_eval",
                 "gideon_worker", "gideon_ro_turn", "gideon_ro_session", "gideon_keeper", "gideon_upload",
-                "gideon_ro_sibling", "gideon_retention", OWUI_READER_ROLE,
+                "gideon_ro_sibling", "gideon_retention", "gideon_owners", OWUI_READER_ROLE,
             ),
         )
         self.assertEqual(report.created_databases, ("openwebui", "gideon"))
@@ -415,6 +433,12 @@ class Converge(unittest.TestCase):
                 "0077_document_members",
                 "0078_binding_reopen",
                 "0079_keeping_switches",
+                "0080_upload_deadline_hits",
+                "0081_layout_sections",
+                "0082_binding_fill",
+                "0083_matter_owners",
+                "0084_case_law_only_rows",
+                "0085_owui_file_names",
             ),
         )
 
@@ -435,12 +459,16 @@ class Converge(unittest.TestCase):
         self.assertIn("\\set pw 'gid''eon-pw'\n", gideon_sql)
         self.assertIn("CREATE ROLE gideon LOGIN PASSWORD :'pw';", gideon_sql)
         self.assertEqual(
-            role_statements[-3],
+            role_statements[-4],
             (admin_statement, "\\set pw 'fixture-sibling-reader-pw'\nCREATE ROLE gideon_ro_sibling LOGIN PASSWORD :'pw';\n"),
         )
         self.assertEqual(
-            role_statements[-2],
+            role_statements[-3],
             (admin_statement, f"CREATE ROLE gideon_retention LOGIN VALID UNTIL '{_PASSWORDLESS_VALID_UNTIL}';\n"),
+        )
+        self.assertEqual(
+            role_statements[-2],
+            (admin_statement, f"CREATE ROLE gideon_owners LOGIN VALID UNTIL '{_PASSWORDLESS_VALID_UNTIL}';\n"),
         )
         self.assertEqual(
             role_statements[-1],
@@ -465,6 +493,7 @@ class Converge(unittest.TestCase):
             (admin_statement, "GRANT pg_monitor TO gideon_ro_metrics;\n"),
             (admin_statement, SESSION_PASSWORD_RESET),
             (admin_statement, RETENTION_PASSWORD_RESET),
+            (admin_statement, OWNERS_PASSWORD_RESET),
             (psql("postgres", "postgres", *QUERY), "SELECT datname FROM pg_database ORDER BY datname;\n"),
             (admin_statement, "CREATE DATABASE openwebui OWNER openwebui;\n"),
             (admin_statement, "CREATE DATABASE gideon OWNER gideon;\n"),
@@ -513,6 +542,7 @@ class Converge(unittest.TestCase):
             (admin_statement, "GRANT pg_monitor TO gideon_ro_metrics;\n"),
             (admin_statement, SESSION_PASSWORD_RESET),
             (admin_statement, RETENTION_PASSWORD_RESET),
+            (admin_statement, OWNERS_PASSWORD_RESET),
             (admin_query, "SELECT datname FROM pg_database ORDER BY datname;\n"),
             (psql("postgres", "openwebui", *STATEMENT), OWUI_LARGE_OBJECT_FENCE),
             (admin_statement, OWUI_CONNECT_GRANT),
@@ -531,7 +561,7 @@ class Converge(unittest.TestCase):
         server.roles.extend((
             "gideon", "gideon_ro_metrics", "gideon_eval", "gideon_worker", "gideon_ro_turn",
             "gideon_ro_session", "gideon_keeper", "gideon_upload", "gideon_ro_sibling", "gideon_retention",
-            OWUI_READER_ROLE,
+            "gideon_owners", OWUI_READER_ROLE,
         ))
         host = FakeHost(server, {**SECRETS, **MIGRATIONS})
         report = converge(host, RENDERED, root=ROOT)
@@ -539,7 +569,7 @@ class Converge(unittest.TestCase):
         self.assertEqual(report.created_roles, ("openwebui", "gideon_audit"))
         self.assertEqual(
             [sql for _, sql in host.calls if sql and sql.startswith("ALTER ROLE")],
-            [SESSION_PASSWORD_RESET, RETENTION_PASSWORD_RESET],
+            [SESSION_PASSWORD_RESET, RETENTION_PASSWORD_RESET, OWNERS_PASSWORD_RESET],
         )
 
     def test_passwordless_role_and_database_access_failures_stop_before_migrations(self) -> None:
@@ -548,6 +578,8 @@ class Converge(unittest.TestCase):
             ("ALTER ROLE gideon_ro_session", "ALTER ROLE gideon_ro_session"),
             ("CREATE ROLE gideon_retention", "CREATE ROLE gideon_retention"),
             ("ALTER ROLE gideon_retention", "ALTER ROLE gideon_retention"),
+            ("CREATE ROLE gideon_owners", "CREATE ROLE gideon_owners"),
+            ("ALTER ROLE gideon_owners", "ALTER ROLE gideon_owners"),
             (OWUI_CONNECT_GRANT, OWUI_CONNECT_GRANT.removesuffix(";\n")),
             (CONNECT_GRANT, CONNECT_GRANT.removesuffix(";\n")),
             (TEMPORARY_GRANT, TEMPORARY_GRANT.removesuffix(";\n")),
@@ -770,6 +802,12 @@ class Converge(unittest.TestCase):
                 "0077_document_members",
                 "0078_binding_reopen",
                 "0079_keeping_switches",
+                "0080_upload_deadline_hits",
+                "0081_layout_sections",
+                "0082_binding_fill",
+                "0083_matter_owners",
+                "0084_case_law_only_rows",
+                "0085_owui_file_names",
             ),
         )
 
@@ -2269,6 +2307,7 @@ class Migration0064(unittest.TestCase):
     """The sibling reads only the corpus, with mixed tables under row security."""
 
     MIXED = ("documents", "sections", "anchors", "chunks")
+    PROFILES = "profile IN ('caselaw', 'authority')"
     CASE_LAW_ONLY = {
         "opinions": "only the case-law ingest writes a row; an upload writes none",
         "section_authors": "only the case-law author pass writes a row; an upload writes none",
@@ -2359,13 +2398,73 @@ class Migration0064(unittest.TestCase):
                 self._assert_policy_state(enabled, policies)
         self._assert_policy_state(enabled, policies)
 
+    def _assert_case_law_only_rows(self, migrations: Mapping[str, str]) -> None:
+        function = "case_law_only_row"
+        definition = (
+            f"CREATE OR REPLACE FUNCTION public.{function}() RETURNS trigger LANGUAGE plpgsql "
+            "SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $function$ "
+            "BEGIN IF NOT EXISTS ( SELECT 1 FROM public.documents "
+            f"WHERE doc_id = NEW.doc_id AND {self.PROFILES} ) THEN "
+            "RAISE EXCEPTION '% requires a caselaw or authority document', TG_TABLE_NAME "
+            "USING ERRCODE = 'PGC01'; END IF; RETURN NEW; END; $function$;"
+        )
+        defined = False
+        bound: set[str] = set()
+        required: set[str] = set()
+        for migration, text in migrations.items():
+            sql = re.sub(r"\s*\.\s*", ".", self._sql(text).replace('"', ""))
+            for match in re.finditer(
+                rf"\b(CREATE(?: OR REPLACE)?|ALTER|DROP) FUNCTION (?:IF EXISTS )?(?:public\.)?{function}\b",
+                sql, re.I,
+            ):
+                detail = f"{migration}: {function}"
+                if match[1].upper() == "ALTER":
+                    owner = f"ALTER FUNCTION public.{function}() OWNER TO gideon;"
+                    self.assertTrue(sql.startswith(owner, match.start()), detail)
+                else:
+                    self.assertTrue(sql.startswith(definition, match.start()), detail)
+                    defined = True
+
+            for relation, operation in re.findall(
+                r"\bALTER TABLE (?:IF EXISTS )?(?:ONLY )?([\w.]+) ([^;]+);", sql, re.I,
+            ):
+                table = relation.lower().removeprefix("public.")
+                if table in self.CASE_LAW_ONLY:
+                    self.assertNotRegex(
+                        operation.upper(),
+                        rf"\b(?:DISABLE|ENABLE (?:REPLICA|ALWAYS)) TRIGGER (?:ALL|USER|{function.upper()})\b",
+                        f"{migration}: {table}",
+                    )
+            for action, events, relation, body in re.findall(
+                rf"\b(CREATE(?: OR REPLACE)?|DROP|ALTER) TRIGGER (?:IF EXISTS )?{function} "
+                r"(?:([^;]+?) )?ON ([\w.]+)([^;]*);", sql, re.I,
+            ):
+                table = relation.lower().removeprefix("public.")
+                if table not in self.CASE_LAW_ONLY:
+                    continue
+                detail = f"{migration}: {table}"
+                if action.upper() == "DROP":
+                    bound.discard(table)
+                else:
+                    self.assertTrue(action.upper().startswith("CREATE"), detail)
+                    self.assertEqual(events, "BEFORE INSERT OR UPDATE OF doc_id", detail)
+                    self.assertEqual(body.strip(), f"FOR EACH ROW EXECUTE FUNCTION public.{function}()", detail)
+                    required.add(table)
+                    bound.add(table)
+            # A drop and recreation may share a transaction.
+            for table in sorted(required - bound):
+                self.fail(f"{migration}: {table}: missing {function} trigger")
+            if bound:
+                self.assertTrue(defined, f"{migration}: missing {function} function")
+        for table in self.CASE_LAW_ONLY:
+            self.assertIn(table, bound, f"{table}: missing {function} trigger")
+
     def _assert_policy_state(self, enabled: set[str], policies: Mapping[str, dict[str, str]]) -> None:
         self.assertEqual(enabled, set(self.MIXED), "Missing row security on mixed tables.")
         for table in self.MIXED:
-            profiles = "profile IN ('caselaw', 'authority')"
-            condition = profiles if table == "documents" else (
+            condition = self.PROFILES if table == "documents" else (
                 f"EXISTS ( SELECT 1 FROM public.documents AS d WHERE d.doc_id = {table}.doc_id "
-                f"AND d.{profiles} )"
+                f"AND d.{self.PROFILES} )"
             )
             self.assertCountEqual(
                 policies[table].values(),
@@ -2403,6 +2502,65 @@ class Migration0064(unittest.TestCase):
         renumbered = {**self.migrations, "fixture.sql": self.migrations["0064_sibling_reader.sql"]}
         self._assert_grants(renumbered)
         self._assert_policies(renumbered)
+
+    def test_case_law_only_rows_survive_a_renumbered_migration(self) -> None:
+        self._assert_case_law_only_rows(self.migrations)
+        renumbered = {**self.migrations, "fixture.sql": self.migrations["0084_case_law_only_rows.sql"]}
+        self._assert_case_law_only_rows(renumbered)
+
+    def test_a_case_law_only_table_without_the_trigger_fails_by_name(self) -> None:
+        migrations = {**self.migrations, "fixture.sql": (
+            "CREATE TABLE fixture_notes (doc_id text REFERENCES public.documents(doc_id)); "
+            "GRANT SELECT ON TABLE fixture_notes TO gideon_ro_sibling;"
+        )}
+        with patch.object(self, "CASE_LAW_ONLY", {"fixture_notes": "fixture", **self.CASE_LAW_ONLY}):
+            self._assert_grants(migrations)
+            with self.assertRaisesRegex(AssertionError, "fixture_notes: missing case_law_only_row trigger"):
+                self._assert_case_law_only_rows(migrations)
+
+    def test_each_unapproved_trigger_change_fails_naming_its_table(self) -> None:
+        stem = "0084_case_law_only_rows.sql"
+        migration = self._sql(self.migrations[stem])
+        for table in self.CASE_LAW_ONLY:
+            trigger = (
+                "CREATE OR REPLACE TRIGGER case_law_only_row "
+                f"BEFORE INSERT OR UPDATE OF doc_id ON public.{table} "
+                "FOR EACH ROW EXECUTE FUNCTION public.case_law_only_row();"
+            )
+            self.assertIn(trigger, migration, table)
+            for sql in (
+                f"DROP TRIGGER case_law_only_row ON public.{table};",
+                f"ALTER TABLE public.{table} DISABLE TRIGGER case_law_only_row;",
+                f"ALTER TABLE {table} DISABLE TRIGGER ALL;",
+                f"ALTER TABLE {table} DISABLE TRIGGER USER;",
+                f"ALTER TABLE {table} ENABLE REPLICA TRIGGER case_law_only_row;",
+                f"ALTER TABLE {table} ENABLE ALWAYS TRIGGER case_law_only_row;",
+                trigger.replace("BEFORE", "AFTER"),
+                trigger.replace("INSERT OR UPDATE OF doc_id", "INSERT"),
+                trigger.replace("UPDATE OF doc_id", "UPDATE"),
+                trigger.replace("FOR EACH ROW", "FOR EACH STATEMENT"),
+                trigger.replace("public.case_law_only_row()", "public.fixture_trigger()"),
+            ):
+                with self.subTest(sql=sql), self.assertRaisesRegex(AssertionError, f"fixture.sql: {table}"):
+                    self._assert_case_law_only_rows({**self.migrations, "fixture.sql": sql})
+            with self.subTest(missing=table), self.assertRaisesRegex(AssertionError, f"{table}: missing"):
+                self._assert_case_law_only_rows({**self.migrations, stem: migration.replace(trigger, "")})
+
+    def test_each_unapproved_function_change_fails_naming_the_function(self) -> None:
+        migration = self._sql(self.migrations["0084_case_law_only_rows.sql"])
+        start = migration.index("CREATE OR REPLACE FUNCTION")
+        definition = migration[start:migration.index("$function$;") + len("$function$;")]
+        for sql in (
+            definition.replace(self.PROFILES, "profile NOT IN ('matter')"),
+            definition.replace(self.PROFILES, "profile <> 'matter'"),
+            definition.replace(self.PROFILES, "profile IN ('caselaw', 'authority', 'fixture')"),
+            definition.replace("SECURITY DEFINER", "SECURITY INVOKER"),
+            "DROP FUNCTION public.case_law_only_row() CASCADE;",
+            "ALTER FUNCTION public.case_law_only_row() OWNER TO fixture_role;",
+            "ALTER FUNCTION public.case_law_only_row() SET search_path = public;",
+        ):
+            with self.subTest(sql=sql), self.assertRaisesRegex(AssertionError, "fixture.sql: case_law_only_row"):
+                self._assert_case_law_only_rows({**self.migrations, "fixture.sql": sql})
 
     def test_each_unapproved_grant_fails_naming_its_target(self) -> None:
         for target, sql in (
@@ -2488,6 +2646,15 @@ class Migration0064(unittest.TestCase):
             for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
                 if isinstance(node, ast.Constant) and isinstance(node.value, str):
                     self.assertNotRegex(node.value.replace('"', ""), copy_from, str(path))
+
+    def test_no_migration_or_product_string_names_session_replication_role(self) -> None:
+        setting = re.compile(r"\bsession_replication_role\b", re.I)
+        for migration, text in self.migrations.items():
+            self.assertNotRegex(text, setting, migration)
+        for path in (ROOT / "gideon").rglob("*.py"):
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                    self.assertNotRegex(node.value, setting, str(path))
 
 
 class Migration0065(unittest.TestCase):
@@ -3829,3 +3996,401 @@ class Migration0079(unittest.TestCase):
             "GRANT USAGE ON SCHEMA public TO gideon_keeper;",
             "GRANT SELECT, INSERT ON TABLE keeping_switches TO gideon_keeper;",
         ])
+
+
+class Migration0080(unittest.TestCase):
+    """Deadline hits belong to the upload close and survive a reopened document."""
+
+    def setUp(self) -> None:
+        text = MIGRATIONS[f"{ROOT}/migrations/0080_upload_deadline_hits.sql"]
+        self.sql = " ".join(re.sub(r"--[^\n]*", "", text).split())
+        self.functions = dict(re.findall(
+            r"CREATE OR REPLACE FUNCTION public\.(\w+)(\(.*?\$function\$;)", self.sql,
+        ))
+
+    def test_hits_keep_only_the_closed_job_time_word_and_count(self) -> None:
+        self.assertTrue(self.sql.startswith(
+            "CREATE TABLE IF NOT EXISTS upload_deadline_hits ( "
+            "id bigint GENERATED ALWAYS AS IDENTITY, at timestamptz NOT NULL, job_id bigint NOT NULL, "
+            "closed_by text NOT NULL CHECK (closed_by IN ('expire', 'start', 'finish')), "
+            "attempts integer NOT NULL CHECK (attempts >= 0), PRIMARY KEY (id, at) ) PARTITION BY RANGE (at);"
+        ))
+
+    def test_only_the_existing_entry_points_and_readers_have_grants(self) -> None:
+        signatures = {
+            "upload_deadline_hits_ensure_partition": "timestamptz",
+            "upload_deadline_hit": "bigint, text, integer, timestamptz",
+            "upload_expire": "text",
+            "upload_start": "text, bigint",
+            "upload_finish_failed": "text, bigint, text, text",
+            "operational_partition_drop": "text, text, uuid, text",
+        }
+        self.assertEqual(self.functions.keys(), signatures.keys())
+        for name, arguments in signatures.items():
+            signature = f"public.{name}({arguments})"
+            self.assertIn("SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp", self.functions[name])
+            self.assertIn(f"ALTER FUNCTION {signature} OWNER TO gideon;", self.sql)
+            self.assertIn(f"REVOKE ALL ON FUNCTION {signature} FROM PUBLIC;", self.sql)
+        self.assertEqual(re.findall(r"\bGRANT [^;]+;", self.sql), [
+            "GRANT SELECT ON TABLE upload_deadline_hits TO gideon_ro_metrics;",
+            "GRANT SELECT ON TABLE upload_deadline_hits TO gideon_ro_session;",
+            "GRANT EXECUTE ON FUNCTION public.upload_expire(text) TO gideon_upload, gideon_worker;",
+            "GRANT EXECUTE ON FUNCTION public.upload_start(text, bigint) TO gideon_worker;",
+            "GRANT EXECUTE ON FUNCTION public.upload_finish_failed(text, bigint, text, text) TO gideon_worker;",
+            "GRANT EXECUTE ON FUNCTION public.operational_partition_drop(text, text, uuid, text) TO gideon_retention;",
+        ])
+
+    def test_month_creation_serializes_before_the_insert(self) -> None:
+        partition = self.functions["upload_deadline_hits_ensure_partition"]
+        for clause in (
+            "SET TimeZone = 'UTC'",
+            "month_start timestamptz := date_trunc('month', moment)",
+            "month_end timestamptz := month_start + interval '1 month'",
+            "partition_name text := format('upload_deadline_hits_%s', to_char(month_start, 'YYYYMM'))",
+            "FOR VALUES FROM (%L) TO (%L)', partition_name, month_start, month_end",
+        ):
+            self.assertIn(clause, partition)
+        self.assertLess(
+            partition.index("PERFORM pg_advisory_xact_lock(hashtextextended(partition_name, 0));"),
+            partition.index("CREATE TABLE IF NOT EXISTS public.%I PARTITION OF public.upload_deadline_hits"),
+        )
+        self.assertIn(
+            "BEGIN PERFORM public.upload_deadline_hits_ensure_partition(p_at); "
+            "INSERT INTO public.upload_deadline_hits (job_id, closed_by, attempts, at) "
+            "VALUES (p_job_id, p_closed_by, p_attempts, p_at); END;",
+            self.functions["upload_deadline_hit"],
+        )
+
+    def test_closes_add_one_call_after_the_deadline_update(self) -> None:
+        previous = MIGRATIONS[f"{ROOT}/migrations/0060_upload_documents.sql"]
+        old = dict(re.findall(r"CREATE FUNCTION (\w+)(\(.*?\$function\$;)", " ".join(previous.split())))
+        self.assertEqual(self.functions["upload_expire"], old["upload_expire"].replace(
+            "RETURNING d.* INTO v_document;",
+            "RETURNING d.* INTO v_document; "
+            "PERFORM public.upload_deadline_hit(v_document.job_id, 'expire', v_document.attempts, v_now);",
+        ))
+        self.assertEqual(self.functions["upload_start"], old["upload_start"].replace(
+            "RETURN 'closed';",
+            "IF v_reason = 'deadline' THEN "
+            "PERFORM public.upload_deadline_hit(p_job_id, 'start', v_document.attempts, v_now); "
+            "END IF; RETURN 'closed';",
+        ))
+        reason = "CASE WHEN v_deadline_at <= v_now THEN 'deadline' ELSE p_reason END"
+        finish = old["upload_finish_failed"].replace(
+            "v_now timestamptz;", "v_attempts integer; v_reason text; v_now timestamptz;",
+        ).replace(
+            "SELECT d.deadline_at INTO v_deadline_at", "SELECT d.deadline_at, d.attempts INTO v_deadline_at, v_attempts",
+        ).replace(reason, "v_reason").replace(
+            "UPDATE public.documents", f"v_reason := {reason}; UPDATE public.documents",
+        ).replace(
+            "RETURN true;",
+            "IF v_reason = 'deadline' THEN "
+            "PERFORM public.upload_deadline_hit(p_job_id, 'finish', v_attempts, v_now); END IF; RETURN true;",
+        )
+        self.assertEqual(self.functions["upload_finish_failed"], finish)
+
+    def test_retention_only_extends_the_array(self) -> None:
+        previous = MIGRATIONS[f"{ROOT}/migrations/0068_operational_partition_drop.sql"]
+        sql = " ".join(re.sub(r"--[^\n]*", "", previous).split())
+        old = sql.split("FUNCTION public.operational_partition_drop", 1)[1].split(" ALTER FUNCTION", 1)[0]
+        self.assertEqual(
+            self.functions["operational_partition_drop"],
+            old.replace("'maintenance_window_events'", "'maintenance_window_events', 'upload_deadline_hits'"),
+        )
+
+    def test_each_statement_can_run_again(self) -> None:
+        statements = re.sub(r"\$function\$.*?\$function\$", "", self.sql).split(";")
+        for statement in statements:
+            if statement.strip():
+                self.assertTrue(statement.strip().startswith((
+                    "CREATE TABLE IF NOT EXISTS ", "CREATE OR REPLACE FUNCTION ", "ALTER FUNCTION ",
+                    "REVOKE ALL ON FUNCTION ", "GRANT ",
+                )), statement)
+
+
+class Migration0081(unittest.TestCase):
+    """PDF uploads widen the section checks without changing the opinion vocabulary."""
+
+    def test_only_the_three_named_checks_are_replaced_in_full(self) -> None:
+        text = MIGRATIONS[f"{ROOT}/migrations/0081_layout_sections.sql"]
+        sql = " ".join(re.sub(r"--[^\n]*", "", text).split())
+        statements = [statement.strip() for statement in sql.split(";") if statement.strip()]
+        additions = set(pdflayout.PDF_SECTION_TYPES) - set(worker.SECTION_TYPES) - set(sheets.UPLOAD_SECTION_TYPES)
+        self.assertEqual(additions, {"body", "caption"})
+        checks = (
+            ("sections", "section_type", "0066_sheet_rows", additions),
+            ("chunks", "section_type", "0066_sheet_rows", additions),
+            ("sections", "typed_by", "0011_sections", {"layout"}),
+        )
+        self.assertEqual(len(statements), len(checks))
+        for statement, (relation, column, stem, extra) in zip(statements, checks, strict=True):
+            with self.subTest(relation=relation, column=column):
+                constraint = f"{relation}_{column}_check"
+                previous = (ROOT / "migrations" / f"{stem}.sql").read_text()
+                old = re.search(rf"{column} IN \(([^)]+)\)", previous)
+                new = re.fullmatch(
+                    rf"ALTER TABLE {relation} DROP CONSTRAINT IF EXISTS {constraint}, "
+                    rf"ADD CONSTRAINT {constraint} CHECK \({column} IN \(([^)]+)\)\)",
+                    statement,
+                )
+                assert old is not None and new is not None
+                before = re.findall(r"'([^']+)'", old[1])
+                self.assertCountEqual(re.findall(r"'([^']+)'", new[1]), [*before, *extra])
+
+
+class Migration0082(unittest.TestCase):
+    def setUp(self) -> None:
+        text = MIGRATIONS[f"{ROOT}/migrations/0082_binding_fill.sql"]
+        self.sql = " ".join(re.sub(r"--[^\n]*", "", text).split())
+
+    def test_fill_locks_the_pair_and_defers_only_indexed_bindings(self) -> None:
+        previous = MIGRATIONS[f"{ROOT}/migrations/0078_binding_reopen.sql"]
+        validation = previous[previous.index("IF p_kb_id IS NULL"):previous.index("IF v_state <>")]
+        self.assertIn(
+            "CREATE OR REPLACE FUNCTION public.binding_fill(p_kb_id text, p_doc_id text) RETURNS text "
+            "LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $function$", self.sql,
+        )
+        self.assertIn(" ".join(validation.split()), self.sql)
+        self.assertIn(f"IF v_state <> '{worker.BINDING_STATES[1]}' THEN RETURN v_state;", self.sql)
+        self.assertNotIn("index_generations", self.sql)
+        self.assertNotIn("UPDATE public.", self.sql)
+        self.assertIn(
+            f"v_task := '{worker.FILL_TASK}'; v_args := jsonb_build_object('kb_id', p_kb_id, 'doc_id', p_doc_id); "
+            "IF EXISTS ( SELECT 1 FROM public.procrastinate_jobs AS j "
+            "WHERE j.status = 'todo' AND j.task_name = v_task AND j.args = v_args ) THEN RETURN 'waiting'; END IF; "
+            "v_job_id := (public.procrastinate_defer_jobs_v1(ARRAY[ "
+            f"ROW('{worker.BINDING_QUEUE}', v_task, {worker.FILL_PRIORITY}, p_doc_id, NULL, v_args, NULL) "
+            "]::public.procrastinate_job_to_defer_v1[]))[1]; IF v_job_id IS NULL THEN RAISE EXCEPTION", self.sql,
+        )
+        self.assertIn("RETURN 'asked';", self.sql)
+
+    def test_switch_asks_are_insert_only_and_keyed_by_promotion(self) -> None:
+        self.assertIn(
+            "CREATE TABLE IF NOT EXISTS binding_switch_asks ( "
+            f"gen_id text NOT NULL CHECK (gen_id ~ '^{worker.MATTERS_GENERATION_PATTERN}$'), "
+            "promoted_at timestamptz NOT NULL, asked_at timestamptz NOT NULL DEFAULT now(), "
+            "PRIMARY KEY (gen_id, promoted_at) );", self.sql,
+        )
+        self.assertNotIn("REFERENCES", self.sql)
+        function = "public.binding_fill(text, text)"
+        self.assertIn(f"ALTER FUNCTION {function} OWNER TO gideon;", self.sql)
+        self.assertIn(f"REVOKE ALL ON FUNCTION {function} FROM PUBLIC;", self.sql)
+        self.assertIn("REVOKE ALL ON TABLE public.binding_switch_asks FROM PUBLIC;", self.sql)
+        self.assertCountEqual(re.findall(r"GRANT [^;]+;", self.sql), [
+            f"GRANT EXECUTE ON FUNCTION {function} TO {worker.WORKER_ROLE};",
+            f"GRANT SELECT, INSERT ON TABLE public.binding_switch_asks TO {worker.WORKER_ROLE};",
+        ])
+
+
+class Migration0083(unittest.TestCase):
+    def setUp(self) -> None:
+        text = MIGRATIONS[f"{ROOT}/migrations/0083_matter_owners.sql"]
+        self.sql = " ".join(re.sub(r"--[^\n]*", "", text).split())
+
+    def test_columns_and_definer_can_be_applied_again(self) -> None:
+        self.assertIn(
+            "ALTER TABLE kb_registry "
+            f"ADD COLUMN IF NOT EXISTS owner_user_id text CHECK (owner_user_id ~ '^{TRIP_CHAT_ID_PATTERN.pattern}$'), "
+            "ADD COLUMN IF NOT EXISTS unowned_since timestamptz "
+            "CHECK (unowned_since IS NULL OR retention_class = 'matter');",
+            self.sql,
+        )
+        self.assertIn(
+            "CREATE OR REPLACE FUNCTION public.matter_owners_record( "
+            "p_run_id uuid, p_release text, p_owners jsonb, p_days integer ) "
+            "RETURNS TABLE (kb_id text, event text, unowned_since timestamptz, expires_at timestamptz) "
+            "LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $function$",
+            self.sql,
+        )
+        self.assertNotRegex(self.sql, r"\bDROP\b|\bDELETE\b")
+
+    def test_passwordless_writer_and_readers_each_have_one_object(self) -> None:
+        role, = (spec for spec in ROLE_SPECS if spec.name == "gideon_owners")
+        self.assertIsNone(role.secret_name)
+        self.assertFalse(role.no_login)
+        self.assertEqual(role.memberships, ())
+        signature = "public.matter_owners_record(uuid, text, jsonb, integer)"
+        self.assertIn(f"ALTER FUNCTION {signature} OWNER TO gideon;", self.sql)
+        self.assertIn(f"REVOKE ALL ON FUNCTION {signature} FROM PUBLIC;", self.sql)
+        self.assertIn("ALTER VIEW public.unowned_matters OWNER TO gideon;", self.sql)
+        self.assertEqual(re.findall(r"\bGRANT [^;]+;", self.sql), [
+            f"GRANT EXECUTE ON FUNCTION {signature} TO {role.name};",
+            f"GRANT USAGE ON SCHEMA public TO {role.name};",
+            "GRANT SELECT ON TABLE public.unowned_matters TO gideon_ro_metrics, gideon_ro_session;",
+        ])
+        # The push smoke's installed release may predate the role (run 51948294734).
+        self.assertIn(
+            "DO $owners$ BEGIN "
+            f"IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = '{role.name}') THEN "
+            f"GRANT EXECUTE ON FUNCTION {signature} TO {role.name}; "
+            f"GRANT USAGE ON SCHEMA public TO {role.name}; "
+            "END IF; END; $owners$;",
+            self.sql,
+        )
+
+    def test_validation_precedes_locks_and_each_change_is_audited_before_return(self) -> None:
+        body = self.sql.split("$function$")[1]
+        before, after = body.split("PERFORM public.audit_log_ensure_partition(now());")
+        self.assertNotRegex(before, r"\b(?:INSERT|UPDATE|DELETE)\b")
+        for clause in (
+            "p_run_id IS NULL", "p_release IS NULL", "p_days NOT BETWEEN 1 AND 3650",
+            "jsonb_typeof(p_owners) IS DISTINCT FROM 'array'",
+            "GROUP BY item->>'kb_id' HAVING count(*) > 1",
+        ):
+            self.assertIn(clause, before)
+        self.assertIn(
+            "ON o.kb_id = k.kb_id WHERE k.retention_class = 'matter' ORDER BY k.kb_id FOR UPDATE OF k",
+            after,
+        )
+        events = after.split("RETURN NEXT;")
+        self.assertEqual(len(events), 4)
+        for block, kind in zip(events[:3], ("matter_owner_changed", "matter_unowned", "matter_unowned_ended"), strict=True):
+            self.assertIn(
+                f"event := '{kind}'; INSERT INTO public.audit_log (run_id, kind, user_id, kb_ids, release, detail) "
+                "VALUES (p_run_id, event, reading.owner_user_id, ARRAY[kb_id], p_release,",
+                block,
+            )
+        self.assertIn("reading.prior_owner IS NOT NULL AND reading.prior_owner <> reading.owner_user_id", events[0])
+        self.assertIn("IF reading.unowned AND unowned_since IS NULL THEN", events[1])
+        self.assertIn("expires_at := unowned_since + make_interval(days => p_days)", events[1])
+        self.assertIn("ELSIF NOT reading.unowned AND unowned_since IS NOT NULL THEN", events[2])
+        self.assertIn("CASE WHEN changed THEN 'reassigned' ELSE 'restored' END", events[2])
+        self.assertIn("unowned_since := NULL; expires_at := NULL;", events[3])
+        self.assertIn("WHERE k.kb_id = reading.kb_id;", events[3])
+
+    def test_view_counts_bindings_only_for_marked_matters(self) -> None:
+        self.assertIn(
+            "CREATE OR REPLACE VIEW public.unowned_matters AS "
+            "SELECT k.kb_id, k.owner_user_id, k.unowned_since, k.expires_at, count(*) AS binding_count "
+            "FROM public.kb_registry AS k JOIN public.kb_documents AS d ON d.kb_id = k.kb_id "
+            "WHERE k.retention_class = 'matter' AND k.unowned_since IS NOT NULL GROUP BY k.kb_id;",
+            self.sql,
+        )
+
+
+class Migration0084(unittest.TestCase):
+    """The original five case-law tables share a row trigger and a final check."""
+
+    TABLES = ("opinions", "section_authors", "section_forms", "citations", "citation_signals")
+
+    def setUp(self) -> None:
+        self.sql = Migration0064._sql(MIGRATIONS[f"{ROOT}/migrations/0084_case_law_only_rows.sql"])
+        self.before_check, marker, self.check = self.sql.partition(" DO $check$ ")
+        self.assertTrue(marker)
+        self.assertRegex(self.check, r"^[^$]+ END; \$check\$;$")
+
+    def test_every_statement_converges_under_a_new_stem(self) -> None:
+        self.assertNotRegex(self.sql, r"(?i)\b(?:DROP TRIGGER|GRANT)\b")
+        header, body = self.before_check.split(" AS $function$ ")
+        self.assertEqual(header.split("; "), [
+            "SET LOCAL lock_timeout = '5s'",
+            "CREATE OR REPLACE FUNCTION public.case_law_only_row() RETURNS trigger LANGUAGE plpgsql "
+            "SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp",
+        ])
+        _, statements = body.split("$function$; ")
+        owner, revoke, *triggers = statements.removesuffix(";").split("; ")
+        self.assertEqual(owner, "ALTER FUNCTION public.case_law_only_row() OWNER TO gideon")
+        self.assertEqual(revoke, "REVOKE ALL ON FUNCTION public.case_law_only_row() FROM PUBLIC")
+        self.assertCountEqual(triggers, [
+            "CREATE OR REPLACE TRIGGER case_law_only_row "
+            f"BEFORE INSERT OR UPDATE OF doc_id ON public.{table} "
+            "FOR EACH ROW EXECUTE FUNCTION public.case_law_only_row()"
+            for table in self.TABLES
+        ])
+        self.assertNotRegex(self.check, r"(?i)\b(?:INSERT|UPDATE|DELETE|MERGE|CREATE|ALTER|DROP|EXECUTE|CALL)\b")
+
+    def test_refusals_name_only_the_table_or_affected_counts(self) -> None:
+        messages = re.findall(r"RAISE EXCEPTION (.*?) USING ERRCODE = '(\w+)';", self.sql)
+        self.assertEqual(len(messages), 2)
+        refusal, standing = messages
+        self.assertEqual(refusal, ("'% requires a caselaw or authority document', TG_TABLE_NAME", "PGC01"))
+        self.assertEqual(standing[1], "PGC02")
+        self.assertEqual(standing[0].count("%"), 1)
+        self.assertTrue(standing[0].endswith("', affected_tables"))
+        self.assertIn("No row was changed.", standing[0])
+        self.assertIn("The developer must trace these rows before applying the release.", standing[0])
+        for message, _ in messages:
+            self.assertNotRegex(message, r"(?i)\b(?:NEW|doc_id)\b")
+
+    def test_the_last_block_counts_documents_once_per_affected_table(self) -> None:
+        self.assertIn(f"WHERE (d.{Migration0064.PROFILES}) IS NOT TRUE", self.check)
+        counts = re.findall(
+            r"SELECT '(\w+)', count\(\*\) FROM outside_list AS d "
+            r"WHERE EXISTS \(SELECT 1 FROM public\.(\w+) AS t WHERE t.doc_id = d.doc_id\)", self.check,
+        )
+        self.assertCountEqual(counts, [(table, table) for table in self.TABLES])
+        self.assertIn(
+            "SELECT string_agg(table_name || ' ' || documents, ', ' ORDER BY table_name) "
+            "INTO affected_tables FROM counts AS c(table_name, documents) WHERE documents > 0; "
+            "IF affected_tables IS NOT NULL THEN RAISE EXCEPTION", self.check,
+        )
+
+
+class Migration0085(unittest.TestCase):
+    """The upload hook and the turn reader share only an agreed file name."""
+
+    def setUp(self) -> None:
+        text = MIGRATIONS[f"{ROOT}/migrations/0085_owui_file_names.sql"]
+        self.sql = " ".join(re.sub(r"--[^\n]*", "", text).split())
+
+    def test_column_and_open_accept_the_same_name_range_as_the_hook(self) -> None:
+        self.assertIn("ALTER TABLE owui_files ADD COLUMN IF NOT EXISTS name text;", self.sql)
+        # PostgreSQL text excludes NUL. Compare both SQL sites with the hook on C0, DEL, C1 and their neighbours.
+        controls = r"[\u0001-\u001f\u007f-\u009f]"
+        prefix = b"abcdef01-2345-4678-9abc-def012345678_"
+        for point in (*range(1, 0xa1), 0x2028):
+            with self.subTest(point=point):
+                char = chr(point)
+                _, name = process._file_id([(b"x-filename", prefix + f"a{char}b".encode())])
+                self.assertEqual(name is None, re.fullmatch(controls, char) is not None)
+        self.assertIn(
+            f"CHECK ( char_length(name) BETWEEN 1 AND {process.FILE_NAME_LIMIT} AND name = btrim(name) AND name !~ '{controls}' );",
+            self.sql,
+        )
+        self.assertIn(
+            f"IF p_name IS NOT NULL AND ( char_length(p_name) NOT BETWEEN 1 AND {process.FILE_NAME_LIMIT} "
+            f"OR p_name <> btrim(p_name) OR p_name ~ '{controls}' ) THEN RAISE EXCEPTION 'invalid upload file name';",
+            self.sql,
+        )
+
+    def test_open_inserts_once_and_the_old_signature_supplies_null(self) -> None:
+        self.assertIn(
+            "FUNCTION public.upload_open_file( p_sha256 text, p_deadline_seconds integer, p_file_id text, p_name text )",
+            self.sql,
+        )
+        self.assertIn(
+            "INSERT INTO public.owui_files (file_id, doc_id, name) SELECT p_file_id, d.doc_id, p_name "
+            "FROM public.documents AS d WHERE d.doc_id = v_open.doc_id AND d.profile = 'matter' "
+            "ON CONFLICT (file_id) DO NOTHING;", self.sql,
+        )
+        self.assertIn("SELECT * FROM public.upload_open_file(p_sha256, p_deadline_seconds, p_file_id, NULL);", self.sql)
+
+    def test_only_agreed_names_with_a_live_learned_binding_are_returned(self) -> None:
+        self.assertIn(
+            "FUNCTION public.matter_document_names(p_kb_ids text[], p_doc_ids text[]) RETURNS TABLE (doc_id text, name text)",
+            self.sql,
+        )
+        self.assertIn("WHERE d.profile = 'matter' AND d.doc_id = ANY(p_doc_ids)", self.sql)
+        # Every asked document needs a live granted binding; its name needs a learned one and agreeing files.
+        self.assertIn(
+            "AND EXISTS ( SELECT 1 FROM public.kb_documents AS b WHERE b.doc_id = d.doc_id "
+            "AND b.kb_id = ANY(p_kb_ids) AND b.state <> 'removing' ); $function$;", self.sql,
+        )
+        self.assertIn(
+            "CASE WHEN f.files > 0 AND f.named = f.files AND f.names = 1 AND EXISTS ( SELECT 1 FROM public.kb_documents AS b "
+            "WHERE b.doc_id = d.doc_id AND b.kb_id = ANY(p_kb_ids) AND b.learned AND b.state <> 'removing' ) THEN f.name END",
+            self.sql,
+        )
+
+    def test_only_the_hook_opens_and_only_the_turn_reader_reads_names(self) -> None:
+        self.assertIn("REVOKE SELECT ON TABLE public.owui_files FROM gideon_worker;", self.sql)
+        grants = ["GRANT SELECT (file_id, doc_id, seen_at) ON TABLE public.owui_files TO gideon_worker;"]
+        for signature, role in (
+            ("public.upload_open_file(text, integer, text, text)", api.UPLOAD_ROLE),
+            ("public.upload_open_file(text, integer, text)", api.UPLOAD_ROLE),
+            ("public.matter_document_names(text[], text[])", "gideon_ro_turn"),
+        ):
+            self.assertIn(f"ALTER FUNCTION {signature} OWNER TO gideon;", self.sql)
+            self.assertIn(f"REVOKE ALL ON FUNCTION {signature} FROM PUBLIC;", self.sql)
+            grants.append(f"GRANT EXECUTE ON FUNCTION {signature} TO {role};")
+        self.assertEqual(re.findall(r"GRANT [^;]+;", self.sql), grants)

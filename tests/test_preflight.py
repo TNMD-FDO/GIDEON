@@ -30,6 +30,7 @@ from gideon.host.preflight import ObservedRow, run_preflight
 from gideon.host.render.services.prometheus import PROMETHEUS_LOOPBACK_ADDRESS
 from gideon.host.site import load_site
 from gideon.host.steps import CheckResult, Disposition, ProvisionContext, Step
+from gideon.host.steps.runnerdaemon import SUBID_FILES
 from gideon.host.sysio import Command, PathLike
 
 SITE_PATH = "/etc/gideon/site.yaml"
@@ -98,6 +99,8 @@ class FakeHost:
             raise self.read_errors[key]
         if key in self.files:
             return self.files[key]
+        if key in SUBID_FILES:
+            raise FileNotFoundError(key)
         return Path(key).read_text()
 
     def read_bytes(self, path: PathLike) -> bytes:
@@ -128,6 +131,14 @@ class FakeHost:
 
     def unlink(self, path: PathLike, *, missing_ok: bool = False) -> None:
         del path, missing_ok
+
+    def lstat(self, path: PathLike) -> os.stat_result:
+        key = os.fspath(path)
+        if key in {"/data", "/etc/gideon"}:
+            return os.stat_result((0o40755, 1, 0, 1, 0, 0, 0, 0, 0, 0))
+        if key in self.files:
+            return os.stat_result((0o100644, 1, 0, 1, 0, 0, 0, 0, 0, 0))
+        raise FileNotFoundError(key)
 
     def stat(self, path: PathLike) -> os.stat_result:
         return os.stat(path)

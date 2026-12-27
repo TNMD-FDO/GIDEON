@@ -4,6 +4,7 @@ import argparse
 import os
 import sys
 from collections.abc import Callable
+from pathlib import Path
 
 from gideon.host import (
     alerts,
@@ -237,7 +238,11 @@ def run_index_promote(args: argparse.Namespace, *, run_gates: Callable[..., int]
 
 
 def run_index_retire(args: argparse.Namespace) -> int:
-    return _guarded("index retire", retire.run_index_retire, args)
+    return _guarded(
+        "index retire",
+        lambda args: retire.run_index_retire(args, checkout=Path(__file__).parents[2], site_path="/etc/gideon/site.yaml"),
+        args,
+    )
 
 
 def run_index_report(args: argparse.Namespace) -> int:

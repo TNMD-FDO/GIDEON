@@ -1,0 +1,14 @@
+[Unit]
+Description=Record the count of firing GIDEON pages
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/gideon
+# Disable bytecode writes so the minute run leaves no root-owned __pycache__ directories.
+ExecStart=/usr/bin/python3 -B -m gideon status --record
+TimeoutStartSec=45
+StandardOutput=journal
+StandardError=journal

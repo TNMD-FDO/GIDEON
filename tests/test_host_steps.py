@@ -29,7 +29,14 @@ from unittest.mock import patch
 
 import yaml  # type: ignore[import-untyped]
 
-from gideon.host import dockerdaemon, releasetag, report, sessionadapter, sessionhook
+from gideon.host import (
+    backupset,
+    dockerdaemon,
+    releasetag,
+    report,
+    sessionadapter,
+    sessionhook,
+)
 from gideon.host.checks import format_gb
 from gideon.host.cotenants import (
     DOCKER_ACTIVE_ARGV,
@@ -50,6 +57,7 @@ from gideon.host.render.opensearch import (
     OPENSEARCH_SNAPSHOTS_ROOT,
     OPENSEARCH_UID,
 )
+from gideon.host.render.owui import OWUI_DATA_DIR
 from gideon.host.render.qdrant import QDRANT_DATA_ROOT, QDRANT_SNAPSHOTS_ROOT
 from gideon.host.report import Problem
 from gideon.host.site import SiteConfig, load_site, load_site_text
@@ -172,6 +180,7 @@ from gideon.host.steps.nvidia import (
 from gideon.host.steps.platform import PlatformStep
 from gideon.host.steps.proxy import EgressProxyStep
 from gideon.host.steps.services import (
+    _RUNNER_EXTRACT_PENDING,
     _RUNNER_FRESH_TOKEN_FIX,
     _RUNNER_REREGISTERED_ANNOUNCEMENT,
     _RUNNER_TOKEN_VARIABLE,
@@ -184,6 +193,7 @@ from gideon.host.steps.services import (
     GhRunnerStep,
     KvmStep,
     RegistryStep,
+    _runner_unit_text,
     acceptance_image_path,
     mask_wrapper_text,
     smoke_wrapper_text,
@@ -191,6 +201,8 @@ from gideon.host.steps.services import (
 from gideon.host.steps.session import (
     _DROP_IN,
     _HOOK_TIMEOUT,
+    _PROOF_CALLS,
+    _PROOF_SERVER,
     MANAGED_MARKER,
     SessionHookStep,
     codex_requirements,
@@ -308,6 +320,9 @@ class FakeHost:
                 return
             raise FileNotFoundError(key)
         del self.files[key]
+
+    def lstat(self, path: PathLike) -> os.stat_result:
+        return self.stat(path)
 
     def stat(self, path: PathLike) -> os.stat_result:
         key = os.fspath(path)
@@ -582,7 +597,7 @@ class RegistryContract(unittest.TestCase):
             [step.name for step in STEPS[:5]],
             ["platform", "wait-online", "egress-proxy", "host-tools", "gideon-command"],
         )
-        self.assertEqual(len(STEPS), 26)
+        self.assertEqual(len(STEPS), 27)
         self.assertEqual(
             {step.name for step in STEPS if step.gpu_host_only},
             {"nvidia-driver", "nvidia-toolkit"},
@@ -601,7 +616,7 @@ class RegistryContract(unittest.TestCase):
         self.assertEqual(ordered_names[ordered_names.index("archive-tools") + 1], "session-hook")
         self.assertEqual(ordered_names[ordered_names.index("session-hook") + 1], "dev-wrappers")
         self.assertEqual(ordered_names[ordered_names.index("dev-wrappers") + 1], "dev-account")
-        self.assertEqual(ordered_names[-1], "dev-account")
+        self.assertEqual(ordered_names[-1], "roots-wall")
 
 
 class PlatformStepTests(unittest.TestCase):
@@ -1696,10 +1711,26 @@ class DiskLayoutStepTests(unittest.TestCase):
             str(DATA_MOUNT / directory.relative_path): (directory.owner, directory.mode)
             for directory in _DATA_DIRS
         }
-        for path in (DRILL_ROOT, CI_ROOT):
-            with self.subTest(path=path):
-                self.assertEqual(layout[path], ("root", 0o755))
+        self.assertEqual(layout[DRILL_ROOT], ("root", 0o700))
+        self.assertEqual(layout[CI_ROOT], ("root", 0o755))
         self.assertEqual(_owner_ids(_GIDEON_UID, _GIDEON_GID)["root"], (0, 0))
+
+    def test_frontend_is_root_owned_and_staging_keeps_its_owner(self) -> None:
+        self.assertEqual(data_directory_permissions(OWUI_DATA_DIR), (0, 0, 0o700))
+        ids = (_GIDEON_UID, _GIDEON_GID)
+        self.assertEqual(data_directory_permissions(backupset.STAGING, gideon_ids=ids), (*ids, 0o750))
+
+    def test_existing_root_owned_frontend_is_closed_without_announcing_an_owner_change(self) -> None:
+        host = mounted_disk_host("/dev/office-data", "xfs", data_volume_floor_bytes())
+        populate_data_directories(host)
+        host.stats[OWUI_DATA_DIR] = directory_stat(0o755)
+        step = DiskLayoutStep()
+        ctx = context(host)
+        drift = step.check(ctx)
+        self.assertEqual(drift.disposition, Disposition.DRIFT)
+        self.assertEqual(drift.detail, f"directory {OWUI_DATA_DIR} mode is not 0700")
+        self.assertIsNone(step.apply(ctx))
+        self.assertIn(("chmod", (OWUI_DATA_DIR, 0o700)), host.calls)
 
     def test_data_directories_are_top_level_in_layout_order(self) -> None:
         names = data_directories()
@@ -1950,7 +1981,8 @@ class DiskLayoutStepTests(unittest.TestCase):
         host = mounted_disk_host("/dev/office-data", "xfs", data_volume_floor_bytes())
         populate_data_directories(host)
         for path in (DRILL_ROOT, CI_ROOT):
-            host.stats[path] = directory_stat(0o755, _GIDEON_UID, _GIDEON_GID)
+            _, _, mode = data_directory_permissions(path)
+            host.stats[path] = directory_stat(mode, _GIDEON_UID, _GIDEON_GID)
         step = DiskLayoutStep()
         ctx = context(host)
 
@@ -2340,12 +2372,13 @@ class DiskLayoutStepTests(unittest.TestCase):
                 "work",
                 "models",
                 "registry",
-                "backup-staging",
                 "acceptance",
                 "observability",
             )
         }
-        stats[DRILL_ROOT] = directory_stat(0o755)
+        stats[OWUI_DATA_DIR] = directory_stat(0o700)
+        stats[backupset.STAGING] = directory_stat(0o750, _GIDEON_UID, _GIDEON_GID)
+        stats[DRILL_ROOT] = directory_stat(0o700)
         stats[CI_ROOT] = directory_stat(0o755)
         stats["/data/bulk/cas"] = os.stat_result(
             (0o42770, 0, 0, 0, 998, 998, 0, 0, 0, 0, 0)
@@ -2474,28 +2507,31 @@ class DiskLayoutStepTests(unittest.TestCase):
         host.stats[OPENSEARCH_SNAPSHOTS_ROOT] = correct_opensearch_snapshots
         cas_path = "/data/bulk/cas"
         bulk_chown = host.calls.index(("chown", ("/data/bulk", 998, 998)))
+        snapshots_path = str(worker.SNAPSHOTS_ROOT)
         self.assertEqual(
-            host.calls[bulk_chown + 1 : bulk_chown + 4],
+            host.calls[bulk_chown + 1 : bulk_chown + 7],
             [
+                ("mkdir", (OWUI_DATA_DIR, 0o700, False, True)),
+                ("chmod", (OWUI_DATA_DIR, 0o700)),
+                ("chown", (OWUI_DATA_DIR, 0, 0)),
                 ("mkdir", (cas_path, 0o2770, False, True)),
                 ("chmod", (cas_path, 0o2770)),
                 ("chown", (cas_path, 998, 998)),
             ],
         )
-        snapshots_path = str(worker.SNAPSHOTS_ROOT)
-        work_path = str(worker.WORK_ROOT)
-        self.assertIn(
-            ("mkdir", (work_path, worker.DIR_MODE, False, True)), host.calls,
-        )
-        self.assertIn(("chmod", (work_path, worker.DIR_MODE)), host.calls)
         self.assertEqual(
-            host.calls[bulk_chown + 4 : bulk_chown + 7],
+            host.calls[bulk_chown + 7 : bulk_chown + 10],
             [
                 ("mkdir", (snapshots_path, worker.DIR_MODE, False, True)),
                 ("chmod", (snapshots_path, worker.DIR_MODE)),
                 ("chown", (snapshots_path, 998, 998)),
             ],
         )
+        work_path = str(worker.WORK_ROOT)
+        self.assertIn(
+            ("mkdir", (work_path, worker.DIR_MODE, False, True)), host.calls,
+        )
+        self.assertIn(("chmod", (work_path, worker.DIR_MODE)), host.calls)
         correct_cas = host.stats.pop(cas_path)
         missing_cas = step.check(context(host))
         self.assertEqual(missing_cas.disposition, Disposition.DRIFT)
@@ -2541,7 +2577,7 @@ class DiskLayoutStepTests(unittest.TestCase):
             host.calls,
         )
 
-        with patch.dict(host.stats, {DRILL_ROOT: directory_stat(0o755, 0, _GIDEON_GID)}):
+        with patch.dict(host.stats, {DRILL_ROOT: directory_stat(0o700, 0, _GIDEON_GID)}):
             self.assertEqual(
                 step.apply(context(host)),
                 f"Re-owned {DRILL_ROOT} to root (previously 0:{_GIDEON_GID})",
@@ -7336,11 +7372,33 @@ class SessionHookStepTests(unittest.TestCase):
     MODES = {
         PROGRAM: 0o755, ADAPTER: 0o755, PLUGIN: 0o644, SETTINGS: 0o644, REQUIREMENTS: 0o644, OPENCODE_CONFIG: 0o644,
     }
-    PROOFS = ((ADAPTER, "codex"), (ADAPTER, "opencode"))
-    REFUSAL = f"{sessionhook.HOOK_IDENTIFIER} (data-path): fictitious refusal\n"
+    PROOFS = ((ADAPTER, "codex"), (ADAPTER, "opencode"), (ADAPTER, "codex"), (ADAPTER, "codex"))
 
-    def proof_result(self, proof: tuple[str, ...]) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(list(proof), 2, "", self.REFUSAL)
+    class ProofHost(FakeHost):
+        failure: subprocess.CompletedProcess[str] | Exception | None = None
+        failing_tool: str | None = None
+
+        def run(
+            self, argv: Command, *, check: bool = False, input: str | None = None,
+            cwd: PathLike | None = None, env: Mapping[str, str] | None = None,
+            timeout: float | None = None, passthrough: bool = False,
+        ) -> subprocess.CompletedProcess[str]:
+            assert input is not None
+            payload = json.loads(input)
+            tool = payload.get("tool_name", payload.get("tool"))
+            rule = "data-path" if tool in ("Bash", "shell") else "mcp-server"
+            refusal = f"{sessionhook.HOOK_IDENTIFIER} ({rule}): fictitious refusal\n"
+            failure = self.failure if tool == self.failing_tool else None
+            self.commands[tuple(argv)] = (
+                failure if isinstance(failure, subprocess.CompletedProcess)
+                else subprocess.CompletedProcess(list(argv), 2, "", refusal)
+            )
+            result = super().run(
+                argv, check=check, input=input, cwd=cwd, env=env, timeout=timeout, passthrough=passthrough,
+            )
+            if isinstance(failure, Exception):
+                raise failure
+            return result
 
     def stale_content(self, path: str) -> str:
         if path == self.REQUIREMENTS:
@@ -7349,9 +7407,8 @@ class SessionHookStepTests(unittest.TestCase):
             return f"// {MANAGED_MARKER}\n// fictitious stale content\n"
         return "fictitious stale content\n"
 
-    def installed_host(self) -> FakeHost:
-        return FakeHost(
-            commands={proof: self.proof_result(proof) for proof in self.PROOFS},
+    def installed_host(self) -> ProofHost:
+        return self.ProofHost(
             files={
                 self.PROGRAM: self.SOURCE, self.ADAPTER: self.ADAPTER_SOURCE, self.PLUGIN: self.PLUGIN_SOURCE,
                 self.SETTINGS: _DROP_IN, self.REQUIREMENTS: codex_requirements(), self.OPENCODE_CONFIG: opencode_config(),
@@ -7386,49 +7443,59 @@ class SessionHookStepTests(unittest.TestCase):
             ("read_text", self.OPENCODE_CONFIG), ("stat", self.OPENCODE_CONFIG),
             *(("run", (proof, False)) for proof in self.PROOFS),
         ])
-        for proof, invocation in zip(self.PROOFS, run.call_args_list, strict=True):
-            self.assertEqual(invocation.args, (list(proof),))
-            self.assertEqual(invocation.kwargs["timeout"], _HOOK_TIMEOUT)
-        payload = json.loads(run.call_args_list[0].kwargs["input"])
-        session_id = payload["session_id"]
+        self.assertIn("every adapter proof passed", result.detail)
+        for proof, (args, kwargs) in zip(self.PROOFS, run.call_args_list, strict=True):
+            self.assertEqual(args, (list(proof),))
+            self.assertEqual(kwargs["timeout"], _HOOK_TIMEOUT)
+        calls = [json.loads(kwargs["input"]) for _, kwargs in run.call_args_list]
         for key in ("session_id", "turn_id"):
-            value = payload.pop(key)
-            self.assertIsInstance(value, str)
-            self.assertTrue(value)
-        self.assertEqual(payload, {
-            "hook_event_name": "PreToolUse", "tool_name": "Bash", "cwd": "/",
-            "tool_input": {"command": f"stat {sessionhook.DRILL_ROOT}"},
-        })
-        self.assertEqual(json.loads(run.call_args_list[1].kwargs["input"]), {
-            "tool": "shell", "input": {"command": f"stat {sessionhook.DRILL_ROOT}"},
-            "sessionID": session_id, "directory": "/",
-        })
+            self.assertIsInstance(calls[0][key], str)
+            self.assertTrue(calls[0][key])
+        self.assertEqual(calls, self.proof_calls(calls[0]["session_id"], calls[0]["turn_id"]))
+
+    def proof_calls(self, session_id: str, turn_id: str) -> list[dict[str, object]]:
+        codex = {"session_id": session_id, "turn_id": turn_id, "hook_event_name": "PreToolUse", "cwd": "/"}
+        command = {"command": f"stat {sessionhook.DRILL_ROOT}"}
+        return [
+            {**codex, "tool_name": "Bash", "tool_input": command},
+            {"tool": "shell", "input": command, "sessionID": session_id, "directory": "/"},
+            {**codex, "tool_name": f"mcp__{_PROOF_SERVER}__lookup", "tool_input": {}},
+            {**codex, "tool_name": "ReadMcpResourceTool", "tool_input": {}},
+        ]
 
     def test_proof_failures_are_unfixable_without_echoing_the_call(self) -> None:
-        call_text = f"stat {sessionhook.DRILL_ROOT}"
         for index, proof in enumerate(self.PROOFS):
+            _, payload, rule = _PROOF_CALLS[index]
+            tool = str(payload.get("tool_name", payload.get("tool")))
+            call_text = json.dumps(payload)
+            wrong = "data-path" if rule == "mcp-server" else "own-files"
+            refusal = f"{sessionhook.HOOK_IDENTIFIER} ({rule}): {call_text}"
             for detail, outcome in (
                 ("answered the call", subprocess.CompletedProcess(list(proof), 0, call_text, "")),
                 ("wrong refusal rule", subprocess.CompletedProcess(
-                    list(proof), 2, "", f"{sessionhook.HOOK_IDENTIFIER} (own-files): {call_text}",
+                    list(proof), 2, "", f"{sessionhook.HOOK_IDENTIFIER} ({wrong}): {call_text}",
                 )),
                 ("exited 1", subprocess.CompletedProcess(list(proof), 1, "", call_text)),
                 ("exited -9", subprocess.CompletedProcess(list(proof), -9, "", "")),
-                ("wrote to stdout", subprocess.CompletedProcess(list(proof), 2, call_text, self.REFUSAL)),
+                ("wrote to stdout", subprocess.CompletedProcess(list(proof), 2, call_text, refusal)),
                 ("wrong refusal rule", subprocess.CompletedProcess(list(proof), 2, "", "")),
                 ("timed out", subprocess.TimeoutExpired(list(proof), _HOOK_TIMEOUT, output=call_text)),
                 ("could not run", OSError(call_text)),
                 ("could not run", subprocess.CalledProcessError(1, list(proof), output=call_text)),
             ):
-                with self.subTest(word=proof[1], detail=detail):
+                with self.subTest(tool=tool, detail=detail):
                     host = self.installed_host()
-                    outcomes = [self.proof_result(previous) for previous in self.PROOFS[:index]] + [outcome]
-                    with patch.object(host, "run", side_effect=outcomes) as run:
+                    host.failing_tool = tool
+                    host.failure = outcome
+                    with patch.object(host, "run", wraps=host.run) as run:
                         result = SessionHookStep().check(context(host, no_site=True))
                     self.assertEqual([invocation.args for invocation in run.call_args_list],
                                      [(list(previous),) for previous in self.PROOFS[:index + 1]])
                     self.assertEqual(result.disposition, Disposition.UNFIXABLE)
                     self.assertIn(proof[1], result.detail)
+                    self.assertIn(rule, result.detail)
+                    self.assertNotIn(tool, result.detail)
+                    self.assertNotIn(call_text, result.detail)
                     self.assertIn(detail, result.detail)
                     self.assertNotIn(sessionhook.DRILL_ROOT, result.detail)
                     self.assertIn("Repair the installed session adapter or hook", result.fix)
@@ -7589,8 +7656,12 @@ class SessionHookStepTests(unittest.TestCase):
                 self.assertFalse(host.runs)
 
     def test_apply_installs_programs_before_documents_and_then_proves(self) -> None:
-        host = FakeHost(commands={proof: self.proof_result(proof) for proof in self.PROOFS})
-        announcement = SessionHookStep().apply(context(host, no_site=True))
+        host = self.ProofHost()
+        with patch.object(host, "run", wraps=host.run) as run:
+            announcement = SessionHookStep().apply(context(host, no_site=True))
+        self.assertEqual([invocation.args for invocation in run.call_args_list], [(list(proof),) for proof in self.PROOFS])
+        calls = [json.loads(invocation.kwargs["input"]) for invocation in run.call_args_list]
+        self.assertEqual(calls, self.proof_calls(calls[0]["session_id"], calls[0]["turn_id"]))
         self.assertEqual(host.files[self.PROGRAM], self.SOURCE)
         self.assertEqual(host.files[self.ADAPTER], self.ADAPTER_SOURCE)
         self.assertEqual(host.files[self.PLUGIN], self.PLUGIN_SOURCE)
@@ -7679,11 +7750,14 @@ class SessionHookStepTests(unittest.TestCase):
                 ctx = context(host, no_site=True)
                 self.assertEqual(step.check(ctx).disposition, Disposition.CONVERGED)
                 host.files[self.ADAPTER] = self.stale_content(self.ADAPTER)
-                host.commands[proof] = completed(proof)
+                _, payload, rule = _PROOF_CALLS[index]
+                host.failing_tool = str(payload.get("tool_name", payload.get("tool")))
+                host.failure = completed(proof)
                 host.calls.clear()
                 with self.assertRaises(StepFailure) as refused:
                     step.apply(ctx)
                 self.assertIn(proof[1], refused.exception.detail)
+                self.assertIn(rule, refused.exception.detail)
                 self.assertIn("answered the call", refused.exception.detail)
                 self.assertIn("re-run provision", refused.exception.fix)
                 self.assertEqual(host.files[self.ADAPTER], self.ADAPTER_SOURCE)
@@ -8074,7 +8148,17 @@ def runner_settings_fixture(which: bool | str) -> str:
     return (RUNNER_FIXTURES / name).read_bytes().decode("utf-8")
 
 
-RUNNER_REMOVE_ARGV = ("runuser", "-u", "gh-runner", "--", "./config.sh", "remove", "--local")
+RUNNER_AS_USER = ("runuser", "-u", "gh-runner", "--")
+RUNNER_REMOVE_ARGV = (*RUNNER_AS_USER, "./config.sh", "remove", "--local")
+RUNNER_TAR = (*RUNNER_AS_USER, "tar", "-xzf")
+RUNNER_COPY = (*RUNNER_AS_USER, "cp", "--", "bin/runsvc.sh", "runsvc.sh")
+RUNNER_RELEASE_WRAPPER = "example release wrapper\n"
+RUNNER_TOUCH = (*RUNNER_AS_USER, "touch", "--", _RUNNER_EXTRACT_PENDING)
+RUNNER_CLEAR = (*RUNNER_AS_USER, "rm", "-f", "--", _RUNNER_EXTRACT_PENDING)
+RUNNER_CHMOD = (*RUNNER_AS_USER, "chmod", "0755", "--", "runsvc.sh")
+RUNNER_REMOVE_WRAPPER = (*RUNNER_AS_USER, "rm", "-f", "--", "runsvc.sh")
+RUNNER_RELOAD = ("systemctl", "daemon-reload")
+RUNNER_UNIT_ACTIONS = {("systemctl", verb) for verb in ("stop", "disable", "enable", "start")}
 RUNNER_SUDOERS = "/etc/sudoers.d/gideon-acceptance"
 RUNNER_SUDOERS_CANDIDATE = "/etc/sudoers.d/gideon-acceptance.candidate"
 RUNNER_SUDOERS_TEXT = (
@@ -8084,19 +8168,23 @@ RUNNER_SUDOERS_TEXT = (
 RUNNER_VENV_QUERY = ("dpkg-query", "-W", "-f=${Status} ${Version}\\n", "python3-venv")
 RUNNER_VENV_INSTALL = ("apt-get", "install", "-y", "python3-venv")
 RUNNER_CONFIG_ARGV = (
-    "runuser", "-u", "gh-runner", "--", "./config.sh", "--unattended", "--replace",
+    *RUNNER_AS_USER, "./config.sh", "--unattended", "--replace",
     "--disableupdate", "--url", "https://github.com/TNMD-FDO", "--name", "gideon", "--labels",
     "self-hosted,linux,x64,gpu,dl385-gen11",
 )
 RUNNER_CHECKS_CONFIG_ARGV = (
-    "runuser", "-u", "gh-runner", "--", "./config.sh", "--unattended", "--replace",
+    *RUNNER_AS_USER, "./config.sh", "--unattended", "--replace",
     "--disableupdate", "--url", "https://github.com/TNMD-FDO", "--name", "gideon-checks", "--labels",
     "self-hosted,linux,x64,checks",
 )
 
 
+def runner_manifest(version: str) -> str:
+    return json.dumps({"targets": {"runner": {f"Runner.Listener/{version}": {}}}})
+
+
 class RunnerFakeHost(FakeHost):
-    """A FakeHost whose runner scripts leave the files the real ones do."""
+    """Model the two system units and guard root access to the runner account's files."""
 
     def __init__(
         self, *, files: Mapping[str, str], stats: Mapping[str, os.stat_result],
@@ -8135,10 +8223,17 @@ class RunnerFakeHost(FakeHost):
             self.commands[command] = completed(command)
         useradd = ("useradd", "--system", "--create-home", "--home-dir", ACCOUNT.home, "--shell", ACCOUNT.shell, "gh-runner")
         self.commands[useradd] = completed(useradd)
+        self.commands[RUNNER_RELOAD] = completed(RUNNER_RELOAD)
         for unit in (RUNNER_UNIT, RUNNER_CHECKS_UNIT):
-            for action in ("stop", "start"):
+            self.set_reload_owed(unit, False)
+            for action in ("stop", "start", "enable", "disable"):
                 unit_command = ("systemctl", action, unit)
                 self.commands[unit_command] = completed(unit_command)
+
+    def install_unit(self, unit: str) -> None:
+        path = f"/etc/systemd/system/{unit}"
+        self.files[path] = (RUNNER_FIXTURES / unit).read_text(encoding="utf-8")
+        self.stats[path] = file_stat(0o644, 0, 0)
 
     def set_docker_membership(self, member: bool) -> None:
         self.commands[RUNNER_GROUP_QUERY] = completed(
@@ -8148,25 +8243,119 @@ class RunnerFakeHost(FakeHost):
     def hold_docker_group(self, unit: str) -> None:
         self.files[f"/proc/{self.pids[unit]}/status"] = f"Groups:\t{self.account.gid} {RUNNER_DOCKER_GID}\n"
 
+    def set_reload_owed(self, unit: str, owed: bool) -> None:
+        query = ("systemctl", "show", "-p", "NeedDaemonReload", "--value", unit)
+        self.commands[query] = completed(query, "yes\n" if owed else "no\n")
+
+    @staticmethod
+    def _guard(path: PathLike, operation: str) -> None:
+        """Root may create and hand over the folder. Below it only named reads are allowed."""
+
+        target = Path(os.path.abspath(path))
+        # This checkout stands in for the release root, INSTALL_HOME, though on CI it sits in a runner's folder.
+        if target.is_relative_to(ROOT):
+            return
+        for instance in RUNNER_INSTANCES:
+            if not target.is_relative_to(instance.directory):
+                continue
+            name = str(target.relative_to(instance.directory))
+            if name == "." and operation in {"mkdir", "chown", "lstat", "listdir"}:
+                return
+            if operation == "read_text" and name in (
+                ".runner", ".runner_migrated", "bin/Runner.Listener.deps.json", "runsvc.sh", "bin/runsvc.sh",
+            ):
+                return
+            if operation == "exists" and (
+                target == instance.archive(HOST_LOCK.gh_runner.version)
+                or name in ("config.sh", "bin/runsvc.sh", "bin/Runner.Listener.deps.json", ".runner", ".runner_migrated",
+                            _RUNNER_EXTRACT_PENDING)
+            ):
+                return
+            if operation == "lstat" and name == "runsvc.sh":
+                return
+            raise AssertionError(f"unexpected root {operation} on {target}")
+
+    def read_text(self, path: PathLike, *, encoding: str = "utf-8") -> str:
+        self._guard(path, "read_text")
+        return super().read_text(path, encoding=encoding)
+
     def exists(self, path: PathLike) -> bool:
+        self._guard(path, "exists")
         if os.fspath(path) in (f"/run/user/{self.account.uid}", "/var/lib/systemd/linger/gh-runner"):
             return self.daemon.exists(path)
         return super().exists(path)
 
+    def listdir(self, path: PathLike) -> list[str]:
+        self._guard(path, "listdir")
+        return super().listdir(path)
+
+    def stat(self, path: PathLike) -> os.stat_result:
+        self._guard(path, "stat")
+        return super().stat(path)
+
     def lstat(self, path: PathLike) -> os.stat_result:
-        return self.daemon.lstat(path)
+        self._guard(path, "lstat")
+        if os.fspath(path) == runnerdaemon.STORE_DIRECTORY:
+            return self.daemon.lstat(path)
+        key = os.fspath(path)
+        self.calls.append(("lstat", key))
+        if key not in self.stats:
+            raise FileNotFoundError(key)
+        return self.stats[key]
+
+    def write_text(self, path: PathLike, text: str, *, encoding: str = "utf-8", mode: int = 0o644) -> None:
+        self._guard(path, "write_text")
+        key = os.fspath(path)
+        for instance in RUNNER_INSTANCES:
+            if key != str(instance.unit_file):
+                continue
+            if key not in self.files:
+                self.set_service_enabled(instance.unit, False)
+                self.set_service_active(instance.unit, False)
+            elif self.files[key] != text:
+                # An unreferenced inactive unit is read afresh from disk.
+                held = any(
+                    self.commands[("systemctl", query, instance.unit)].returncode == 0
+                    for query in ("is-active", "is-enabled")
+                )
+                if held:
+                    self.set_reload_owed(instance.unit, True)
+        super().write_text(path, text, encoding=encoding, mode=mode)
+        self.stats[key] = file_stat(mode, 0, 0)
+
+    def unlink(self, path: PathLike, *, missing_ok: bool = False) -> None:
+        self._guard(path, "unlink")
+        super().unlink(path, missing_ok=missing_ok)
+        self.stats.pop(os.fspath(path), None)
+
+    def rename(self, source: PathLike, destination: PathLike) -> None:
+        self._guard(source, "rename")
+        self._guard(destination, "rename")
+        raise AssertionError("unexpected rename")
 
     def mkdir(self, path: PathLike, *, mode: int = 0o755, parents: bool = False, exist_ok: bool = False) -> None:
+        self._guard(path, "mkdir")
         if os.fspath(path) == runnerdaemon.STORE_DIRECTORY:
             self.daemon.mkdir(path, mode=mode, parents=parents, exist_ok=exist_ok)
         else:
             super().mkdir(path, mode=mode, parents=parents, exist_ok=exist_ok)
+            self.stats[os.fspath(path)] = directory_stat(mode)
+
+    def chmod(self, path: PathLike, mode: int) -> None:
+        self._guard(path, "chmod")
+        super().chmod(path, mode)
+        current = self.stats[os.fspath(path)]
+        self.stats[os.fspath(path)] = file_stat(mode, current.st_uid, current.st_gid)
 
     def chown(self, path: PathLike, uid: int, gid: int) -> None:
+        self._guard(path, "chown")
         if os.fspath(path) == runnerdaemon.STORE_DIRECTORY:
             self.daemon.chown(path, uid, gid)
         else:
             super().chown(path, uid, gid)
+            mode = self.stats[os.fspath(path)].st_mode
+            make_stat = directory_stat if stat.S_ISDIR(mode) else file_stat
+            self.stats[os.fspath(path)] = make_stat(stat.S_IMODE(mode), uid, gid)
 
     def _show_process(self, unit: str) -> str:
         if unit == self.manager:
@@ -8185,12 +8374,61 @@ class RunnerFakeHost(FakeHost):
             active = self.commands[("systemctl", "is-active", unit)].returncode == 0
         return f"ActiveState={'active' if active else 'inactive'}\nMainPID={self.pids[unit] if active else 0}\n"
 
-    def _set_service_active(self, unit: str, active: bool) -> None:
+    def set_service_active(self, unit: str, active: bool) -> None:
         command = ("systemctl", "is-active", unit)
-        self.commands[command] = subprocess.CompletedProcess(command, 0 if active else 1, "", "")
+        answer = "active\n" if active else "inactive\n"
+        self.commands[command] = subprocess.CompletedProcess(command, 0 if active else 3, answer, "")
         if active:
             self.pids[unit] += 1000
             self.files[f"/proc/{self.pids[unit]}/status"] = f"Groups:\t{self.account.gid}\n"
+
+    def set_service_enabled(self, unit: str, enabled: bool) -> None:
+        command = ("systemctl", "is-enabled", unit)
+        answer = "enabled\n" if enabled else "disabled\n"
+        self.commands[command] = subprocess.CompletedProcess(command, 0 if enabled else 1, answer, "")
+
+    def _account_command(self, command: tuple[str, ...], directory: Path) -> None:
+        """Apply successful runuser commands directly to the account's files."""
+
+        def put(name: str, text: str, mode: int = 0o644) -> None:
+            key = str(directory / name)
+            self.files[key] = text
+            self.stats[key] = file_stat(mode, self.account.uid, self.account.gid)
+
+        argv = command[len(RUNNER_AS_USER):]
+        match argv:
+            case ("touch", "--", name):
+                if str(directory / name) not in self.files:
+                    put(name, "")
+            case ("tar", "-xzf", archive):
+                assert Path(archive).parent == directory and archive in self.files
+                put("config.sh", "#!/bin/sh\n", 0o755)
+                put("bin/runsvc.sh", RUNNER_RELEASE_WRAPPER, 0o755)
+                put("bin/Runner.Listener.deps.json", runner_manifest(HOST_LOCK.gh_runner.version))
+            case ("rm", "-f", "--", *names):
+                for name in names:
+                    key = str(directory / name)
+                    self.files.pop(key, None)
+                    self.stats.pop(key, None)
+            case ("cp", "--", "bin/runsvc.sh", "runsvc.sh"):
+                source = str(directory / "bin/runsvc.sh")
+                previous = self.stats.get(str(directory / "runsvc.sh"), self.stats[source])
+                put("runsvc.sh", self.files[source], stat.S_IMODE(previous.st_mode))
+            case ("chmod", "0755", "--", "runsvc.sh"):
+                put("runsvc.sh", self.files[str(directory / "runsvc.sh")], 0o755)
+            case ("wget", *_, "-qO", output, _):
+                assert Path(output).parent == directory
+                put(Path(output).name, "archive")
+                query = ("sha256sum", output)
+                self.commands[query] = completed(query, f"{HOST_LOCK.gh_runner.sha256}  {output}\n")
+            case ("./config.sh", "remove", "--local"):
+                for name in (".runner", ".runner_migrated"):
+                    self.files.pop(str(directory / name), None)
+                    self.stats.pop(str(directory / name), None)
+            case ("./config.sh", "--unattended", *_):
+                put(".runner", runner_settings_fixture("off"), 0o600)
+            case _:
+                raise AssertionError(f"unexpected runner command: {argv}")
 
     def run(
         self,
@@ -8203,12 +8441,30 @@ class RunnerFakeHost(FakeHost):
         timeout: float | None = None,
         passthrough: bool = False,
     ) -> subprocess.CompletedProcess[str]:
-        from test_runner_daemon import MANAGER, PACKAGES, USER
+        from test_runner_daemon import MANAGER, PACKAGES
 
         command = tuple(argv)
+        # A command naming no cwd runs where the installed wrapper entered, INSTALL_HOME.
+        # The test process's own cwd, on CI the checks runner's checkout, is never root's.
+        directory = Path(os.path.abspath(cwd)) if cwd is not None else INSTALL_HOME
+        as_runner = command[:len(RUNNER_AS_USER)] == RUNNER_AS_USER
+        if not as_runner:
+            self._guard(directory, "cwd")
+            self._guard(directory / command[0], "program")
+            if "/" in command[0] and not os.path.isabs(command[0]):
+                raise AssertionError(f"relative root program: {command[0]}")
+            checksums = {
+                ("sha256sum", str(instance.archive(HOST_LOCK.gh_runner.version))) for instance in RUNNER_INSTANCES
+            }
+            if command not in checksums and command not in (RUNNER_PGREP, RUNNER_CHECKS_PGREP):
+                for arg in command[1:]:
+                    self._guard(directory / arg, "command")
+                    if "=" in arg:
+                        self._guard(directory / arg.partition("=")[-1], "command")
         daemon_command = (
             command[:len(MANAGER)] == MANAGER
-            or (command[:len(USER)] == USER and command[len(USER)] != "./config.sh")
+            # Only the per-user daemon supplies its runtime directory without an instance cwd.
+            or (as_runner and cwd is None and env is not None and "XDG_RUNTIME_DIR" in env)
             or (command[0] == "dpkg-query" and command[-1] in PACKAGES)
             or (command[0] == "apt-get" and self.daemon.packages != PACKAGES)
             or command[0] in ("loginctl", "usermod")
@@ -8216,14 +8472,26 @@ class RunnerFakeHost(FakeHost):
         if daemon_command:
             self.calls.append(("run", (command, check)))
             return self.daemon.run(argv, check=check, input=input, cwd=cwd, env=env, timeout=timeout, passthrough=passthrough)
+        if as_runner:
+            if cwd is None or directory not in {instance.directory for instance in RUNNER_INSTANCES}:
+                raise AssertionError(f"unexpected runner cwd: {cwd}")
+            if command not in (RUNNER_CONFIG_ARGV, RUNNER_CHECKS_CONFIG_ARGV):
+                self.commands.setdefault(command, completed(command))
+        elif (
+            command[:2] in (("systemctl", "is-active"), ("systemctl", "is-enabled"))
+            and command[-1] in (RUNNER_UNIT, RUNNER_CHECKS_UNIT)
+            and f"/etc/systemd/system/{command[-1]}" not in self.files
+        ):
+            self.commands[command] = subprocess.CompletedProcess(command, 4, "not-found\n", "")
         if command[:4] == ("systemctl", "show", "-p", "ActiveState,MainPID"):
             self.daemon.timeouts.append((command, timeout))
             self.commands[command] = completed(command, self._show_process(command[-1]))
         result = super().run(argv, check=check, input=input, cwd=cwd, env=env, timeout=timeout)
         if result.returncode != 0:
             return result
-        directory = os.fspath(cwd) if cwd is not None else ""
-        if command[0] == "useradd":
+        if as_runner:
+            self._account_command(command, directory)
+        elif command[0] == "useradd":
             self.commands[RUNNER_PASSWD_QUERY] = completed(RUNNER_PASSWD_QUERY, self.passwd)
         elif command == ("gpasswd", "-d", "gh-runner", "docker"):
             self.set_docker_membership(False)
@@ -8236,20 +8504,12 @@ class RunnerFakeHost(FakeHost):
             self.daemon.clock.sleep(self.manager_request_time)
             self.manager_pending = True
         elif command[:2] in (("systemctl", "start"), ("systemctl", "stop")):
-            self._set_service_active(command[-1], command[1] == "start")
-        elif command == ("./svc.sh", "install", "gh-runner"):
-            unit = RUNNER_UNIT if directory == "/opt/gh-runner" else RUNNER_CHECKS_UNIT
-            self.files[f"{directory}/.service"] = unit + "\n"
-        elif command == ("./svc.sh", "uninstall"):
-            self.files.pop(f"{directory}/.service", None)
-        elif command in (("./svc.sh", "start"), ("./svc.sh", "stop")):
-            unit = RUNNER_UNIT if directory == "/opt/gh-runner" else RUNNER_CHECKS_UNIT
-            self._set_service_active(unit, command[1] == "start")
-        elif command == RUNNER_REMOVE_ARGV:
-            self.files.pop(f"{directory}/.runner", None)
-            self.files.pop(f"{directory}/.runner_migrated", None)
-        elif command in (RUNNER_CONFIG_ARGV, RUNNER_CHECKS_CONFIG_ARGV):
-            self.files[f"{directory}/.runner"] = runner_settings_fixture("off")
+            self.set_service_active(command[-1], command[1] == "start")
+        elif command[:2] in (("systemctl", "enable"), ("systemctl", "disable")):
+            self.set_service_enabled(command[-1], command[1] == "enable")
+        elif command == RUNNER_RELOAD:
+            for unit in (RUNNER_UNIT, RUNNER_CHECKS_UNIT):
+                self.set_reload_owed(unit, False)
         elif command == ("mv", "-f", RUNNER_SUDOERS_CANDIDATE, RUNNER_SUDOERS):
             self.files[RUNNER_SUDOERS] = self.files.pop(RUNNER_SUDOERS_CANDIDATE)
             self.stats[RUNNER_SUDOERS] = file_stat(0o440, 0, 0)
@@ -8345,9 +8605,6 @@ class ServiceStepTests(unittest.TestCase):
         files[str(SMOKE_WRAPPER_PATH)] = smoke_wrapper_text()
         commands: dict[tuple[str, ...], subprocess.CompletedProcess[str]] = {
             RUNNER_VENV_QUERY: completed(RUNNER_VENV_QUERY, "install ok installed 1\n"),
-            ("cp", "./bin/runsvc.sh", "./runsvc.sh"): completed(
-                ("cp", "./bin/runsvc.sh", "./runsvc.sh")
-            ),
             ("visudo", "-c", "-f", RUNNER_SUDOERS_CANDIDATE): completed(
                 ("visudo", "-c", "-f", RUNNER_SUDOERS_CANDIDATE)
             ),
@@ -8362,18 +8619,12 @@ class ServiceStepTests(unittest.TestCase):
             str(SMOKE_WRAPPER_PATH): file_stat(0o755, 0, 0),
         }
         instances = (
-            ("/opt/gh-runner", RUNNER_UNIT, RUNNER_PGREP, RUNNER_CONFIG_ARGV,
-             registered, runner_migrated, installed_version, service,
-             service_enabled, service_active, busy, manifest),
-            ("/opt/gh-runner-checks", RUNNER_CHECKS_UNIT, RUNNER_CHECKS_PGREP,
-             RUNNER_CHECKS_CONFIG_ARGV, checks_registered, False,
-             checks_installed_version, checks_service, checks_service_enabled,
-             checks_service_active, checks_busy, True),
+            ("/opt/gh-runner", RUNNER_PGREP, RUNNER_CONFIG_ARGV, registered, runner_migrated,
+             installed_version, busy, manifest),
+            ("/opt/gh-runner-checks", RUNNER_CHECKS_PGREP, RUNNER_CHECKS_CONFIG_ARGV, checks_registered, False,
+             checks_installed_version, checks_busy, True),
         )
-        for (
-            directory, unit, pgrep, config, registration, migrated, version,
-            has_service, enabled, active, is_busy, has_manifest,
-        ) in instances:
+        for directory, pgrep, config, registration, migrated, version, is_busy, has_manifest in instances:
             image = f"{directory}/actions-runner-linux-x64-{HOST_LOCK.gh_runner.version}.tar.gz"
             files[image] = "archive"
             files[f"{directory}/config.sh"] = "#!/bin/sh\n"
@@ -8384,30 +8635,31 @@ class ServiceStepTests(unittest.TestCase):
                     registration if migrated is True else migrated
                 )
             if has_manifest:
-                files[f"{directory}/bin/Runner.Listener.deps.json"] = json.dumps(
-                    {"targets": {"runner": {f"Runner.Listener/{version or HOST_LOCK.gh_runner.version}": {}}}}
-                )
-            if has_service:
-                files[f"{directory}/.service"] = unit + "\n"
+                files[f"{directory}/bin/Runner.Listener.deps.json"] = runner_manifest(version or HOST_LOCK.gh_runner.version)
+            files[f"{directory}/bin/runsvc.sh"] = RUNNER_RELEASE_WRAPPER
+            stats[f"{directory}/bin/runsvc.sh"] = file_stat(0o755, ACCOUNT.uid, ACCOUNT.gid)
             stats[directory] = directory_stat(0o755, ACCOUNT.uid, ACCOUNT.gid)
             commands[("sha256sum", image)] = completed(
                 ("sha256sum", image), HOST_LOCK.gh_runner.sha256 + "  " + image + "\n"
             )
             commands[pgrep] = subprocess.CompletedProcess(list(pgrep), 0 if is_busy else 1, "", "")
-            for action, good in (("is-enabled", enabled), ("is-active", active)):
-                query = ("systemctl", action, unit)
-                commands[query] = subprocess.CompletedProcess(list(query), 0 if good else 1, "", "")
-            tar = ("tar", "-xzf", image)
-            commands[tar] = completed(tar)
             commands[config] = completed(config)
-            chown = ("chown", "-R", "gh-runner:gh-runner", directory)
-            commands[chown] = completed(chown)
-            commands[("systemctl", "enable", unit)] = completed(("systemctl", "enable", unit))
-        for script in (("./svc.sh", "stop"), ("./svc.sh", "uninstall"),
-                       RUNNER_REMOVE_ARGV, ("./svc.sh", "install", "gh-runner"),
-                       ("./svc.sh", "start")):
-            commands[script] = completed(script)
-        return RunnerFakeHost(files=files, stats=stats, commands=commands, fresh_account=fresh_account, docker_member=docker_member)
+        host = RunnerFakeHost(
+            files=files, stats=stats, commands=commands, fresh_account=fresh_account, docker_member=docker_member,
+        )
+        for instance, present, enabled, active in (
+            (RUNNER_INSTANCES[0], service, service_enabled, service_active),
+            (RUNNER_INSTANCES[1], checks_service, checks_service_enabled, checks_service_active),
+        ):
+            unit = instance.unit
+            directory = str(instance.directory)
+            if present:
+                host.install_unit(unit)
+                host.files[f"{directory}/runsvc.sh"] = host.files[f"{directory}/bin/runsvc.sh"]
+                host.stats[f"{directory}/runsvc.sh"] = file_stat(0o755, ACCOUNT.uid, ACCOUNT.gid)
+            host.set_service_enabled(unit, present and enabled)
+            host.set_service_active(unit, present and active)
+        return host
 
     def test_runner_daemon_findings_join_the_step(self) -> None:
         host = self._runner_host(registered="off", service=True)
@@ -8442,24 +8694,67 @@ class ServiceStepTests(unittest.TestCase):
         step.apply(context(host))
         commands = [command for command, _, _ in host.runs]
         self.assertNotIn(("systemctl", "--no-block", "restart", host.manager), commands)
-        self.assertFalse(any(command[0] in ("gpasswd", "./svc.sh") for command in commands))
+        self.assertFalse(any(
+            command[0] == "gpasswd" or command[:2] in (("systemctl", "enable"), ("systemctl", "disable"))
+            for command in commands
+        ))
         stops = [("systemctl", "stop", unit) for unit in (RUNNER_UNIT, RUNNER_CHECKS_UNIT)]
         starts = [("systemctl", "start", unit) for unit in (RUNNER_UNIT, RUNNER_CHECKS_UNIT)]
         self.assertEqual([command for command in commands if command in (*stops, *starts)], stops + starts)
         self.assertEqual(step.check(context(host)).disposition, Disposition.CONVERGED)
 
     def test_unit_running_without_its_marker_is_stopped_before_group_removal(self) -> None:
-        host = self._runner_host(registered="off", service=True, checks_service=False, docker_member=True)
+        host = self._runner_host(registered="off", service=True, docker_member=True)
+        self.assertNotIn(str(RUNNER_INSTANCES[1].directory / ".service"), host.files)
         host.hold_docker_group(RUNNER_CHECKS_UNIT)
         step = GhRunnerStep()
         result = step.check(context(host))
         self.assertIn(f"{RUNNER_CHECKS_UNIT} main process holds the docker group", result.detail)
-        with contextlib.suppress(StepFailure):
-            step.apply(context(host))
+        step.apply(context(host))
         commands = [command for command, _, _ in host.runs]
         removal = ("gpasswd", "-d", "gh-runner", "docker")
         self.assertLess(commands.index(("systemctl", "stop", RUNNER_CHECKS_UNIT)), commands.index(removal))
         self.assertLess(commands.index(removal), commands.index(("systemctl", "start", RUNNER_CHECKS_UNIT)))
+
+    def test_cutover_stops_every_running_unit_and_restarts_only_ready_units(self) -> None:
+        for fault in ("missing", "foreign", "disabled", "reload", "pending"):
+            with self.subTest(fault=fault):
+                host = self._runner_host(registered="off", service=True, docker_member=True)
+                host.hold_docker_group(RUNNER_CHECKS_UNIT)
+                path = str(RUNNER_INSTANCES[1].unit_file)
+                if fault == "missing":
+                    host.files.pop(path)
+                    host.stats.pop(path)
+                elif fault == "foreign":
+                    host.files[path] = "example unit"
+                elif fault == "disabled":
+                    host.set_service_enabled(RUNNER_CHECKS_UNIT, False)
+                elif fault == "reload":
+                    host.set_reload_owed(RUNNER_CHECKS_UNIT, True)
+                else:
+                    host.files[str(RUNNER_INSTANCES[1].directory / _RUNNER_EXTRACT_PENDING)] = ""
+                step = GhRunnerStep()
+                result = step.check(context(host))
+                self.assertIn(f"{RUNNER_CHECKS_UNIT} main process holds the docker group", result.detail)
+                step.apply(context(host))
+                commands = [command for command, _, _ in host.runs]
+                removal = ("gpasswd", "-d", "gh-runner", "docker")
+                self.assertLess(commands.index(("systemctl", "stop", RUNNER_CHECKS_UNIT)), commands.index(removal))
+                self.assertLess(commands.index(removal), commands.index(("systemctl", "start", RUNNER_UNIT)))
+                # The checks unit can start only in its own apply, after its repair.
+                checks_start = ("systemctl", "start", RUNNER_CHECKS_UNIT)
+                repair: tuple[str, ...] = RUNNER_RELOAD
+                if fault == "disabled":
+                    repair = ("systemctl", "enable", RUNNER_CHECKS_UNIT)
+                elif fault == "pending":
+                    repair = RUNNER_CLEAR
+                    extract = (*RUNNER_TAR, str(RUNNER_INSTANCES[1].archive(HOST_LOCK.gh_runner.version)))
+                    self.assertLess(commands.index(RUNNER_TOUCH), commands.index(extract))
+                    self.assertLess(commands.index(extract), commands.index(repair))
+                self.assertNotIn(checks_start, commands[:commands.index(repair)])
+                self.assertLess(commands.index(("systemctl", "start", RUNNER_UNIT)), commands.index(repair))
+                self.assertLess(commands.index(repair), commands.index(checks_start))
+                self.assertEqual(commands.count(checks_start), 1)
 
     def test_docker_primary_group_refuses_before_mutation(self) -> None:
         host = self._runner_host(registered="off", service=True)
@@ -8495,20 +8790,285 @@ class ServiceStepTests(unittest.TestCase):
                         self.assertEqual(raised.exception.fix, _RUNNER_WAIT_FIX)
                         self.assertFalse(any(command[:2] in (("systemctl", "stop"), ("gpasswd", "-d")) or command[:3] == ("systemctl", "--no-block", "restart") for command, _, _ in host.runs))
 
-    def test_runner_service_marker_refuses_foreign_or_nonexact_unit(self) -> None:
+    def test_runner_unit_text_matches_the_recorded_units(self) -> None:
+        for instance, unit in zip(RUNNER_INSTANCES, (RUNNER_UNIT, RUNNER_CHECKS_UNIT), strict=True):
+            with self.subTest(instance=instance.name):
+                self.assertEqual(instance.unit_file, Path("/etc/systemd/system") / unit)
+                self.assertEqual(_runner_unit_text(instance).encode(), (RUNNER_FIXTURES / unit).read_bytes())
+
+    def test_runner_check_ignores_service_markers(self) -> None:
         for instance in RUNNER_INSTANCES:
-            for value in ("example.service\n", instance.unit + " \n", instance.unit + "\n\n"):
+            for value in (None, "", "example.service\n", instance.unit + " \n", instance.unit + "\n\n"):
                 with self.subTest(instance=instance.name, value=value):
-                    host = self._runner_host(registered="off", service=True, docker_member=True)
-                    host.files[str(instance.service_file)] = value
+                    host = self._runner_host(registered="off", service=True)
+                    marker = str(instance.directory / ".service")
+                    if value is not None:
+                        host.files[marker] = value
                     step = GhRunnerStep()
-                    result = step.check(context(host))
-                    self.assertEqual(result.disposition, Disposition.UNFIXABLE)
-                    self.assertIn(str(instance.service_file), result.detail)
-                    self.assertIn(instance.unit, result.fix)
-                    with self.assertRaises(StepFailure):
-                        step.apply(context(host))
-                    self.assertFalse(any(command[0] in ("systemctl", "gpasswd", "./svc.sh") for command, _, _ in host.runs))
+                    self.assertEqual(step.check(context(host)).disposition, Disposition.CONVERGED)
+                    step.apply(context(host))
+                    self.assertNotIn(("read_text", marker), host.calls)
+                    self.assertEqual(host.files.get(marker), value)
+                    self.assertFalse(any(command[:2] in RUNNER_UNIT_ACTIONS for command, _, _ in host.runs))
+
+    def test_runner_mode_repair_preserves_live_units_and_markers(self) -> None:
+        host = self._runner_host(registered="off", service=True)
+        step = GhRunnerStep()
+        for instance in RUNNER_INSTANCES:
+            host.stats[str(instance.unit_file)] = file_stat(0o664, 0, 0)
+            host.files[str(instance.directory / ".service")] = instance.unit + "\n"
+        before = host.files.copy()
+        pids = host.pids.copy()
+
+        self.assertEqual(step.check(context(host)).disposition, Disposition.DRIFT)
+        step.apply(context(host))
+
+        self.assertEqual(host.files, before)
+        self.assertEqual(host.pids, pids)
+        self.assertEqual(host.write_modes, [])
+        self.assertEqual(
+            [args for action, args in host.calls if action == "chmod"],
+            [(str(instance.unit_file), 0o644) for instance in RUNNER_INSTANCES],
+        )
+        for instance in RUNNER_INSTANCES:
+            details = host.stats[str(instance.unit_file)]
+            self.assertEqual((stat.S_IMODE(details.st_mode), details.st_uid, details.st_gid), (0o644, 0, 0))
+        self.assertFalse(any(
+            cmd == RUNNER_RELOAD or cmd[:2] in RUNNER_UNIT_ACTIONS or cwd is not None
+            for cmd, cwd, _ in host.runs
+        ))
+        self.assertEqual(step.check(context(host)).disposition, Disposition.CONVERGED)
+
+    def test_runner_fake_rejects_root_access_to_the_account_tree(self) -> None:
+        host = self._runner_host(registered="off", service=True)
+        for instance in RUNNER_INSTANCES:
+            folder = instance.directory
+            marker = folder / ".service"
+            host.files[str(marker)] = instance.unit + "\n"
+            archive = instance.archive(HOST_LOCK.gh_runner.version)
+            with self.subTest(instance=instance.name, violation="root cwd"), self.assertRaises(AssertionError):
+                host.run(["true"], cwd=folder)
+            with self.subTest(instance=instance.name, violation="relative program"), self.assertRaises(AssertionError):
+                host.run(["./example-program"])
+            with self.subTest(instance=instance.name, violation="root write"), self.assertRaises(AssertionError):
+                host.write_text(folder / "example", "planted write")
+            with self.subTest(instance=instance.name, violation="marker read"), self.assertRaises(AssertionError):
+                host.read_text(marker)
+            with self.subTest(instance=instance.name, violation="root extraction"), self.assertRaises(AssertionError):
+                host.run(["tar", "-xzf", str(archive)])
+
+    def test_runner_unit_findings(self) -> None:
+        for instance in RUNNER_INSTANCES:
+            for fault in ("missing", "text", "mode", "owner", "unreadable"):
+                with self.subTest(instance=instance.name, fault=fault):
+                    host = self._runner_host(registered="off", service=True)
+                    path = str(instance.unit_file)
+                    if fault == "missing":
+                        host.files.pop(path)
+                    elif fault == "text":
+                        host.files[path] += "example change\n"
+                    elif fault == "mode":
+                        host.stats[path] = file_stat(0o664, 0, 0)
+                    elif fault == "owner":
+                        host.stats[path] = file_stat(0o644, 123, 456)
+                    original = host.read_text
+
+                    def read_text(
+                        path: PathLike, *, encoding: str = "utf-8",
+                        unreadable: str | None = path if fault == "unreadable" else None, original=original,
+                    ) -> str:
+                        if os.fspath(path) == unreadable:
+                            raise PermissionError("example refusal")
+                        return original(path, encoding=encoding)
+
+                    with patch.object(host, "read_text", side_effect=read_text):
+                        result = GhRunnerStep().check(context(host))
+                    expected = Disposition.UNFIXABLE if fault == "unreadable" else Disposition.DRIFT
+                    self.assertEqual(result.disposition, expected)
+                    self.assertIn(path, result.detail)
+                    self.assertIn("provision", result.fix)
+
+    def assert_runner_order(self, host: RunnerFakeHost, *expected: tuple[object, ...]) -> None:
+        """Compare commands and host file changes on the same timeline."""
+
+        events = []
+        for operation, args in host.calls:
+            if operation == "run" and isinstance(args, tuple):
+                events.append(args[0])
+            else:
+                events.append((operation, args))
+        self.assertEqual([event for event in events if event in expected], list(expected))
+
+    def assert_runner_state(self, host: RunnerFakeHost, *, enabled: bool, active: bool) -> None:
+        self.assertEqual(host.run(["systemctl", "is-enabled", RUNNER_UNIT]).returncode, 0 if enabled else 1)
+        self.assertEqual(host.run(["systemctl", "is-active", RUNNER_UNIT]).returncode, 0 if active else 3)
+
+    def test_runner_disable_failure_precedes_any_change_to_the_release_registration_or_unit(self) -> None:
+        instance = RUNNER_INSTANCES[0]
+        stop = ("systemctl", "stop", RUNNER_UNIT)
+        disable = ("systemctl", "disable", RUNNER_UNIT)
+        for change in ("extract", "reregister", "rewrite"):
+            with self.subTest(change=change):
+                host = self._runner_host(
+                    registered=True if change == "reregister" else "off", service=True, token=True,
+                    installed_version="0.0.0" if change == "extract" else None,
+                )
+                if change == "rewrite":
+                    host.files[str(instance.unit_file)] = "example old unit\n"
+                before = host.files.copy()
+                host.commands[disable] = subprocess.CompletedProcess(disable, 1, "", "example disable failure")
+                with self.assertRaises(StepFailure) as raised:
+                    GhRunnerStep().apply(context(host))
+                self.assertIn("disable", raised.exception.detail)
+                self.assertIn("provision", raised.exception.fix)
+                commands = [argv for argv, _, _ in host.runs]
+                self.assertLess(commands.index(stop), commands.index(disable))
+                self.assertFalse(any(
+                    cmd[:len(RUNNER_AS_USER)] == RUNNER_AS_USER and cwd == instance.directory
+                    for cmd, cwd, _ in host.runs
+                ))
+                self.assertEqual(host.write_modes, [])
+                self.assertEqual(host.files, before)
+                self.assert_runner_state(host, enabled=True, active=False)
+
+    def test_runner_interrupted_repairs_stay_disabled_until_retry(self) -> None:
+        instance = RUNNER_INSTANCES[0]
+        archive = instance.archive(HOST_LOCK.gh_runner.version)
+        superseded = instance.archive("example").name
+        failures = (
+            RUNNER_TOUCH, (*RUNNER_TAR, str(archive)), RUNNER_CLEAR,
+            (*RUNNER_AS_USER, "rm", "-f", "--", superseded),
+            RUNNER_REMOVE_ARGV, RUNNER_CONFIG_ARGV, RUNNER_RELOAD,
+            RUNNER_REMOVE_WRAPPER, RUNNER_COPY, RUNNER_CHMOD,
+            ("systemctl", "show", "-p", "NeedDaemonReload", "--value", RUNNER_UNIT),
+            ("systemctl", "enable", RUNNER_UNIT),
+        )
+        for fault in failures:
+            with self.subTest(command=fault):
+                host = self._runner_host(registered=True, service=True, token=True, installed_version="0.0.0")
+                host.files[str(instance.directory / superseded)] = "example superseded archive"
+                if fault == RUNNER_RELOAD:
+                    host.files[str(instance.unit_file)] = "example old unit\n"
+                wrapper = str(instance.directory / "runsvc.sh")
+                host.files[wrapper] = "example old wrapper\n"
+                if fault == RUNNER_REMOVE_WRAPPER:
+                    host.stats[wrapper] = os.stat_result(
+                        (stat.S_IFLNK | 0o777, 0, 0, 1, host.account.uid, host.account.gid, 0, 0, 0, 0)
+                    )
+                else:
+                    host.stats[wrapper] = file_stat(0o644, host.account.uid, host.account.gid)
+                success = host.commands.get(fault, completed(fault))
+                host.commands[fault] = subprocess.CompletedProcess(fault, 1, "", "example interruption")
+                step = GhRunnerStep()
+                with self.assertRaises(StepFailure) as raised:
+                    step.apply(context(host))
+                self.assertIn("provision", raised.exception.fix)
+                commands = [argv for argv, _, _ in host.runs]
+                self.assertLess(commands.index(("systemctl", "disable", RUNNER_UNIT)), commands.index(fault))
+                self.assertNotIn(("systemctl", "start", RUNNER_UNIT), commands)
+                self.assert_runner_state(host, enabled=False, active=False)
+
+                host.commands[fault] = success
+                step.apply(context(host))
+                self.assert_runner_state(host, enabled=True, active=True)
+                self.assertEqual(step.check(context(host)).disposition, Disposition.CONVERGED)
+
+    def test_runner_interrupted_unit_file_repairs_leave_it_stopped_and_disabled(self) -> None:
+        path = str(RUNNER_INSTANCES[0].unit_file)
+        for operation in ("write_text", "chmod", "chown"):
+            with self.subTest(operation=operation):
+                host = self._runner_host(registered="off", service=True)
+                host.files[path] = "example old unit\n"
+                step = GhRunnerStep()
+                with (
+                    patch.object(host, operation, side_effect=PermissionError("example interruption")) as fault,
+                    self.assertRaises(StepFailure) as raised,
+                ):
+                    step.apply(context(host))
+                self.assertEqual(str(fault.call_args.args[0]), path)
+                self.assertIn(path, raised.exception.detail)
+                self.assertIn("provision", raised.exception.fix)
+                self.assert_runner_state(host, enabled=False, active=False)
+
+                step.apply(context(host))
+                self.assert_runner_state(host, enabled=True, active=True)
+                self.assertEqual(step.check(context(host)).disposition, Disposition.CONVERGED)
+
+    def test_runner_retries_the_reload_after_an_interrupted_unit_write(self) -> None:
+        host = self._runner_host(registered="off", service=True)
+        instance = RUNNER_INSTANCES[0]
+        path = str(instance.unit_file)
+        host.files[path] = "example old unit\n"
+        host.commands[RUNNER_RELOAD] = subprocess.CompletedProcess(RUNNER_RELOAD, 1, "", "example refusal")
+        step = GhRunnerStep()
+        with self.assertRaises(StepFailure) as raised:
+            step.apply(context(host))
+        self.assertIn("daemon-reload", raised.exception.detail)
+        self.assertIn("provision", raised.exception.fix)
+        expected = (RUNNER_FIXTURES / RUNNER_UNIT).read_text(encoding="utf-8")
+        self.assertEqual(host.files[path], expected)
+        self.assert_runner_order(host, ("write_text", (path, expected)), RUNNER_RELOAD)
+        self.assert_runner_state(host, enabled=False, active=False)
+
+        # A loaded definition can still owe a reload even when disk now matches.
+        host.set_reload_owed(RUNNER_UNIT, True)
+        host.commands[RUNNER_RELOAD] = completed(RUNNER_RELOAD)
+        result = step.check(context(host))
+        self.assertEqual(result.disposition, Disposition.DRIFT)
+        self.assertIn("daemon-reload", result.detail)
+        before = len(host.runs)
+        step.apply(context(host))
+        commands = [cmd for cmd, _, _ in host.runs[before:]]
+        query = ("systemctl", "show", "-p", "NeedDaemonReload", "--value", RUNNER_UNIT)
+        self.assertLess(commands.index(query), commands.index(RUNNER_RELOAD))
+        self.assertLess(commands.index(RUNNER_RELOAD), commands.index(("systemctl", "start", RUNNER_UNIT)))
+        self.assertEqual(commands.count(RUNNER_RELOAD), 1)
+        self.assertEqual(host.write_modes, [(path, 0o644)])
+        self.assertEqual(step.check(context(host)).disposition, Disposition.CONVERGED)
+
+    def test_runner_rewrites_an_idle_unit_only_after_stop_and_disable(self) -> None:
+        host = self._runner_host(registered="off", service=True)
+        path = str(RUNNER_INSTANCES[0].unit_file)
+        host.files[path] = "example old unit\n"
+        expected = (RUNNER_FIXTURES / RUNNER_UNIT).read_text(encoding="utf-8")
+        step = GhRunnerStep()
+        self.assertEqual(step.check(context(host)).disposition, Disposition.DRIFT)
+        step.apply(context(host))
+        self.assert_runner_order(
+            host,
+            ("systemctl", "stop", RUNNER_UNIT),
+            ("systemctl", "disable", RUNNER_UNIT),
+            ("write_text", (path, expected)),
+            RUNNER_RELOAD,
+            ("systemctl", "enable", RUNNER_UNIT),
+            ("systemctl", "start", RUNNER_UNIT),
+        )
+        self.assertEqual(step.check(context(host)).disposition, Disposition.CONVERGED)
+
+    def test_runner_refuses_a_text_rewrite_while_busy(self) -> None:
+        host = self._runner_host(registered="off", service=True, busy=True)
+        path = str(RUNNER_INSTANCES[0].unit_file)
+        host.files[path] = "example busy unit\n"
+        with self.assertRaises(StepFailure) as raised:
+            GhRunnerStep().apply(context(host))
+        self.assertIn("job is running", raised.exception.detail)
+        self.assertEqual(raised.exception.fix, _RUNNER_WAIT_FIX)
+        self.assertEqual(host.files[path], "example busy unit\n")
+        self.assertEqual(host.write_modes, [])
+        self.assertFalse(any(cmd[:2] in RUNNER_UNIT_ACTIONS or cmd == RUNNER_RELOAD for cmd, _, _ in host.runs))
+        self.assert_runner_state(host, enabled=True, active=True)
+
+    def test_runner_unit_reload_read(self) -> None:
+        query = ("systemctl", "show", "-p", "NeedDaemonReload", "--value", RUNNER_UNIT)
+        for code, answer in ((0, "yes"), (0, "unknown"), (1, "no"), (127, "")):
+            with self.subTest(code=code, answer=answer):
+                host = self._runner_host(registered="off", service=True)
+                host.commands[query] = subprocess.CompletedProcess(query, code, answer, "")
+                result = GhRunnerStep().check(context(host))
+                expected = Disposition.DRIFT if answer == "yes" else Disposition.UNFIXABLE
+                self.assertEqual(result.disposition, expected)
+                self.assertIn(RUNNER_UNIT, result.detail)
+                self.assertNotIn(("systemctl", "is-enabled", RUNNER_UNIT), [argv for argv, _, _ in host.runs])
 
     def test_daemon_failure_refuses_before_group_removal_or_runner_writes(self) -> None:
         host = self._runner_host(registered="off", service=True, docker_member=True)
@@ -8519,7 +9079,7 @@ class ServiceStepTests(unittest.TestCase):
             GhRunnerStep().apply(context(host), clock=host.daemon.clock, sleep=host.daemon.clock.sleep)
         self.assertIn("Driver", raised.exception.detail)
         self.assertEqual(host.files[RUNNER_SUDOERS], "fictitious old rules\n")
-        self.assertFalse(any(command[0] in ("gpasswd", "./svc.sh") or command[:2] == ("systemctl", "stop") for command, _, _ in host.runs))
+        self.assertFalse(any(command[0] == "gpasswd" or command[:2] in RUNNER_UNIT_ACTIONS for command, _, _ in host.runs))
 
     def test_cutover_stops_both_and_confirms_manager_and_daemon_before_starting(self) -> None:
         from test_runner_daemon import INFO, MANAGER
@@ -8549,7 +9109,7 @@ class ServiceStepTests(unittest.TestCase):
         group_read = host.calls.index(("read_text", f"/proc/{new_pid}/status"))
         daemon_read = host.calls.index(("run", (INFO, False)), group_read)
         self.assertLess(daemon_read, host.calls.index(("run", (starts[0], False))))
-        self.assertFalse(any(command[0] == "./svc.sh" for command in commands))
+        self.assertFalse(any(command[:2] in (("systemctl", "enable"), ("systemctl", "disable")) for command in commands))
         deadline = next(bound for command, bound in host.daemon.timeouts if command == restart)
         after = host.daemon.timeouts[host.daemon.timeouts.index((restart, deadline)) + 1:]
         first_daemon_bound = next(bound for command, bound in after if command[:len(MANAGER)] == MANAGER)
@@ -8569,7 +9129,10 @@ class ServiceStepTests(unittest.TestCase):
         self.assertEqual(step.check(context(host)).disposition, Disposition.DRIFT)
         step.apply(context(host), clock=host.daemon.clock, sleep=host.daemon.clock.sleep)
         commands = [command for command, _, _ in host.runs]
-        self.assertFalse(any(command[0] in ("gpasswd", "./svc.sh") or command[:2] == ("systemctl", "stop") for command in commands))
+        self.assertFalse(any(
+            command[0] == "gpasswd" or command[:2] in (("systemctl", "stop"), ("systemctl", "disable"))
+            for command in commands
+        ))
         restart = ("systemctl", "--no-block", "restart", host.manager)
         self.assertIn(restart, commands)
         new_pid = host.pids[host.manager]
@@ -8594,7 +9157,7 @@ class ServiceStepTests(unittest.TestCase):
         commands = [command for command, _, _ in host.runs]
         restart = ("systemctl", "--no-block", "restart", host.manager)
         self.assertNotIn(INFO, commands[commands.index(restart) + 1:])
-        self.assertFalse(any(command[:2] == ("systemctl", "start") or command[0] == "./svc.sh" for command in commands))
+        self.assertFalse(any(command[:2] in (("systemctl", "start"), ("systemctl", "enable")) for command in commands))
         self.assertEqual(host.daemon.clock.now, runnerdaemon.START_TIMEOUT)
 
     def test_cutover_manager_restart_request_deadline_starts_nothing(self) -> None:
@@ -8633,7 +9196,7 @@ class ServiceStepTests(unittest.TestCase):
                 self.assertEqual(commands.count(START), int(fresh))
                 self.assertFalse(any("restart" in command for command in commands))
                 self.assertFalse(any(command[0] in ("usermod", "gpasswd") and "docker" in command for command in commands))
-                self.assertFalse(any(command[:2] in (("systemctl", "stop"), ("./svc.sh", "stop")) for command in commands))
+                self.assertFalse(any(command[:2] in (("systemctl", "stop"), ("systemctl", "disable")) for command in commands))
                 self.assertEqual(sum(command[0] == "useradd" for command in commands), int(fresh))
                 self.assertEqual(step.check(context(host)).disposition, Disposition.CONVERGED)
 
@@ -8645,6 +9208,140 @@ class ServiceStepTests(unittest.TestCase):
         result = GhRunnerStep().check(context(self._runner_host()))
         self.assertEqual(result.disposition, Disposition.PENDING_INPUT)
         self.assertIn("gh_runner_token", result.fix)
+
+    def test_fresh_runner_hands_over_the_folder_before_installing_and_starting(self) -> None:
+        host = self._runner_host(token=True)
+        instance = RUNNER_INSTANCES[0]
+        directory = str(instance.directory)
+        del host.stats[directory]
+        for entries in (host.files, host.stats):
+            for name in list(entries):
+                if name.startswith(directory + "/"):
+                    del entries[name]
+        version = HOST_LOCK.gh_runner.version
+        archive = instance.archive(version)
+        checksum = ("sha256sum", str(archive))
+        del host.commands[checksum]
+        url = f"https://github.com/actions/runner/releases/download/v{version}/{archive.name}"
+        download = (*RUNNER_AS_USER, "wget", "-qO", str(archive), url)
+        path = str(instance.unit_file)
+        expected = (RUNNER_FIXTURES / RUNNER_UNIT).read_text(encoding="utf-8")
+        step = GhRunnerStep()
+        ctx = context(host, no_site=True)
+        self.assertEqual(step.check(ctx).disposition, Disposition.DRIFT)
+        self.assertIsNone(step.apply(ctx))
+
+        self.assert_runner_order(
+            host,
+            ("mkdir", (directory, 0o755, False, False)),
+            ("chown", (directory, host.account.uid, host.account.gid)),
+            RUNNER_TOUCH, download, checksum, (*RUNNER_TAR, str(archive)), RUNNER_CLEAR,
+            RUNNER_CONFIG_ARGV,
+            ("write_text", (path, expected)),
+            ("chmod", (path, 0o644)),
+            ("chown", (path, 0, 0)),
+            RUNNER_RELOAD, RUNNER_COPY,
+            ("systemctl", "enable", RUNNER_UNIT), ("systemctl", "start", RUNNER_UNIT),
+        )
+        self.assertEqual(host.write_modes, [(path, 0o644)])
+        details = host.stats[path]
+        self.assertEqual((stat.S_IMODE(details.st_mode), details.st_uid, details.st_gid), (0o644, 0, 0))
+        self.assertEqual(host.files[path], expected)
+        self.assertEqual(host.files[str(instance.directory / "runsvc.sh")], RUNNER_RELEASE_WRAPPER)
+        for cmd, cwd, _ in host.runs:
+            if cmd[:len(RUNNER_AS_USER)] == RUNNER_AS_USER and cwd is not None:
+                self.assertEqual(cwd, instance.directory)
+        self.assertEqual(step.check(ctx).disposition, Disposition.CONVERGED)
+
+    def test_runner_download_carries_the_site_proxy_as_the_account(self) -> None:
+        host = self._runner_host(registered="off", service=True)
+        instance = RUNNER_INSTANCES[0]
+        version = HOST_LOCK.gh_runner.version
+        archive = instance.archive(version)
+        host.files.pop(str(archive))
+        proxy = "http://proxy.example:3128"
+        current_site = context(host).site
+        assert current_site is not None
+        ctx = context(host, site=replace(current_site, egress_proxy=proxy))
+        step = GhRunnerStep()
+        step.apply(ctx)
+        expected = (
+            *RUNNER_AS_USER, "wget", "-e", f"https_proxy={proxy}", "-e", f"http_proxy={proxy}",
+            "-qO", str(archive), f"https://github.com/actions/runner/releases/download/v{version}/{archive.name}",
+        )
+        downloads = [(cmd, cwd) for cmd, cwd, _ in host.runs if "wget" in cmd]
+        self.assertEqual(downloads, [(expected, instance.directory)])
+        self.assert_runner_order(
+            host, ("systemctl", "stop", RUNNER_UNIT), ("systemctl", "disable", RUNNER_UNIT),
+            expected, ("sha256sum", str(archive)), (*RUNNER_TAR, str(archive)),
+        )
+        self.assertEqual(step.check(ctx).disposition, Disposition.CONVERGED)
+
+    def test_busy_runner_with_a_missing_archive_downloads_nothing_until_idle(self) -> None:
+        host = self._runner_host(registered="off", service=True, busy=True)
+        instance = RUNNER_INSTANCES[0]
+        archive = instance.archive(HOST_LOCK.gh_runner.version)
+        host.files.pop(str(archive))
+        step = GhRunnerStep()
+        with self.assertRaises(StepFailure) as raised:
+            step.apply(context(host))
+        self.assertEqual(raised.exception.fix, _RUNNER_WAIT_FIX)
+        self.assertFalse(any("wget" in cmd or cmd[:2] in RUNNER_UNIT_ACTIONS for cmd, _, _ in host.runs))
+        self.assertNotIn(str(archive), host.files)
+
+        host.commands[RUNNER_PGREP] = subprocess.CompletedProcess(list(RUNNER_PGREP), 1, "", "")
+        step.apply(context(host))
+        self.assert_runner_order(
+            host, ("systemctl", "stop", RUNNER_UNIT), ("systemctl", "disable", RUNNER_UNIT),
+            RUNNER_TOUCH, (*RUNNER_AS_USER, "wget", "-qO", str(archive),
+             f"https://github.com/actions/runner/releases/download/v{HOST_LOCK.gh_runner.version}/{archive.name}"),
+            (*RUNNER_TAR, str(archive)), ("systemctl", "enable", RUNNER_UNIT), ("systemctl", "start", RUNNER_UNIT),
+        )
+        self.assertEqual(step.check(context(host)).disposition, Disposition.CONVERGED)
+
+    def test_runner_marks_the_extraction_owed_before_its_download(self) -> None:
+        host = self._runner_host(registered="off", service=True)
+        instance = RUNNER_INSTANCES[0]
+        version = HOST_LOCK.gh_runner.version
+        archive = instance.archive(version)
+        host.files.pop(str(archive))
+        download = (
+            *RUNNER_AS_USER, "wget", "-qO", str(archive),
+            f"https://github.com/actions/runner/releases/download/v{version}/{archive.name}",
+        )
+        host.commands[download] = subprocess.CompletedProcess(download, 1, "", "example interruption")
+        step = GhRunnerStep()
+        with self.assertRaises(StepFailure):
+            step.apply(context(host))
+        mark = str(instance.directory / _RUNNER_EXTRACT_PENDING)
+        self.assertIn(mark, host.files)
+        self.assertNotIn((*RUNNER_TAR, str(archive)), [cmd for cmd, _, _ in host.runs])
+        self.assert_runner_state(host, enabled=False, active=False)
+
+        host.commands[download] = completed(download)
+        step.apply(context(host))
+        self.assertNotIn(mark, host.files)
+        self.assertIn((*RUNNER_TAR, str(archive)), [cmd for cmd, _, _ in host.runs])
+        self.assert_runner_state(host, enabled=True, active=True)
+        self.assertEqual(step.check(context(host)).disposition, Disposition.CONVERGED)
+
+    def test_runner_unit_owned_by_another_account_is_replaced_by_a_new_file(self) -> None:
+        host = self._runner_host(registered="off", service=True)
+        instance = RUNNER_INSTANCES[0]
+        path = str(instance.unit_file)
+        host.stats[path] = file_stat(0o644, host.account.uid, host.account.gid)
+        pids = host.pids.copy()
+        step = GhRunnerStep()
+        self.assertEqual(step.check(context(host)).disposition, Disposition.DRIFT)
+        step.apply(context(host))
+        self.assertEqual(host.write_modes, [(path, 0o644)])
+        details = host.stats[path]
+        self.assertEqual((stat.S_IMODE(details.st_mode), details.st_uid, details.st_gid), (0o644, 0, 0))
+        commands = [cmd for cmd, _, _ in host.runs]
+        self.assertIn(RUNNER_RELOAD, commands)
+        self.assertFalse(any(cmd[:2] in RUNNER_UNIT_ACTIONS for cmd in commands))
+        self.assertEqual(host.pids, pids)
+        self.assertEqual(step.check(context(host)).disposition, Disposition.CONVERGED)
 
     def test_unregistered_runner_registers_with_token_in_child_environment(self) -> None:
         host = self._runner_host(token=True)
@@ -8672,18 +9369,18 @@ class ServiceStepTests(unittest.TestCase):
         self.assertEqual(step.check(context(host)).disposition, Disposition.DRIFT)
         self.assertEqual(step.apply(context(host)), _RUNNER_REREGISTERED_ANNOUNCEMENT)
 
-        stop = ("./svc.sh", "stop")
-        uninstall = ("./svc.sh", "uninstall")
-        remove = RUNNER_REMOVE_ARGV
-        config = RUNNER_CONFIG_ARGV
-        install = ("./svc.sh", "install", "gh-runner")
-        enable = ("systemctl", "enable", RUNNER_UNIT)
-        start = ("./svc.sh", "start")
-        expected = [stop, uninstall, remove, config, install, enable, start]
-        actual = [
-            command for command, _, _ in host.runs
-            if command in {stop, uninstall, remove, config, install, enable, start}
+        expected = [
+            ("systemctl", "stop", RUNNER_UNIT),
+            ("systemctl", "disable", RUNNER_UNIT),
+            RUNNER_REMOVE_ARGV,
+            RUNNER_CONFIG_ARGV,
+            ("systemctl", "enable", RUNNER_UNIT),
+            ("systemctl", "start", RUNNER_UNIT),
         ]
+        actual = [command for command, _, _ in host.runs if command in expected]
+        self.assertNotIn(RUNNER_RELOAD, [command for command, _, _ in host.runs])
+        self.assertNotIn(str(RUNNER_INSTANCES[0].unit_file), [path for path, _ in host.write_modes])
+        self.assertNotIn(("unlink", str(RUNNER_INSTANCES[0].unit_file)), host.calls)
         self.assertEqual(actual, expected)
         self.assertNotIn("/etc/gideon/secrets/gh_runner_token", host.files)
 
@@ -8692,7 +9389,128 @@ class ServiceStepTests(unittest.TestCase):
         with self.assertRaises(StepFailure) as raised:
             GhRunnerStep().apply(context(host))
         self.assertEqual(raised.exception.fix, _RUNNER_WAIT_FIX)
-        self.assertNotIn(("./svc.sh", "stop"), [run[0] for run in host.runs])
+        self.assertFalse(any(cmd[:2] in (("systemctl", "stop"), ("systemctl", "disable")) for cmd, _, _ in host.runs))
+
+    def test_refused_registration_after_removal_keeps_the_unit_stopped_and_disabled(self) -> None:
+        host = self._runner_host(registered=True, token=True, service=True)
+        instance = RUNNER_INSTANCES[0]
+        path = str(instance.unit_file)
+        original = host.files[path]
+        host.commands[RUNNER_CONFIG_ARGV] = subprocess.CompletedProcess(
+            RUNNER_CONFIG_ARGV, 1, "", "example registration refusal\n"
+        )
+        step = GhRunnerStep()
+        with self.assertRaises(StepFailure) as raised:
+            step.apply(context(host))
+        self.assertIn("example registration refusal", raised.exception.detail)
+        self.assertEqual(raised.exception.fix, _RUNNER_FRESH_TOKEN_FIX)
+        self.assert_runner_order(
+            host, ("systemctl", "stop", RUNNER_UNIT), ("systemctl", "disable", RUNNER_UNIT),
+            RUNNER_REMOVE_ARGV, RUNNER_CONFIG_ARGV,
+        )
+        self.assertNotIn(str(instance.settings_file), host.files)
+        self.assertEqual(host.files[path], original)
+        self.assertNotIn(("unlink", path), host.calls)
+        self.assertNotIn(path, [name for name, _ in host.write_modes])
+        self.assert_runner_state(host, enabled=False, active=False)
+        self.assertEqual(step.check(context(host)).disposition, Disposition.DRIFT)
+
+    def test_runner_pending_mark_survives_failed_tar_and_forces_another_extraction(self) -> None:
+        host = self._runner_host(registered="off", service=True, installed_version="0.0.0")
+        instance = RUNNER_INSTANCES[0]
+        mark = str(instance.directory / _RUNNER_EXTRACT_PENDING)
+        extract = (*RUNNER_TAR, str(instance.archive(HOST_LOCK.gh_runner.version)))
+        host.commands[extract] = subprocess.CompletedProcess(extract, 2, "", "example partial extraction")
+        step = GhRunnerStep()
+        with self.assertRaises(StepFailure) as raised:
+            step.apply(context(host))
+        self.assertIn("tar", raised.exception.detail)
+        self.assertIn("hand them back to gh-runner", raised.exception.fix)
+        self.assert_runner_order(host, RUNNER_TOUCH, extract)
+        self.assertEqual(host.files[mark], "")
+        self.assertNotIn(RUNNER_CLEAR, [cmd for cmd, _, _ in host.runs])
+        self.assertFalse(any(cmd[:2] == ("systemctl", "start") for cmd, _, _ in host.runs))
+        self.assert_runner_state(host, enabled=False, active=False)
+
+        # tar wrote the new manifest before failing, so its version alone would pass.
+        host.files[str(instance.manifest)] = runner_manifest(HOST_LOCK.gh_runner.version)
+        host.commands[extract] = completed(extract)
+        result = step.check(context(host))
+        self.assertEqual(result.disposition, Disposition.DRIFT)
+        self.assertIn("extraction did not finish", result.detail)
+        self.assertIn("extract", result.fix)
+        step.apply(context(host))
+        self.assert_runner_order(
+            host, RUNNER_TOUCH, extract, RUNNER_TOUCH, extract, RUNNER_CLEAR,
+            ("systemctl", "enable", RUNNER_UNIT), ("systemctl", "start", RUNNER_UNIT),
+        )
+        self.assertNotIn(mark, host.files)
+        self.assertEqual(step.check(context(host)).disposition, Disposition.CONVERGED)
+
+    def test_runner_removes_a_wrapper_link_as_its_account_before_copying(self) -> None:
+        host = self._runner_host(registered="off", service=True, service_active=False)
+        folder = RUNNER_INSTANCES[0].directory
+        wrapper = str(folder / "runsvc.sh")
+        host.stats[wrapper] = os.stat_result(
+            (stat.S_IFLNK | 0o777, 0, 0, 1, host.account.uid, host.account.gid, 0, 0, 0, 0)
+        )
+        host.files[wrapper] = "example link target"
+        step = GhRunnerStep()
+        self.assertEqual(step.check(context(host)).disposition, Disposition.DRIFT)
+        step.apply(context(host))
+        self.assert_runner_order(host, RUNNER_REMOVE_WRAPPER, RUNNER_COPY, ("systemctl", "start", RUNNER_UNIT))
+        commands = [cmd for cmd, _, _ in host.runs]
+        self.assertNotIn(RUNNER_CHMOD, commands[:commands.index(RUNNER_REMOVE_WRAPPER)])
+        self.assertNotIn(("read_text", wrapper), host.calls)
+        self.assertEqual(host.files[wrapper], host.files[str(folder / "bin/runsvc.sh")])
+        self.assertTrue(stat.S_ISREG(host.stats[wrapper].st_mode))
+        self.assertEqual(step.check(context(host)).disposition, Disposition.CONVERGED)
+
+    def test_runner_directory_at_wrapper_refuses_without_a_start(self) -> None:
+        host = self._runner_host(registered="off", service=True, service_active=False)
+        wrapper = str(RUNNER_INSTANCES[0].directory / "runsvc.sh")
+        host.files.pop(wrapper)
+        host.stats[wrapper] = directory_stat(0o755, host.account.uid, host.account.gid)
+        host.commands[RUNNER_REMOVE_WRAPPER] = subprocess.CompletedProcess(
+            RUNNER_REMOVE_WRAPPER, 1, "", "example directory"
+        )
+        with self.assertRaises(StepFailure) as raised:
+            GhRunnerStep().apply(context(host))
+        self.assertIn("rm", raised.exception.detail)
+        self.assertIn("runner unit", raised.exception.fix)
+        commands = [cmd for cmd, _, _ in host.runs]
+        self.assertIn(RUNNER_REMOVE_WRAPPER, commands)
+        self.assertNotIn(RUNNER_COPY, commands)
+        self.assertNotIn(RUNNER_CHMOD, commands)
+        self.assertNotIn(("systemctl", "start", RUNNER_UNIT), commands)
+        self.assertTrue(stat.S_ISDIR(host.stats[wrapper].st_mode))
+
+    def test_runner_repairs_equal_wrapper_mode_without_copying(self) -> None:
+        host = self._runner_host(registered="off", service=True)
+        folder = RUNNER_INSTANCES[0].directory
+        wrapper = str(folder / "runsvc.sh")
+        host.stats[wrapper] = file_stat(0o644, host.account.uid, host.account.gid)
+        step = GhRunnerStep()
+        result = step.check(context(host))
+        self.assertEqual(result.disposition, Disposition.DRIFT)
+        self.assertIn(wrapper, result.detail)
+        step.apply(context(host))
+        self.assertIn((RUNNER_CHMOD, folder, None), host.runs)
+        self.assertNotIn(RUNNER_COPY, [cmd for cmd, _, _ in host.runs])
+        self.assertEqual(stat.S_IMODE(host.stats[wrapper].st_mode), 0o755)
+        self.assertEqual(step.check(context(host)).disposition, Disposition.CONVERGED)
+
+    def test_runner_folder_link_refuses_before_hand_over(self) -> None:
+        host = self._runner_host(registered="off", service=True)
+        folder = str(RUNNER_INSTANCES[0].directory)
+        host.stats[folder] = os.stat_result((stat.S_IFLNK | 0o777, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+        with self.assertRaises(StepFailure) as raised:
+            GhRunnerStep().apply(context(host))
+        self.assertIn("not a directory", raised.exception.detail)
+        self.assertIn(folder, raised.exception.fix)
+        self.assertIn(("lstat", folder), host.calls)
+        self.assertFalse(any(operation == "chown" for operation, _ in host.calls))
+        self.assertFalse(any(cwd == Path(folder) for _, cwd, _ in host.runs))
 
     def test_registration_refusal_keeps_token_and_carries_diagnostic(self) -> None:
         host = self._runner_host(token=True)
@@ -8718,21 +9536,25 @@ class ServiceStepTests(unittest.TestCase):
 
         self.assertIsNone(GhRunnerStep().apply(context(host)))
         expected = [
-            ("./svc.sh", "stop"),
-            ("tar", "-xzf", image),
-            ("cp", "./bin/runsvc.sh", "./runsvc.sh"),
-            ("chown", "-R", "gh-runner:gh-runner", "/opt/gh-runner"),
+            ("systemctl", "stop", RUNNER_UNIT),
+            ("systemctl", "disable", RUNNER_UNIT),
+            RUNNER_TOUCH,
+            (*RUNNER_TAR, image),
+            RUNNER_CLEAR,
+            (*RUNNER_AS_USER, "rm", "-f", "--", Path(old_archive).name),
+            RUNNER_COPY,
             ("systemctl", "enable", RUNNER_UNIT),
-            ("./svc.sh", "start"),
+            ("systemctl", "start", RUNNER_UNIT),
         ]
         actual = [
-            command for command, _, _ in host.runs if command in set(expected)
+            command for command, _, _ in host.runs if command in expected
         ]
         self.assertEqual(actual, expected)
+        self.assertEqual(host.files["/opt/gh-runner/runsvc.sh"], host.files["/opt/gh-runner/bin/runsvc.sh"])
         self.assertNotIn(old_archive, host.files)
         self.assertIn(image, host.files)
         self.assertEqual(host.files.get("/opt/gh-runner/.runner"), before)
-        self.assertFalse(any("config.sh" in command for command, _, _ in host.runs))
+        self.assertFalse(any("config.sh" in command or "./config.sh" in command for command, _, _ in host.runs))
 
     def test_release_moves_and_service_restarts_without_a_token(self) -> None:
         # A new release on a runner still registered with updates on, no token on
@@ -8743,15 +9565,19 @@ class ServiceStepTests(unittest.TestCase):
         self.assertIsNone(GhRunnerStep().apply(context(host)))
         commands = [command for command, _, _ in host.runs]
         self.assertEqual(
-            [c for c in commands if c in {("./svc.sh", "stop"), ("tar", "-xzf", image), ("./svc.sh", "start")}],
-            [("./svc.sh", "stop"), ("tar", "-xzf", image), ("./svc.sh", "start")],
+            [cmd for cmd in commands if cmd[:2] in RUNNER_UNIT_ACTIONS or cmd[:len(RUNNER_TAR)] == RUNNER_TAR],
+            [
+                ("systemctl", "stop", RUNNER_UNIT),
+                ("systemctl", "disable", RUNNER_UNIT),
+                (*RUNNER_TAR, image),
+                ("systemctl", "enable", RUNNER_UNIT),
+                ("systemctl", "start", RUNNER_UNIT),
+            ],
         )
-        self.assertNotIn(("./svc.sh", "uninstall"), commands)
-        self.assertFalse(any("config.sh" in command for command in commands))
-        # The extraction (a no-op in the fake) would have moved the manifest.
-        host.files["/opt/gh-runner/bin/Runner.Listener.deps.json"] = json.dumps(
-            {"targets": {"runner": {f"Runner.Listener/{HOST_LOCK.gh_runner.version}": {}}}}
-        )
+        self.assertIn(str(RUNNER_INSTANCES[0].unit_file), host.files)
+        self.assertNotIn(("unlink", str(RUNNER_INSTANCES[0].unit_file)), host.calls)
+        self.assertNotIn(RUNNER_REMOVE_ARGV, commands)
+        self.assertFalse(any("config.sh" in command or "./config.sh" in command for command in commands))
         self.assertEqual(
             GhRunnerStep().check(context(host)).disposition, Disposition.PENDING_INPUT
         )
@@ -8761,7 +9587,7 @@ class ServiceStepTests(unittest.TestCase):
         with self.assertRaises(StepFailure) as raised:
             GhRunnerStep().apply(context(host))
         self.assertEqual(raised.exception.fix, _RUNNER_WAIT_FIX)
-        self.assertNotIn(("./svc.sh", "stop"), [run[0] for run in host.runs])
+        self.assertFalse(any(cmd[:2] in (("systemctl", "stop"), ("systemctl", "disable")) for cmd, _, _ in host.runs))
 
     def test_inactive_or_disabled_service_is_enabled_then_started(self) -> None:
         for enabled, active in ((False, True), (True, False)):
@@ -8770,15 +9596,24 @@ class ServiceStepTests(unittest.TestCase):
                     registered="off", service=True,
                     service_enabled=enabled, service_active=active,
                 )
-                self.assertEqual(GhRunnerStep().check(context(host)).disposition, Disposition.DRIFT)
-                self.assertIsNone(GhRunnerStep().apply(context(host)))
-                commands = [command for command, _, _ in host.runs]
-                self.assertLess(
-                    commands.index(("systemctl", "enable", RUNNER_UNIT)),
-                    commands.index(("./svc.sh", "start")),
-                )
-                self.assertNotIn(("./svc.sh", "install", "gh-runner"), commands)
-                self.assertFalse(any("config.sh" in command for command in commands))
+                step = GhRunnerStep()
+                self.assertEqual(step.check(context(host)).disposition, Disposition.DRIFT)
+                before = len(host.runs)
+                self.assertIsNone(step.apply(context(host)))
+                commands = [command for command, _, _ in host.runs[before:]]
+                enable = ("systemctl", "enable", RUNNER_UNIT)
+                start = ("systemctl", "start", RUNNER_UNIT)
+                self.assertEqual([cmd for cmd in commands if cmd in (enable, start)], [start] if enabled else [enable])
+                active_query = ("systemctl", "is-active", RUNNER_UNIT)
+                if enabled:
+                    self.assertLess(commands.index(("systemctl", "is-enabled", RUNNER_UNIT)), commands.index(start))
+                    self.assertIn(active_query, commands[commands.index(start) + 1:])
+                else:
+                    self.assertIn(active_query, commands[commands.index(enable) + 1:])
+                self.assertNotIn(RUNNER_RELOAD, commands)
+                self.assertNotIn(str(RUNNER_INSTANCES[0].unit_file), [path for path, _ in host.write_modes])
+                self.assertFalse(any("config.sh" in command or "./config.sh" in command for command in commands))
+                self.assertEqual(step.check(context(host)).disposition, Disposition.CONVERGED)
 
     def test_unregistered_runner_with_token_is_drift(self) -> None:
         result = GhRunnerStep().check(context(self._runner_host(token=True)))
@@ -9027,7 +9862,7 @@ class ServiceStepTests(unittest.TestCase):
                 self.assertLess(positions[-1], validation)
         extractions = [
             index for index, call in enumerate(host.calls)
-            if call[0] == "run" and isinstance(call[1], tuple) and call[1][0][0] == "tar"
+            if call[0] == "run" and isinstance(call[1], tuple) and call[1][0][:len(RUNNER_TAR)] == RUNNER_TAR
         ]
         self.assertEqual(len(extractions), 2)
         for extraction in extractions:
@@ -9152,7 +9987,7 @@ class ServiceStepTests(unittest.TestCase):
     def test_registered_runner_without_a_service_drifts(self) -> None:
         result = GhRunnerStep().check(context(self._runner_host(registered="off")))
         self.assertEqual(result.disposition, Disposition.DRIFT)
-        self.assertIn("gideon: the GitHub runner service is not installed; gideon-checks: converged", result.detail)
+        self.assertIn(f"gideon: {RUNNER_INSTANCES[0].unit_file} is missing; gideon-checks: converged", result.detail)
         self.assertIn("answer: rootless Docker answers with the expected settings", result.detail)
 
     def test_registered_runner_with_active_but_disabled_service_drifts(self) -> None:
@@ -9180,7 +10015,8 @@ class ServiceStepTests(unittest.TestCase):
         )
         self.assertEqual(result.disposition, Disposition.DRIFT)
         self.assertIn("/opt/gh-runner/bin/Runner.Listener.deps.json is missing", result.detail)
-        self.assertIn("Extract", result.fix)
+        self.assertIn("extract the lock-pinned GitHub runner", result.fix)
+        self.assertIn("hand them back to gh-runner", result.fix)
 
     def test_runner_manifest_without_listener_entry_is_unfixable(self) -> None:
         host = self._runner_host()
@@ -9257,8 +10093,12 @@ class ServiceStepTests(unittest.TestCase):
         self.assertNotIn("/etc/gideon/secrets/gh_runner_token", host.files)
         self.assertFalse(any(
             cwd == Path("/opt/gh-runner") for command, cwd, _ in host.runs
-            if command[0] in {"./svc.sh", "chown", "tar", "runuser"}
+            if command[0] in {"chown", "tar", "runuser"}
         ))
+        self.assertFalse(any(
+            command[:2] in RUNNER_UNIT_ACTIONS and command[-1] == RUNNER_UNIT for command, _, _ in host.runs
+        ))
+        self.assertNotIn(str(RUNNER_INSTANCES[0].unit_file), [path for path, _ in host.write_modes])
 
     def test_two_registrations_share_one_token_until_the_last_succeeds(self) -> None:
         host = self._runner_host(token=True, checks_registered=False, checks_service=False)
@@ -9309,13 +10149,12 @@ class ServiceStepTests(unittest.TestCase):
 
                 self.assertIsNone(GhRunnerStep().apply(context(host)))
 
-                extracted = [(argv, cwd) for argv, cwd, _ in host.runs if argv[0] == "tar"]
+                extracted = [(argv, cwd) for argv, cwd, _ in host.runs if argv[:len(RUNNER_TAR)] == RUNNER_TAR]
                 self.assertEqual(len(extracted), 1)
                 self.assertEqual(extracted[0][1], Path(moved_directory))
-                self.assertFalse(any(
-                    argv == ("./svc.sh", "stop") and cwd != Path(moved_directory)
-                    for argv, cwd, _ in host.runs
-                ))
+                moved = RUNNER_CHECKS_UNIT if first_busy else RUNNER_UNIT
+                stops = [argv for argv, _, _ in host.runs if argv[:2] == ("systemctl", "stop")]
+                self.assertEqual(stops, [("systemctl", "stop", moved)])
 
     def test_busy_first_runner_still_moves_stale_checks_runner(self) -> None:
         host = self._runner_host(
@@ -9329,14 +10168,13 @@ class ServiceStepTests(unittest.TestCase):
         self.assertEqual(raised.exception.fix, _RUNNER_WAIT_FIX)
         self.assertIn("gideon", raised.exception.detail)
         self.assertIn("job is running", raised.exception.detail)
-        self.assertNotIn(("./svc.sh", "stop"), [argv for argv, cwd, _ in host.runs
-                                                if cwd == Path("/opt/gh-runner")])
-        self.assertIn(
-            (("./svc.sh", "stop"), Path("/opt/gh-runner-checks")),
-            [(argv, cwd) for argv, cwd, _ in host.runs],
-        )
-        self.assertTrue(any(argv[0] == "tar" and cwd == Path("/opt/gh-runner-checks")
-                            for argv, cwd, _ in host.runs))
+        commands = [argv for argv, _, _ in host.runs]
+        self.assertNotIn(("systemctl", "stop", RUNNER_UNIT), commands)
+        self.assertIn(("systemctl", "stop", RUNNER_CHECKS_UNIT), commands)
+        self.assertTrue(any(
+            argv[:len(RUNNER_TAR)] == RUNNER_TAR and cwd == Path("/opt/gh-runner-checks")
+            for argv, cwd, _ in host.runs
+        ))
 
     def test_pending_first_registration_does_not_hide_stopped_checks_service(self) -> None:
         host = self._runner_host(checks_service_active=False)
@@ -9345,11 +10183,8 @@ class ServiceStepTests(unittest.TestCase):
         self.assertEqual(step.check(context(host)).disposition, Disposition.DRIFT)
         self.assertIsNone(step.apply(context(host)))
 
-        starts = [cwd for argv, cwd, _ in host.runs if argv == ("./svc.sh", "start")]
-        self.assertEqual(starts, [Path("/opt/gh-runner-checks")])
-        host.commands[("systemctl", "is-active", RUNNER_CHECKS_UNIT)] = completed(
-            ("systemctl", "is-active", RUNNER_CHECKS_UNIT)
-        )
+        starts = [argv for argv, _, _ in host.runs if argv[:2] == ("systemctl", "start")]
+        self.assertEqual(starts, [("systemctl", "start", RUNNER_CHECKS_UNIT)])
         result = step.check(context(host))
         self.assertEqual(result.disposition, Disposition.PENDING_INPUT)
         self.assertIn("gideon: installed, unregistered", result.detail)
@@ -9367,12 +10202,9 @@ class ServiceStepTests(unittest.TestCase):
 
         self.assertIn("gideon-checks", raised.exception.detail)
         self.assertIn("/opt/gh-runner-checks/config.sh remove --local", raised.exception.fix)
-        self.assertIn(
-            (("./svc.sh", "start"), Path("/opt/gh-runner")),
-            [(argv, cwd) for argv, cwd, _ in host.runs],
-        )
-        self.assertFalse(any(argv == ("./svc.sh", "start") and cwd == Path("/opt/gh-runner-checks")
-                             for argv, cwd, _ in host.runs))
+        commands = [argv for argv, _, _ in host.runs]
+        self.assertIn(("systemctl", "start", RUNNER_UNIT), commands)
+        self.assertNotIn(("systemctl", "start", RUNNER_CHECKS_UNIT), commands)
 
     def test_checks_folder_manifest_and_ownership_fixes_name_its_folder(self) -> None:
         for fault in ("folder", "manifest", "ownership"):
@@ -9408,7 +10240,7 @@ class ServiceStepTests(unittest.TestCase):
         ))
         extractions = [index for index, call in enumerate(host.calls)
                        if call[0] == "run" and isinstance(call[1], tuple)
-                       and call[1][0][0] == "tar"]
+                       and call[1][0][:len(RUNNER_TAR)] == RUNNER_TAR]
         self.assertEqual(len(extractions), 2)
         self.assertLess(promotion, extractions[0])
 
@@ -9417,7 +10249,7 @@ class ServiceStepTests(unittest.TestCase):
         step = GhRunnerStep()
         self.assertEqual(step.check(context(host)).disposition, Disposition.CONVERGED)
         self.assertIn("gideon and gideon-checks", step.check(context(host)).detail)
-        host.files.pop("/opt/gh-runner-checks/.service")
+        host.files.pop(str(RUNNER_INSTANCES[1].unit_file))
         host.files["/etc/gideon/build-box"] = "build box\n"
         host.files[str(LOCK)] = LOCK.read_text(encoding="utf-8")
         host.files[str(MODELS)] = MODELS.read_text(encoding="utf-8")
@@ -9488,6 +10320,7 @@ class BaselineCheckPass(unittest.TestCase):
             "session-hook": Disposition.DRIFT,
             "dev-wrappers": Disposition.UNFIXABLE,
             "dev-account": Disposition.UNFIXABLE,
+            "roots-wall": Disposition.CONVERGED,
         }
         host = baseline_host()
         for step in STEPS:
@@ -9511,12 +10344,13 @@ class BaselineCheckPass(unittest.TestCase):
                     "work",
                     "models",
                     "registry",
-                    "backup-staging",
                     "acceptance",
                 )
             }
         )
-        host.stats[DRILL_ROOT] = directory_stat(0o755)
+        host.stats[OWUI_DATA_DIR] = directory_stat(0o700)
+        host.stats[backupset.STAGING] = directory_stat(0o750, _GIDEON_UID, _GIDEON_GID)
+        host.stats[DRILL_ROOT] = directory_stat(0o700)
         host.stats[CI_ROOT] = directory_stat(0o755)
         host.stats["/data/bulk/cas"] = directory_stat(0o2770, 998, 998)
         host.stats[str(worker.SNAPSHOTS_ROOT)] = directory_stat(worker.DIR_MODE, 998, 998)

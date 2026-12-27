@@ -40,7 +40,12 @@ from gideon.turn.citation import (
 )
 from gideon.turn.events import EndWord, SentenceKind, SentenceShown
 from gideon.turn.hold import LineReadDisagreement, ParagraphHold, SentenceSpan
-from gideon.turn.prompt import EvidenceHit, PromptProvenance, legal_messages
+from gideon.turn.prompt import (
+    LEGAL_INSTRUCTION_2,
+    EvidenceHit,
+    PromptProvenance,
+    legal_messages,
+)
 from gideon.turn.research import RELEASE_UNIT, RESEARCH_CONFIG
 
 FIXTURES = Path(__file__).with_name("fixtures") / "turn"
@@ -61,7 +66,7 @@ def mechanics_for(state: guardrail.StreamState, config: Mapping[str, object] = R
 def prompt_user_message(question: str, passage: str) -> str:
     hit = EvidenceHit(1, None, None, None, "persuasive", "majority", passage)
     provenance = PromptProvenance(("corpus-2099-01-01",), "off")
-    return legal_messages(question, (hit,), provenance, support_level="ok")[-1]["content"]
+    return legal_messages(question, (hit,), provenance, version=LEGAL_INSTRUCTION_2, support_level="ok")[-1]["content"]
 
 
 def payload(delta: dict[str, object], *, finish_reason: str | None = None) -> str:

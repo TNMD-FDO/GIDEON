@@ -70,6 +70,8 @@ class RunSpec:
     vcpus: int = 8
     memory_mib: int = 16 * 1024
     synthetic_site: bool = False
+    session_key: str = ""
+    hold_seconds: int | None = None
 
 
 StageCallable = Callable[["HarnessContext"], StageResult]
@@ -189,6 +191,13 @@ class HarnessContext:
     standin_factory: StandInFactory | None = None
     standin: StandInLike | None = None
     standin_rule: tuple[str, ...] | None = None
+    source: Path | None = None
+
+    @property
+    def repository(self) -> Path:
+        """The repository for ref resolution and the VM's mirror."""
+
+        return self.source or self.checkout
 
 
 def authenticated_messages(ctx: "HarnessContext") -> tuple[SinkMessageLike, ...]:

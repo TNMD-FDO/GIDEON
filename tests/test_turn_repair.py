@@ -24,6 +24,7 @@ from test_turn_hold import (
     open_screen,
 )
 from test_turn_legs import FIXTURES, turn_fixture
+from test_turn_prompt import fictitious_instruction
 
 from gideon import guardrail
 from gideon.api.settings import Settings
@@ -34,7 +35,12 @@ from gideon.turn.citation import CanonicalSpan, TagReader, render_citation
 from gideon.turn.generator import GeneratorSampling
 from gideon.turn.history import USER_ROLE
 from gideon.turn.hold import CheckCounts, ParagraphHold
-from gideon.turn.research import ANALYSIS_REPAIR, RELEASE_UNIT, REPAIR_THINKING
+from gideon.turn.research import (
+    ANALYSIS_REPAIR,
+    INSTRUCTION,
+    RELEASE_UNIT,
+    REPAIR_THINKING,
+)
 
 QUESTION = "What did the fictitious harbor board require?"
 CHAT_ID = "fixture-repair-chat"
@@ -108,6 +114,27 @@ class TurnRepair(unittest.IsolatedAsyncioTestCase):
             )
         finally:
             await engine.aclose()
+
+    async def test_repair_uses_the_configured_instruction_for_the_entry_and_reason(self) -> None:
+        with fictitious_instruction() as version:
+            config = {**PARAGRAPH_CONFIG, INSTRUCTION: version.id}
+            hold = self.finished_hold(HELD, config=config)
+            await self.call(hold, httpx.Response(200, content=self.completion("")), config=config)
+        request, = self.requests
+        entry = version.repair_entry.format(position=1, text=HELD)
+        reason = version.repair_reason_lines["tag_resolution", "malformed"]
+        self.assertEqual(json.loads(request.content)["messages"], [
+            *self.messages,
+            {"role": "assistant", "content": HELD},
+            {"role": "user", "content": f"{version.repair_instruction}\n\n{entry}\n{reason}"},
+        ])
+
+    async def test_unregistered_instruction_refuses_repair_before_sending(self) -> None:
+        config = {**PARAGRAPH_CONFIG, INSTRUCTION: "legal-instruction-fictitious@1"}
+        hold = self.finished_hold(HELD, config=config)
+        with self.assertRaises(ValueError):
+            await self.call(hold, httpx.Response(200), config=config)
+        self.assertEqual(self.requests, [])
 
     async def test_each_arm_sends_the_bounded_request_and_reads_the_recorded_completion(self) -> None:
         for arm in ("off", 23):

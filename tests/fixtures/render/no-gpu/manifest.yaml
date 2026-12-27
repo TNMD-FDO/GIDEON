@@ -3,7 +3,7 @@ release: "fixture"
 inputs:
   site_sha256: "4f3d9ef453c4b7fb9bcced3c8e72e26f71eb689e3827b0f0d7062fe6ce8b4707"
   host_lock_sha256: "1b6c3fa285f6fb12f872512d9ea48187ee6ffb9895a4d5536d6136ba3a947b13"
-  models_lock_sha256: "11ef57b5fb7508db42e16c623fa9c4879692f0ec63efaad0b0ecc5f4991aed13"
+  models_lock_sha256: "46d99b0acc7dc4dc0282f18b17690e72d13c416d2c4fe85d24d87d8cfbbaad6f"
   egress_sha256: "38e0120a7478c8e36af86a77a86a1f789efa4c1ebe9d505c3447b04f088f742b"
   hardware_profile: "2x96v-256d"
   images_lock_version: 1
@@ -17,7 +17,7 @@ inputs:
   build_box: false
 files:
   compose.yaml:
-    sha256: "5595a76d0079201261f627f8bf56b2d53893ac272ba1d83908ecd02a28c2ba2e"
+    sha256: "883ac04d84991ab28b96ca19a11ede015dab40a584044aee911c541d87bdd94c"
     mode: "0644"
     owners: []
   "prometheus/prometheus.yml":
@@ -61,7 +61,7 @@ files:
     owners:
       - "grafana"
   "grafana/provisioning/alerting/rules.yaml":
-    sha256: "9f001916f543d8b7dcffc2750a87fef87fdfa43eb47027ea9ff06f222db3bb21"
+    sha256: "4f43ef51cf2a7ae93313c0365b1384bc6c06954bcba9929126d8f9eb6c8748a4"
     mode: "0644"
     owners:
       - "grafana"
@@ -81,7 +81,7 @@ files:
     owners:
       - "grafana"
   "grafana/dashboards/corpus.json":
-    sha256: "18433bed9f14284370adee7414ce366553877f9549b2bf15a3de201b78b13180"
+    sha256: "41722a4e46ab00567cf485c753a3f5458a445b6bfe5d57cdc690e289169a7ef8"
     mode: "0644"
     owners:
       - "grafana"
@@ -233,10 +233,18 @@ files:
     sha256: "7c30dfab9ad2d30ad7ca2672e6f0fed4cb31a601a722aee48f1543efac35aa98"
     mode: "0644"
     owners: []
+  "systemd/gideon-attention-count.service":
+    sha256: "73147c54cb60ea31aab9a7d7e3830bb5207e7ebf771f17596e1c4b687258950f"
+    mode: "0644"
+    owners: []
+  "systemd/gideon-attention-count.timer":
+    sha256: "52da38874835bd183612ecfac7381b33b57dbf58c07ba8dbec57304177c683a6"
+    mode: "0644"
+    owners: []
 services:
   caddy: "6606f766a269b0415f3f007f0fc39de61f21334193854ce6cfdc9c843032c1b6"
   prometheus: "ad513d0a933033e5af963ef5de8fde81c1440b83502b7c05144961812f75173f"
-  node-exporter: "450596a086b8768e5e975d6588d003e4c72e6f73ea84bb0943dd9f09a5eff5f1"
+  node-exporter: "368e984f7fc7fc2db6d9ee005d575a903bfe6b79e4d7724f482fd23772ae689e"
   grafana: "0c0c9ffc9aa84f748853f7da9e2072e2585aae8ce4b51b087eeb55a799512160"
   postgres: "a4801d489cec30ac3e0c029dc8e258450edd0d671d26c759f9033b059b5b873b"
   qdrant: "d8503702fb8c8eaffbeaf8cca3aea5983afa8820eea5b9e8f01d7757c8d01f51"

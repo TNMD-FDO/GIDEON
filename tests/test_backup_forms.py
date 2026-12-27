@@ -28,10 +28,12 @@ from gideon.host import (
     backupset,
     derivedstores,
     drill,
+    install,
     pgbackrest,
     protectedcopy,
     report,
     restore,
+    upgrade,
 )
 from gideon.host.render.pgbackrest import CIPHER_REPOSITORY_ROOT, REPOSITORY_PATH
 from gideon.host.render.qdrant import QDRANT_SECRET_NAME
@@ -62,7 +64,29 @@ class BackupForms(test_restore.RenderedRestoreCase):
             return value.fix
 
         root_prefix = PLAIN_COMMAND_PREFIXES[False]
+        worker_phase = next(phase for phase in install._PHASES if phase.name == "worker-verify")
+        tag = "v1.2.3-example.1"
         cases = (
+            (
+                "install worker verify",
+                lambda: install._worker_result(worker_phase, 1, test_backup.RENDERED).fix,
+                "Do not go live. Run sudo python3 -m gideon logs gideon-worker, "
+                "then run sudo python3 -m gideon worker verify by hand. When it passes, re-run install.",
+            ),
+            (
+                "upgrade worker verify",
+                lambda: upgrade._worker_verify_fix(tag, test_backup.RENDERED),
+                "Run sudo python3 -m gideon logs gideon-worker, then run sudo python3 -m gideon worker verify by hand. "
+                f"When it passes, re-run sudo python3 -m gideon upgrade {tag}. "
+                f"Run sudo python3 -m gideon upgrade --rollback {tag} only if that hand run fails again.",
+            ),
+            (
+                "rollback worker verify",
+                lambda: upgrade._rollback_worker_verify_fix(tag),
+                "Do not go live. Follow the fix on worker verify's failed row above, "
+                "then run sudo python3 -m gideon worker verify by hand. "
+                f"When it passes, re-run sudo python3 -m gideon upgrade --rollback {tag}.",
+            ),
             ("rehash", backupset._rehash_fix, "Re-run sudo python3 -m gideon backup run to regenerate the inventory hashes."),
             ("no set", lambda: problem_fix(backupset.select_set(backupset.list_sets(test_backupset.FakeHost()))), "Run sudo python3 -m gideon backup run, then retry."),
             ("unknown label", lambda: problem_fix(backupset.select_set_by_label(backupset.list_sets(test_backupset.FakeHost()), "pre-missing")), "Choose one of them, then retry sudo python3 -m gideon restore --from staging --set <label>."),

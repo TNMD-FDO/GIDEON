@@ -18,6 +18,7 @@ from gideon.parse import limits
 from gideon.parse.protocol import Usage
 from gideon.parse.readers import READERS
 from gideon.worker import (
+    binding,
     caselaw,
     fetch,
     health,
@@ -27,6 +28,7 @@ from gideon.worker import (
     reconcile,
     staging,
     tasks,
+    upload,
 )
 from gideon.worker.settings import Settings, connection_kwargs
 
@@ -108,17 +110,18 @@ class WorkerMetrics(unittest.TestCase):
 
     def test_formatter_emits_known_zeros_and_optional_heartbeat(self) -> None:
         body = metrics.format_metrics([], None, self.settings.concurrency, self.measures.snapshot(), self.reconciles.snapshot())
-        for queue in (
+        self.assertEqual(metrics.KNOWN_QUEUES, (
             tasks.VERIFY_QUEUE, tasks.RECOVERY_QUEUE, fetch.FETCH_QUEUE,
             staging.STAGE_QUEUE, caselaw.CASELAW_QUEUE, lexical.LEXICAL_QUEUE,
-        ):
-            for status in ("todo", "doing"):
-                with self.subTest(queue=queue, status=status):
-                    self.assertIn(
-                        f'{metrics.QUEUE_JOBS_METRIC}{{queue="{queue}",status="{status}"}} 0\n',
-                        body,
-                    )
-        self.assertEqual(body.count(f"{metrics.QUEUE_JOBS_METRIC}{{"), 12)
+            upload.UPLOAD_QUEUE, binding.BINDING_QUEUE,
+        ))
+        self.assertEqual(
+            [line for line in body.splitlines() if line.startswith(f"{metrics.QUEUE_JOBS_METRIC}{{")],
+            [
+                f'{metrics.QUEUE_JOBS_METRIC}{{queue="{queue}",status="{status}"}} 0'
+                for queue in metrics.KNOWN_QUEUES for status in ("todo", "doing")
+            ],
+        )
         self.assertIn(f"# HELP {metrics.QUEUE_JOBS_METRIC} M15 ", body)
         self.assertIn(f"# TYPE {metrics.QUEUE_JOBS_METRIC} gauge\n", body)
         self.assertIn(f"# TYPE {metrics.HEARTBEAT_AGE_METRIC} gauge\n", body)
@@ -137,10 +140,12 @@ class WorkerMetrics(unittest.TestCase):
         snapshot = self.measures.snapshot()
         body = metrics.format_metrics(rows, 12.5, self.settings.concurrency, snapshot, self.reconciles.snapshot())
         self.assertEqual(body, metrics.format_metrics(reversed(rows), 12.5, self.settings.concurrency, snapshot, self.reconciles.snapshot()))
-        self.assertIn(
-            f'{metrics.QUEUE_JOBS_METRIC}{{queue="extra\\\\path\\"\\nqueue",status="doing"}} 3\n',
-            body,
-        )
+        queues = [line for line in body.splitlines() if line.startswith(f"{metrics.QUEUE_JOBS_METRIC}{{")]
+        self.assertEqual(len(queues), 2 * (len(metrics.KNOWN_QUEUES) + 1))
+        self.assertEqual(queues[-2:], [
+            f'{metrics.QUEUE_JOBS_METRIC}{{queue="extra\\\\path\\\"\\nqueue",status="todo"}} 0',
+            f'{metrics.QUEUE_JOBS_METRIC}{{queue="extra\\\\path\\\"\\nqueue",status="doing"}} 3',
+        ])
         self.assertIn(
             f'{metrics.QUEUE_JOBS_METRIC}{{queue="{tasks.VERIFY_QUEUE}",status="todo"}} 2\n',
             body,
@@ -163,6 +168,10 @@ class WorkerMetrics(unittest.TestCase):
             'gideon_worker_queue_jobs{queue="caselaw",status="doing"} 0\n'
             'gideon_worker_queue_jobs{queue="index",status="todo"} 0\n'
             'gideon_worker_queue_jobs{queue="index",status="doing"} 0\n'
+            'gideon_worker_queue_jobs{queue="upload",status="todo"} 0\n'
+            'gideon_worker_queue_jobs{queue="upload",status="doing"} 0\n'
+            'gideon_worker_queue_jobs{queue="binding",status="todo"} 0\n'
+            'gideon_worker_queue_jobs{queue="binding",status="doing"} 0\n'
             "# HELP gideon_worker_heartbeat_age_seconds Age of the newest worker heartbeat in seconds.\n"
             "# TYPE gideon_worker_heartbeat_age_seconds gauge\n"
             "# HELP gideon_worker_concurrency Number of worker job slots.\n"

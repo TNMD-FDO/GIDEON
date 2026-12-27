@@ -1,0 +1,10 @@
+[Unit]
+Description=Record the count of firing GIDEON pages every minute
+
+[Timer]
+OnCalendar=$calendar
+AccuracySec=1s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

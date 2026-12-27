@@ -2,10 +2,13 @@
 
 import math
 import re
+from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from decimal import ROUND_HALF_EVEN, Context, Decimal, localcontext
 from enum import Enum
 from typing import Final
+
+from . import sheet_formats
 
 # exempt: the identity of the number-format classification rule.
 DATE_FORMAT_RULE: Final = 1
@@ -90,29 +93,45 @@ def _serial_text(number: Decimal, system: DateSystem) -> tuple[str, str] | None:
     return datetime.combine(calendar_day, clock).isoformat(timespec=timespec), "datetime"
 
 
-def number_text(value: str, system: DateSystem | None) -> tuple[str, str]:
-    """Check the number grammar and render a numeric value or a styled serial."""
+@dataclass(frozen=True, slots=True)
+class CellValue:
+    text: str = field(repr=False)
+    type: str
+    stored: str | None = field(default=None, repr=False)
+    format_not_rendered: bool = False
+
+
+def number_text(value: str, system: DateSystem | None, compiled: sheet_formats.CompiledFormat) -> CellValue:
+    """Check the stored number, resolving date serials before numeric display."""
     if not _NUMBER.fullmatch(value):
         raise ValueError("invalid workbook number")
     binary = float(value)
     if math.isinf(binary):
-        return "#NUM!", "error"
+        return CellValue("#NUM!", "error")
     if binary == 0:
         negative = value.startswith("-") and any(digit in "123456789" for digit in value.lower().split("e", 1)[0])
         if system is not None and not negative:
-            return "00:00:00", "time"
-        return "0", "number"
-    number = Decimal(value)
-    if number.copy_abs() > _MAX_DOUBLE:
-        return "#NUM!", "error"
-    if system is not None:
-        serial = _serial_text(number, system)
-        if serial is not None:
-            return serial
-    # exempt: the spreadsheet number's precision is fifteen significant digits.
-    rounded = Context(prec=15, rounding=ROUND_HALF_EVEN).create_decimal(number)
-    rendered = format(rounded, "f")
-    return (rendered.rstrip("0").rstrip(".") if "." in rendered else rendered), "number"
+            return CellValue("00:00:00", "time")
+        rounded = Decimal(0)
+    else:
+        number = Decimal(value)
+        if number.copy_abs() > _MAX_DOUBLE:
+            return CellValue("#NUM!", "error")
+        if system is not None:
+            serial = _serial_text(number, system)
+            if serial is not None:
+                return CellValue(*serial)
+        # exempt: the spreadsheet number's precision is fifteen significant digits.
+        rounded = Context(prec=15, rounding=ROUND_HALF_EVEN).create_decimal(number)
+    stored = format(rounded, "f")
+    if "." in stored:
+        stored = stored.rstrip("0").rstrip(".")
+    if system is not None or compiled is sheet_formats.FormatKind.GENERAL:
+        return CellValue(stored, "number")
+    shown = sheet_formats.render(compiled, rounded)
+    if shown is None:
+        return CellValue(stored, "number", format_not_rendered=True)
+    return CellValue(shown, "number", stored)
 
 
 def iso_type(value: str) -> str:

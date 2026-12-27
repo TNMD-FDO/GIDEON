@@ -8,6 +8,7 @@ from pathlib import Path
 
 from test_turn_canonical import FICTITIOUS_PIPELINE
 from test_turn_legs import FIXTURES, turn_fixture
+from test_turn_prompt import fictitious_instruction
 
 from gideon.extraction.contract import ExactObject, ObjectType
 from gideon.host.index.serving import StoreNames
@@ -22,6 +23,7 @@ from gideon.turn.objectleg import ObjectLegResult, SearchResult
 from gideon.turn.objects import ObjectSearch, TurnObject
 from gideon.turn.plan import PlanFallback, QueryPlan
 from gideon.turn.prompt import (
+    LEGAL_INSTRUCTION_2,
     ObjectReference,
     OutOfCorpusCourt,
     OutOfCorpusObject,
@@ -99,7 +101,7 @@ class TurnProvenance(unittest.TestCase):
         self.assertIs(facts.scope_emptied, False)
         self.assertEqual(facts.overflow, OverflowCounts(searched=2, past_cap=1, unseated=1))
         prompt = prompt_provenance(
-            lockfiles=self.lockfiles, plan_outcome=None, objects=objects, object_leg=object_leg,
+            version=LEGAL_INSTRUCTION_2, lockfiles=self.lockfiles, plan_outcome=None, objects=objects, object_leg=object_leg,
             stated_scope=None, final_set=final_set, court_file=self.court_file,
             searched_corpus=self.court_file.searched_corpus(self.lockfiles, None),
         )
@@ -124,7 +126,7 @@ class TurnProvenance(unittest.TestCase):
         )
         self.assertIs(facts.scope_emptied, False)
         prompt = prompt_provenance(
-            lockfiles=self.lockfiles, plan_outcome=None, objects=objects, object_leg=object_leg,
+            version=LEGAL_INSTRUCTION_2, lockfiles=self.lockfiles, plan_outcome=None, objects=objects, object_leg=object_leg,
             stated_scope=None, final_set=self.final_set, court_file=self.court_file,
             searched_corpus=self.court_file.searched_corpus(self.lockfiles, None),
         )
@@ -184,7 +186,7 @@ class TurnProvenance(unittest.TestCase):
                 self.assertEqual(out_of_corpus_case_cites(objects, object_leg, scope), objects[1:4])
                 searched = self.court_file.searched_corpus(self.lockfiles, scope)
                 prompt = prompt_provenance(
-                    lockfiles=self.lockfiles, plan_outcome=None, objects=objects, object_leg=object_leg,
+                    version=LEGAL_INSTRUCTION_2, lockfiles=self.lockfiles, plan_outcome=None, objects=objects, object_leg=object_leg,
                     stated_scope=scope, final_set=self.final_set, court_file=self.court_file, searched_corpus=searched,
                 )
                 resolved = "unresolved" if scope is None else "unresolved_in_scope"
@@ -284,7 +286,7 @@ class TurnProvenance(unittest.TestCase):
         )
         final_set = FinalSet(hits, {"budget_dropped": 0}, "ok", ())
         prompt = prompt_provenance(
-            lockfiles=lockfiles, plan_outcome=None, objects=objects, object_leg=object_leg,
+            version=LEGAL_INSTRUCTION_2, lockfiles=lockfiles, plan_outcome=None, objects=objects, object_leg=object_leg,
             stated_scope=scope, final_set=final_set, court_file=court_file,
             searched_corpus=court_file.searched_corpus(lockfiles, scope),
         )
@@ -557,12 +559,27 @@ class TurnProvenance(unittest.TestCase):
         matter = replace(stages, matters=3.0, matter_spans=(RequestSpan(4, 7),))
         self.assertEqual(matter.to_milliseconds(), {**expected, "matters": 3000, "retrieval": 7250})  # [0, 7] plus fusion
 
+    def test_stated_scope_uses_the_turns_instruction_for_named_and_searched_courts(self) -> None:
+        court = self.fixture["courts"]["ca11"]["name"]
+        scope = self.court_file.resolve(self.court_file.match(court, ()), self.lockfiles)
+        assert scope is not None
+        searched = self.court_file.searched_corpus(self.lockfiles, scope)
+        self.assertTrue(searched.court_names)
+        with fictitious_instruction() as version:
+            built = prompt_provenance(
+                version=version, lockfiles=self.lockfiles, plan_outcome=None, objects=(),
+                object_leg=ObjectLegResult({}, None, 3, 0, 0, {}, cap=0, past_cap=(), past_cap_legs=0),
+                stated_scope=scope, final_set=self.final_set, court_file=self.court_file, searched_corpus=searched,
+            )
+        search = version.searched_courts_line.format(searched=", ".join(searched.court_names))
+        self.assertEqual(built.filter_lines, (version.stated_scope_line.format(named=court, search=search),))
+
     def test_prompt_uses_the_plan_outcomes_mode(self) -> None:
         plan = QueryPlan("lookup", ("Fictitious moonbell question",), (), 0, 0, None)
         for outcome, mode in ((None, "off"), (plan, "on"), (PlanFallback("timeout", 0), "fallback")):
             with self.subTest(mode=mode):
                 self.assertEqual(prompt_provenance(
-                    lockfiles=self.lockfiles, plan_outcome=outcome, objects=(),
+                    version=LEGAL_INSTRUCTION_2, lockfiles=self.lockfiles, plan_outcome=outcome, objects=(),
                     object_leg=ObjectLegResult({}, None, 3, 0, 0, {}, cap=0, past_cap=(), past_cap_legs=0),
                     stated_scope=None, final_set=self.final_set, court_file=self.court_file,
                     searched_corpus=self.court_file.searched_corpus(self.lockfiles, None),
@@ -609,7 +626,7 @@ class TurnProvenance(unittest.TestCase):
         )
         self.assertEqual((facts.passage_count, facts.carried_count, facts.budget_emptied), (1, 1, False))
         prompt = prompt_provenance(
-            lockfiles=self.lockfiles, plan_outcome=None, objects=(), object_leg=object_leg, stated_scope=None,
+            version=LEGAL_INSTRUCTION_2, lockfiles=self.lockfiles, plan_outcome=None, objects=(), object_leg=object_leg, stated_scope=None,
             final_set=final_set, court_file=self.court_file, searched_corpus=self.court_file.searched_corpus(self.lockfiles, None),
         )
         self.assertEqual(prompt.carried_numbers, (carried.number,))

@@ -4,6 +4,7 @@ import argparse
 import sys
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 
 from gideon.host import report
 from gideon.host.corpus.record import CutRow, read_lockfiles
@@ -99,6 +100,31 @@ def _print_lockfiles(rows: Sequence[CutRow]) -> None:
     _print_line(f"superseded {superseded}")
 
 
+def fill_clause(row: record.GenerationRow) -> str:
+    """Describe the last recorded candidate pass without consulting the stores."""
+
+    counts = row.counts
+    if row.corpus_lockfile is not None or row.state not in ("building", "built") or "fill_checked_at" not in counts:
+        return ""
+    asked = counts.get("fill_asked", 0)
+    jobs = counts.get("fill_jobs", 0)
+    if counts.get("fill_build_busy"):
+        reason = "busy (another build job running)"
+    elif counts.get("fill_room_refused"):
+        reason = "room refused"
+    elif counts.get("fill_dense_deleted") or counts.get("fill_lexical_deleted"):
+        reason = "deleted points"
+    elif jobs or asked:
+        reason = "jobs outstanding or asked"
+    else:
+        reason = "whole"
+    checked = datetime.fromtimestamp(counts["fill_checked_at"], UTC).isoformat()
+    return (
+        f"fill: {reason}; {counts.get('fill_whole', 0)} of {counts.get('fill_indexed', 0)} indexed bindings whole; "
+        f"{asked} fills asked; {jobs} jobs outstanding; checked {checked}"
+    )
+
+
 def _print_generations(rows: Sequence[record.GenerationRow]) -> None:
     _print_line(HEADERS[1])
     if not rows:
@@ -120,6 +146,8 @@ def _print_generations(rows: Sequence[record.GenerationRow]) -> None:
             line += f"; promoted {row.promoted_at}"
         if row.retired_at is not None:
             line += f"; retired {row.retired_at}"
+        if fill := fill_clause(row):
+            line += f"; {fill}"
         _print_line(line)
 
 
@@ -204,6 +232,8 @@ def _print_inventory(row: record.GenerationRow, build_report: buildreport.BuildR
             f"clustered {row.clustered_at or 'not clustered'}"
         )
     if row.corpus_lockfile is None:
+        if fill := fill_clause(row):
+            _print_line(fill)
         _print_line("uploads feed this generation; no build report exists")
         return
     if build_report is None:

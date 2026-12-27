@@ -98,7 +98,7 @@ class WorkerIdentity(unittest.TestCase):
 
     def test_binding_identity_matches_the_worker(self) -> None:
         for name in (
-            "BIND_TASK", "UNBIND_TASK", "BINDING_QUEUE", "BINDING_PRIORITY",
+            "BIND_TASK", "UNBIND_TASK", "FILL_TASK", "BINDING_QUEUE", "BINDING_PRIORITY", "FILL_PRIORITY",
             "BINDING_STATES", "BINDING_FAILURE_REASONS", "TENANT_PATTERN",
         ):
             with self.subTest(name=name):

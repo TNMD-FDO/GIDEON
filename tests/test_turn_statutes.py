@@ -27,6 +27,15 @@ def passage(number: int, text: str | None, year: int | None = 2099) -> CitationH
 
 
 class TurnStatutes(unittest.TestCase):
+    def test_matter_sections_count_without_suppressing_the_opinion_year(self) -> None:
+        opinion = passage(1, "Fictitious opinion cites 18 USC 9901.", 2097)
+        upload = replace(
+            passage(2, "Fictitious table cites 18 USC 9902.", None), authority_tier="matter", section_type="table",
+        )
+        sections = (StatuteSection("18", "9901"), StatuteSection("18", "9902"))
+        self.assertEqual(statutes.statute_facts((), (), (opinion, upload)), StatuteFacts(sections, year=2097))
+        self.assertEqual(statutes.statute_facts((), (), (upload,)), StatuteFacts(sections[1:]))
+
     def test_each_source_alone_and_all_three_in_order(self) -> None:
         question = extract("Fictitious question about 18 U.S.C. § 9901.")
         sentences = ("The fictitious answer mentions 21 U.S.C. § 9902.",)

@@ -493,6 +493,20 @@ class PlantedSlice(unittest.TestCase):
                     self.assertIn(f"rightful-quote: used 0/1 answered; unused ids: {self.quoted_id}", result.report)
                 self.assert_private(result)
 
+    def test_unread_retry_names_the_arm_sent_on_both_frozen_turns(self) -> None:
+        for key, version in (
+            (research.SAMPLING, "fictitious-sampling@1"), (research.INSTRUCTION, "legal-instruction-fictitious@1"),
+        ):
+            with self.subTest(key=key):
+                overrides: dict[str, JSONValue] = {key: version}
+                result = self.run_cases(
+                    (self.stream(self.marker), subprocess.TimeoutExpired("fixture", 1)), (self.marker_id,),
+                    overrides=overrides,
+                )
+                self.assertFalse(result.verdict)
+                self.assertEqual([request["body"]["overrides"] for request in self.requests], [overrides, overrides])
+                self.assertIn(f"eval run --slice {SLICE_NAME} --{key} {version} again.", result.report)
+
     def test_unread_cases_fail_the_slice_with_fixed_problem_codes(self) -> None:
         refused = envelope({"error": {"code": State.INVALID_REQUEST.value, "message": CLEAN}}, HTTPStatus.BAD_REQUEST)
         cut = subprocess.TimeoutExpired("fixture", 1)

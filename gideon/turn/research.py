@@ -1,5 +1,6 @@
-"""The release research config, thinking, analysis repair, release unit and sampling overrides, and the turn hash."""
+"""The release research config, thinking, analysis repair, release unit, sampling and instruction overrides, and the turn hash."""
 
+import re
 from collections.abc import Callable, Mapping
 from types import MappingProxyType
 from typing import Final, Literal, TypeGuard
@@ -11,12 +12,16 @@ REPAIR_THINKING: Final = "repair_thinking"
 ANALYSIS_REPAIR: Final = "analysis_repair"
 RELEASE_UNIT: Final = "release_unit"
 SAMPLING: Final = "sampling"
+INSTRUCTION: Final = "instruction"
 type ThinkingArm = int | Literal["off"] | None
 type AnalysisRepairArm = Literal["off", "on"]
 ANALYSIS_REPAIR_ARMS: Final[tuple[AnalysisRepairArm, AnalysisRepairArm]] = ("off", "on")
 type ReleaseUnit = Literal["paragraph", "sentence"]
 RELEASE_UNITS: Final[tuple[ReleaseUnit, ReleaseUnit]] = ("paragraph", "sentence")
 SAMPLING_IDS: Final = ("card-thinking@1", "card-instruct@1", "card-instruct-no-penalty@1")
+
+INSTRUCTION_IDS: Final = ("legal-instruction@2",)
+INSTRUCTION_PATTERN: Final = re.compile(r"legal-instruction(?:-[a-z0-9]+){0,4}@[1-9][0-9]{0,2}")
 
 RESEARCH_CONFIG: Final[Mapping[str, object]] = MappingProxyType({
     "tag_grammar": "off",  # E27 measures structured source tags.
@@ -27,6 +32,7 @@ RESEARCH_CONFIG: Final[Mapping[str, object]] = MappingProxyType({
     REPAIR_THINKING: "off",  # E50 measures the repair call's thinking arm.
     ANALYSIS_REPAIR: "off",  # E57 measures holding analysis-rule breaks for repair.
     SAMPLING: "card-thinking@1",  # E42 measures Legal sampling. Other sets are for eval arms alone.
+    INSTRUCTION: "legal-instruction@2",  # E89 names Legal's release instruction. Other versions are eval-only.
     "evidence_order": "tier",  # E29 measures the order of evidence in the prompt.
     "history_form": "name_only",  # exempt: the prompt carries earlier answers without citation strings.
     "analysis_marker": "on",  # exempt: the gate marks the sentences it classifies as analysis.
@@ -63,6 +69,12 @@ def valid_sampling(value: object) -> TypeGuard[str]:
     return isinstance(value, str) and value in SAMPLING_IDS
 
 
+def valid_instruction(value: object) -> TypeGuard[str]:
+    """Allow a registered Legal instruction id."""
+
+    return isinstance(value, str) and value in INSTRUCTION_IDS
+
+
 def valid_release_unit(value: object) -> TypeGuard[ReleaseUnit]:
     """Allow the two release units."""
 
@@ -78,6 +90,7 @@ ADMITTED_VALUES: Final[Mapping[str, tuple[str | int, ...] | Callable[[object], b
     REPAIR_THINKING: valid_thinking_budget,
     ANALYSIS_REPAIR: valid_analysis_repair,
     SAMPLING: valid_sampling,
+    INSTRUCTION: valid_instruction,
     "evidence_order": ("tier",),
     "history_form": ("name_only",),
     "analysis_marker": ("on",),
@@ -101,14 +114,14 @@ def thinking_arm(override: ThinkingArm) -> ThinkingArm:
 
 def effective_research_config(
     override: ThinkingArm, *, repair_thinking: ThinkingArm = None, analysis_repair: AnalysisRepairArm | None = None,
-    sampling: str | None = None, release_unit: ReleaseUnit | None = None,
+    sampling: str | None = None, instruction: str | None = None, release_unit: ReleaseUnit | None = None,
 ) -> Mapping[str, object]:
-    """Apply admitted answer thinking, repair thinking, analysis repair, sampling, and release unit overrides."""
+    """Apply admitted answer thinking, repair thinking, analysis repair, sampling, instruction, and release unit overrides."""
 
     overrides = {
         key: value for key, value in (
             (THINKING_BUDGET, override), (REPAIR_THINKING, repair_thinking), (ANALYSIS_REPAIR, analysis_repair),
-            (SAMPLING, sampling), (RELEASE_UNIT, release_unit),
+            (SAMPLING, sampling), (INSTRUCTION, instruction), (RELEASE_UNIT, release_unit),
         )
         if value is not None
     }

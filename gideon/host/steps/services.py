@@ -10,6 +10,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from subprocess import TimeoutExpired
+from typing import cast
 from urllib.parse import urlsplit
 
 from gideon.host.lock import HostLock
@@ -30,13 +31,15 @@ from gideon.host.steps import (
     runnerdaemon,
     wget_argv,
 )
-from gideon.host.sysio import CompletedText
+from gideon.host.sysio import CompletedText, LstatHost
 
 _IMAGE_DIR = Path("/var/lib/libvirt/images")
 _LIBVIRT_NETWORK = "default"
 _BRIDGE_CIDR = LIBVIRT_BRIDGE_CIDR
 _REGISTRY_TAG = "gideon-registry"
 REGISTRY_UNIT = Path("/etc/systemd/system/gideon-registry.service")
+_RUNNER_UNIT_MODE = 0o644
+_RUNNER_EXTRACT_PENDING = ".gideon-extract-pending"
 _RUNNER_USER = "gh-runner"
 _RUNNER_HOME = Path("/home/gh-runner")
 
@@ -65,13 +68,12 @@ class RunnerInstance:
         return self.directory / ".runner_migrated"
 
     @property
-    def service_file(self) -> Path:
-        return self.directory / ".service"
+    def unit(self) -> str:
+        return f"actions.runner.{_RUNNER_ORGANIZATION}.{self.name}.service"
 
     @property
-    def unit(self) -> str:
-        organization = _RUNNER_URL.rsplit("/", 1)[-1]
-        return f"actions.runner.{organization}.{self.name}.service"
+    def unit_file(self) -> Path:
+        return Path("/etc/systemd/system") / self.unit
 
 
 RUNNER_INSTANCES = (
@@ -101,6 +103,7 @@ _RUNNER_PACKAGE = "python3-venv"
 # is therefore the exact form.
 _RUNNER_TOKEN_VARIABLE = "ACTIONS_RUNNER_INPUT_token"
 _RUNNER_URL = "https://github.com/TNMD-FDO"  # The product's GitHub organization.
+_RUNNER_ORGANIZATION = _RUNNER_URL.rsplit("/", 1)[-1]
 _RUNNER_REPOSITORY = "GIDEON-dev"
 SMOKE_CHECKOUT = RUNNER_INSTANCES[0].directory / "_work" / _RUNNER_REPOSITORY / _RUNNER_REPOSITORY
 _KVM_FIX = "Install and repair the libvirt KVM prerequisites, then re-run provision."
@@ -117,13 +120,17 @@ _RUNNER_FRESH_TOKEN_FIX = (
     "Place a fresh registration token (they expire after one hour) in "
     "/etc/gideon/secrets/gh_runner_token, then re-run provision."
 )
-_RUNNER_EXTRACT_FIX = "Extract the lock-pinned GitHub runner, then re-run provision."
+_RUNNER_EXTRACT_FIX = (
+    "Re-run provision to extract the lock-pinned GitHub runner; if the extraction fails, read "
+    "the runner folder's entries gh-runner does not own, hand them back to gh-runner, then "
+    "re-run provision."
+)
 _RUNNER_VERSION_FIX = "Install the lock-pinned GitHub runner, then re-run provision."
 _RUNNER_REGISTER_FIX = "Register the GitHub runner, then re-run provision."
 _RUNNER_REREGISTER_FIX = (
     "Re-register the runner with updates disabled, then re-run provision."
 )
-_RUNNER_SERVICE_FIX = "Install and start the GitHub runner service, then re-run provision."
+_RUNNER_SERVICE_FIX = "Repair and start the GitHub runner unit, then re-run provision."
 _RUNNER_SUDOERS_FIX = (
     "Repair /etc/sudoers.d/gideon-acceptance, then re-run provision."
 )
@@ -523,19 +530,62 @@ def _runner_account_group(context: ProvisionContext, account: PasswdEntry) -> in
     return docker_gid
 
 
-def _runner_service_installed(context: ProvisionContext, instance: RunnerInstance) -> bool:
+def _runner_unit_text(instance: RunnerInstance) -> str:
+    return f"""[Unit]
+Description=GitHub Actions Runner ({_RUNNER_ORGANIZATION}.{instance.name})
+After=network-online.target
+
+[Service]
+ExecStart={instance.directory}/runsvc.sh
+User={_RUNNER_USER}
+WorkingDirectory={instance.directory}
+KillMode=process
+KillSignal=SIGTERM
+TimeoutStopSec=5min
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def _runner_unit_check(context: ProvisionContext, instance: RunnerInstance) -> CheckResult | None:
+    return owned_file_check(
+        context.host, instance.unit_file, _runner_unit_text(instance), _RUNNER_UNIT_MODE,
+        "Re-run provision to repair the GitHub runner unit.", kind="unit",
+    )
+
+
+def _runner_unit_installed(context: ProvisionContext, instance: RunnerInstance) -> bool:
     try:
-        unit = context.host.read_text(instance.service_file)
+        return context.host.read_text(instance.unit_file) == _runner_unit_text(instance)
     except FileNotFoundError:
         return False
     except (OSError, UnicodeError) as exc:
-        raise StepFailure(f"cannot read {instance.service_file}", _RUNNER_SERVICE_FIX) from exc
-    if unit not in (instance.unit, instance.unit + "\n"):
-        raise StepFailure(
-            f"{instance.service_file} must name exactly {instance.unit}",
-            f"Repair {instance.service_file} to name {instance.unit}, then re-run provision.",
-        )
-    return True
+        raise StepFailure(f"cannot read {instance.unit_file}", _RUNNER_SERVICE_FIX) from exc
+
+
+def _runner_reload_owed(context: ProvisionContext, instance: RunnerInstance) -> bool:
+    result = _runner_command(
+        context, ["systemctl", "show", "-p", "NeedDaemonReload", "--value", instance.unit], _RUNNER_SERVICE_FIX,
+    )
+    answer = result.stdout.strip()
+    if answer not in ("yes", "no"):
+        raise StepFailure(f"cannot read NeedDaemonReload for {instance.unit}", _RUNNER_SERVICE_FIX)
+    return answer == "yes"
+
+
+def _runner_enabled(context: ProvisionContext, instance: RunnerInstance) -> bool:
+    result = _runner_command(
+        context, ["systemctl", "is-enabled", instance.unit], _RUNNER_SERVICE_FIX, allowed=(0, 1),
+    )
+    return result.returncode == 0
+
+
+def _runner_active(context: ProvisionContext, instance: RunnerInstance) -> bool:
+    result = _runner_command(
+        context, ["systemctl", "is-active", instance.unit], _RUNNER_SERVICE_FIX, allowed=(0, 3),
+    )
+    return result.returncode == 0
 
 
 @dataclass(frozen=True)
@@ -549,7 +599,8 @@ class _UnitProcess:
 
 
 def _runner_command(
-    context: ProvisionContext, argv: list[str], fix: str, *, timeout: float | None = None,
+    context: ProvisionContext, argv: list[str], fix: str, *,
+    timeout: float | None = None, allowed: tuple[int, ...] = (0,),
 ) -> CompletedText:
     try:
         result = context.host.run(argv, timeout=timeout)
@@ -557,7 +608,7 @@ def _runner_command(
         raise StepFailure(f"{' '.join(argv)} exceeded its deadline", fix) from exc
     except (OSError, UnicodeError) as exc:
         raise StepFailure(f"{' '.join(argv)} could not run", fix) from exc
-    if result.returncode != 0:
+    if result.returncode not in allowed:
         raise StepFailure(f"{' '.join(argv)} exited {result.returncode}", fix)
     return result
 
@@ -601,8 +652,7 @@ def _runner_group_holders(
 ) -> list[tuple[str, str]]:
     """The account's membership and every runner unit still holding the group.
 
-    Both instances' computed units are read whatever their markers say, since
-    a unit can run with its marker missing.
+    A running unit can hold the group even after its file disappears.
     """
     if docker_gid is None:
         return []
@@ -669,19 +719,23 @@ def _runner_cutover(
     clock: Callable[[], float], sleep: Callable[[float], None],
 ) -> None:
     docker_gid = _runner_account_group(context, account)
-    installed = [instance for instance in RUNNER_INSTANCES if _runner_service_installed(context, instance)]
     if docker_gid is None or not _runner_group_holders(context, account, docker_gid):
         return
     for instance in RUNNER_INSTANCES:
         _refuse_when_busy(context, instance)
-    # Both computed units are stopped whatever their markers say, since a unit
-    # can run with its marker missing and would keep the group.
-    stopped: list[RunnerInstance] = []
+    restart = [
+        instance for instance in RUNNER_INSTANCES
+        if _runner_unit_installed(context, instance)
+        and _runner_enabled(context, instance)
+        and not _runner_reload_owed(context, instance)
+        and _runner_directory(context, instance) is not None
+        and not context.host.exists(instance.directory / _RUNNER_EXTRACT_PENDING)
+    ]
+    # Even a missing or changed file can leave a running process holding the group.
     for instance in RUNNER_INSTANCES:
         if not _unit_process(context, instance.unit).stopped:
             _refuse_when_busy(context, instance)
             _runner_command(context, ["systemctl", "stop", instance.unit], _RUNNER_SERVICE_FIX)
-            stopped.append(instance)
         if not _unit_process(context, instance.unit).stopped:
             raise StepFailure(f"{instance.unit} did not stop", _RUNNER_SERVICE_FIX)
     for instance in RUNNER_INSTANCES:
@@ -694,7 +748,8 @@ def _runner_cutover(
     process = _unit_process(context, manager)
     if _process_holds_group(context, manager, process.pid, docker_gid):
         _restart_runner_manager(context, account, docker_gid, process, clock=clock, sleep=sleep)
-    for instance in [*installed, *(item for item in stopped if item not in installed)]:
+    for instance in restart:
+        _refresh_service_wrapper(context, instance)
         if _unit_process(context, instance.unit).state != "active":
             _runner_command(context, ["systemctl", "start", instance.unit], _RUNNER_SERVICE_FIX)
         current = _unit_process(context, instance.unit)
@@ -704,22 +759,59 @@ def _runner_cutover(
             raise StepFailure(f"{instance.unit} main process still holds the docker group", _RUNNER_GROUP_FIX)
 
 
-def _runner_ready(context: ProvisionContext, instance: RunnerInstance, uid: int, gid: int) -> CheckResult | None:
-    if not context.host.exists(instance.directory):
-        return CheckResult(Disposition.DRIFT, f"{instance.directory} is missing", _runner_dir_fix(instance))
+def _runner_entry(context: ProvisionContext, path: Path, fix: str) -> os.stat_result | None:
     try:
-        details = context.host.stat(instance.directory)
+        return cast(LstatHost, context.host).lstat(path)
+    except FileNotFoundError:
+        return None
     except OSError as exc:
-        return CheckResult(Disposition.UNFIXABLE, f"cannot stat {instance.directory}: {exc}", _runner_dir_fix(instance))
-    if not stat.S_ISDIR(details.st_mode) or details.st_uid != uid or details.st_gid != gid:
-        return CheckResult(Disposition.DRIFT, f"{instance.directory} is not owned by gh-runner", _runner_ownership_fix(instance))
-    archive = instance.archive(context.lock.gh_runner.version)
-    if not context.host.exists(archive):
-        return CheckResult(Disposition.DRIFT, f"{archive} is missing", _RUNNER_DOWNLOAD_FIX)
-    if not checksum_matches(context, str(archive), context.lock.gh_runner.sha256):
-        return CheckResult(Disposition.DRIFT, f"{archive} has a checksum mismatch", _RUNNER_CHECKSUM_FIX)
-    if not context.host.exists(instance.directory / "config.sh"):
+        raise StepFailure(f"cannot inspect {path}", fix) from exc
+
+
+def _runner_directory(context: ProvisionContext, instance: RunnerInstance) -> os.stat_result | None:
+    path = instance.directory
+    details = _runner_entry(context, path, _runner_dir_fix(instance))
+    if details is not None and not stat.S_ISDIR(details.st_mode):
+        raise StepFailure(f"{path} is not a directory", _runner_dir_fix(instance))
+    return details
+
+
+def _runner_archive_matches(context: ProvisionContext, archive: Path) -> bool:
+    """Only a successful checksum read can justify replacing an existing archive."""
+
+    result = _runner_command(context, ["sha256sum", str(archive)], _RUNNER_CHECKSUM_FIX)
+    fields = result.stdout.split(maxsplit=1)
+    if len(fields) != 2 or not re.fullmatch(r"[0-9a-fA-F]{64}", fields[0]):
+        raise StepFailure(f"cannot read the checksum of {archive}", _RUNNER_CHECKSUM_FIX)
+    return fields[0].lower() == context.lock.gh_runner.sha256.lower()
+
+
+def _runner_extracted(context: ProvisionContext, instance: RunnerInstance) -> bool:
+    """The release's entry point and the unit's wrapper source are both in place."""
+
+    return all(context.host.exists(instance.directory / name) for name in ("config.sh", "bin/runsvc.sh"))
+
+
+def _runner_ready(context: ProvisionContext, instance: RunnerInstance, uid: int, gid: int) -> CheckResult | None:
+    try:
+        details = _runner_directory(context, instance)
+        if details is None:
+            return CheckResult(Disposition.DRIFT, f"{instance.directory} is missing", _runner_dir_fix(instance))
+        if details.st_uid != uid or details.st_gid != gid:
+            return CheckResult(
+                Disposition.DRIFT, f"{instance.directory} is not owned by gh-runner", _runner_ownership_fix(instance),
+            )
+        archive = instance.archive(context.lock.gh_runner.version)
+        if not context.host.exists(archive):
+            return CheckResult(Disposition.DRIFT, f"{archive} is missing", _RUNNER_DOWNLOAD_FIX)
+        if not _runner_archive_matches(context, archive):
+            return CheckResult(Disposition.DRIFT, f"{archive} has a checksum mismatch", _RUNNER_CHECKSUM_FIX)
+    except StepFailure as exc:
+        return CheckResult(Disposition.UNFIXABLE, exc.detail, exc.fix)
+    if not _runner_extracted(context, instance):
         return CheckResult(Disposition.DRIFT, f"{instance.directory} runner release is not extracted", _RUNNER_EXTRACT_FIX)
+    if context.host.exists(instance.directory / _RUNNER_EXTRACT_PENDING):
+        return CheckResult(Disposition.DRIFT, "the runner release's extraction did not finish", _RUNNER_EXTRACT_FIX)
     return None
 
 
@@ -819,7 +911,9 @@ def _runner_updates_disabled(context: ProvisionContext, instance: RunnerInstance
 def _runner_release_stale(context: ProvisionContext, instance: RunnerInstance) -> bool:
     """Whether the extracted release is missing or is not the pinned version."""
 
-    if not context.host.exists(instance.directory / "config.sh"):
+    if context.host.exists(instance.directory / _RUNNER_EXTRACT_PENDING):
+        return True
+    if not _runner_extracted(context, instance):
         return True
     version = _runner_installed_version(context, instance)
     if isinstance(version, CheckResult):
@@ -839,26 +933,135 @@ def _refuse_when_busy(context: ProvisionContext, instance: RunnerInstance) -> No
         raise StepFailure(f"a job is running on {instance.name}", _RUNNER_WAIT_FIX)
 
 
-def _refresh_service_wrapper(context: ProvisionContext, instance: RunnerInstance) -> None:
-    """Copy a new release's runsvc.sh over the one the unit runs, as svc.sh install did."""
+def _run_as_runner(context: ProvisionContext, instance: RunnerInstance, argv: list[str], fix: str) -> None:
+    """Run the account's command without exposing its arguments or output on failure."""
 
     try:
-        current = context.host.read_text(instance.directory / "runsvc.sh")
+        result = context.host.run(["runuser", "-u", _RUNNER_USER, "--", *argv], cwd=instance.directory)
+    except TimeoutExpired as exc:
+        raise StepFailure(f"{argv[0]} exceeded its deadline on {instance.name}", fix) from exc
+    except (OSError, UnicodeError) as exc:
+        raise StepFailure(f"cannot run {argv[0]} as {_RUNNER_USER} on {instance.name}", fix) from exc
+    if result.returncode != 0:
+        raise StepFailure(f"{argv[0]} on {instance.name} exited {result.returncode}", fix)
+
+
+def _ensure_runner_directory(context: ProvisionContext, instance: RunnerInstance, account: PasswdEntry) -> None:
+    path = instance.directory
+    details = _runner_directory(context, instance)
+    if details is None:
+        try:
+            context.host.mkdir(path, mode=0o755)
+        except OSError as exc:
+            raise StepFailure(f"cannot create {path}", _runner_dir_fix(instance)) from exc
+    elif details.st_uid == account.uid and details.st_gid == account.gid:
+        return
+    try:
+        context.host.chown(path, account.uid, account.gid)
+    except OSError as exc:
+        raise StepFailure(f"cannot hand {path} to {_RUNNER_USER}", _runner_ownership_fix(instance)) from exc
+
+
+def _wrapper_mode(context: ProvisionContext, instance: RunnerInstance) -> int | None:
+    details = _runner_entry(context, instance.directory / "runsvc.sh", _RUNNER_SERVICE_FIX)
+    return details.st_mode if details is not None else None
+
+
+def _wrapper_matches(context: ProvisionContext, instance: RunnerInstance) -> bool:
+    try:
         incoming = context.host.read_text(instance.directory / "bin/runsvc.sh")
-    except OSError:
-        current, incoming = "", "unreadable"
-    if current != incoming:
-        context.host.run(["cp", "./bin/runsvc.sh", "./runsvc.sh"], cwd=instance.directory, check=True)
+    except (OSError, UnicodeError) as exc:
+        raise StepFailure(f"cannot read {instance.directory}/bin/runsvc.sh", _RUNNER_EXTRACT_FIX) from exc
+    try:
+        current = context.host.read_text(instance.directory / "runsvc.sh")
+    except UnicodeError:
+        return False
+    except OSError as exc:
+        raise StepFailure(f"cannot read {instance.directory}/runsvc.sh", _RUNNER_SERVICE_FIX) from exc
+    return current == incoming
+
+
+def _refresh_service_wrapper(context: ProvisionContext, instance: RunnerInstance) -> None:
+    """Repair the unit's executable as its account, replacing links before copying."""
+
+    mode = _wrapper_mode(context, instance)
+    if mode is not None and not stat.S_ISREG(mode):
+        _run_as_runner(context, instance, ["rm", "-f", "--", "runsvc.sh"], _RUNNER_SERVICE_FIX)
+        mode = None
+    if mode is None or not _wrapper_matches(context, instance):
+        _run_as_runner(context, instance, ["cp", "--", "bin/runsvc.sh", "runsvc.sh"], _RUNNER_SERVICE_FIX)
+        mode = _wrapper_mode(context, instance)
+    if mode is None or not stat.S_ISREG(mode):
+        raise StepFailure(f"{instance.directory}/runsvc.sh is not a regular file", _RUNNER_SERVICE_FIX)
+    if stat.S_IMODE(mode) != 0o755:
+        _run_as_runner(context, instance, ["chmod", "0755", "--", "runsvc.sh"], _RUNNER_SERVICE_FIX)
 
 
 def _remove_superseded_archives(context: ProvisionContext, instance: RunnerInstance, archive: Path) -> None:
-    for name in sorted(context.host.listdir(instance.directory)):
-        if (
-            name.startswith("actions-runner-linux-x64-")
-            and name.endswith(".tar.gz")
-            and name != archive.name
-        ):
-            context.host.unlink(instance.directory / name)
+    try:
+        names = context.host.listdir(instance.directory)
+    except OSError as exc:
+        raise StepFailure(f"cannot list {instance.directory}", _RUNNER_EXTRACT_FIX) from exc
+    superseded = sorted(
+        name for name in names
+        if name.startswith("actions-runner-linux-x64-") and name.endswith(".tar.gz") and name != archive.name
+    )
+    if superseded:
+        _run_as_runner(context, instance, ["rm", "-f", "--", *superseded], _RUNNER_EXTRACT_FIX)
+
+
+def _take_down_runner(context: ProvisionContext, instance: RunnerInstance) -> None:
+    _refuse_when_busy(context, instance)
+    if not _unit_process(context, instance.unit).stopped:
+        _runner_command(context, ["systemctl", "stop", instance.unit], _RUNNER_SERVICE_FIX)
+        if not _unit_process(context, instance.unit).stopped:
+            raise StepFailure(f"{instance.unit} did not stop", _RUNNER_SERVICE_FIX)
+    if context.host.exists(instance.unit_file) and _runner_enabled(context, instance):
+        _runner_command(context, ["systemctl", "disable", instance.unit], _RUNNER_SERVICE_FIX)
+
+
+def _runner_unit_foreign(context: ProvisionContext, path: Path) -> bool:
+    try:
+        details = context.host.stat(path)
+    except OSError as exc:
+        raise StepFailure(f"cannot stat {path}", _RUNNER_SERVICE_FIX) from exc
+    return details.st_uid != 0 or details.st_gid != 0
+
+
+def _ensure_runner_unit(context: ProvisionContext, instance: RunnerInstance, *, taken_down: bool) -> None:
+    finding = _runner_unit_check(context, instance)
+    if finding is None:
+        return
+    if finding.disposition is Disposition.UNFIXABLE:
+        raise StepFailure(finding.detail, finding.fix)
+    path = instance.unit_file
+    differs = not _runner_unit_installed(context, instance)
+    if differs and not taken_down and context.host.exists(path):
+        _take_down_runner(context, instance)
+    # A file another account owns may be held open for writing, so it is
+    # replaced by a new file rather than handed over in place.
+    write = differs or _runner_unit_foreign(context, path)
+    try:
+        if write:
+            context.host.write_text(path, _runner_unit_text(instance), mode=_RUNNER_UNIT_MODE)
+        context.host.chmod(path, _RUNNER_UNIT_MODE)
+        context.host.chown(path, 0, 0)
+    except OSError as exc:
+        raise StepFailure(f"cannot repair {path}", _RUNNER_SERVICE_FIX) from exc
+    if write:
+        _runner_command(context, ["systemctl", "daemon-reload"], _RUNNER_SERVICE_FIX)
+
+
+def _start_runner(context: ProvisionContext, instance: RunnerInstance) -> None:
+    _refresh_service_wrapper(context, instance)
+    if _runner_reload_owed(context, instance):
+        _runner_command(context, ["systemctl", "daemon-reload"], _RUNNER_SERVICE_FIX)
+    if not _runner_enabled(context, instance):
+        _runner_command(context, ["systemctl", "enable", instance.unit], _RUNNER_SERVICE_FIX)
+    if not _runner_active(context, instance):
+        _runner_command(context, ["systemctl", "start", instance.unit], _RUNNER_SERVICE_FIX)
+    if not _runner_active(context, instance):
+        raise StepFailure(f"{instance.unit} did not start", _RUNNER_SERVICE_FIX)
 
 
 def _register(context: ProvisionContext, instance: RunnerInstance, token: str) -> None:
@@ -901,6 +1104,7 @@ def _register(context: ProvisionContext, instance: RunnerInstance, token: str) -
 class GhRunnerStep(Step):
     """Converge two organization runner instances under one user and sudoers file.
 
+    Root runs no file from an instance's folder and writes nothing below it.
     A job on one instance never holds the other's release or registration.
     The shared gh-runner account drives its own rootless daemon and holds no
     container group. Its sudoers rules admit the provision-owned gideon-ci-smoke
@@ -1022,23 +1226,23 @@ class GhRunnerStep(Step):
                 _RUNNER_REREGISTER_FIX,
             )
 
+        finding = _runner_unit_check(context, instance)
+        if finding is not None:
+            return finding
         try:
-            installed = _runner_service_installed(context, instance)
+            mode = _wrapper_mode(context, instance)
+            if (
+                mode is None or not stat.S_ISREG(mode)
+                or stat.S_IMODE(mode) != 0o755 or not _wrapper_matches(context, instance)
+            ):
+                return CheckResult(Disposition.DRIFT, f"{instance.directory}/runsvc.sh needs repair", _RUNNER_SERVICE_FIX)
+            if _runner_reload_owed(context, instance):
+                return CheckResult(Disposition.DRIFT, f"{instance.unit} needs a daemon-reload", _RUNNER_SERVICE_FIX)
+            enabled = _runner_enabled(context, instance)
+            active = _runner_active(context, instance)
         except StepFailure as exc:
             return CheckResult(Disposition.UNFIXABLE, exc.detail, exc.fix)
-        if not installed:
-            return CheckResult(
-                Disposition.DRIFT,
-                "the GitHub runner service is not installed",
-                _RUNNER_SERVICE_FIX,
-            )
-        enabled = context.host.run(["systemctl", "is-enabled", instance.unit])
-        if enabled.returncode in (126, 127):
-            return CheckResult(Disposition.UNFIXABLE, f"cannot run systemctl for {instance.unit}", _RUNNER_SERVICE_FIX)
-        active = context.host.run(["systemctl", "is-active", instance.unit])
-        if active.returncode in (126, 127):
-            return CheckResult(Disposition.UNFIXABLE, f"cannot run systemctl for {instance.unit}", _RUNNER_SERVICE_FIX)
-        if enabled.returncode != 0 or active.returncode != 0:
+        if not enabled or not active:
             return CheckResult(
                 Disposition.DRIFT,
                 "the GitHub runner service is not enabled and active",
@@ -1060,8 +1264,6 @@ class GhRunnerStep(Step):
             return CheckResult(Disposition.DRIFT, "gh-runner does not exist", _RUNNER_CREATE_FIX)
         try:
             docker_gid = _runner_account_group(context, account)
-            for instance in RUNNER_INSTANCES:
-                _runner_service_installed(context, instance)
             holders = _runner_group_holders(context, account, docker_gid)
         except StepFailure as exc:
             return CheckResult(Disposition.UNFIXABLE, exc.detail, exc.fix)
@@ -1119,8 +1321,6 @@ class GhRunnerStep(Step):
         if account is None:
             raise StepFailure("cannot read gh-runner account after creation", _RUNNER_CREATE_FIX)
         _runner_account_group(context, account)
-        for instance in RUNNER_INSTANCES:
-            _runner_service_installed(context, instance)
         runnerdaemon.converge(context, account, lambda: _runner_busy(context, RUNNER_INSTANCES[0]), clock=clock, sleep=sleep)
         if not package_installed(context, _RUNNER_PACKAGE):
             apt_install(context, [_RUNNER_PACKAGE])
@@ -1138,7 +1338,7 @@ class GhRunnerStep(Step):
                     context, instance, account.uid, account.gid, token
                 ).disposition is Disposition.CONVERGED:
                     continue
-                replaced, registered = self._apply_instance(context, instance, token)
+                replaced, registered = self._apply_instance(context, instance, account, token)
                 replaced_any |= replaced
                 registered_any |= registered
             except StepFailure as exc:
@@ -1156,25 +1356,12 @@ class GhRunnerStep(Step):
         self,
         context: ProvisionContext,
         instance: RunnerInstance,
+        account: PasswdEntry,
         token: str | None | CheckResult,
     ) -> tuple[bool, bool]:
-        context.host.mkdir(instance.directory, mode=0o755, parents=True, exist_ok=True)
+        _ensure_runner_directory(context, instance, account)
         archive = instance.archive(context.lock.gh_runner.version)
-        archive_changed = False
-        if not context.host.exists(archive) or not checksum_matches(
-            context, str(archive), context.lock.gh_runner.sha256
-        ):
-            archive_changed = True
-            context.host.unlink(archive, missing_ok=True)
-            url = (
-                "https://github.com/actions/runner/releases/download/"
-                f"v{context.lock.gh_runner.version}/{archive.name}"
-            )
-            context.host.run(wget_argv(context, str(archive), url), check=True)
-            if not checksum_matches(context, str(archive), context.lock.gh_runner.sha256):
-                raise StepFailure(f"{archive} has a checksum mismatch after download", _RUNNER_CHECKSUM_FIX)
-
-        service_installed = _runner_service_installed(context, instance)
+        archive_changed = not context.host.exists(archive) or not _runner_archive_matches(context, archive)
         registered = context.host.exists(instance.settings_file)
         reregister = False
         if registered:
@@ -1185,28 +1372,31 @@ class GhRunnerStep(Step):
         if (reregister or not registered) and isinstance(token, CheckResult):
             raise StepFailure(token.detail, token.fix)
 
-        if archive_changed or _runner_release_stale(context, instance):
-            if service_installed:
-                _refuse_when_busy(context, instance)
-                context.host.run(["./svc.sh", "stop"], cwd=instance.directory, check=True)
-            context.host.run(["tar", "-xzf", str(archive)], cwd=instance.directory, check=True)
-            if service_installed:
-                _refresh_service_wrapper(context, instance)
-            _remove_superseded_archives(context, instance, archive)
-        context.host.run(["chown", "-R", f"{_RUNNER_USER}:{_RUNNER_USER}", str(instance.directory)], check=True)
-
+        extract = archive_changed or _runner_release_stale(context, instance)
         replaced = reregister and isinstance(token, str)
-        if replaced:
-            _refuse_when_busy(context, instance)
-            if service_installed:
-                context.host.run(["./svc.sh", "stop"], cwd=instance.directory, check=True)
-                context.host.run(["./svc.sh", "uninstall"], cwd=instance.directory, check=True)
-                service_installed = False
-            context.host.run(
-                ["runuser", "-u", _RUNNER_USER, "--", "./config.sh", "remove", "--local"],
-                cwd=instance.directory,
-                check=True,
+        # The unit goes down before the download: a busy refusal after it would
+        # leave a restored archive beside a release that was never extracted
+        # again, which the next check reads as converged.
+        if extract or replaced:
+            _take_down_runner(context, instance)
+        # Marked before the download, since a run interrupted between the
+        # download and the extraction finds a pinned archive and manifest.
+        if extract:
+            _run_as_runner(context, instance, ["touch", "--", _RUNNER_EXTRACT_PENDING], _RUNNER_EXTRACT_FIX)
+        if archive_changed:
+            url = (
+                "https://github.com/actions/runner/releases/download/"
+                f"v{context.lock.gh_runner.version}/{archive.name}"
             )
+            _run_as_runner(context, instance, wget_argv(context, str(archive), url), _RUNNER_DOWNLOAD_FIX)
+            if not _runner_archive_matches(context, archive):
+                raise StepFailure(f"{archive} has a checksum mismatch after download", _RUNNER_CHECKSUM_FIX)
+        if extract:
+            _run_as_runner(context, instance, ["tar", "-xzf", str(archive)], _RUNNER_EXTRACT_FIX)
+            _run_as_runner(context, instance, ["rm", "-f", "--", _RUNNER_EXTRACT_PENDING], _RUNNER_EXTRACT_FIX)
+            _remove_superseded_archives(context, instance, archive)
+        if replaced:
+            _run_as_runner(context, instance, ["./config.sh", "remove", "--local"], _RUNNER_REREGISTER_FIX)
             registered = False
         registered_now = False
         if not registered and isinstance(token, str):
@@ -1215,14 +1405,8 @@ class GhRunnerStep(Step):
             registered_now = True
         if not registered:
             return False, False
-        # svc.sh records its unit name in .service; a second install refuses.
-        if not service_installed:
-            context.host.run(["./svc.sh", "install", _RUNNER_USER], cwd=instance.directory, check=True)
-        # svc.sh start never enables the unit; a unit someone disabled is enabled here.
-        if not _runner_service_installed(context, instance):
-            raise StepFailure(f"{instance.service_file} is missing", _RUNNER_SERVICE_FIX)
-        context.host.run(["systemctl", "enable", instance.unit], check=True)
-        context.host.run(["./svc.sh", "start"], cwd=instance.directory, check=True)
+        _ensure_runner_unit(context, instance, taken_down=extract or replaced)
+        _start_runner(context, instance)
         return replaced, registered_now
 
     def _ensure_wrappers(self, context: ProvisionContext) -> None:

@@ -40,7 +40,7 @@ from gideon.cli import (
     build_parser,
     main,
 )
-from gideon.evaluation import self_agreement
+from gideon.evaluation import cross_judge, self_agreement
 from gideon.evaluation.baselines import BASELINES
 from gideon.host import (
     backup,
@@ -58,7 +58,7 @@ from gideon.host.startscreen import SITUATIONS, start_screen
 from gideon.host.steps import STEPS
 from gideon.host.style import LiveRun
 from gideon.host.tree import START_HERE_CARD
-from gideon.turn.research import SAMPLING_IDS
+from gideon.turn.research import INSTRUCTION_IDS, SAMPLING_IDS
 
 TOP_LEVEL = [
     "host", "render", "apply", "preflight", "install", "upgrade", "uninstall", "tls",
@@ -182,7 +182,7 @@ class Help(unittest.TestCase):
     def test_shortened_purposes_keep_the_full_description_in_command_help(self) -> None:
         for path, description in (
             ("status", "the box status: needs attention, waiting on you, at a glance, developer (the build box); "
-             "needs root; writes nothing"),
+             "needs root; read-only unless --record writes the count of pages as root"),
             ("logs", "Print GIDEON's log lines from the system journal for services and scheduled jobs. "
              "Needs root and writes nothing."),
             ("proposals", "read the improvement proposals; read-only report unless --record writes one count row as root"),
@@ -388,6 +388,32 @@ class Help(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 0)
         self.assertIn("switch serving to a built generation", collapsed(out.getvalue()))
 
+    def test_index_promote_stack_is_optional_and_selects_the_matters_stores(self) -> None:
+        self.assert_stack_selection("promote")
+
+    def test_index_retire_stack_selects_the_matters_record(self) -> None:
+        self.assert_stack_selection("retire")
+
+    def assert_stack_selection(self, command: str) -> None:
+        parser = build_parser()
+        name = "matters__m1__fictitious-space"
+        for stack in (None, "production", "ci"):
+            tokens = ["index", command, name]
+            if stack is not None:
+                tokens.extend(["--stack", stack])
+            with self.subTest(stack=stack):
+                args = parser.parse_args(tokens)
+                self.assertEqual((args.gen, args.stack, args.command_path), (name, stack, f"index {command}"))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as ctx:
+            main(["index", command, "--help"])
+        self.assertEqual(ctx.exception.code, 0)
+        help_text = collapsed(out.getvalue())
+        self.assertIn("--stack {production,ci}", help_text)
+        self.assertIn("select the record", help_text)
+        self.assertIn("matters", help_text)
+        self.assertIn("__sample", help_text)
+
     def test_lists_every_top_level_command(self) -> None:
         out = io.StringIO()
         with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as ctx:
@@ -490,6 +516,10 @@ class Help(unittest.TestCase):
             "--sampling <id> run through /turn with Legal's answer and repair calls sampling at this named set",
             run_help,
         )
+        self.assertIn(
+            "--instruction <id> run through /turn with Legal's answer and repair calls written from this named version of Legal's instruction",
+            run_help,
+        )
         self.assertIn("--unsigned also run the slice's unsigned cases, marked and counted in no gate", run_help)
         self.assertIn("--tuning run the tuning cases alone; a held-out case is never read", run_help)
         self.assertIn(
@@ -498,9 +528,10 @@ class Help(unittest.TestCase):
             run_help,
         )
         self.assertIn(
-            "--keep FILE keep a research-qa-synthesis run's graded answers in a new root-only file "
+            "--keep FILE keep the run's graded answers in a new root-only file "
             "at this absolute path, outside backup roots and every checkout. "
-            "Use a single synthesis slice with --kind manual or --kind candidate --stack ci.",
+            "Use one slice: research-qa-synthesis, research-qa-trap or research-qa-poisoned-premise "
+            "with --kind manual or --kind candidate --stack ci.",
             run_help,
         )
         self.assertIn("Nightly waits for a held engine and stops at 06:00.", run_help)
@@ -570,7 +601,7 @@ class Help(unittest.TestCase):
             main(["eval", "--help"])
         self.assertEqual(ctx.exception.code, 0)
         entries = help_entries(group.getvalue())
-        self.assertEqual(entries["cross-judge"], "grade kept synthesis answers with the running judge")
+        self.assertEqual(entries["cross-judge"], "grade kept answers with the running judge")
         self.assertEqual(list(entries).index("cross-judge"), list(entries).index("pair") + 1)
 
         out = io.StringIO()
@@ -578,6 +609,10 @@ class Help(unittest.TestCase):
             main(["eval", "cross-judge", "--help"])
         self.assertEqual(ctx.exception.code, 0)
         help_text = collapsed(out.getvalue())
+        self.assertIn("Grade kept answers as root and compare the two judges' grades.", help_text)
+        for name in cross_judge.SLICES:
+            self.assertEqual(help_text.count(name), 1, help_text)
+        self.assertIn("For synthesis, use --self-agreement with --seed", help_text)
         for phrase in (
             "--run <run id>", "--kept <file>", "--judge <repository>", "--rehearsal", "--force",
             "--close verify and remove the kept file", "without recording",
@@ -635,6 +670,14 @@ class Help(unittest.TestCase):
         self.assertIn("--thinking-budget", stderr.getvalue())
         self.assertIn("expected a decimal integer or off", stderr.getvalue())
 
+    def test_eval_instruction_passes_plain_strings_to_the_command(self) -> None:
+        parser = build_parser()
+        argv = ["eval", "run", "--slice", "research-qa-synthesis"]
+        self.assertIsNone(parser.parse_args(argv).instruction)
+        for version in (*INSTRUCTION_IDS, "fictitious-instruction@1"):
+            with self.subTest(version=version):
+                self.assertEqual(parser.parse_args([*argv, "--instruction", version]).instruction, version)
+
     def test_eval_sampling_passes_plain_strings_to_the_command(self) -> None:
         parser = build_parser()
         argv = ["eval", "run", "--slice", "research-qa-synthesis"]
@@ -655,10 +698,14 @@ class Help(unittest.TestCase):
             "at a glance",
             "developer",
             "root",
-            "writes nothing",
+            "read-only unless --record writes the count of pages as root",
+            "--record write the count of firing, unsilenced pages as root",
         ):
             self.assertIn(phrase, help_text)
         self.assertNotIn("brief", help_text)
+        parser = build_parser()
+        self.assertFalse(parser.parse_args(["status"]).record)
+        self.assertTrue(parser.parse_args(["status", "--record"]).record)
         self.assertNotIn(".scratch", help_text)
 
     def test_audit_query_help_describes_selectors_window_and_output(self) -> None:

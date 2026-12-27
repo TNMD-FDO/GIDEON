@@ -69,22 +69,27 @@ class Contract(unittest.TestCase):
 
     def test_both_lists_name_every_partitioned_parent_in_the_migrations(self) -> None:
         created = set()
+        drop = ""
         for path in sorted((ROOT / "migrations").glob("*.sql")):
             sql = " ".join(re.sub(r"--[^\n]*|/\*.*?\*/", " ", path.read_text(encoding="utf-8"), flags=re.S).split())
             created.update(re.findall(
                 r"\bCREATE TABLE (?:IF NOT EXISTS )?(?:public\.)?(\w+)\s*\([^;]*?\) PARTITION BY RANGE\b", sql,
                 flags=re.I,
             ))
-        migration = (ROOT / "migrations/0068_operational_partition_drop.sql").read_text(encoding="utf-8")
-        sql = " ".join(re.sub(r"--[^\n]*", "", migration).split())
-        array = re.search(r"\bARRAY\[(.*?)\]", sql)
+            definition = re.search(
+                r"CREATE (?:OR REPLACE )?FUNCTION (?:public\.)?operational_partition_drop\(.*?\$function\$;",
+                sql, flags=re.I,
+            )
+            if definition:
+                drop = definition[0]
+        array = re.search(r"\bARRAY\[(.*?)\]", drop)
         self.assertIsNotNone(array, "The drop function must declare its table array.")
         assert array is not None
         function_tables = re.findall(r"'([^']+)'", array[1])
         self.assertCountEqual(PARTITIONED_TABLES, created, "Update PARTITIONED_TABLES for the named parent(s).")
         self.assertCountEqual(function_tables, created, "Update the drop function for the named parent(s).")
         self.assertEqual(tuple(function_tables), PARTITIONED_TABLES)
-        self.assertIn(f"interval '{YEAR_DAYS * 24} hours'", sql)
+        self.assertIn(f"interval '{YEAR_DAYS * 24} hours'", drop)
 
 
 class Selection(unittest.TestCase):

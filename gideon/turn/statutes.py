@@ -43,8 +43,8 @@ def statute_facts(
             continue
         seen.add(hit.number)
         sections = tuple(_sections(extract(hit.span.text)))
-        if sections:
-            # Every section found in a cited passage counts toward the year, even past the display cap.
+        if sections and hit.authority_tier != "matter":
+            # Only opinions supply a year, even for sections past the display cap.
             years.append(hit.decided_date.year if hit.decided_date is not None else None)
         for key, section in sections:
             passage_sections.setdefault(key, section)

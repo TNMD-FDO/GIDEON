@@ -52,6 +52,8 @@ READABLE_TABLES: Final = (
     "source_snapshots",
     "stage_counts",
     "turn_log",
+    "unowned_matters",
+    "upload_deadline_hits",
     "upstream_observations",
 )
 # exempt: operational starting value. End a statement within a typical tool call.

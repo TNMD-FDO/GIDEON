@@ -33,6 +33,8 @@ _RETENTION_SWEEP_SERVICE_TEMPLATE = "systemd/gideon-retention-sweep.service.tmpl
 _RETENTION_SWEEP_TIMER_TEMPLATE = "systemd/gideon-retention-sweep.timer.tmpl"
 _ANNOUNCEMENTS_SYNC_SERVICE_TEMPLATE = "systemd/gideon-announcements-sync.service.tmpl"
 _ANNOUNCEMENTS_SYNC_TIMER_TEMPLATE = "systemd/gideon-announcements-sync.timer.tmpl"
+_ATTENTION_COUNT_SERVICE_TEMPLATE = "systemd/gideon-attention-count.service.tmpl"
+_ATTENTION_COUNT_TIMER_TEMPLATE = "systemd/gideon-attention-count.timer.tmpl"
 
 RECONCILE_CALENDAR: Final = "*-*-* 03:00:00"
 BACKUP_CALENDAR: Final = "*-*-* 01:00:00"
@@ -77,6 +79,11 @@ ANNOUNCEMENTS_SYNC_CALENDAR: Final = "*-*-* *:*:00"
 # Exempt operational starting value: allow the frontend read, write, and
 # read-back at their request bounds, and stop a stalled run before the next minute.
 ANNOUNCEMENTS_SYNC_TIMEOUT_START_SECONDS: Final = 50
+# Exempt operational starting value: refresh the count at the start of each minute.
+ATTENTION_COUNT_CALENDAR: Final = "*-*-* *:*:00"
+# Exempt operational starting value: allow the Grafana read and file replacement
+# while ending a stalled run before the next firing.
+ATTENTION_COUNT_TIMEOUT_START_SECONDS: Final = 45
 # The evaluation set's slices directory, copied across the render boundary and held equal by test.
 NIGHTLY_SET_SLICES: Final = Path("eval/sets/eval-v1/slices")
 # One undashed command runs the suites in order, so a stop's SIGTERM ends the unit.
@@ -524,4 +531,30 @@ class AnnouncementsSyncTimerArtifact(_SystemdArtifact):
     def _substitutions(self, inputs: RenderInputs) -> Mapping[str, str]:
         substitutions = dict(super()._substitutions(inputs))
         substitutions["calendar"] = _calendar_with_zone(ANNOUNCEMENTS_SYNC_CALENDAR, inputs)
+        return substitutions
+
+
+class AttentionCountServiceArtifact(_SystemdArtifact):
+    """Render the service that records the firing page count on every host."""
+
+    name = "gideon-attention-count-service"
+    relative_path = "systemd/gideon-attention-count.service"
+    template_paths = (_ATTENTION_COUNT_SERVICE_TEMPLATE,)
+
+    def _substitutions(self, inputs: RenderInputs) -> Mapping[str, str]:
+        substitutions = dict(super()._substitutions(inputs))
+        substitutions["timeout_start_seconds"] = str(ATTENTION_COUNT_TIMEOUT_START_SECONDS)
+        return substitutions
+
+
+class AttentionCountTimerArtifact(_SystemdArtifact):
+    """Render the office-zoned timer for the firing page count."""
+
+    name = "gideon-attention-count-timer"
+    relative_path = "systemd/gideon-attention-count.timer"
+    template_paths = (_ATTENTION_COUNT_TIMER_TEMPLATE,)
+
+    def _substitutions(self, inputs: RenderInputs) -> Mapping[str, str]:
+        substitutions = dict(super()._substitutions(inputs))
+        substitutions["calendar"] = _calendar_with_zone(ATTENTION_COUNT_CALENDAR, inputs)
         return substitutions

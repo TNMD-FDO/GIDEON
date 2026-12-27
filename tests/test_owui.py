@@ -12,7 +12,7 @@ from collections.abc import Callable, Generator, Mapping, Sequence
 from copy import deepcopy
 from pathlib import Path
 from typing import Any, ClassVar, cast
-from unittest.mock import patch
+from unittest.mock import call, patch
 from urllib.parse import unquote
 
 import yaml  # type: ignore[import-untyped]
@@ -23,11 +23,13 @@ from gideon.host.owui import (
     BannerSync,
     Client,
     CoverageSync,
+    Knowledge,
     LiveModelsResult,
     ModelWriteState,
     OwuiError,
     OwuiTimeout,
     Response,
+    User,
     bootstrap,
     ingress_client_factory,
     list_live_model_ids,
@@ -593,6 +595,154 @@ class ClientConstruction(unittest.TestCase):
         client = FakeClient(Frontend(), api_key=ADMIN_KEY)
         with self.assertRaises(OwuiError):
             client.update_role("u-admin", "superuser")
+
+
+class WholeListings(unittest.TestCase):
+    USER = {"id": "fictional-user", "name": "Sample", "email": "sample@example.test", "role": "user"}
+    KB = {"id": "fictional-kb", "name": "Example", "user_id": USER["id"]}
+    USERS = "/api/v1/users/all"
+    FIRST = "/api/v1/knowledge/?page=1"
+    SECOND = "/api/v1/knowledge/?page=2"
+    THIRD = "/api/v1/knowledge/?page=3"
+
+    def setUp(self) -> None:
+        self.client = Client("http://fake")
+        transport = patch.object(self.client, "request")
+        self.request = transport.start()
+        self.addCleanup(transport.stop)
+
+    def replies(self, *pages: object) -> None:
+        self.request.reset_mock()
+        self.request.side_effect = [Response(200, page) for page in pages]
+
+    def assert_reads(self, *paths: str) -> None:
+        self.assertEqual(self.request.call_args_list, [call("GET", path, None) for path in paths])
+
+    def assert_refusal(self, read: Callable[[], object], count: int, total: int | None) -> None:
+        with self.assertRaises(OwuiError) as caught:
+            read()
+        error = caught.exception
+        self.assertIn(f"{count} distinct ids", error.problem)
+        self.assertIn(f"reported total {total if total is not None else 'unavailable'}", error.problem)
+        self.assertIn("Open WebUI", error.fix)
+        for private in (self.USER["id"], self.USER["name"], self.USER["email"], self.KB["id"], self.KB["name"]):
+            self.assertNotIn(private, error.problem + error.fix)
+
+    def test_whole_user_list_returns_each_agreeing_id_once(self) -> None:
+        self.replies({"users": [self.USER, {**self.USER, "ignored": True}], "total": 1})
+        self.assertEqual(self.client.users_all(), (User(**self.USER),))
+        self.assert_reads(self.USERS)
+
+    def test_short_user_list_is_whole_on_the_second_read(self) -> None:
+        other = {**self.USER, "id": "fixture-other"}
+        self.replies({"users": [self.USER], "total": 2}, {"users": [self.USER, other], "total": 2})
+        self.assertEqual(self.client.users_all(), (User(**self.USER), User(**other)))
+        self.assert_reads(self.USERS, self.USERS)
+
+    def test_short_user_list_twice_refuses_with_counts_alone(self) -> None:
+        short = {"users": [self.USER, self.USER], "total": 2}
+        self.replies(short, short)
+        self.assert_refusal(self.client.users_all, 1, 2)
+        self.assert_reads(self.USERS, self.USERS)
+
+    def test_users_without_a_total_are_refused(self) -> None:
+        page = {"users": [self.USER]}
+        self.replies(page, page)
+        self.assert_refusal(self.client.users_all, 1, None)
+        self.assert_reads(self.USERS, self.USERS)
+
+    def test_repeated_user_with_a_different_role_address_or_name_is_refused(self) -> None:
+        for change in ({"role": "pending"}, {"email": "other@example.test"}, {"name": "Other"}):
+            with self.subTest(change=change):
+                page = {"users": [self.USER, {**self.USER, **change}], "total": 1}
+                self.replies(page, page)
+                self.assert_refusal(self.client.users_all, 1, 1)
+                self.assert_reads(self.USERS, self.USERS)
+
+    def test_whole_knowledge_list_matches_every_pages_total(self) -> None:
+        other = {**self.KB, "id": "another-kb"}
+        self.replies({"items": [self.KB], "total": 2}, {"items": [other], "total": 2}, {"items": [], "total": 2})
+        self.assertEqual(self.client.knowledge_all(), (Knowledge(**self.KB), Knowledge(**other)))
+        self.assert_reads(self.FIRST, self.SECOND, self.THIRD)
+
+    def test_knowledge_list_that_shrinks_mid_walk_is_read_again(self) -> None:
+        # A row deleted after page one shifts a surviving row onto it, so the
+        # walk's distinct ids meet the shrunken last total while one is missed.
+        deleted = {**self.KB, "id": "deleted-kb"}
+        survivor = {**self.KB, "id": "survivor-kb"}
+        self.replies(
+            {"items": [self.KB, deleted], "total": 3}, {"items": [], "total": 2},
+            {"items": [self.KB, survivor], "total": 2}, {"items": [], "total": 2},
+        )
+        self.assertEqual(self.client.knowledge_all(), (Knowledge(**self.KB), Knowledge(**survivor)))
+        self.assert_reads(self.FIRST, self.SECOND, self.FIRST, self.SECOND)
+
+    def test_knowledge_list_whose_total_moves_twice_is_refused(self) -> None:
+        pages = ({"items": [self.KB, {**self.KB, "id": "deleted-kb"}], "total": 3}, {"items": [], "total": 2})
+        self.replies(*pages, *pages)
+        with self.assertRaises(OwuiError) as caught:
+            self.client.knowledge_all()
+        self.assertIn("the total moved during the walk", caught.exception.problem)
+        self.assert_reads(self.FIRST, self.SECOND, self.FIRST, self.SECOND)
+
+    def test_short_knowledge_list_is_whole_on_a_fresh_walk(self) -> None:
+        other = {**self.KB, "id": "replacement-kb"}
+        self.replies(
+            {"items": [self.KB], "total": 1}, {"items": [], "total": 2},
+            {"items": [other], "total": 1}, {"items": [], "total": 1},
+        )
+        self.assertEqual(self.client.knowledge_all(), (Knowledge(**other),))
+        self.assert_reads(self.FIRST, self.SECOND, self.FIRST, self.SECOND)
+
+    def test_short_knowledge_list_twice_refuses_with_counts_alone(self) -> None:
+        pages = ({"items": [self.KB], "total": 1}, {"items": [], "total": 3})
+        self.replies(*pages, *pages)
+        self.assert_refusal(self.client.knowledge_all, 1, 3)
+        self.assert_reads(self.FIRST, self.SECOND, self.FIRST, self.SECOND)
+
+    def test_knowledge_without_a_total_on_any_page_is_refused(self) -> None:
+        for missing in (0, 1):
+            with self.subTest(missing=missing):
+                pages = [{"items": [self.KB], "total": 1}, {"items": [], "total": 1}]
+                del pages[missing]["total"]
+                self.replies(*pages, *pages)
+                self.assert_refusal(self.client.knowledge_all, 1, 1 if missing == 0 else None)
+                self.assert_reads(self.FIRST, self.SECOND, self.FIRST, self.SECOND)
+
+    def test_empty_first_page_with_zero_total_is_whole(self) -> None:
+        self.replies({"items": [], "total": 0})
+        self.assertEqual(self.client.knowledge_all(), ())
+        self.assert_reads(self.FIRST)
+
+    def test_empty_first_page_with_positive_total_is_retried_then_refused(self) -> None:
+        empty = {"items": [], "total": 1}
+        self.replies(empty, empty)
+        self.assert_refusal(self.client.knowledge_all, 0, 1)
+        self.assert_reads(self.FIRST, self.FIRST)
+
+    def test_repeated_knowledge_across_pages_with_the_same_owner_is_returned_once(self) -> None:
+        page = {"items": [self.KB], "total": 1}
+        self.replies(page, page, {"items": [], "total": 1})
+        self.assertEqual(self.client.knowledge_all(), (Knowledge(**self.KB),))
+        self.assert_reads(self.FIRST, self.SECOND, self.THIRD)
+
+    def test_repeated_knowledge_with_a_different_owner_is_retried_then_refused(self) -> None:
+        pages = (
+            {"items": [self.KB], "total": 1},
+            {"items": [{**self.KB, "user_id": "other-owner"}], "total": 1},
+            {"items": [], "total": 1},
+        )
+        self.replies(*pages, *pages)
+        self.assert_refusal(self.client.knowledge_all, 1, 1)
+        self.assert_reads(self.FIRST, self.SECOND, self.THIRD, self.FIRST, self.SECOND, self.THIRD)
+
+    def test_non_integer_totals_are_refused_without_echoing_the_value(self) -> None:
+        for total in (True, 1.0, self.USER["id"], -1):
+            with self.subTest(total=total):
+                page = {"users": [self.USER], "total": total}
+                self.replies(page, page)
+                self.assert_refusal(self.client.users_all, 1, None)
+                self.assert_reads(self.USERS, self.USERS)
 
 
 class WaitReady(unittest.TestCase):

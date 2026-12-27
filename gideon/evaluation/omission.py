@@ -30,6 +30,11 @@ divide summed counts across answered turns, never averaging per-case shares.
 Abstained turns have an empty final set and their own report line, kept out
 of every pooled line. The measure is reported, never gates a run, and is never
 added to or averaged with an abstention count.
+
+The caller reads each reply's route. The report repeats the pooled line for
+each route in the caller's vocabulary and for turns with no route. One line
+lists answered and abstained turns for each group, including zero counts for
+empty groups. These groups add no share or rule.
 """
 
 from collections.abc import Iterable, Mapping
@@ -39,6 +44,7 @@ from typing import Final
 from gideon.evaluation import rankmetrics
 
 DEFINITION_ID: Final[str] = "omission@1"
+NO_ROUTE: Final[str] = "no-route"
 
 type GoldEntry = rankmetrics.Coordinates | str
 
@@ -66,6 +72,7 @@ class CaseCounts:
     depth: int
     scoped: bool
     abstained: bool
+    route: str | None
 
 
 def matches_gold(chunk: rankmetrics.Coordinates, gold: GoldEntry) -> bool:
@@ -198,12 +205,25 @@ def out_of_corpus_line(case_ids: Iterable[str]) -> str:
     return f"omission out-of-corpus scope: {' '.join(case_ids) or 'none'}"
 
 
-def report_lines(cases: Iterable[CaseCounts], *, extra_pooled_lines: Iterable[str] = ()) -> tuple[str, ...]:
-    """Render pooled groups and the abstained line for measured turns."""
+def report_lines(
+    cases: Iterable[CaseCounts], *, vocabulary: tuple[str, ...], extra_pooled_lines: Iterable[str] = (),
+) -> tuple[str, ...]:
+    """Render pooled groups, abstentions, and turn counts by route."""
 
     measured = tuple(cases)
+    for case in measured:
+        if case.route is not None and case.route not in vocabulary:
+            raise ValueError("omission route outside vocabulary")
     answered = tuple(case for case in measured if not case.abstained)
     abstained = tuple(case for case in measured if case.abstained)
+    route_lines = []
+    turns = []
+    for route in (*vocabulary, None):
+        label = NO_ROUTE if route is None else route
+        group = [case.counts for case in answered if case.route == route]
+        stopped_count = sum(case.route == route for case in abstained)
+        route_lines.append(pooled_line(f"route {label}", group))
+        turns.append(f"{label} answered {len(group)} abstained {stopped_count}")
     depths = sorted({case.depth for case in measured})
     depth_text = ", ".join(str(depth) for depth in depths) or "none"
     stopped = sum_counts(case.counts for case in abstained)
@@ -214,10 +234,12 @@ def report_lines(cases: Iterable[CaseCounts], *, extra_pooled_lines: Iterable[st
         pooled_line("unscoped", (case.counts for case in answered if not case.scoped)),
         pooled_line("scoped", (case.counts for case in answered if case.scoped)),
         *extra_pooled_lines,
+        *route_lines,
         f"omission abstained {len(abstained)}: counted gold {stopped.counted_gold}, "
         f"absent from pool {stopped.absent_from_pool}, "
         f"within depth {stopped.outside_final_set_within_depth}, "
         f"beyond depth {stopped.outside_final_set_beyond_depth}, "
         f"under the floor {stopped.outside_final_set_under_floor}, "
         f"ids {abstained_ids}",
+        f"omission route turns: {', '.join(turns)}",
     )

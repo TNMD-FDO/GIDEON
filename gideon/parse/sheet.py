@@ -9,7 +9,7 @@ from typing import Final
 from urllib.parse import unquote, urlsplit
 from xml.parsers import expat
 
-from . import delimited, sheet_values, table, text
+from . import delimited, sheet_formats, sheet_values, table, text
 from .filetype import ZIP_SIGNATURES
 from .limits import SHEET_OUTPUT_BYTES, Limits, ReaderRefusal
 
@@ -213,7 +213,16 @@ def _unsigned(value: str) -> int:
     return int(value)
 
 
-def _styles(package: _Package, part: str) -> tuple[bool, ...]:
+@dataclass(frozen=True, slots=True)
+class _Style:
+    date: bool = False
+    compiled: sheet_formats.CompiledFormat = sheet_formats.FormatKind.GENERAL
+
+
+_DEFAULT_STYLE: Final = _Style()
+
+
+def _styles(package: _Package, part: str) -> tuple[_Style, ...]:
     cell_xfs: list[int] = []
     formats: dict[int, str] = {}
 
@@ -224,7 +233,14 @@ def _styles(package: _Package, part: str) -> tuple[bool, ...]:
             formats[_unsigned(attrs["numFmtId"])] = _unescape(attrs["formatCode"])
 
     package.xml(part, "styleSheet", start=start)
-    return tuple(sheet_values.is_date_format(identifier, formats.get(identifier)) for identifier in cell_xfs) or (False,)
+    styles: dict[int, _Style] = {}
+    for identifier in cell_xfs:
+        if identifier not in styles:
+            code = formats.get(identifier)
+            date = sheet_values.is_date_format(identifier, code)
+            compiled = sheet_formats.FormatKind.GENERAL if date else sheet_formats.compile_format(identifier, code)
+            styles[identifier] = _Style(date, compiled)
+    return tuple(styles[identifier] for identifier in cell_xfs)
 
 
 def _boolean(value: str) -> bool:
@@ -235,30 +251,32 @@ def _boolean(value: str) -> bool:
     raise WorkbookError("invalid workbook boolean")
 
 
-def _value(kind: str, raw: str, inline: str, shared: list[str], system: sheet_values.DateSystem | None) -> tuple[str, str]:
+def _value(
+    kind: str, raw: str, inline: str, shared: list[str], system: sheet_values.DateSystem, style: _Style,
+) -> sheet_values.CellValue:
     if kind == "inlineStr":
-        return table.cell_text(inline), "text"
+        return sheet_values.CellValue(table.cell_text(inline), "text")
     if not raw:
-        return "", "text"
+        return sheet_values.CellValue("", "text")
     if kind == "n":
         try:
-            return sheet_values.number_text(raw, system)
+            return sheet_values.number_text(raw, system if style.date else None, style.compiled)
         except ValueError:
             raise WorkbookError("invalid workbook number") from None
     if kind == "d":
         value = _string(raw)
-        return value, sheet_values.iso_type(value)
+        return sheet_values.CellValue(value, sheet_values.iso_type(value))
     if kind == "s":
         index = _unsigned(raw)
         if index >= len(shared):
             raise WorkbookError("invalid shared string index")
-        return shared[index], "text"
+        return sheet_values.CellValue(shared[index], "text")
     if kind == "b":
-        return ("TRUE" if _boolean(raw) else "FALSE"), "boolean"
+        return sheet_values.CellValue("TRUE" if _boolean(raw) else "FALSE", "boolean")
     if kind == "e":
-        return _string(raw), "error"
+        return sheet_values.CellValue(_string(raw), "error")
     if kind == "str":
-        return _string(raw), "text"
+        return sheet_values.CellValue(_string(raw), "text")
     raise WorkbookError("unsupported workbook cell type")
 
 
@@ -267,11 +285,12 @@ class _Worksheet:
 
     def __init__(
         self, writer: table.TableWriter, shared: list[str],
-        date_styles: tuple[bool, ...], system: sheet_values.DateSystem,
+        styles: tuple[_Style, ...], system: sheet_values.DateSystem,
     ) -> None:
         self.writer = writer
         self.shared = shared
-        self.date_styles, self.system = date_styles, system
+        self.styles, self.system = styles, system
+        self.formats_not_rendered = 0
         self.rows = self.cells = self.drawings = self.formulas_without_cache = 0
         self.formula_ranges: list[tuple[tuple[int, int], tuple[int, int]]] = []
         self.merged: list[str] = []
@@ -282,7 +301,8 @@ class _Worksheet:
         self.positions: set[int] = set()
         self.valued: list[table.Cell] = []
         self.kind = "n"
-        self.formula = self.date_style = False
+        self.formula = False
+        self.style = _DEFAULT_STYLE
         self.value: list[str] = []
         self.inline: list[str] = []
         self.chunks: list[str] = []
@@ -310,8 +330,7 @@ class _Worksheet:
             self.positions.add(self.column)
             self.kind = attrs.get("t", "n")
             style = _unsigned(attrs.get("s", "0"))
-            # A style the styles part does not hold names no date format.
-            self.date_style = style < len(self.date_styles) and self.date_styles[style]
+            self.style = self.styles[style] if style < len(self.styles) else _DEFAULT_STYLE
             self.formula = False
             self.value.clear()
             self.inline.clear()
@@ -360,9 +379,17 @@ class _Worksheet:
             if self.formula and not (inline if self.kind == "inlineStr" else raw):
                 self.formulas_without_cache += 1
                 return
-            value, kind = _value(self.kind, raw, inline, self.shared, self.system if self.date_style else None)
-            if value:
-                self.valued.append(table.Cell(self.column, value, kind, self.formula))
+            value = _value(self.kind, raw, inline, self.shared, self.system, self.style)
+            text, stored = value.text, value.stored
+            if stored is not None:
+                text = table.cell_text(text)
+                if not text:
+                    # A shown text the cell text rule empties keeps the stored value.
+                    text, stored = stored, None
+            if value.format_not_rendered or (value.stored is not None and stored is None):
+                self.formats_not_rendered += 1
+            if text:
+                self.valued.append(table.Cell(self.column, text, value.type, self.formula, stored))
         elif path == _ROW and self.valued:
             cells = tuple(
                 replace(cell, formula=True) if not cell.formula and any(
@@ -386,7 +413,8 @@ def _write_workbook(writer: table.TableWriter, archive: zipfile.ZipFile) -> tabl
     shared_part = _related(relationships, "sharedStrings")
     shared = _shared_strings(package, shared_part) if shared_part is not None else []
     styles_part = _related(relationships, "styles")
-    date_styles = _styles(package, styles_part) if styles_part is not None else (False,)
+    styles = _styles(package, styles_part) if styles_part is not None else ()
+    formats_not_rendered = 0
     rows = cells = formulas_without_cache = sheets_not_read = drawings = 0
     for position, (name, state, identifier) in enumerate(sheets, 1):
         relationship = relationships.get(identifier)
@@ -397,20 +425,21 @@ def _write_workbook(writer: table.TableWriter, archive: zipfile.ZipFile) -> tabl
             raise WorkbookError("unknown workbook sheet kind")
         writer.write(table.Sheet(position, name, state, kind == "worksheet"))
         if kind == "worksheet":
-            sheet = _Worksheet(writer, shared, date_styles, system)
+            sheet = _Worksheet(writer, shared, styles, system)
             package.xml(relationship.target, "worksheet", start=sheet.start, end=sheet.end, characters=sheet.characters)
             merges = tuple(sheet.merged)
             table.merge_openings(merges)
             writer.write(table.SheetEnd(merges, sheet.hidden_columns(), sheet.formulas_without_cache,
-                                        drawings_not_read=sheet.drawings))
+                                        drawings_not_read=sheet.drawings, formats_not_rendered=sheet.formats_not_rendered))
             rows += sheet.rows
             cells += sheet.cells
             formulas_without_cache += sheet.formulas_without_cache
             drawings += sheet.drawings
+            formats_not_rendered += sheet.formats_not_rendered
         else:
             writer.write(table.SheetEnd())
             sheets_not_read += 1
-    return table.Closing(len(sheets), rows, cells, formulas_without_cache, sheets_not_read, drawings)
+    return table.Closing(len(sheets), rows, cells, formulas_without_cache, sheets_not_read, drawings, formats_not_rendered)
 
 
 def _write_rows(writer: table.TableWriter, rows: Iterable[table.Row]) -> table.Closing:
@@ -422,7 +451,7 @@ def _write_rows(writer: table.TableWriter, rows: Iterable[table.Row]) -> table.C
             row_count += 1
             cell_count += len(row.cells)
     writer.write(table.SheetEnd())
-    return table.Closing(1, row_count, cell_count, 0, 0, 0)
+    return table.Closing(1, row_count, cell_count, 0, 0, 0, 0)
 
 
 def read_path(input_path: Path, output_path: Path, limits: Limits) -> None:

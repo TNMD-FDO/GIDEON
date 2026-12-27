@@ -1,4 +1,4 @@
-"""The read-only box status report."""
+"""The box status report and its recorded page count."""
 
 import argparse
 import ast
@@ -10,6 +10,7 @@ import re
 import stat
 import subprocess
 import sys
+import tempfile
 import unittest
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
@@ -43,6 +44,7 @@ from gideon.host import (
 )
 from gideon.host.checks.capacity import DATA_DF_ARGV
 from gideon.host.owuifeedbackshapes import page_path
+from gideon.host.render import systemd
 from gideon.host.render.ci import CI_ROOT
 from gideon.host.render.grafana import GRAFANA_ADMIN_USER
 from gideon.host.render.owui import LEGAL_PIPE_ID
@@ -74,7 +76,7 @@ from gideon.improvement.sections import (
 )
 from gideon.improvement.sections.feedback import FEEDBACK_SECTION
 from gideon.improvement.sections.guardrail import GUARDRAIL_SECTION
-from gideon.status import attention, command, glance
+from gideon.status import attention, command, glance, record
 
 ROOT = Path(__file__).resolve().parent.parent
 REGISTRY_LINE = (
@@ -159,6 +161,14 @@ def _window_event(starts_at: datetime | None = None, ends_at: datetime | None = 
     })
 
 
+def _matter_row(
+    kb_id: str = "fictitious-kb", *, total: int = 1,
+    since: datetime = NOW - timedelta(days=12, hours=3),
+    expiry: datetime = NOW + timedelta(days=40, hours=-10),
+) -> str:
+    return f"{total}|{kb_id}|{since.isoformat()}|{expiry.isoformat()}\n"
+
+
 def _developer_lines(stdout: str) -> tuple[str, ...]:
     block = stdout.split("developer\n", 1)[1].split("\nstatus:", 1)[0]
     return tuple(block.splitlines())
@@ -206,6 +216,7 @@ class ReadOnlyHost:
         psql_rc: int = 0,
         psql_stdout: str = "",
         window_reply: tuple[int, str, str] | OSError = (0, "", ""),
+        matters_reply: tuple[int, str, str] | OSError = (0, "", ""),
         eval_run_rc: int = 0,
         eval_run_stdout: str = "null",
         guardrail_rc: int = 0,
@@ -249,6 +260,7 @@ class ReadOnlyHost:
         self.psql_rc = psql_rc
         self.psql_stdout = psql_stdout
         self.window_reply = window_reply
+        self.matters_reply = matters_reply
         self.eval_run_rc = eval_run_rc
         self.eval_run_stdout = eval_run_stdout
         self.guardrail_rc = guardrail_rc
@@ -297,6 +309,10 @@ class ReadOnlyHost:
                     if isinstance(self.window_reply, OSError):
                         raise self.window_reply
                     return self._completed(command_argv, *self.window_reply)
+                if input is not None and "public.unowned_matters" in input:
+                    if isinstance(self.matters_reply, OSError):
+                        raise self.matters_reply
+                    return self._completed(command_argv, *self.matters_reply)
                 if input in (OMISSION_SQL, SUPPORT_SQL):
                     return self._completed(command_argv, self.psql_rc, "")
                 if input is not None and "FROM eval_runs" in input:
@@ -543,7 +559,7 @@ class Status(unittest.TestCase):
         self,
         host: ReadOnlyHost,
         fake: FakeGrafana | None = None,
-        *,
+        *flags: str,
         client_factory: Callable[..., grafana.Client] | None = None,
         factory_error: Exception | None = None,
         sections: Sequence[Section] | None = (),
@@ -565,7 +581,7 @@ class Status(unittest.TestCase):
 
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = command.run_status(
-                argparse.Namespace(),
+                cli.build_parser().parse_args(["status", *flags]),
                 host=host,
                 site_path=site_path,
                 candidates_path=CANDIDATES_PATH,
@@ -579,6 +595,126 @@ class Status(unittest.TestCase):
                 now=now,
             )
         return code, out.getvalue(), err.getvalue(), factory_calls
+
+    def assert_record(
+        self, host: ReadOnlyHost, expected: int, fake: FakeGrafana | None = None, **kwargs: Any,
+    ) -> str:
+        with (
+            patch.object(host, "mkdir") as mkdir, patch.object(host, "chmod") as chmod,
+            patch.object(host, "write_text") as write,
+        ):
+            code, stdout, stderr, _ = self.run_status(host, fake, "--record", **kwargs)
+        self.assertEqual((code, stdout), (2 if expected == record.UNREADABLE else 0, ""))
+        if code:
+            self.assertIn("could not check", stderr)
+            self.assertIn(" Fix: ", stderr)
+        else:
+            self.assertEqual(stderr, "")
+        self.assertEqual(host.calls, [])
+        mkdir.assert_called_once_with(record.DIRECTORY, mode=0o755, exist_ok=True)
+        chmod.assert_called_once_with(record.DIRECTORY, 0o755)
+        write.assert_called_once()
+        text = write.call_args.args[1]
+        write.assert_called_with(record.DIRECTORY / record.FILE_NAME, text, mode=0o644)
+        samples = [line for line in text.splitlines() if not line.startswith("#")]
+        self.assertEqual(samples, [f"{record.PAGES} {expected}", f"{record.READ_TIME} {int(NOW.timestamp())}"])
+        for name in (record.PAGES, record.READ_TIME):
+            self.assertIn(f"# HELP {name} ", text)
+            self.assertIn(f"# TYPE {name} gauge\n", text)
+        self.assertNotIn("Fictitious", text)
+        return stderr
+
+    def test_record_counts_the_same_pages_as_plain_status(self) -> None:
+        alerts = (
+            _alert("FictitiousActive", NOW.isoformat()),
+            _alert("FictitiousMuted", NOW.isoformat(), state="suppressed", silenced=True),
+            _alert("FictitiousDashboard", NOW.isoformat(), alert_class="dashboard"),
+        )
+        fake = FakeGrafana(alerts)
+        count = attention.firing_count(attention.pages(alerts))
+        self.assert_record(self.make_host(), count, fake)
+        self.assertEqual(fake.reads, 1)
+        code, stdout, stderr, _ = self.run_status(self.make_host(), fake)
+        self.assertEqual((code, stderr), (1, ""))
+        self.assertTrue(stdout.rstrip().endswith(f"status: {count} need attention"))
+        self.assertEqual(fake.reads, 2)
+
+    def test_malformed_page_prevents_plain_and_recorded_all_clear(self) -> None:
+        factory = partial(grafana.Client, "http://127.0.0.1/grafana")
+        body = [{"labels": {"class": "page"}, "annotations": {}, "status": {}}]
+        with patch.object(grafana.Client, "_connection", return_value=canned_grafana_connection(200, body)):
+            code, stdout, stderr, _ = self.run_status(self.make_host(), client_factory=factory)
+            self.assertEqual((code, stderr), (2, ""))
+            self.assertIn("invalid alert list", stdout)
+            self.assertTrue(stdout.rstrip().endswith("status: could not check"))
+        with patch.object(grafana.Client, "_connection", return_value=canned_grafana_connection(200, body)):
+            self.assertIn("invalid alert list", self.assert_record(self.make_host(), -1, client_factory=factory))
+
+    def test_record_distinguishes_empty_from_unreadable(self) -> None:
+        factory = partial(grafana.Client, "http://127.0.0.1/grafana")
+        for status, body, expected in ((200, [], 0), (200, {}, -1), (403, {}, -1)):
+            with (
+                self.subTest(status=status, body=body),
+                patch.object(grafana.Client, "_connection", return_value=canned_grafana_connection(status, body)),
+            ):
+                error = self.assert_record(self.make_host(), expected, client_factory=factory)
+                if status == 403:
+                    self.assertIn(grafana.administrator_rotation_route(), error)
+        for failure in (ConnectionRefusedError(), ValueError("private")):
+            with self.subTest(failure=failure):
+                error = self.assert_record(self.make_host(), -1, FakeGrafana(error=failure))
+                self.assertNotIn("private", error)
+        key = os.fspath(secrets.secret_path("grafana_admin_password"))
+        for secret in (None, ""):
+            with self.subTest(secret=secret):
+                host = self.make_host()
+                if secret is None:
+                    del host.files[key]
+                else:
+                    host.files[key] = secret
+                self.assertIn(key, self.assert_record(host, -1))
+        invalid = self.make_host()
+        invalid.files[os.fspath(SITE_PATH)] = "hostname: Fictitious-Value\n"
+        error = self.assert_record(invalid, -1)
+        self.assertIn("site file could not be loaded.", error)
+        self.assertIn(f"Run {report.command('status')} to read its errors.", error)
+        self.assertNotIn("Fictitious-Value", error)
+        self.assertNotIn("hostname", error)
+
+    def test_record_requires_root_before_any_read_or_write(self) -> None:
+        code, stdout, stderr, calls = self.run_status(self.make_host(euid=1000), None, "--record")
+        self.assertEqual((code, stdout, calls), (2, "", []))
+        self.assertIn("status --record as root", stderr)
+
+    def test_failed_replace_preserves_the_last_whole_file(self) -> None:
+        host = self.make_host()
+        with (
+            tempfile.TemporaryDirectory() as root,
+            patch.object(record, "DIRECTORY", Path(root) / "collector"),
+            patch.object(host, "mkdir", RealHost().mkdir),
+            patch.object(host, "chmod", RealHost().chmod),
+            patch.object(host, "write_text", RealHost().write_text),
+        ):
+            target = record.DIRECTORY / record.FILE_NAME
+            previous_mask = os.umask(0o077)
+            try:
+                self.assertEqual(self.run_status(host, None, "--record")[:3], (0, "", ""))
+            finally:
+                os.umask(previous_mask)
+            self.assertEqual(stat.S_IMODE(record.DIRECTORY.stat().st_mode), 0o755)
+            self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o644)
+            previous = target.read_text()
+            with patch("os.replace", side_effect=OSError("private")):
+                code, stdout, stderr, _ = self.run_status(host, FakeGrafana(error=OSError()), "--record")
+            self.assertEqual((code, stdout), (1, ""))
+            self.assertIn("Fix: ", stderr)
+            self.assertNotIn("private", stderr)
+            self.assertEqual(target.read_text(), previous)
+            self.assertEqual(list(record.DIRECTORY.iterdir()), [target])
+
+    def test_freshness_exceeds_two_every_minute_runs(self) -> None:
+        self.assertEqual(systemd.ATTENTION_COUNT_CALENDAR.split()[1], "*:*:00")
+        self.assertGreater(record.FRESHNESS_SECONDS, 2 * timedelta(minutes=1).total_seconds())
 
     def test_firing_alert_prints_three_blocks_and_exits_one(self) -> None:
         host = self.make_host()
@@ -642,7 +778,16 @@ class Status(unittest.TestCase):
         self.assertTrue(stdout.rstrip().endswith("status: nothing needs attention"))
         self.assertEqual(fake.reads, 1)
         psql_calls = [(argv, sql) for argv, sql in host.calls if "psql" in argv]
-        self.assertEqual(len(psql_calls), 2)
+        self.assertEqual(len(psql_calls), 3)
+        [(matter_argv, query)] = [
+            (argv, sql) for argv, sql in psql_calls if sql is not None and "public.unowned_matters" in sql
+        ]
+        self.assertEqual(matter_argv[matter_argv.index("-U") + 1], METRICS_ROLE)
+        self.assertIn("count(*) OVER ()", query)
+        self.assertIn("ORDER BY expires_at, kb_id", query)
+        self.assertIn(f"LIMIT {glance._MATTER_LIMIT}", query)
+        self.assertNotRegex(query, r"\b(?:INSERT|UPDATE|DELETE|MERGE|TRUNCATE|owner_user_id)\b")
+        self.assertIn("unowned matters: none", stdout.splitlines())
         window_reads = [
             (argv, sql) for argv, sql in psql_calls
             if sql is not None and "maintenance_window_events" in sql
@@ -655,6 +800,112 @@ class Status(unittest.TestCase):
         )
         self.assertNotRegex(sql, r"\b(?:INSERT|UPDATE|DELETE|MERGE|TRUNCATE)\b")
         self.assertFalse(host.write_attempted)
+
+    def test_unowned_matters_none_is_clear_without_a_fix(self) -> None:
+        fact = glance.unowned_matters_fact(self.make_host(), RENDERED, OFFICE_TIMEZONE, NOW)
+        self.assertEqual(fact, glance.Fact("unowned matters", "none", ""))
+        self.assertFalse(fact.failed)
+
+    def test_unowned_matters_show_ages_and_office_delete_dates_with_the_running_tree_fix(self) -> None:
+        expiry = datetime(2099, 3, 25, 2, tzinfo=UTC)
+        rows = (
+            _matter_row("sample-A", total=3, expiry=expiry)
+            + _matter_row("sample_B", total=3, since=NOW - timedelta(hours=7), expiry=expiry)
+            + _matter_row("sample-C", total=3, since=NOW - timedelta(minutes=18), expiry=expiry + timedelta(days=1))
+        )
+        detail = (
+            "3 — sample-A unowned 12d 3h, delete date 2099-03-24; "
+            "sample_B unowned 7h, delete date 2099-03-24; sample-C unowned 18m, delete date 2099-03-25"
+        )
+        fix = f"See the Matter unowned row in {CHECKOUT / 'docs/runbooks/observability.md'} §4."
+        for installed in (False, True):
+            with self.subTest(installed=installed), command_form(installed):
+                host = self.make_host(matters_reply=(0, rows, ""))
+                fact = glance.unowned_matters_fact(host, RENDERED, OFFICE_TIMEZONE, NOW, root=CHECKOUT)
+                self.assertTrue(fact.failed)
+                self.assertEqual(fact, glance.Fact("unowned matters", detail, fix))
+                code, stdout, stderr, _ = self.run_status(host)
+                self.assertEqual((code, stderr), (0, ""))
+                self.assertIn(f"unowned matters: {detail} Fix: {fix}", stdout.splitlines())
+
+    def test_unowned_matters_bound_lists_only_the_soonest_and_counts_the_rest(self) -> None:
+        total = glance._MATTER_LIMIT + 2
+        rows = "".join(
+            _matter_row(f"invented-{index}", total=total, expiry=NOW + timedelta(days=index + 1))
+            for index in range(glance._MATTER_LIMIT)
+        )
+        host = self.make_host(matters_reply=(0, rows, ""))
+        fact = glance.unowned_matters_fact(host, RENDERED, OFFICE_TIMEZONE, NOW)
+        self.assertTrue(fact.failed)
+        self.assertTrue(fact.detail.startswith(f"{total} — "))
+        self.assertEqual(fact.detail.count(" unowned "), glance._MATTER_LIMIT)
+        self.assertTrue(fact.detail.endswith("; 2 more"))
+        self.assertIn(str(ROOT / "docs/runbooks/observability.md"), fact.fix)
+
+    def test_unowned_matters_failure_has_the_postgres_fix_in_each_form(self) -> None:
+        for installed, reply in product((False, True), ((3, "", "private diagnostic"), OSError("private diagnostic"))):
+            with self.subTest(installed=installed, reply=reply), command_form(installed):
+                host = self.make_host(matters_reply=reply)
+                fact = glance.unowned_matters_fact(host, RENDERED, OFFICE_TIMEZONE, NOW)
+                self.assertTrue(fact.failed)
+                self.assertTrue(fact.detail.startswith("could not read — metrics reader"))
+                self.assertNotIn("private diagnostic", fact.detail)
+                assert_logs_fix(self, fact.fix, ("postgres",), PRODUCTION_STACK)
+                code, stdout, stderr, _ = self.run_status(host)
+                self.assertEqual((code, stderr), (0, ""))
+                self.assertIn(glance.fact_line(fact), stdout.splitlines())
+
+    def test_bad_unowned_rows_refuse_the_whole_read_with_the_postgres_fix(self) -> None:
+        good = _matter_row()
+        cases = (
+            "broken", good.rstrip() + "|extra", good.replace("1|", "unknown|", 1),
+            good.replace("1|", "0|", 1), _matter_row(total=2),
+            _matter_row(""), _matter_row("bad id"), _matter_row("session:invented"),
+            _matter_row(since=NOW.replace(tzinfo=None)), _matter_row(expiry=NOW.replace(tzinfo=None)),
+            "1|fictional|invalid|2099-04-01T00:00:00Z", "1|fictional|2099-01-01T00:00:00Z|",
+            _matter_row(expiry=NOW - timedelta(days=20)),
+            _matter_row(total=2) + _matter_row(total=2),
+            _matter_row(total=2) + _matter_row("other", total=1),
+            _matter_row(total=2) + _matter_row("bad id", total=2),
+            "".join(_matter_row(f"extra-{i}", total=glance._MATTER_LIMIT + 1) for i in range(glance._MATTER_LIMIT + 1)),
+        )
+        for rows in cases:
+            with self.subTest(rows=rows):
+                host = self.make_host(matters_reply=(0, rows, ""))
+                fact = glance.unowned_matters_fact(host, RENDERED, OFFICE_TIMEZONE, NOW)
+                self.assertTrue(fact.failed)
+                self.assertTrue(fact.detail.startswith("could not read —"))
+                self.assertNotIn("fictitious-kb", fact.detail)
+                self.assertEqual(fact.fix, stack.logs_fix(RENDERED, "postgres"))
+
+    def test_unowned_matters_timezone_failure_matches_the_window_before_any_query(self) -> None:
+        host = self.make_host()
+        for installed in (False, True):
+            with self.subTest(installed=installed), command_form(installed):
+                window = glance.window_fact(host, RENDERED, "Fictitious/Office", NOW)
+                fact = glance.unowned_matters_fact(host, RENDERED, "Fictitious/Office", NOW)
+                self.assertTrue(fact.failed)
+                self.assertEqual((fact.detail, fact.fix), (window.detail, window.fix))
+                self.assertIn(report.command("status"), fact.fix)
+                self.assertEqual(host.calls, [])
+
+    def test_unowned_matters_is_last_at_a_glance_and_only_pages_set_the_exit(self) -> None:
+        pages = (
+            (0, FakeGrafana()),
+            (1, FakeGrafana((_alert("Matter unowned", NOW.isoformat()),))),
+            (2, FakeGrafana(error=grafana.GrafanaError("fictitious Grafana failure"))),
+        )
+        replies = ((0, "", ""), (0, _matter_row(), ""), (1, "", ""))
+        for build_box, reply, (expected, reader) in product((False, True), replies, pages):
+            with self.subTest(build_box=build_box, reply=reply, expected=expected):
+                host = self.make_host(build_box=build_box, matters_reply=reply)
+                code, stdout, stderr, _ = self.run_status(host, reader)
+                self.assertEqual((code, stderr), (expected, ""))
+                lines = stdout.splitlines()
+                row, = [line for line in lines if line.startswith("unowned matters:")]
+                last = lines.index("developer") if build_box else len(lines) - 1
+                self.assertEqual(lines[last - 1], row)
+                self.assertTrue(lines[last - 2].startswith("/data:"))
 
     def test_window_line_uses_office_time_at_the_phase_edges(self) -> None:
         """The start's instant is under way and the end's instant reads none."""
@@ -675,9 +926,9 @@ class Status(unittest.TestCase):
             ("at end", event, end, "none"),
             ("after end", event, end + minute, "none"),
         )
-        for case, record, now, detail in cases:
+        for case, window_record, now, detail in cases:
             with self.subTest(case=case):
-                host = self.make_host(window_reply=(0, record, ""))
+                host = self.make_host(window_reply=(0, window_record, ""))
                 fact = glance.window_fact(host, RENDERED, OFFICE_TIMEZONE, now)
                 self.assertEqual(fact, glance.Fact("maintenance window", detail, ""))
 
@@ -1676,7 +1927,7 @@ class Status(unittest.TestCase):
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
             code = command.run_status(
-                argparse.Namespace(),
+                argparse.Namespace(record=False),
                 host=host,
                 site_path=SITE_PATH,
                 rendered_dir=RENDERED,
@@ -1862,7 +2113,7 @@ class MenuAttention(unittest.TestCase):
             self.assertEqual(self.read_count(_host()), 0)
             with contextlib.redirect_stdout(io.StringIO()) as stdout, contextlib.redirect_stderr(io.StringIO()) as stderr:
                 code = command.run_status(
-                    argparse.Namespace(), host=_host(), site_path=SITE_PATH, rendered_dir=RENDERED,
+                    argparse.Namespace(record=False), host=_host(), site_path=SITE_PATH, rendered_dir=RENDERED,
                     staging=STAGING, checkout_root=CHECKOUT, triggers_path=TRIGGERS_PATH, now=NOW, sections=(),
                 )
             self.assertEqual((code, stderr.getvalue()), (0, ""))

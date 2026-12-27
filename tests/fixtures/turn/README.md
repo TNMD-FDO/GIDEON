@@ -31,6 +31,7 @@
 - `repair-prompt.json` records the model's answer and the two repair messages appended to the fictitious attempt in `legal-prompt.json`.
 - `rerank-under-floor.json` scores the endpoint fixture's four candidates below the release abstention floor.
 - `sentence-rule.json` records the sentence rule version and fictitious tagged text with its expected sentences grouped by paragraph, including joined quotations across line endings, chained joins, and replays of untagged, unfinished, over-bound, and misplaced-tag quotations.
+- `source-escapes.json` pairs fictitious passage events with the exact document lists the Legal Pipe sends to the Sources pop-up, including addresses formed during layout and passages with typed backslashes.
 - `status-line.json` records fictitious retrieval facts and the expected status lines for retrieval, generation, and repair.
 - `treatment-panel.json` records fictitious treatment facts with resolved court forms and the expected heading and paragraphs for each panel form.
 - `whole-quotation.json` records quoted words and whether each quotation contains a whole sentence, spans a sentence break, or holds an interior line end for display.

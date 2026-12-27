@@ -22,6 +22,7 @@ RetrievalConfig = TypedDict(
         "dense.oversampling": float,
         "boilerplate_weight": float,
         "query_plan": Literal["on", "off"],
+        "query_plan.message_legs": Literal["on", "off"],
         "amendment_search": Literal["on", "off"],
         "rerank.stage1": Literal["off"],
         "rerank.stage2": Literal["on", "off"],
@@ -63,6 +64,8 @@ RETRIEVAL_CONFIG: Final[Mapping[str, object]] = MappingProxyType({
     # E14's paired plan-on and plan-off reading lost recall@50 with planning on.
     # The release keeps planning off. An eval override runs the planned legs.
     "query_plan": "off",
+    # E14: the release keeps this off. An eval override seats the message's legs beside a valid plan's.
+    "query_plan.message_legs": "off",
     "amendment_search": "off",  # E76's starting switch. An eval override runs the amendment search.
     "rerank.stage1": "off",  # E5 and E22 govern when stage 1 is built.
     "rerank.stage2": "on",  # E22's judgments and the M2 latency reading correct this starting switch.
@@ -120,7 +123,10 @@ def _valid_override(key: str, value: object, *, reranker: bool) -> bool:
             return type(value) is int and 0 < value <= _HARD_CAP
         case "rrf.k":
             return type(value) is int and value > 0
-        case "collapse" | "dense.rescore" | "abstention.out_of_corpus_scope" | "carry.last_answer" | "amendment_search":
+        case (
+            "collapse" | "dense.rescore" | "abstention.out_of_corpus_scope" | "carry.last_answer"
+            | "amendment_search" | "query_plan.message_legs"
+        ):
             return isinstance(value, str) and value in ("on", "off")
         case "rerank.stage2":
             return isinstance(value, str) and (value == "off" or (reranker and value == "on"))
@@ -183,6 +189,10 @@ def effective_config(
         ):
             return OverrideRefusal("dense.oversampling", "override_invalid")
         effective["dense.oversampling"] = _OVERSAMPLING_FLOOR
+    if effective["query_plan"] == "off":
+        if overrides is not None and "query_plan.message_legs" in overrides and effective["query_plan.message_legs"] == "on":
+            return OverrideRefusal("query_plan.message_legs", "override_invalid")
+        effective["query_plan.message_legs"] = "off"
     weights = effective["hierarchy.weights"]
     release_weights = cast(Mapping[str, float], RETRIEVAL_CONFIG["hierarchy.weights"])
     effective["hierarchy.weights"] = MappingProxyType({tier: float(weights[tier]) + 0.0 for tier in release_weights})

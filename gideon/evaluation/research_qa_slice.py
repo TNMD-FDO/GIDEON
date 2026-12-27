@@ -1,5 +1,8 @@
 """The ``research-qa@25`` definition over a Research turn.
 
+The report head names the sampling set and instruction version after any
+thinking budget. Each setting the run cannot name reads ``shipped``.
+
 Gold is the case's source id, canonical-text hash, and span for each passage.
 A signed harvest case without coordinates uses its sign-off's must-cite ids
 at document level. Coordinate gold is held by the generation's manifest
@@ -10,7 +13,8 @@ The figures are the first rank meeting any held gold, how many held gold
 entries are met at ranks 1 to 10 and 1 to 50, how many are met in the evidence,
 and the first evidence passage number that meets any. Cases with no held gold
 are listed by id and contribute nothing to the recall denominators.
-The separate omission measure is defined in ``omission.py``.
+The separate omission measure, defined in ``omission.py``, groups turns by
+route, including turns with no route.
 
 The retrieval decision metric, ``in-evidence``, is the share of held gold
 entries met in the evidence. The synthesis decision metric,
@@ -160,6 +164,7 @@ from gideon.turn.notice import (
     STATUTES_PATTERN,
     THIN_SUPPORT_PATTERN,
 )
+from gideon.turn.plan import PLAN_INTENTS
 from gideon.turn.research import THINKING_BUDGET
 
 DEFINITION_ID: Final[str] = "research-qa@25"
@@ -462,7 +467,7 @@ def _existence_lines(
     results: tuple[CaseResult, ...], _turns: Mapping[str, _Turn], _prompt: judge.JudgePrompt | None, _kind: _RunKind,
 ) -> tuple[str, ...]:
     other_routes = [
-        f"{result.case_id}={route or 'no-route'}"
+        f"{result.case_id}={route or omission.NO_ROUTE}"
         for result in results if (route := result.metrics["route"]) != "existence"
     ]
     scope_read = _existence_gated_cases(results)
@@ -994,6 +999,7 @@ def _measure(
             omission.CaseCounts(
                 case_id, counts, reply.stage2_depth,
                 scoped=reply.scope_courts is not None, abstained=reply.support_level == "none",
+                route=reply.route,
             ),
             scope_out_of_corpus=bool(reply.scope_out_of_corpus),
             first_final_source_id=first_final_source,
@@ -1056,6 +1062,7 @@ def _result(
                 "met_at_50": figures.met_at_50,
                 "met_in_evidence": figures.met_in_evidence,
                 "least_passage_number": figures.least_passage_number,
+                "route": case_counts.route,
                 "omission": omission.row_mapping(
                     case_counts.counts, depth=case_counts.depth, scoped=case_counts.scoped,
                     scope_out_of_corpus=measurement.scope_out_of_corpus, abstained=case_counts.abstained,
@@ -1108,6 +1115,7 @@ def _head(
         f"definition {DEFINITION_ID}, generation {target}, door {research_door.TURN_PATH}, "
         f"config hash {context.expected_config_hash or 'unavailable'}, {label}{thinking_budget_detail(budget)}"
     )
+    line += baselines.research_clause(context.research_ids)
     if selected.disputed:
         return line, f"disputed cases: {' '.join(selected.disputed)}"
     return (line,)
@@ -1220,7 +1228,7 @@ def _report(
         *reading_lines,
         *answer_gates.report_lines(answer_readings),
         *_uncited_lines(turns, measurements, category),
-        *omission.report_lines(measurement.omission for measurement in measurements.values()),
+        *omission.report_lines((measurement.omission for measurement in measurements.values()), vocabulary=PLAN_INTENTS),
         omission.out_of_corpus_line(
             case_id for case_id, measurement in measurements.items() if measurement.scope_out_of_corpus
         ),
@@ -1323,7 +1331,8 @@ def _run(
         slice_name, selected, generation, context, counted=len(case_ids), signed=signed, has_held_out=has_held_out,
     )
     if generation is None:
-        retry = report.command(f"eval run --slice {slice_name} --generation <name>")
+        flags = baselines.research_flags(context.turn_overrides)
+        retry = report.command(f"eval run --slice {slice_name} --generation <name>{flags}")
         return _failed(slice_name, eval_set, case_ids, "generation-unresolved", Problem(
             "the stores generation was not resolved",
             f"Run {retry} through the command's stores preconditions, then retry.",

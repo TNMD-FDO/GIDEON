@@ -1,0 +1,14 @@
+[Unit]
+Description=GitHub Actions Runner (TNMD-FDO.gideon-checks)
+After=network-online.target
+
+[Service]
+ExecStart=/opt/gh-runner-checks/runsvc.sh
+User=gh-runner
+WorkingDirectory=/opt/gh-runner-checks
+KillMode=process
+KillSignal=SIGTERM
+TimeoutStopSec=5min
+
+[Install]
+WantedBy=multi-user.target

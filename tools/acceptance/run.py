@@ -20,6 +20,7 @@ from tools.acceptance import (
     cotenant,
     domain,
     fullrestore,
+    hold,
     image,
     pair,
     rehearsal,
@@ -93,8 +94,8 @@ def _network_active(text: str) -> bool:
 
 def _resolve_ref(ctx: HarnessContext) -> StageResult | None:
     result = ctx.host.run(
-        checkout_git(ctx.checkout, "rev-parse", "--verify", f"{ctx.spec.ref}^{{commit}}"),
-        cwd=ctx.checkout,
+        checkout_git(ctx.repository, "rev-parse", "--verify", f"{ctx.spec.ref}^{{commit}}"),
+        cwd=ctx.repository,
     )
     if result.returncode != 0 or not result.stdout.strip():
         return _stage_refusal(
@@ -362,7 +363,7 @@ def _install_stage(ctx: HarnessContext) -> StageResult:
             f"Inspect {transcript}, then retry acceptance.",
         )
     # The VM is a no-GPU host, so the only row a correct install prints
-    # for the gate is the skip; the old inert row or any other detail is red here.
+    # for the engine gate is the skip; the old inert row or any other detail is red here.
     expected_engine_verify = stage_line(
         StageResult("engine-verify", True, install.ENGINE_VERIFY_SKIPPED_DETAIL, "")
     )
@@ -373,11 +374,19 @@ def _install_stage(ctx: HarnessContext) -> StageResult:
             f"install transcript lacks the required engine-verify row; transcript {transcript}",
             f"Inspect {transcript}, then retry acceptance.",
         )
+    worker_row = vm.row_details(text).get("worker-verify")
+    if worker_row is None or worker_row[0] != "ok":
+        return StageResult(
+            "install",
+            False,
+            f"install transcript lacks the required worker-verify ok row; transcript {transcript}",
+            f"Inspect {transcript}, then retry acceptance.",
+        )
     ctx.install_url = lines[-1]
     return StageResult(
         "install",
         True,
-        f"installed at {ctx.install_url}; {install.ENGINE_VERIFY_SKIPPED_DETAIL}",
+        f"installed at {ctx.install_url}; worker-verify ok; {install.ENGINE_VERIFY_SKIPPED_DETAIL}",
         "",
     )
 
@@ -638,6 +647,7 @@ def run(
     host: Host,
     fetcher: Fetcher,
     checkout: Path,
+    source: Path | None = None,
     site_path: Path,
     template_path: Path,
     sleep: Callable[[float], None] = time.sleep,
@@ -654,6 +664,7 @@ def run(
         site_path,
         template_path,
         spec,
+        source=source,
         sleep=sleep,
         sink_factory=sink_factory,
         standin_factory=standin_factory,
@@ -680,6 +691,10 @@ def run(
                 break
             if until == stage.identifier:
                 break
+        if successful and spec.hold_seconds is not None:
+            result = hold.wait(ctx, spec.hold_seconds)
+            print_stage(result)
+            successful = result.ok
     finally:
         if spec.keep:
             cleanup = _teardown(ctx, remove_vm=False)

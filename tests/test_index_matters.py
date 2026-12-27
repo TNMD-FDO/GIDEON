@@ -8,7 +8,7 @@ import subprocess
 import sys
 import unittest
 from collections.abc import Mapping, Sequence
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -23,12 +23,13 @@ from test_host_import_boundary import absolute_targets, iter_imports, violations
 from test_index_record import row_for
 
 from gideon.host import backupset, models, report, site
-from gideon.host.index import bindingcheck, matters, matterslayout, record
+from gideon.host.index import bindingcheck, guards, matters, matterslayout, record, room
 from gideon.host.render import worker
 from gideon.host.render.opensearch import OPENSEARCH_SERVICE_NAME
 from gideon.host.render.qdrant import QDRANT_SERVICE_NAME
 from gideon.host.render.services.worker import WorkerService
 from gideon.host.sysio import Command, PathLike, RealHost
+from gideon.turn.generation import matters_generation_name
 from gideon.worker import lexical
 
 SPACE = "fixture-embedding-space"
@@ -135,6 +136,8 @@ class MattersHost(RealHost):
         self.race_live: record.GenerationRow | None = None
         self.fail_event: str | None = None
         self.asked = 0
+        self.bindings: list[list[object]] = []
+        self.figures: list[dict[str, int]] = []
 
     def read_text(self, path: PathLike, *, encoding: str = "utf-8") -> str:
         name = os.fspath(path)
@@ -158,13 +161,48 @@ class MattersHost(RealHost):
         if self.race_live is not None and "LOCK TABLE public.index_generations" in input:
             self.rows[self.race_live.gen_id] = self.race_live
             self.race_live = None
-        reply = matters_record_result(argv, input, RENDERED, rows=self.rows, events=self.stores.events)
+        reply: subprocess.CompletedProcess[str] | None
+        if "RETURNING row_to_json(generation)" in input:
+            name = input.splitlines()[0].removeprefix("\\set v_name '").removesuffix("'")
+            row = self.rows[name]
+            if "fill_checked_at" in input:
+                figures = json.loads(input.splitlines()[1].removeprefix("\\set v_figures '").removesuffix("'"))
+                self.figures.append(figures)
+                row = replace(row, counts={**row.counts, **figures, "fill_checked_at": 42})
+                self.stores.events.append("record fill")
+            else:
+                assert row.state == "building"
+                row = replace(matters_generation(row.embedding_space, "built"), counts=row.counts)
+                self.stores.events.append("record built")
+            self.rows[name] = row
+            reply = subprocess.CompletedProcess(list(argv), 0, json.dumps(asdict(row)), "")
+        elif "promotion_outcome" in input:
+            payload = json.loads(input.splitlines()[0].removeprefix("\\set v_payload '").removesuffix("'"))
+            name = payload["name"]
+            assert payload["collection"] == matterslayout.COLLECTION_NAME and self.rows[name].state == "built"
+            retired = [row.gen_id for row in self.rows.values() if row.state == "live" and row.collection == payload["collection"]]
+            for old in retired:
+                self.rows[old] = replace(self.rows[old], state="retired", retired_at=self.rows[old].created_at)
+            live = matters_generation(self.rows[name].embedding_space, "live")
+            self.rows[name] = replace(live, counts=self.rows[name].counts)
+            self.stores.events.append("record switch")
+            reply = subprocess.CompletedProcess(list(argv), 0, json.dumps({"promoted_at": live.promoted_at, "retired": retired}), "")
+        elif "binding_switch_asks" in input:
+            self.stores.events.append("switch ask")
+            reply = subprocess.CompletedProcess(list(argv), 0, str(self.asked), "")
+        elif "binding_fill(" in input:
+            self.stores.events.append("ask fill")
+            reply = subprocess.CompletedProcess(list(argv), 0, "1", "")
+        else:
+            reply = matters_record_result(argv, input, RENDERED, rows=self.rows, events=self.stores.events)
         if reply is None:
             reply = self.stores.result(argv, input, RENDERED, files=self.files)
         assert reply is not None, argv
         if self.stores.events[-1] == self.fail_event:
             reply.returncode = 3
             reply.stderr = "fictitious private record error"
+        elif self.stores.events[-1] == "record bindings":
+            reply.stdout = "".join(json.dumps(row) + "\n" for row in self.bindings)
         elif self.stores.events[-1] == "record ask":
             reply.stdout = f"{self.asked}\n"
         if self.kill_after == self.stores.events[-1]:
@@ -180,6 +218,7 @@ class Ensure(unittest.TestCase):
         assert loaded_site.config is not None and loaded_models.lock is not None
         profile = models.select_profile(loaded_models.lock, loaded_site.config.hardware_profile)
         assert isinstance(profile, models.HardwareProfile) and profile.embedding_space is not None
+        self.profile = profile
         self.space = profile.embedding_space
         self.name = matters.generation_name(self.space.id)
         self.collection = matterslayout.COLLECTION_NAME
@@ -378,13 +417,16 @@ class Ensure(unittest.TestCase):
         foreign = replace(matters_generation(self.space.id, "live"), gen_id=name, inputs_hash="0" * 64)
         host = MattersHost([foreign])
         host.files[str(marker)] = "restore\n"
-        result = matters.ensure_generation(
-            host, RENDERED, ROOT, SITE_PATH, command_path="apply", carry_check=True, unchecked_marker=marker,
-        )
+        host.fail_event = "record bindings"
+        with patch.object(guards, "read_resident", return_value=guards.Residents((), 0, {})):
+            result = matters.ensure_generation(
+                host, RENDERED, ROOT, SITE_PATH, command_path="apply", carry_check=True, unchecked_marker=marker,
+            )
         self.assertEqual(result.outcome, "refused")
         assert result.problem is not None
-        self.assertIn(name, result.problem.problem)
+        self.assertIn("binding read failed", result.problem.problem)
         self.assertEqual(host.rows[name].state, "building")
+        self.assertIn("record bindings", host.stores.events)
         self.assertNotIn("record make live", host.stores.events)
         self.assertIn(str(marker), host.files)
 
@@ -399,21 +441,6 @@ class Ensure(unittest.TestCase):
         self.assertEqual(result.outcome, "held")
         self.assertEqual(host.rows[self.name].state, "building")
         self.assertIn(str(marker), host.files)
-
-    def test_second_building_row_refuses_before_any_store_or_check_even_with_carry(self) -> None:
-        old = matters_generation("fictitious-older-space")
-        current = matters_generation(self.space.id)
-        for rows in ([current, old], [old, current]):
-            with self.subTest(first=rows[0].gen_id):
-                host = MattersHost(rows)
-                result = self.ensure(host, carry_check=True)
-                self.assertEqual(result.outcome, "refused")
-                assert result.problem is not None
-                self.assertIn(current.gen_id, result.problem.problem)
-                self.assertIn(old.gen_id, result.problem.problem)
-                self.assertIn(report.command("index report"), result.problem.fix)
-                self.assertIsNone(result.held_problem)
-                self.assertEqual(host.stores.events, ["record read"])
 
     def test_live_rerun_writes_nothing_and_converges_stale_aliases(self) -> None:
         host = self.ready()
@@ -456,24 +483,215 @@ class Ensure(unittest.TestCase):
         host = MattersHost([old])
         self.seed_live_objects(host, old.gen_id)
         host.stores.aliases = {
-            store: {self.collection: ()} for store in (OPENSEARCH_SERVICE_NAME, QDRANT_SERVICE_NAME)
+            store: {self.collection: (old.gen_id,)} for store in (OPENSEARCH_SERVICE_NAME, QDRANT_SERVICE_NAME)
         }
-        for first in (True, False):
-            with self.subTest(first=first):
-                result = self.ensure(host)
-                self.assertEqual(result, matters.EnsureResult(self.name, "building"))
-                self.assertIn("another generation is live", result.clause)
-                self.assertEqual(host.rows[self.name].state, "building")
-                self.assertIn(self.name, host.stores.indices)
-                self.assertEqual(set(host.stores.collections[self.name]["payload_schema"]), set(matterslayout.PAYLOAD_INDEXES))
-                for store in (OPENSEARCH_SERVICE_NAME, QDRANT_SERVICE_NAME):
-                    self.assertEqual(host.stores.aliases[store][self.collection], (old.gen_id,))
-                self.assertNotIn("record make live", host.stores.events)
+        host.bindings = [["fixture-tenant", "a" * 64, "indexed", 2]]
+        residents = guards.Residents((guards.ResidentCollection(old.gen_id, 17, "live", reserved=91),), 8, {old.gen_id: 17})
+        with (
+            patch.object(guards, "read_resident", return_value=residents),
+            patch.object(room, "admit_build", return_value="held") as admit,
+        ):
+            result = self.ensure(host)
+        self.assertEqual(result.outcome, "filling", result.problem)
+        self.assertIsNone(result.problem)
+        self.assertIsNotNone(result.candidate)
+        self.assertIn("0 of 1 indexed", result.clause)
+        self.assertIn("1 fills asked", result.clause)
+        self.assertIn(report.command(f"index promote {self.name}"), result.clause)
+        self.assertEqual(host.rows[self.name].state, "building")
+        self.assertEqual(host.rows[self.name].counts["fill_short"], 1)
+        self.assertEqual(host.rows[self.name].counts["fill_asked"], 1)
+        self.assertEqual(host.stores.events[-2:], ["ask fill", "record fill"])
+        limits = self.profile.chunk_guards
+        ceiling, refusal = limits.serving_ceiling_chunks, limits.build_refusal_chunks
+        held = (residents.store_points[old.gen_id] * ceiling + refusal - 1) // refusal
+        admit.assert_called_once_with(host, RENDERED, self.name, held, ceiling, residents.store_points, residents.release_count,
+                                      command_path="apply")
+        for store in (OPENSEARCH_SERVICE_NAME, QDRANT_SERVICE_NAME):
+            self.assertEqual(host.stores.aliases[store][self.collection], (old.gen_id,))
+        self.assertNotIn("record make live", host.stores.events)
+        self.assertNotIn("record ask", host.stores.events)
+        self.assertNotIn("switch ask", host.stores.events)
+
+    def test_whole_candidate_switches_before_aliases_and_asks_then_clears_the_mark(self) -> None:
+        """The serving commit precedes the aliases, asks and marker removal."""
+        marker = backupset.UNCHECKED_MATTERS_MARKER
+        held = matters_generation("fixture-held-space")
+        host = MattersHost([held])
+        host.files[str(marker)] = "restore\n"
+        host.asked = 3
+        room_row = guards.ResidentCollection(self.collection, 0, "unrecorded", reserved=13)
+        sampled = guards.Residents((room_row,), 2, {})
+        with (
+            patch.object(guards, "read_resident", return_value=sampled) as sample,
+            patch.object(room, "admit_build", return_value="held") as admit,
+        ):
+            result = matters.ensure_generation(host, RENDERED, ROOT, SITE_PATH, unchecked_marker=marker)
+        self.assertEqual(result.outcome, "switched", result.problem)
+        self.assertEqual(result.name, matters_generation_name(self.space.id))
+        assert result.candidate is not None
+        self.assertEqual(result.candidate.report.asked, host.asked)
+        self.assertIn("switched", result.clause)
+        self.assert_live(host)
+        self.assertEqual(host.rows[held.gen_id].state, "building")
+        self.assertNotIn(str(marker), host.files)
+        self.assertEqual(sample.call_count, 2)
+        self.assertEqual(admit.call_count, 1)
+        limits = self.profile.chunk_guards
+        expected = guards.judge_guard(guards.ChunkProjection(1, 1, 13, 13), limits, sampled.rows, candidate=self.name)
+        self.assertEqual(admit.call_args.args[3], expected.chunks_to_hold)
+        events = host.stores.events
+        self.assertLess(events.index("record fill"), events.index("record built"))
+        self.assertLess(events.index("record built"), events.index("record switch"))
+        self.assertEqual(events[-3:], [
+            f"{OPENSEARCH_SERVICE_NAME} POST /_aliases", f"{QDRANT_SERVICE_NAME} POST /collections/aliases", "switch ask",
+        ])
+
+    def test_zero_room_needs_no_hold_and_alias_failure_converges_by_promotion_retry(self) -> None:
+        old = matters_generation("fixture-other-space", "live")
+        host = MattersHost([old])
+        self.seed_live_objects(host, old.gen_id)
+        host.fail_event = f"{QDRANT_SERVICE_NAME} POST /collections/aliases"
+        residents = guards.Residents((guards.ResidentCollection(old.gen_id, 0, "live"),), 1, {old.gen_id: 0})
+        with patch.object(guards, "read_resident", return_value=residents), patch.object(room, "admit_build") as admit:
+            result = self.ensure(host)
+            admit.assert_not_called()
+        self.assertEqual(result.outcome, "refused")
+        assert result.problem is not None
+        self.assertIn(report.command(f"index promote {self.name}"), result.problem.fix)
+        self.assertEqual(host.rows[self.name].state, "live")
+        self.assertEqual(host.rows[old.gen_id].state, "retired")
+        self.assertNotIn("switch ask", host.stores.events)
+        host.fail_event = None
+        self.assertEqual(self.ensure(host).outcome, "live")
+        self.assertNotIn("switch ask", host.stores.events)
+        for _ in range(2):
+            result = matters.ensure_generation(host, RENDERED, ROOT, SITE_PATH, command_path="index promote", finish_switch=True)
+            self.assertEqual(result.outcome, "live", result.problem)
+        self.assertEqual(host.stores.events.count("switch ask"), 2)
+        self.assertEqual(host.stores.events.count("record switch"), 1)
+        self.assert_live(host)
+
+    def test_switch_ask_failure_keeps_the_mark_and_names_the_sibling_retry(self) -> None:
+        marker = backupset.UNCHECKED_MATTERS_MARKER
+        host = self.ready("built")
+        host.files[str(marker)] = "restore\n"
+        host.fail_event = "switch ask"
+        with patch.object(guards, "read_resident", return_value=guards.Residents((), 0, {})):
+            result = matters.ensure_generation(
+                host, RENDERED, ROOT, SITE_PATH, unchecked_marker=marker,
+                retry_command="tools.cistack up", repair_fix="Rebuild the fixture sample.",
+            )
+        self.assertEqual(result.outcome, "refused")
+        assert result.problem is not None
+        self.assertEqual(result.problem.fix, f"Run {report.command(f'index promote {self.name} --stack ci')} again.")
+        self.assert_live(host)
+        self.assertIn(str(marker), host.files)
+        host.fail_event = None
+        retry = matters.ensure_generation(
+            host, RENDERED, ROOT, SITE_PATH, command_path="index promote", finish_switch=True,
+            retry_command="tools.cistack up", repair_fix="Rebuild the fixture sample.",
+        )
+        self.assertEqual(retry.outcome, "live", retry.problem)
+        self.assertEqual(host.stores.events.count("record switch"), 1)
+        self.assertEqual(host.stores.events.count("switch ask"), 2)
+
+    def test_built_retry_skips_admission_and_build_write_but_counts_the_candidate(self) -> None:
+        host = self.ready("built")
+        over = self.profile.chunk_guards.serving_ceiling_chunks + 1
+        residents = guards.Residents((guards.ResidentCollection(self.name, over, "built"),), 2, {self.name: over})
+        with (
+            patch.object(guards, "read_resident", side_effect=[residents, guards.Residents((), 3, {})]),
+            patch.object(room, "admit_build") as admit,
+        ):
+            result = self.ensure(host)
+            self.assertEqual(result.outcome, "filling", result.problem)
+            self.assertEqual(host.rows[self.name].counts["fill_room_refused"], 1)
+            self.assertEqual(host.rows[self.name].state, "built")
+            self.assertEqual(self.ensure(host).outcome, "switched")
+            admit.assert_not_called()
+        self.assert_live(host)
+        self.assertEqual(host.stores.events.count("record bindings"), 2)
+        self.assertNotIn("record built", host.stores.events)
+
+    def test_room_refusal_with_a_held_layout_records_the_reason_and_words_the_stack_fix(self) -> None:
+        """Room refusal holds the candidate before any fill request."""
+        old = matters_generation("fixture-held-space")
+        retired = matters_generation("fixture-retired-space", "retired")
+        ceiling = self.profile.chunk_guards.serving_ceiling_chunks
+        rows = (
+            guards.ResidentCollection(old.gen_id, ceiling, "building"),
+            guards.ResidentCollection(retired.gen_id, 13, "retired"),
+            guards.ResidentCollection(self.collection, 0, "unrecorded", reserved=9),
+        )
+        residents = guards.Residents(rows, 3, {old.gen_id: ceiling, retired.gen_id: 13})
+        for ci in (False, True):
+            host = MattersHost([old, retired])
+            with (
+                self.subTest(ci=ci), patch.object(guards, "read_resident", return_value=residents),
+                patch.object(guards, "matters_fix", return_value="Matters by KB id: fixture. "),
+                patch.object(room, "admit_build") as admit,
+            ):
+                result = matters.ensure_generation(
+                    host, RENDERED, ROOT, SITE_PATH, retry_command="tools.cistack up" if ci else None,
+                    repair_fix="Run tools.cistack down --wipe, then tools.cistack up and rebuild and promote the sample." if ci else None,
+                )
+                self.assertEqual(result.outcome, "filling", result.problem)
+                self.assertIsNone(result.problem)
+                assert result.held_problem is not None
+                reason = result.held_problem
+                self.assertIn(old.gen_id, reason.problem)
+                self.assertIn(retired.gen_id, reason.problem)
+                self.assertIn("Matters by KB id", reason.fix)
+                self.assertIn("larger", reason.fix)
+                self.assertEqual(host.figures, [bindingcheck.fill_figures(None, room_refused=True)])
                 self.assertNotIn("record bindings", host.stores.events)
-                self.assertNotIn("record ask", host.stores.events)
-                if not first:
-                    self.assertEqual(host.stores.writes, [])
-                host.stores.writes.clear()
+                admit.assert_not_called()
+                if ci:
+                    self.assertIn(report.command("index gc --stack ci"), reason.fix)
+                    self.assertIn("tools.cistack down --wipe", reason.fix)
+                    self.assertIn("tools.cistack up", reason.fix)
+                    self.assertIn("--stack ci", result.clause)
+                    self.assertNotIn("upgrade", reason.fix)
+                    self.assertNotIn("backup-restore", reason.fix)
+                    self.assertNotIn(report.command("index gc"), reason.fix.replace(report.command("index gc --stack ci"), ""))
+                else:
+                    self.assertIn(report.command("index gc"), reason.fix)
+                    self.assertIn(report.command("upgrade --rollback"), reason.fix)
+                    self.assertIn("backup-restore.md §4", reason.fix)
+
+    def test_another_build_job_defers_the_check_but_a_failed_room_read_refuses(self) -> None:
+        old = matters_generation("fixture-held-space")
+        for busy in (True, False):
+            host = MattersHost([old])
+            problem = report.Problem("fixture: dense job 7 is queued or running" if busy else "room read failed", "Restore the record.")
+            with self.subTest(busy=busy), patch.object(guards, "read_resident", return_value=problem):
+                result = self.ensure(host)
+                if busy:
+                    self.assertEqual(result.outcome, "filling")
+                    self.assertIn(problem.problem, result.clause)
+                    self.assertEqual(host.figures, [bindingcheck.fill_figures(None, build_busy=True)])
+                else:
+                    self.assertEqual(result.outcome, "refused")
+                    self.assertFalse(host.figures)
+                self.assertNotIn("record bindings", host.stores.events)
+
+    def test_room_move_recounts_once_and_uses_the_new_release_counter(self) -> None:
+        old = matters_generation("fixture-held-space")
+        first = guards.Residents((guards.ResidentCollection(self.collection, 0, "unrecorded", reserved=7),), 3, {})
+        second = guards.Residents((replace(first.rows[0], reserved=13),), 4, {})
+        for reply in ("renewed", "moved"):
+            host = MattersHost([old])
+            host.bindings = [["fixture-tenant", "a" * 64, "indexed", 1]]
+            with (
+                self.subTest(reply=reply), patch.object(guards, "read_resident", side_effect=[first, second]),
+                patch.object(room, "admit_build", side_effect=["moved", reply]) as admit,
+            ):
+                result = self.ensure(host)
+                self.assertEqual(result.outcome, "filling" if reply == "renewed" else "refused")
+                self.assertEqual([call.args[6] for call in admit.call_args_list], [first.release_count, second.release_count])
+                self.assertGreater(admit.call_args_list[1].args[3], admit.call_args_list[0].args[3])
+                self.assertEqual("ask fill" in host.stores.events, reply == "renewed")
 
     def test_another_live_generation_absent_from_a_store_refuses_before_any_alias(self) -> None:
         old = matters_generation("fictitious-older-space", "live")
@@ -505,7 +723,7 @@ class Ensure(unittest.TestCase):
         self.assertFalse(any(host.stores.aliases.values()))
 
     def test_retired_failed_and_multiple_live_rows_refuse_before_store_requests(self) -> None:
-        for state in ("retired", "failed", "built"):
+        for state in ("retired", "failed"):
             host = MattersHost([matters_generation(self.space.id, state)])
             self.assert_refused(host, f"generation is {state}")
             self.assertEqual(host.stores.events, ["record read"])

@@ -65,6 +65,8 @@ _DAMAGED: Final[tuple[type[Exception], ...]] = (
 _END: Final = struct.Struct("<4s4H2IH")
 _LOCATOR: Final = struct.Struct("<4sIQI")
 _END64: Final = struct.Struct("<4sQ2H2I4Q")
+# A local header: mark, versions, flags, method, time, date, check value, sizes, and two lengths.
+_LOCAL: Final = struct.Struct("<4s2B4HL2L2H")
 
 
 def _entry_count(source: BinaryIO, size: int) -> int:
@@ -142,16 +144,43 @@ def read_path(input_path: Path, output_path: Path, limits: Limits) -> None:
             _write(archive, output_path, ceiling, limits)
 
 
-def _raw(archive: zipfile.ZipFile, entry: zipfile.ZipInfo) -> Iterator[bytes]:
-    """The member's stored bytes, read as the library reads a stored member, unchecked."""
+def _data_start(archive: zipfile.ZipFile, entry: zipfile.ZipInfo) -> int:
+    """Where the member's stored bytes begin, read after the library opened it under its own method.
 
-    probe = copy(entry)
-    probe.compress_type = zipfile.ZIP_STORED
-    probe.file_size = entry.compress_size
-    del probe.CRC
-    with archive.open(probe) as source:
-        while block := source.read(_BLOCK_BYTES):
-            yield block
+    From CPython 3.14.11 (gh-161945) the library also refuses a local method that differs
+    from the directory's. The same test is made here, so the reason never depends on the
+    runtime's patch level.
+    """
+
+    if archive.fp is None:
+        raise ValueError("the archive is closed")
+    archive.fp.seek(entry.header_offset)
+    header = archive.fp.read(_LOCAL.size)
+    if len(header) != _LOCAL.size:
+        raise EOFError
+    _, _, _, _, method, _, _, _, _, _, name_length, extra_length = _LOCAL.unpack(header)
+    if method != entry.compress_type:
+        raise zipfile.BadZipFile
+    return entry.header_offset + _LOCAL.size + name_length + extra_length
+
+
+def _raw(archive: zipfile.ZipFile, entry: zipfile.ZipInfo) -> Iterator[bytes]:
+    """The member's stored bytes, unchecked, from the offset its checked local header gives."""
+
+    # Opening under the member's own method runs the library's header checks; nothing is decoded.
+    archive.open(entry).close()
+    offset = _data_start(archive, entry)
+    left = entry.compress_size
+    while left > 0:
+        if archive.fp is None:
+            raise ValueError("the archive is closed")
+        archive.fp.seek(offset)
+        block = archive.fp.read(min(left, _BLOCK_BYTES))
+        if not block:
+            raise EOFError
+        offset += len(block)
+        left -= len(block)
+        yield block
 
 
 def _lzma(raw: Iterator[bytes]) -> tuple[_Decompressor, bytes]:
@@ -203,6 +232,7 @@ def _decoded(archive: zipfile.ZipFile, entry: zipfile.ZipInfo) -> Generator[byte
         probe.file_size = MEMBER_SIZE_BYTES + 1
         del probe.CRC
         with archive.open(probe) as source:
+            _data_start(archive, entry)
             while block := source.read(_BLOCK_BYTES):
                 yield block
         return

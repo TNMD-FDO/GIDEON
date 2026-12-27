@@ -10,10 +10,11 @@ import unittest
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
+from unittest import mock
 
 from test_host_steps import FakeHost, context, directory_stat, file_stat
 
-from gideon.host import sessionhook
+from gideon.host import report, sessionhook
 from gideon.host.steps import (
     Disposition,
     PasswdEntry,
@@ -22,12 +23,14 @@ from gideon.host.steps import (
     disk,
     site_dirs,
 )
+from gideon.host.steps.runnerdaemon import SUBID_FILES
 from gideon.host.sysio import Command, PathLike
 
 ACCOUNT = sessionhook.SESSIONS_ACCOUNT
 HOME = devaccount.HOME
 UID = 1001  # Fictitious account and group ids for these host records.
 GID = UID
+SUBUID, SUBGID = SUBID_FILES
 ROOTS = (disk.DATA_MOUNT, site_dirs.ETC_GIDEON)
 LINGER = f"/var/lib/systemd/linger/{ACCOUNT}"
 ACL_TOOLS = {"getfacl", "setfacl"}
@@ -65,6 +68,7 @@ class AccountHost(FakeHost):
         self.acls = {str(root): dict(ACL_BASE) for root in ROOTS}
         self.pids: list[str] = []
         self.read_errors: dict[str, OSError] = {}
+        self.allocations: dict[str, str] = {}
         self.links: dict[str, str] = {}
         self.replies: dict[tuple[str, ...], subprocess.CompletedProcess[str]] = {}
         if present:
@@ -158,6 +162,17 @@ class AccountHost(FakeHost):
                 self.users[name] = PasswdEntry(int(uid_text), int(gid_text), home, shell)
                 self.stats[home] = directory_stat(int(mode.split("=")[1], 8), int(uid_text), int(gid_text))
                 self.password = "L"
+                for path, allocation in self.allocations.items():
+                    self.files[path] = self.files.get(path, "") + allocation
+            case ("usermod", *options, name):
+                owners = (name, str(self.users[name].uid))
+                for flag, bounds in zip(options[::2], options[1::2], strict=True):
+                    path = {"--del-subuids": SUBUID, "--del-subgids": SUBGID}[flag]
+                    first, last = map(int, bounds.split("-"))
+                    removed = {f"{owner}:{first}:{last - first + 1}" for owner in owners}
+                    self.files[path] = "".join(
+                        line for line in self.files[path].splitlines(keepends=True) if line.strip() not in removed
+                    )
             case ("passwd", "--lock", name):
                 assert name in self.users
                 self.password = "L"
@@ -329,6 +344,142 @@ class DevAccount(unittest.TestCase):
         host.links[str(HOME)] = str(ROOTS[0])
         host.stats[str(HOME)] = os.stat_result((stat.S_IFLNK | 0o777, 0, 0, 1, UID, GID, 0, 0, 0, 0))
         self.assert_unfixable(host, str(HOME))
+
+    def test_a_range_keyed_by_the_uid_is_a_persons_to_delete(self) -> None:
+        for path in SUBID_FILES:
+            with self.subTest(path=path):
+                host = AccountHost()
+                host.files[path] = f"{ACCOUNT}:700000:3\n{UID}:720000:1\n"
+                self.assert_unfixable(host, f"uid {UID}", f"Delete each line beginning {UID}: from {path}")
+                # Its ids still mapped by a live process: idle first, delete after.
+                host.process("42", uids=(1100, 1100, 720000, 1100))
+                self.assert_unfixable(host, "subordinate range", f"sudo loginctl disable-linger {ACCOUNT}")
+                self.assertNotIn("Delete each line", self.step.check(context(host)).fix)
+
+    def test_subordinate_ranges_by_name_are_removed_only_for_this_account(self) -> None:
+        for path, flag in ((SUBUID, "--del-subuids"), (SUBGID, "--del-subgids")):
+            for owner in (ACCOUNT,):  # by name alone; the uid-keyed line is a person's
+                with self.subTest(path=path, owner=owner):
+                    host = AccountHost()
+                    other = f"{ACCOUNT}-example:800000:4\n{UID}0:810000:9\n"
+                    host.files[path] = other + f"{owner}:700000:3\n{owner}:720000:1\n"
+                    inputs = context(host)
+                    drift = self.step.check(inputs)
+                    self.assertEqual(drift.disposition, Disposition.DRIFT)
+                    self.assertIn(path, drift.detail)
+                    self.assertEqual(host.mutations(), [])
+                    announcement = self.step.apply(inputs)
+                    self.assertEqual(host.mutations(), [
+                        ("run", ("usermod", flag, "700000-700002", flag, "720000-720000", ACCOUNT)),
+                    ])
+                    self.assertEqual(host.files[path], other)
+                    self.assertIn("Removed subordinate ranges", str(announcement))
+                    self.assertIn("holds no subordinate range", str(announcement))
+                    result = self.step.check(inputs)
+                    self.assertEqual(result.disposition, Disposition.CONVERGED)
+                    self.assertIn("holds no subordinate range", result.detail)
+                    before = host.mutations()
+                    self.assertIsNone(self.step.apply(inputs))
+                    self.assertEqual(host.mutations(), before)
+
+    def test_other_accounts_ranges_do_not_block_a_running_session_or_change_on_apply(self) -> None:
+        host = AccountHost()
+        host.process("41")
+        for path in SUBID_FILES:
+            host.files[path] = "fictitious-other:710000:8\n"
+        self.assertEqual(self.step.check(context(host)).disposition, Disposition.CONVERGED)
+        self.assertIsNone(self.step.apply(context(host)))
+        self.assertEqual(host.mutations(), [])
+
+    def test_busy_account_or_live_subordinate_id_refuses_before_any_write(self) -> None:
+        for path in SUBID_FILES:
+            for process in ("session", "manager", "uid", "gid", "supplementary", "outside slice"):
+                with self.subTest(path=path, process=process):
+                    host = AccountHost()
+                    host.files[path] = f"{ACCOUNT}:710000:4\n"
+                    host.tools.clear()
+                    if process == "manager":
+                        host.process("42", cgroup=f"/user.slice/user-{UID}.slice/user@{UID}.service/init.scope")
+                    elif process == "session":
+                        host.process("42")
+                    elif process == "outside slice":
+                        host.process("42", cgroup="/system.slice/fictitious.service")
+                    else:
+                        host.process(
+                            "42",
+                            uids=(1100, 1100, 710000 if process == "uid" else 1100, 1100),
+                            gids=(1100, 710003 if process == "gid" else 1100, 1100, 1100),
+                            groups=(710002,) if process == "supplementary" else (),
+                        )
+                    disable = f"sudo loginctl disable-linger {ACCOUNT}"
+                    terminate = f"sudo loginctl terminate-user {ACCOUNT}"
+                    retry = report.command("host provision --only dev-account")
+                    self.assert_unfixable(host, "subordinate range", disable)
+                    fix = self.step.check(context(host)).fix
+                    self.assertLess(fix.index(disable), fix.index(terminate))
+                    self.assertLess(fix.index(terminate), fix.index(retry))
+
+    def test_bad_subordinate_file_refuses_before_account_creation(self) -> None:
+        for path in SUBID_FILES:
+            for denied in (True, False):
+                with self.subTest(path=path, denied=denied):
+                    host = fresh_host()
+                    if denied:
+                        host.read_errors[path] = PermissionError("fictitious denial")
+                    else:
+                        host.files[path] = "fictitious-other:bad:3\n"
+                    self.assert_unfixable(host, path, path)
+
+    def test_remove_after_groups_and_read_both_files_back_before_lingering(self) -> None:
+        host = AccountHost()
+        group = "example-observers"
+        host.add_group(group)
+        del host.files[LINGER]
+        host.files[SUBUID] = f"{ACCOUNT}:710000:5\n"
+        host.files[SUBGID] = f"{ACCOUNT}:720000:7\n"
+        observed = mock.Mock(wraps=host)
+        self.step.apply(context(observed))
+        observed.assert_has_calls([
+            mock.call.run(["gpasswd", "--delete", ACCOUNT, group]),
+            mock.call.run(["usermod", "--del-subuids", "710000-710004", "--del-subgids", "720000-720006", ACCOUNT]),
+            mock.call.read_text(SUBUID),
+            mock.call.read_text(SUBGID),
+            mock.call.run(["loginctl", "enable-linger", ACCOUNT]),
+        ])
+
+    def test_creation_reads_useradd_allocations_and_removes_before_lingering(self) -> None:
+        host = AccountHost(present=False)
+        host.allocations = {SUBUID: f"{ACCOUNT}:710000:3\n", SUBGID: f"{ACCOUNT}:720000:2\n"}
+        observed = mock.Mock(wraps=host)
+        self.step.apply(context(observed))
+        observed.assert_has_calls([
+            mock.call.run(list(useradd(UID))),
+            mock.call.read_text(SUBUID),
+            mock.call.read_text(SUBGID),
+        ])
+        removal = mock.call.run(["usermod", "--del-subuids", "710000-710002", "--del-subgids", "720000-720001", ACCOUNT])
+        linger = mock.call.run(["loginctl", "enable-linger", ACCOUNT])
+        self.assertLess(observed.mock_calls.index(mock.call.run(list(useradd(UID)))), observed.mock_calls.index(removal))
+        self.assertLess(observed.mock_calls.index(removal), observed.mock_calls.index(linger))
+        self.assertEqual(self.step.check(context(host)).disposition, Disposition.CONVERGED)
+        before = host.mutations()
+        self.assertIsNone(self.step.apply(context(host)))
+        self.assertEqual(host.mutations(), before)
+
+    def test_failed_removal_or_surviving_range_stops_before_lingering(self) -> None:
+        for code in (0, 8):
+            with self.subTest(code=code):
+                host = AccountHost()
+                del host.files[LINGER]
+                host.files[SUBGID] = f"{ACCOUNT}:710000:3\n"
+                removal = ("usermod", "--del-subgids", "710000-710002", ACCOUNT)
+                host.fail(removal, code)
+                with self.assertRaises(StepFailure) as failed:
+                    self.step.apply(context(host))
+                self.assertIn("usermod" if code else SUBGID, failed.exception.detail)
+                self.assertIn("host provision --only dev-account", failed.exception.fix)
+                self.assertEqual(host.mutations(), [("run", removal)])
+                self.assertNotIn(LINGER, host.files)
 
     def test_lingering_is_enabled(self) -> None:
         host = AccountHost()

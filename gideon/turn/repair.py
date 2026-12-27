@@ -16,8 +16,13 @@ from gideon.turn.answer import TokenUsage, stream_state
 from gideon.turn.citation import Piece, TagTally
 from gideon.turn.generator import GeneratorSampling
 from gideon.turn.hold import ParagraphHold, Position
-from gideon.turn.prompt import repair_messages
-from gideon.turn.research import REPAIR_THINKING, RESEARCH_CONFIG, valid_thinking_budget
+from gideon.turn.prompt import instruction_for, repair_messages
+from gideon.turn.research import (
+    INSTRUCTION,
+    REPAIR_THINKING,
+    RESEARCH_CONFIG,
+    valid_thinking_budget,
+)
 
 REPAIR_MAX_TOKENS: Final = 2048  # E31: starting reply bound read against removal rate and latency.
 REPAIR_TIMEOUT_SECONDS: Final = 20  # E31: starting timeout read against removal rate and latency.
@@ -213,10 +218,12 @@ async def repair_answer(
     arm = config.get(REPAIR_THINKING)
     if not valid_thinking_budget(arm):
         raise ValueError("unsupported repair_thinking")
+    version = instruction_for(config.get(INSTRUCTION))
     held = hold.held_sentences
     sent = hold.repairable_sentences[:REPAIR_SENTENCE_LIMIT]
     body = request_body(
-        served_model_name, repair_messages(messages, hold.model_text(), sent), sampling, thinking_arm=arm, count=len(sent),
+        served_model_name, repair_messages(messages, hold.model_text(), sent, version=version), sampling,
+        thinking_arm=arm, count=len(sent),
     )
     reply = await _complete(engine, body, len(sent))
     ends: dict[Position, tuple[Piece, ...] | None] = {entry.sentence.position: None for entry in held}

@@ -503,6 +503,7 @@ class CommittedLock(unittest.TestCase):
                 "gpu-memory-utilization": 0.92,
                 "reasoning-parser": "qwen3",
                 "no-enable-prefix-caching": True,
+                "no-enable-extensible-kv-cache": True,
             },
         )
 
@@ -602,6 +603,7 @@ class CommittedLock(unittest.TestCase):
                 "gpu-memory-utilization": 0.7709,
                 "reasoning-parser": "gemma4",
                 "no-enable-prefix-caching": True,
+                "no-enable-extensible-kv-cache": True,
             },
         )
         self.assertEqual(

@@ -1,0 +1,292 @@
+{
+  "passage-forms": {
+    "passage": {
+      "number": 1,
+      "chunk_id": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+      "pool_rank": 1,
+      "name": "Fictitious Alder Register [1]",
+      "citation": "Fictitious Alder Register, leaf 9 [1]",
+      "document": "See http://ash.invalid/a, https://elm.invalid/b, ftp://fir.invalid/c and www.oak.invalid. Write clerk@ash.invalid. Use <custom+file://elm.invalid/d>, [entry](https://fir.invalid/e) and ![stamp](/stamp).\n\nSee [leaf][ledger].\n\n[ledger]: /leaf",
+      "risk_state": null,
+      "risk_parenthetical": null,
+      "badges": [],
+      "bare_citation": "Fictitious Alder Register, leaf 9",
+      "writing_label": null,
+      "payload": {
+        "doc_id": "fictitious-alder-register",
+        "section_type": "majority",
+        "case": "fictitious-alder-register",
+        "writing": "majority"
+      }
+    },
+    "document": [
+      "**Citation**\n\nFictitious Alder Register, leaf 9\n\n*Published*",
+      "**Passage**\n\nSee http\\://ash.invalid/a, https\\://elm.invalid/b, ftp\\://fir.invalid/c and www\\.oak.invalid. Write clerk\\@ash.invalid. Use <custom+file\\://elm.invalid/d>, [entry]\\(https\\://fir.invalid/e) and ![stamp]\\(/stamp).\n\nSee [leaf][ledger].\n\n[ledger]\\: /leaf"
+    ]
+  },
+  "definition-in-paragraph": {
+    "passage": {
+      "number": 1,
+      "chunk_id": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+      "pool_rank": 1,
+      "name": "Fictitious Alder Register [1]",
+      "citation": "Fictitious Alder Register, leaf 9 [1]",
+      "document": "See [leaf][ledger].\n[ledger]: /leaf",
+      "risk_state": null,
+      "risk_parenthetical": null,
+      "badges": [],
+      "bare_citation": "Fictitious Alder Register, leaf 9",
+      "writing_label": null,
+      "payload": {
+        "doc_id": "fictitious-alder-register",
+        "section_type": "majority",
+        "case": "fictitious-alder-register",
+        "writing": "majority"
+      }
+    },
+    "document": [
+      "**Citation**\n\nFictitious Alder Register, leaf 9\n\n*Published*",
+      "**Passage**\n\nSee [leaf][ledger].\n[ledger]\\: /leaf"
+    ]
+  },
+  "bare-citation": {
+    "passage": {
+      "number": 1,
+      "chunk_id": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+      "pool_rank": 1,
+      "name": "Fictitious Alder Register [1]",
+      "citation": "Fictitious Alder Register, leaf 9 [1]",
+      "document": "The clerk sealed the register.",
+      "risk_state": null,
+      "risk_parenthetical": null,
+      "badges": [],
+      "bare_citation": "Alder at https://ash.invalid/bare and [leaf](/leaf)",
+      "writing_label": null,
+      "payload": {
+        "doc_id": "fictitious-alder-register",
+        "section_type": "majority",
+        "case": "fictitious-alder-register",
+        "writing": "majority"
+      }
+    },
+    "document": [
+      "**Citation**\n\nAlder at https\\://ash.invalid/bare and [leaf]\\(/leaf)\n\n*Published*",
+      "**Passage**\n\nThe clerk sealed the register."
+    ]
+  },
+  "citation-fallback": {
+    "passage": {
+      "number": 1,
+      "chunk_id": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+      "pool_rank": 1,
+      "name": "Fictitious Alder Register [1]",
+      "citation": "Alder at http://fir.invalid/cite and [folio](/folio) [1]",
+      "document": "The clerk sealed the register.",
+      "risk_state": null,
+      "risk_parenthetical": null,
+      "badges": [],
+      "bare_citation": "",
+      "writing_label": null,
+      "payload": {
+        "doc_id": "fictitious-alder-register",
+        "section_type": "majority",
+        "case": "fictitious-alder-register",
+        "writing": "majority"
+      }
+    },
+    "document": [
+      "**Citation**\n\nAlder at http\\://fir.invalid/cite and [folio]\\(/folio) [1]\n\n*Published*",
+      "**Passage**\n\nThe clerk sealed the register."
+    ]
+  },
+  "treatment-parenthetical": {
+    "passage": {
+      "number": 1,
+      "chunk_id": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+      "pool_rank": 1,
+      "name": "Fictitious Alder Register [1]",
+      "citation": "Fictitious Alder Register, leaf 9 [1]",
+      "document": "The clerk sealed the register.",
+      "risk_state": "caution",
+      "risk_parenthetical": "(see https://elm.invalid/note and [order](/order))",
+      "badges": [],
+      "bare_citation": "Fictitious Alder Register, leaf 9",
+      "writing_label": null,
+      "payload": {
+        "doc_id": "fictitious-alder-register",
+        "section_type": "majority",
+        "case": "fictitious-alder-register",
+        "writing": "majority"
+      }
+    },
+    "document": [
+      "**Citation**\n\nFictitious Alder Register, leaf 9\n\n*Published. Treatment signal (see https\\://elm.invalid/note and [order]\\(/order)).*",
+      "**Passage**\n\nThe clerk sealed the register."
+    ]
+  },
+  "panel-heading": {
+    "passage": {
+      "number": 1,
+      "chunk_id": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+      "pool_rank": 1,
+      "name": "Fictitious Alder Register [1]",
+      "citation": "Fictitious Alder Register, leaf 9 [1]",
+      "document": "The clerk sealed the register.",
+      "risk_state": null,
+      "risk_parenthetical": null,
+      "badges": [],
+      "bare_citation": "Fictitious Alder Register, leaf 9",
+      "writing_label": null,
+      "payload": {
+        "doc_id": "fictitious-alder-register",
+        "section_type": "majority",
+        "case": "fictitious-alder-register",
+        "writing": "majority"
+      },
+      "treatment_panel": {
+        "heading": "Treatment signals at https://fir.invalid/heading and [index](/index)",
+        "paragraphs": [
+          "The clerk recorded a signal."
+        ]
+      }
+    },
+    "document": [
+      "**Citation**\n\nFictitious Alder Register, leaf 9\n\n*Published*",
+      "**Passage**\n\nThe clerk sealed the register.",
+      "**Treatment signals at https\\://fir.invalid/heading and [index]\\(/index)**\n\nThe clerk recorded a signal."
+    ]
+  },
+  "panel-paragraph": {
+    "passage": {
+      "number": 1,
+      "chunk_id": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+      "pool_rank": 1,
+      "name": "Fictitious Alder Register [1]",
+      "citation": "Fictitious Alder Register, leaf 9 [1]",
+      "document": "The clerk sealed the register.",
+      "risk_state": null,
+      "risk_parenthetical": null,
+      "badges": [],
+      "bare_citation": "Fictitious Alder Register, leaf 9",
+      "writing_label": null,
+      "payload": {
+        "doc_id": "fictitious-alder-register",
+        "section_type": "majority",
+        "case": "fictitious-alder-register",
+        "writing": "majority"
+      },
+      "treatment_panel": {
+        "heading": "Treatment signals",
+        "paragraphs": [
+          "The clerk recorded a signal.",
+          "See https://ash.invalid/panel and [notice](/notice)."
+        ]
+      }
+    },
+    "document": [
+      "**Citation**\n\nFictitious Alder Register, leaf 9\n\n*Published*",
+      "**Passage**\n\nThe clerk sealed the register.",
+      "**Treatment signals**\n\nThe clerk recorded a signal.\n\nSee https\\://ash.invalid/panel and [notice]\\(/notice)."
+    ]
+  },
+  "citation-line-break": {
+    "passage": {
+      "number": 1,
+      "chunk_id": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+      "pool_rank": 1,
+      "name": "Fictitious Alder Register [1]",
+      "citation": "Fictitious Alder Register, leaf 9 [1]",
+      "document": "The clerk sealed the register.",
+      "risk_state": null,
+      "risk_parenthetical": null,
+      "badges": [],
+      "bare_citation": "Alder at https://elm.invalid/\r\nleaf, folio 9",
+      "writing_label": null,
+      "payload": {
+        "doc_id": "fictitious-alder-register",
+        "section_type": "majority",
+        "case": "fictitious-alder-register",
+        "writing": "majority"
+      }
+    },
+    "document": [
+      "**Citation**\n\nAlder at https\\://elm.invalid/ leaf, folio 9\n\n*Published*",
+      "**Passage**\n\nThe clerk sealed the register."
+    ]
+  },
+  "typed-backslashes": {
+    "passage": {
+      "number": 1,
+      "chunk_id": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+      "pool_rank": 1,
+      "name": "Fictitious Alder Register [1]",
+      "citation": "Fictitious Alder Register, leaf 9 [1]",
+      "document": "See https\\://ash.invalid/one and https\\\\://elm.invalid/two.",
+      "risk_state": null,
+      "risk_parenthetical": null,
+      "badges": [],
+      "bare_citation": "Fictitious Alder Register, leaf 9",
+      "writing_label": null,
+      "payload": {
+        "doc_id": "fictitious-alder-register",
+        "section_type": "majority",
+        "case": "fictitious-alder-register",
+        "writing": "majority"
+      }
+    },
+    "document": [
+      "**Citation**\n\nFictitious Alder Register, leaf 9\n\n*Published*",
+      "**Passage**\n\nSee https\\\\\\://ash.invalid/one and https\\\\\\\\\\://elm.invalid/two."
+    ]
+  },
+  "closing-period": {
+    "passage": {
+      "number": 1,
+      "chunk_id": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+      "pool_rank": 1,
+      "name": "Fictitious Alder Register [1]",
+      "citation": "Fictitious Alder Register, leaf 9 [1]",
+      "document": "The clerk sealed the register.",
+      "risk_state": "caution",
+      "risk_parenthetical": "the clerk wrote www",
+      "badges": [],
+      "bare_citation": "Fictitious Alder Register, leaf 9",
+      "writing_label": null,
+      "payload": {
+        "doc_id": "fictitious-alder-register",
+        "section_type": "majority",
+        "case": "fictitious-alder-register",
+        "writing": "majority"
+      }
+    },
+    "document": [
+      "**Citation**\n\nFictitious Alder Register, leaf 9\n\n*Published. Treatment signal the clerk wrote www\\.*",
+      "**Passage**\n\nThe clerk sealed the register."
+    ]
+  },
+  "no-site": {
+    "passage": {
+      "number": 1,
+      "chunk_id": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+      "pool_rank": 1,
+      "name": "Fictitious Alder Register [1]",
+      "citation": "Fictitious Alder Register, leaf 9 [1]",
+      "document": "The clerk sealed the register.",
+      "risk_state": null,
+      "risk_parenthetical": null,
+      "badges": [],
+      "bare_citation": "Fictitious Alder Register, leaf 9",
+      "writing_label": null,
+      "payload": {
+        "doc_id": "fictitious-alder-register",
+        "section_type": "majority",
+        "case": "fictitious-alder-register",
+        "writing": "majority"
+      }
+    },
+    "document": [
+      "**Citation**\n\nFictitious Alder Register, leaf 9\n\n*Published*",
+      "**Passage**\n\nThe clerk sealed the register."
+    ]
+  }
+}

@@ -52,6 +52,9 @@ DOCUMENT_PAGES_QUERY = (
     "GROUP BY c.doc_id, c.pipeline"
 )
 
+# The matter reader returns only agreed names for the granted bases and requested documents.
+NAMES_QUERY = "SELECT doc_id, name FROM public.matter_document_names(%s, %s)"
+
 type CanonicalRow = tuple[str, str, int, int, str, str, str]
 
 
@@ -160,6 +163,51 @@ class TurnCanonical(unittest.IsolatedAsyncioTestCase):
             call(CHUNKS_QUERY, params), call(PAGE_ROWS_QUERY, params), call(DOCUMENT_PAGES_QUERY, params),
         ])
         self.connection.close.assert_awaited_once()
+
+    async def test_matter_spans_have_no_pages_and_only_agreed_names_under_the_grants(self) -> None:
+        """Read the upload once for two chunks and keep no name for an unnamed bound document."""
+        second = self.chunk_row("fixture-second", self.hit.doc_id, _DOCUMENT_TEXT, _SECOND_TEXT, self.doc_hash)
+        other = self.chunk_row("fixture-other", "fixture-unnamed", _OTHER_TEXT, _OTHER_TEXT, self.store(_OTHER_TEXT.encode()))
+        self.rows[CHUNKS_QUERY] = [other, second, self.row]
+        self.rows[NAMES_QUERY] = [(self.hit.doc_id, _DIAGNOSTIC), ("fixture-unnamed", None)]
+        grants = ("fixture-west", "fixture-east")
+        requested = (*self.request, second[:2], other[:2])
+        result = await read_canonical(self.record, requested, self.cas_root, kb_ids=grants, connect=self.connect)
+        self.connect.assert_awaited_once()
+        self.assertEqual(self.cursor.execute.await_args_list, [
+            call(CHUNKS_QUERY, ([chunk for chunk, _ in requested],)),
+            call(NAMES_QUERY, (list(grants), sorted({doc for _, doc in requested}))),
+        ])
+        self.connection.close.assert_awaited_once()
+        self.assertEqual(result.names, {self.hit.doc_id: _DIAGNOSTIC})
+        self.assertEqual(result.page_facts, {chunk: PageFacts((), 0, None) for chunk, _ in requested})
+        self.assertEqual(result.spans[second[0]].text, _SECOND_TEXT)
+        for private in (_DIAGNOSTIC, _FIRST_TEXT, _SECOND_TEXT, _OTHER_TEXT):
+            self.assertNotIn(private, repr(result))
+
+    async def test_matter_names_refuse_malformed_duplicate_and_unrequested_rows(self) -> None:
+        doc = self.hit.doc_id
+        for rows in (
+            [(doc,)], [(doc, _DIAGNOSTIC, None)], [(None, _DIAGNOSTIC)], [(doc, 1)], [(doc, "")],
+            [(doc, _DIAGNOSTIC), (doc, _DIAGNOSTIC)], [("fixture-unasked", _DIAGNOSTIC)],
+        ):
+            with self.subTest(rows=rows):
+                self.rows[NAMES_QUERY] = rows
+                with self.assertRaises(TurnFailure) as caught:
+                    await read_canonical(self.record, self.request, self.cas_root, kb_ids=("fixture-west",), connect=self.connect)
+                self.assert_refusal(caught.exception, State.RECORD_REPLY_INVALID)
+
+    async def test_a_document_no_granted_base_still_binds_is_never_read(self) -> None:
+        """A document mid-removal fails the read before its text leaves the store."""
+        self.rows[NAMES_QUERY] = []
+        read_object = Mock()
+        with self.assertRaises(TurnFailure) as caught:
+            await read_canonical(
+                self.record, self.request, self.cas_root, kb_ids=("fixture-west",), connect=self.connect,
+                read_object=read_object,
+            )
+        self.assert_refusal(caught.exception, State.RECORD_UNAVAILABLE)
+        read_object.assert_not_called()
 
     async def test_span_and_hit_reprs_keep_only_public_facts(self) -> None:
         result = await read_canonical(self.record, self.request, self.cas_root, connect=self.connect)

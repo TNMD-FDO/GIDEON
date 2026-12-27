@@ -19,8 +19,10 @@ from gideon.worker import chunker, dense, documents, lexical, settings
 
 BIND_TASK: Final = "gideon.worker.tasks.bind"
 UNBIND_TASK: Final = "gideon.worker.tasks.unbind"
+FILL_TASK: Final = "gideon.worker.tasks.fill"
 BINDING_QUEUE: Final = "binding"
 BINDING_PRIORITY: Final = 1  # exempt: bindings precede corpus jobs alongside uploads.
+FILL_PRIORITY: Final = 0  # exempt: fills share the priority of corpus jobs.
 BINDING_STATES: Final = ("pending", "indexed", "removing")
 BINDING_FAILURE_REASONS: Final = frozenset({
     "invalid", "not-live", "space-mismatch", "missing-text", "text-mismatch",
@@ -35,6 +37,7 @@ CHUNKS_SQL: Final = (
     "SELECT chunk_id, doc_id, pipeline, ordinal, section_id, section_type, char_start, char_end, "
     "content_hash, token_count FROM chunks WHERE doc_id = %s ORDER BY ordinal"
 )
+GENERATIONS_SQL: Final = "SELECT gen_id, embedding_space, state FROM index_generations WHERE collection = %s"
 LIVE_SQL: Final = "SELECT gen_id, embedding_space FROM index_generations WHERE collection = %s AND state = 'live'"
 MARK_SQL: Final = (
     "UPDATE kb_documents SET state = 'indexed', indexed_at = now() "
@@ -46,7 +49,7 @@ SURVIVORS_SQL: Final = (
 )
 # Both settlement statements reach a row by the ledger's key, then hold it to the departing point.
 SETTLE_REHOME_SQL: Final = (
-    "UPDATE chunk_embeddings AS e SET gen_id = %s, point_id = points.survivor_id, embedded_at = now() "
+    "UPDATE chunk_embeddings AS e SET point_id = points.survivor_id, embedded_at = now() "
     "FROM index_generations AS home, unnest(%s::text[], %s::uuid[], %s::uuid[]) AS points(content_hash, old_id, survivor_id) "
     "WHERE e.content_hash = points.content_hash AND e.header_hash = %s AND e.embedding_space = %s "
     "AND e.point_id = points.old_id AND e.gen_id = home.gen_id AND home.collection = %s "
@@ -135,10 +138,11 @@ class Document:
 
 @dataclass(frozen=True, slots=True)
 class Generation:
-    """The one live matters generation and its embedding space."""
+    """A recorded matters generation, its embedding space and state."""
 
     gen_id: str
     embedding_space: str
+    state: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,11 +164,11 @@ class BindingRecord(Protocol):
     def state(self, kb_id: str, doc_id: str) -> str | None: ...
     def document(self, doc_id: str) -> Document | None: ...
     def chunks(self, doc_id: str) -> tuple[chunker.NewChunk, ...]: ...
-    def live_generation(self) -> Generation: ...
+    def generations(self) -> tuple[Generation, ...]: ...
     def ledger_rows(self, space: str, pairs: Sequence[dense.EmbeddingKey]) -> tuple[dense.LedgerRow, ...]: ...
     def write_ledger(self, inserts: Sequence[dense.LedgerRow], rehomes: Sequence[dense.LedgerRow]) -> None: ...
     def mark_indexed(self, kb_id: str, doc_id: str) -> bool: ...
-    def settle(self, generation: Generation, kb_id: str, doc_id: str, chunks: Sequence[chunker.NewChunk]) -> None: ...
+    def settle(self, space: str, kb_id: str, doc_id: str, chunks: Sequence[chunker.NewChunk]) -> None: ...
     def delete_binding(self, kb_id: str, doc_id: str) -> bool: ...
     def close(self) -> None: ...
 
@@ -175,8 +179,8 @@ class VectorStore(Protocol):
     def present(self, name: str, ids: Sequence[str]) -> dict[str, lexical.TextKeys | None]: ...
     def retrieve(self, name: str, ids: Sequence[str]) -> dict[str, tuple[float, ...]]: ...
     def upsert(self, name: str, points: Sequence[dense.Point]) -> None: ...
-    def delete_matching(self, name: str, terms: Mapping[str, str]) -> None: ...
-    def count(self, name: str, terms: Mapping[str, str]) -> int: ...
+    def delete_matching(self, name: str, terms: Mapping[str, str], *, absent: bool = False) -> None: ...
+    def count(self, name: str, terms: Mapping[str, str], *, absent: bool = False) -> int: ...
     def close(self) -> None: ...
 
 
@@ -184,8 +188,8 @@ class LexicalStore(Protocol):
     """Write and count binding documents."""
 
     def bulk_index(self, name: str, documents: Sequence[tuple[str, Mapping[str, object]]]) -> int: ...
-    def delete_matching(self, name: str, terms: Mapping[str, str]) -> None: ...
-    def count(self, name: str, terms: Mapping[str, str]) -> int: ...
+    def delete_matching(self, name: str, terms: Mapping[str, str], *, absent: bool = False) -> None: ...
+    def count(self, name: str, terms: Mapping[str, str], *, absent: bool = False) -> int: ...
     def close(self) -> None: ...
 
 
@@ -227,13 +231,11 @@ class PsycopgBindingRecord(documents.PsycopgDocumentRecord):
         _validate_chunks(doc_id, chunks)
         return chunks
 
-    def live_generation(self) -> Generation:
-        rows = self._run(((LIVE_SQL, (matterslayout.COLLECTION_NAME,)),), read=True)
-        if len(rows) != 1:
-            raise BindingFailure("not-live")
-        if len(rows[0]) != 2 or not all(isinstance(value, str) for value in rows[0]):
+    def generations(self) -> tuple[Generation, ...]:
+        rows = self._run(((GENERATIONS_SQL, (matterslayout.COLLECTION_NAME,)),), read=True)
+        if any(len(row) != 3 or not all(isinstance(value, str) for value in row) for row in rows):
             raise BindingFailure("database")
-        return Generation(*rows[0])
+        return tuple(Generation(*row) for row in rows)
 
     def ledger_rows(self, space: str, pairs: Sequence[dense.EmbeddingKey]) -> tuple[dense.LedgerRow, ...]:
         content_hashes = [content_hash for content_hash, _ in pairs]
@@ -259,7 +261,7 @@ class PsycopgBindingRecord(documents.PsycopgDocumentRecord):
         cursor.execute(SURVIVORS_SQL, (doc_id, kb_id))
         return tuple(row[0] for row in cursor.fetchall())
 
-    def settle(self, generation: Generation, kb_id: str, doc_id: str, chunks: Sequence[chunker.NewChunk]) -> None:
+    def settle(self, space: str, kb_id: str, doc_id: str, chunks: Sequence[chunker.NewChunk]) -> None:
         """Move or delete the departing points' ledger rows before store deletion."""
 
         hashes = [chunk.content_hash for chunk in chunks]
@@ -272,12 +274,12 @@ class PsycopgBindingRecord(documents.PsycopgDocumentRecord):
                 if survivors:
                     replacements = [point_id(chunk.chunk_id, survivors[0]) for chunk in chunks]
                     cursor.execute(SETTLE_REHOME_SQL, (
-                        generation.gen_id, hashes, identifiers, replacements, header.BARE_HEADER_HASH,
-                        generation.embedding_space, matterslayout.COLLECTION_NAME,
+                        hashes, identifiers, replacements, header.BARE_HEADER_HASH,
+                        space, matterslayout.COLLECTION_NAME,
                     ))
                 else:
                     cursor.execute(SETTLE_DELETE_SQL, (
-                        hashes, identifiers, header.BARE_HEADER_HASH, generation.embedding_space,
+                        hashes, identifiers, header.BARE_HEADER_HASH, space,
                         matterslayout.COLLECTION_NAME,
                     ))
             connection.commit()
@@ -432,7 +434,7 @@ def write_binding(
         raise BindingFailure("local", type(exc).__name__) from None
 
 
-def log_failure(operation: Literal["bind", "unbind"], job_id: int | None, doc_id: str,
+def log_failure(operation: Literal["bind", "unbind", "fill"], job_id: int | None, doc_id: str,
                 failure: BindingFailure, seconds: float, chunks: int = 0) -> None:
     """Report a refusal without printing even an off-grammar argument."""
 
@@ -441,13 +443,25 @@ def log_failure(operation: Literal["bind", "unbind"], job_id: int | None, doc_id
                 operation, job_id if type(job_id) is int else "-", safe_doc, chunks, failure.reason, seconds)
 
 
-def _live_generation(record: BindingRecord, space: str) -> Generation:
-    generation = record.live_generation()
-    if not generation.gen_id.startswith(f"{matterslayout.COLLECTION_NAME}__m{matterslayout.LAYOUT_NUMBER}__"):
+def _gate(generations: Sequence[Generation]) -> None:
+    """Act on a binding only while one matters generation serves, whatever its layout."""
+
+    if sum(row.state == "live" for row in generations) != 1:
         raise BindingFailure("not-live")
-    if generation.embedding_space != space:
+
+
+def _target(generations: Sequence[Generation], space: str, *, require_live: bool) -> Generation:
+    if require_live:
+        _gate(generations)
+    prefix = f"{matterslayout.COLLECTION_NAME}__m{matterslayout.LAYOUT_NUMBER}__"
+    for row in generations:
+        if row.gen_id == prefix + space and row.state in ("building", "built", "live"):
+            if row.embedding_space != space:
+                raise BindingFailure("space-mismatch")
+            return row
+    if any(row.gen_id.startswith(prefix) and row.embedding_space != space for row in generations):
         raise BindingFailure("space-mismatch")
-    return generation
+    raise BindingFailure("not-live")
 
 
 def bind(
@@ -455,8 +469,26 @@ def bind(
     record: BindingRecord, vector_store: VectorStore, lexical_store: LexicalStore, embedder: dense.Embedder,
     *, host: BytesHost | None = None,
 ) -> BindingCounts | None:
-    """Index a pending binding in the live generation and guard its final mark."""
+    """Index a pending binding in the release's generation and guard its final mark."""
 
+    return _index_binding("bind", configuration, kb_id, doc_id, job_id, record, vector_store, lexical_store, embedder, host=host)
+
+
+def fill(
+    configuration: settings.Settings, kb_id: str, doc_id: str, job_id: int,
+    record: BindingRecord, vector_store: VectorStore, lexical_store: LexicalStore, embedder: dense.Embedder,
+    *, host: BytesHost | None = None,
+) -> BindingCounts | None:
+    """Copy an indexed binding into the release's candidate generation."""
+
+    return _index_binding("fill", configuration, kb_id, doc_id, job_id, record, vector_store, lexical_store, embedder, host=host)
+
+
+def _index_binding(
+    operation: Literal["bind", "fill"], configuration: settings.Settings, kb_id: str, doc_id: str, job_id: int,
+    record: BindingRecord, vector_store: VectorStore, lexical_store: LexicalStore, embedder: dense.Embedder,
+    *, host: BytesHost | None,
+) -> BindingCounts | None:
     started = time.monotonic()
     chunks: tuple[chunker.NewChunk, ...] = ()
     try:
@@ -465,14 +497,18 @@ def bind(
             raise BindingFailure("invalid")
         if configuration.embed_model is None or configuration.embed_space is None or configuration.embed_dimensions is None:
             raise BindingFailure("local")
-        if record.state(kb_id, doc_id) != "pending":
-            logger.info("bind job_id=%d doc_id=%s chunks=0 state=skip seconds=%.3f", job_id, doc_id, time.monotonic() - started)
+        expected = "pending" if operation == "bind" else "indexed"
+        if record.state(kb_id, doc_id) != expected:
+            logger.info("%s job_id=%d doc_id=%s chunks=0 state=skip seconds=%.3f", operation, job_id, doc_id, time.monotonic() - started)
             return None
         document = record.document(doc_id)
         if document is None or document.status != "ready":
-            logger.info("bind job_id=%d doc_id=%s chunks=0 state=not-ready seconds=%.3f", job_id, doc_id, time.monotonic() - started)
+            logger.info("%s job_id=%d doc_id=%s chunks=0 state=not-ready seconds=%.3f", operation, job_id, doc_id, time.monotonic() - started)
             return None
-        generation = _live_generation(record, configuration.embed_space)
+        generation = _target(record.generations(), configuration.embed_space, require_live=operation == "bind")
+        if operation == "fill" and generation.state == "live":
+            logger.info("fill job_id=%d doc_id=%s chunks=0 state=live seconds=%.3f", job_id, doc_id, time.monotonic() - started)
+            return None
         chunks = record.chunks(doc_id)
         if not isinstance(document.canonical_text_sha256, str) or HASH_PATTERN.fullmatch(document.canonical_text_sha256) is None:
             raise BindingFailure("invalid")
@@ -482,17 +518,17 @@ def bind(
             raise store_failure(exc) from None
         counts = write_binding(generation.gen_id, generation.embedding_space, kb_id, doc_id, chunks, text,
                                record, vector_store, lexical_store, embedder)
-        marked = record.mark_indexed(kb_id, doc_id)
-        logger.info("bind job_id=%d doc_id=%s chunks=%d present=%d copied=%d embedded=%d texts=%d dense=%d lexical=%d marked=%s seconds=%.3f",
-                    job_id, doc_id, counts.chunks, counts.present, counts.copied, counts.embedded, counts.texts, counts.dense,
+        marked = record.mark_indexed(kb_id, doc_id) if operation == "bind" else None
+        logger.info("%s job_id=%d doc_id=%s chunks=%d present=%d copied=%d embedded=%d texts=%d dense=%d lexical=%d marked=%s seconds=%.3f",
+                    operation, job_id, doc_id, counts.chunks, counts.present, counts.copied, counts.embedded, counts.texts, counts.dense,
                     counts.lexical, marked, time.monotonic() - started)
         return counts
     except BindingFailure as failure:
-        log_failure("bind", job_id, doc_id, failure, time.monotonic() - started, len(chunks))
+        log_failure(operation, job_id, doc_id, failure, time.monotonic() - started, len(chunks))
         raise
     except (OSError, ValueError, KeyError, TypeError) as exc:
         local_failure = BindingFailure("local", type(exc).__name__)
-        log_failure("bind", job_id, doc_id, local_failure, time.monotonic() - started, len(chunks))
+        log_failure(operation, job_id, doc_id, local_failure, time.monotonic() - started, len(chunks))
         raise local_failure from None
 
 
@@ -513,17 +549,20 @@ def unbind(
         if record.state(kb_id, doc_id) != "removing":
             logger.info("unbind job_id=%d doc_id=%s chunks=0 state=skip seconds=%.3f", job_id, doc_id, time.monotonic() - started)
             return None
-        generation = _live_generation(record, configuration.embed_space)
+        generations = record.generations()
+        _gate(generations)
         chunks = record.chunks(doc_id)
         _validate_chunks(doc_id, chunks)
-        record.settle(generation, kb_id, doc_id, chunks)
+        for space in dict.fromkeys(row.embedding_space for row in generations):
+            record.settle(space, kb_id, doc_id, chunks)
         terms = {"kb_id": kb_id, "doc_id": doc_id}
-        vector_store.delete_matching(generation.gen_id, terms)
-        lexical_store.delete_matching(generation.gen_id, terms)
-        dense_count = vector_store.count(generation.gen_id, terms)
-        lexical_count = lexical_store.count(generation.gen_id, terms)
-        if dense_count != 0 or lexical_count != 0:
-            raise BindingFailure("count-mismatch")
+        for generation in generations:
+            vector_store.delete_matching(generation.gen_id, terms, absent=True)
+            lexical_store.delete_matching(generation.gen_id, terms, absent=True)
+            dense_count = vector_store.count(generation.gen_id, terms, absent=True)
+            lexical_count = lexical_store.count(generation.gen_id, terms, absent=True)
+            if dense_count != 0 or lexical_count != 0:
+                raise BindingFailure("count-mismatch")
         removed = record.delete_binding(kb_id, doc_id)
         logger.info("unbind job_id=%d doc_id=%s chunks=%d dense=%d lexical=%d removed=%s seconds=%.3f",
                     job_id, doc_id, len(chunks), dense_count, lexical_count, removed, time.monotonic() - started)

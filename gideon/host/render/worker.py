@@ -49,9 +49,11 @@ UPLOAD_TASK: Final[str] = "gideon.worker.tasks.upload"
 UPLOAD_QUEUE: Final[str] = "upload"
 BIND_TASK: Final[str] = "gideon.worker.tasks.bind"
 UNBIND_TASK: Final[str] = "gideon.worker.tasks.unbind"
+FILL_TASK: Final[str] = "gideon.worker.tasks.fill"
 BINDING_QUEUE: Final[str] = "binding"
 # exempt: bindings share the upload's priority, ahead of corpus jobs.
 BINDING_PRIORITY: Final[int] = 1
+FILL_PRIORITY: Final[int] = 0  # exempt: fills share the priority of corpus jobs.
 BINDING_STATES: Final = ("pending", "indexed", "removing")
 BINDING_OPEN_ANSWERS: Final = ("pending", "indexed")
 BINDING_CLOSE_ANSWERS: Final = ("removing", "absent")

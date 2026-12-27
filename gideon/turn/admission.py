@@ -12,6 +12,7 @@ from gideon.turn.config import OverrideRefusal, RetrievalConfig, effective_confi
 from gideon.turn.history import HISTORY_ROLES, HistoryEntry
 from gideon.turn.research import (
     ANALYSIS_REPAIR,
+    INSTRUCTION,
     RELEASE_UNIT,
     REPAIR_THINKING,
     SAMPLING,
@@ -20,6 +21,7 @@ from gideon.turn.research import (
     effective_research_config,
     thinking_arm,
     valid_analysis_repair,
+    valid_instruction,
     valid_release_unit,
     valid_sampling,
     valid_thinking_budget,
@@ -180,7 +182,8 @@ def settle(request: TurnRequest, *, reranker: bool) -> SettledTurn:
     """Validate the overrides and requested stage after caller admission."""
     overrides = dict(request.overrides or {})
     research_overrides: dict[RequestWord, object] = {
-        key: overrides.pop(key) for key in (THINKING_BUDGET, REPAIR_THINKING, ANALYSIS_REPAIR, SAMPLING, RELEASE_UNIT)
+        key: overrides.pop(key)
+        for key in (THINKING_BUDGET, REPAIR_THINKING, ANALYSIS_REPAIR, SAMPLING, INSTRUCTION, RELEASE_UNIT)
         if key in overrides
     }
     evidence = request.evidence
@@ -199,11 +202,10 @@ def settle(request: TurnRequest, *, reranker: bool) -> SettledTurn:
         raise TurnFailure(State.STAGE_NOT_BUILT, "stop_after")
     if isinstance(evidence, frozen.FrozenEvidence) and len(evidence.passages) > config["final_k"]:
         raise TurnFailure(State.INVALID_REQUEST, "evidence")
-    if request.kb_ids and request.stop_after != "retrieve":
-        raise TurnFailure(State.KB_IDS_NOT_BUILT, "kb_ids")
     analysis_repair = None
     release_unit = None
     sampling = None
+    instruction = None
     thinking_overrides: dict[RequestWord, ThinkingArm] = {}
     for key, value in research_overrides.items():
         if request.stop_after == "retrieve":
@@ -220,6 +222,10 @@ def settle(request: TurnRequest, *, reranker: bool) -> SettledTurn:
             if not valid_sampling(value):
                 raise TurnFailure(State.OVERRIDE_INVALID, key)
             sampling = value
+        elif key == INSTRUCTION:
+            if not valid_instruction(value):
+                raise TurnFailure(State.OVERRIDE_INVALID, key)
+            instruction = value
         elif valid_thinking_budget(value):
             thinking_overrides[key] = value
         else:
@@ -229,7 +235,7 @@ def settle(request: TurnRequest, *, reranker: bool) -> SettledTurn:
         config,
         effective_research_config(
             override, repair_thinking=thinking_overrides.get(REPAIR_THINKING), analysis_repair=analysis_repair,
-            sampling=sampling, release_unit=release_unit,
+            sampling=sampling, instruction=instruction, release_unit=release_unit,
         ),
         thinking_arm(override),
     )

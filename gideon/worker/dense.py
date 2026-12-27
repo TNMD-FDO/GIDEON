@@ -642,24 +642,27 @@ class HttpxVectorStore:
     def _filter(terms: Mapping[str, str]) -> dict[str, Any]:
         return {"must": [{"key": key, "match": {"value": value}} for key, value in terms.items()]}
 
-    def count(self, name: str, terms: Mapping[str, str]) -> int:
+    def count(self, name: str, terms: Mapping[str, str], *, absent: bool = False) -> int:
         """Read the exact count of points matching every payload term."""
 
-        result = self._result(self._request("POST", f"/collections/{name}/points/count", json={
+        response = self._request("POST", f"/collections/{name}/points/count", absent=absent, json={
             "filter": self._filter(terms), "exact": True,
-        }))
+        })
+        if response.status_code == 404:
+            return 0
+        result = self._result(response)
         count = result.get("count") if isinstance(result, dict) else None
         if type(count) is not int or count < 0:
             raise DenseFailure("store", error="InvalidCount")
         return count
 
-    def delete_matching(self, name: str, terms: Mapping[str, str]) -> None:
+    def delete_matching(self, name: str, terms: Mapping[str, str], *, absent: bool = False) -> None:
         """Delete matching points and wait for the operation to complete."""
 
-        result = self._result(self._request("POST", f"/collections/{name}/points/delete", params={"wait": "true"}, json={
-            "filter": self._filter(terms),
-        }))
-        self._completed(result)
+        response = self._request("POST", f"/collections/{name}/points/delete", absent=absent,
+                                 params={"wait": "true"}, json={"filter": self._filter(terms)})
+        if response.status_code != 404:
+            self._completed(self._result(response))
 
     def set_payload(self, name: str, ids: Sequence[str], payload: Mapping[str, str | bool]) -> None:
         for start in range(0, len(ids), PRESENCE_BATCH):

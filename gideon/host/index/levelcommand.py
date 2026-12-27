@@ -81,6 +81,11 @@ def _level(
         )
         if result.problem is not None:
             return _refuse(stage, result.problem, _REPAIR_PATH)
+        if result.outcome == "filling":
+            fix = f"Run {report.command(f'index promote {name}')} when the jobs finish."
+            if result.held_problem is not None:
+                fix = f"{result.held_problem.fix} {fix}"
+            return _refuse(stage, Problem(result.clause, fix), f"index promote {name}")
         if result.outcome == "building":
             # The live generation is another layout's, which no check reads.
             return _refuse(stage, Problem(

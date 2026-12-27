@@ -1,4 +1,4 @@
-"""Assemble and print the read-only box status report."""
+"""Print the box status report or record its firing page count."""
 
 import argparse
 import os
@@ -13,7 +13,7 @@ from typing import Final
 from gideon.host import backupset, grafana, nogpu, owui, report, site, style, tree
 from gideon.host.render.ci import CI_ROOT
 from gideon.host.report import Problem, one_line, refusal
-from gideon.host.sysio import PathLike, RealHost
+from gideon.host.sysio import Host, PathLike, RealHost
 from gideon.improvement import (
     candidatesfile,
     proposals,
@@ -21,7 +21,7 @@ from gideon.improvement import (
 )
 from gideon.improvement import sections as improvement_sections
 from gideon.improvement.sections.review import REVIEW_SECTION
-from gideon.status import attention, developer, fired, glance, panels
+from gideon.status import attention, developer, fired, glance, panels, record
 
 _RENDERED_DIR: Final[Path] = Path("/etc/gideon/rendered")
 _STAGING: Final[str] = backupset.STAGING
@@ -103,6 +103,43 @@ def _status_context(
     )
 
 
+def _site_config(host: Host, path: PathLike, command: str) -> site.SiteConfig | Problem:
+    loaded = site.load_site(Path(path), host=host)
+    if loaded.errors or loaded.config is None:
+        problem = site.render_errors(loaded.errors) or "site file could not be loaded."
+        return Problem(problem, f"Correct the site file, then run {report.command(command)}.")
+    return loaded.config
+
+
+def _record_count(
+    host: Host, site_path: PathLike, client_factory: Callable[..., grafana.Client] | None, now: datetime,
+) -> int:
+    try:
+        config = _site_config(host, site_path, "status --record")
+        if isinstance(config, Problem):
+            # The loader's errors can quote the file's values, and this run's stderr is journalled every minute.
+            config = Problem("site file could not be loaded.", f"Run {report.command('status')} to read its errors.")
+        result = (
+            config if isinstance(config, Problem)
+            else attention.attention_result(host, config.hostname, client_factory=client_factory)
+        )
+    except Exception:  # noqa: BLE001  # a failed read must replace the previous count
+        result = Problem("page read failed.", f"Run {report.command('status')} to check the box.")
+
+    try:
+        record.write(host, record.metrics(result, now))
+    except OSError:
+        print(refusal(
+            "status --record", f"could not write {record.DIRECTORY / record.FILE_NAME}.",
+            f"Check space and permissions in /run, then retry {report.command('status --record')}.",
+        ), file=sys.stderr)
+        return 1
+    if isinstance(result, Problem):
+        print(one_line(_problem_line(result)), file=sys.stderr)
+        return 2
+    return 0
+
+
 def run_status(
     args: argparse.Namespace,
     *,
@@ -119,20 +156,21 @@ def run_status(
     sections: Sequence[improvement_sections.Section] | None = None,
     now: datetime | None = None,
 ) -> int:
-    """Print status blocks and return the attention/read-failure exit code."""
+    """Report box status or publish the page read alone."""
 
-    del args
     io = RealHost() if host is None else host
+    path = "status --record" if args.record else "status"
     if io.geteuid() != 0:
-        print(refusal("status", "root privileges are required.", report.root_fix("status")), file=sys.stderr)
+        print(refusal(path, "root privileges are required.", report.root_fix(path)), file=sys.stderr)
         return 2
 
-    loaded_site = site.load_site(Path(site_path), host=io)
-    if loaded_site.errors or loaded_site.config is None:
-        problem = site.render_errors(loaded_site.errors) or "site file could not be loaded."
-        print(refusal("status", problem, f"Correct the site file, then run {report.command('status')}."), file=sys.stderr)
+    if args.record:
+        return _record_count(io, site_path, client_factory, datetime.now(UTC) if now is None else now)
+
+    config = _site_config(io, site_path, path)
+    if isinstance(config, Problem):
+        print(refusal(path, config.problem, config.fix), file=sys.stderr)
         return 2
-    config = loaded_site.config
     rendered = Path(rendered_dir)
     checkout = tree.tree_root() if checkout_root is None else Path(checkout_root)
     current = datetime.now(UTC) if now is None else now
@@ -208,6 +246,7 @@ def run_status(
                 *glance.record_facts(io, rendered, current),
                 glance.tls_fact(io, config.hostname, current),
                 glance.data_fact(io),
+                glance.unowned_matters_fact(io, rendered, config.office.timezone, current, root=checkout),
             )
 
         report.start_stage(_HEADERS[2])

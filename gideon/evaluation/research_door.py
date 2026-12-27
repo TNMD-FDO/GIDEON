@@ -726,7 +726,7 @@ def send_frozen(
     if overrides:
         if overrides.keys() - {
             research.THINKING_BUDGET, research.REPAIR_THINKING, research.ANALYSIS_REPAIR,
-            research.SAMPLING, research.RELEASE_UNIT,
+            research.SAMPLING, research.INSTRUCTION, research.RELEASE_UNIT,
         }:
             return Failure("turn-failed", State.OVERRIDE_NOT_ALLOWED)
         body["overrides"] = dict(overrides)

@@ -1,7 +1,8 @@
 """Forward release upgrades and rollbacks.
 
-Forward upgrades and rollbacks run the engine verify child after structural
-verify and before their applied audit row; a failure records the failed phase.
+Forward upgrades and rollbacks gate on worker verify and then engine verify
+after structural verify and before their applied audit row. A refusal at either
+gate records the failed phase.
 The parent holds the unavailability announcement across the disruptive stages.
 """
 
@@ -45,6 +46,7 @@ from gideon.host.apply import applied_units, disable_unit
 from gideon.host.checks import PreflightCheck, Severity
 from gideon.host.cotenants import ACKNOWLEDGE_DISRUPTION_FLAG
 from gideon.host.render.command import read_applied_manifest
+from gideon.host.render.worker import WORKER_SERVICE_NAME
 from gideon.host.report import StageResult, command_detail, print_stage, refusal
 from gideon.host.stages import aware_now, site_problem
 from gideon.host.steps import Step, devwrappers, session
@@ -66,11 +68,13 @@ class UpgradeHost(ReadBytesHost, LockingHost, LstatHost, Protocol):
 
 UPGRADE_STAGES: Final[tuple[str, ...]] = (
     "preconditions", "fetch", "signature", "version", "preflight", "backup", "audit-intent",
-    "announce", "checkout", "provision", "preflight", "apply", "verify", "engine-verify", "audit-applied", "clear",
+    "announce", "checkout", "provision", "preflight", "apply", "verify",
+    "worker-verify", "engine-verify", "audit-applied", "clear",
 )
 ROLLBACK_STAGES: Final[tuple[str, ...]] = (
     "preconditions", "select", "plan", "safety", "audit-intent", "announce", "stop", "identity",
-    "checkout", "wrappers", "render", "restore", "units", "apply", "verify", "engine-verify", "audit-applied", "clear",
+    "checkout", "wrappers", "render", "restore", "units", "apply", "verify",
+    "worker-verify", "engine-verify", "audit-applied", "clear",
 )
 _SITE_PATH: Final = "/etc/gideon/site.yaml"
 _RENDERED_DIR: Final = "/etc/gideon/rendered"
@@ -141,6 +145,32 @@ def _provision_fix(tag: str) -> str:
 
 def _after_apply_fix() -> str:
     return f"Run {_rollback()}."
+
+
+def _worker_verify_fix(tag: str, rendered_dir: PathLike) -> str:
+    """A busy queue is no broken release, so the rollback waits for a second red hand run."""
+
+    return (
+        f"Run {stack.logs_fix(rendered_dir, WORKER_SERVICE_NAME)}, "
+        f"then run {report.command('worker verify')} by hand. "
+        f"When it passes, re-run {_upgrade()} {tag}. "
+        f"Run {_rollback()} {tag} only if that hand run fails again."
+    )
+
+
+def _rollback_worker_verify_fix(tag: str | None) -> str:
+    """The restored tree prints its own logs command on the failed row, so none is named here.
+
+    The re-run carries the run's tag, since a bare re-run selects the newest set and
+    the plan stage refuses it against the record of an older one.
+    """
+
+    rollback =_rollback() if tag is None else f"{_rollback()} {tag}"
+    return (
+        "Do not go live. Follow the fix on worker verify's failed row above, "
+        f"then run {report.command('worker verify')} by hand. "
+        f"When it passes, re-run {rollback}."
+    )
 
 
 # A refused rollback stage normally resumes through the rollback command.
@@ -1967,6 +1997,21 @@ def _run_rollback(
         if not verify_result.ok:
             return failed("verify")
 
+        report.start_stage("worker-verify")
+        with timer.timed("worker-verify"):
+            worker_verify_result = _child_stage(
+                io,
+                live=live,
+                executable=executable,
+                checkout=plan.checkout,
+                name="worker-verify",
+                arguments=("worker", "verify"),
+                fix=_rollback_worker_verify_fix(tag),
+            )
+        print_stage(worker_verify_result)
+        if not worker_verify_result.ok:
+            return failed("worker-verify")
+
         report.start_stage("engine-verify")
         with timer.timed("engine-verify"):
             engine_verify_result = _child_stage(
@@ -2292,6 +2337,21 @@ def run_upgrade(
         print_stage(verify_result)
         if not verify_result.ok:
             return failed("verify")
+
+        report.start_stage("worker-verify")
+        with timer.timed("worker-verify"):
+            worker_verify_result = _child_stage(
+                io,
+                live=live,
+                executable=executable,
+                checkout=plan.checkout,
+                name="worker-verify",
+                arguments=("worker", "verify"),
+                fix=_worker_verify_fix(plan.tag, rendered_dir),
+            )
+        print_stage(worker_verify_result)
+        if not worker_verify_result.ok:
+            return failed("worker-verify")
 
         report.start_stage("engine-verify")
         with timer.timed("engine-verify"):

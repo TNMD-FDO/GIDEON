@@ -1,17 +1,20 @@
 """Run the acceptance wrapper over signed fictitious releases and private host tools."""
 
 import ast
+import base64
 import fcntl
 import hashlib
 import io
 import json
 import os
 import pwd
+import shutil
 import signal
 import stat
 import subprocess
 import sys
 import unittest
+from collections.abc import Callable
 from contextlib import suppress
 from datetime import timedelta
 from pathlib import Path
@@ -31,14 +34,16 @@ from acceptancewrap_harness import (
     TAG_IMAGE,
     TEARDOWN,
     _AcceptanceFixture,
+    _WorktreeFixture,
     wait_for,
 )
 
 from gideon.host import acceptancewrap as wrapper
 from gideon.host import siblingtree
 from gideon.host.lock import load_host_lock
+from gideon.host.report import StageResult, stage_line
 from gideon.host.steps.services import acceptance_image_path
-from tools.acceptance import context, services
+from tools.acceptance import context, hold, run, services
 from tools.exportboundary import absent_from_export
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -123,6 +128,457 @@ class Refusals(_AcceptanceFixture):
         self.assertEqual(self.children, [])
         self.assertFalse(list(self.private.iterdir()))
         self.assertFalse(list(self.published.iterdir()))
+
+
+class WorktreeRefusals(_WorktreeFixture):
+    """Rejected inputs leave no checkout, child, published run or locked descriptor."""
+
+    def refuse(self, words: tuple[str, ...], problem: str, **options: Any) -> None:
+        code, out, err = self.call_wrapper(*words, **options)
+        self.assertEqual((code, out), (2, ""), err)
+        self.assertIn(problem, err)
+        self.assertIn(" Fix: ", err)
+        self.assertEqual(self.children, [])
+        self.assertFalse(self.repository.exists())
+        for home in (self.private, self.published):
+            if home.exists():
+                self.assertEqual(list(home.iterdir()), [])
+        if self.lock.exists():
+            self.assert_repository_closed()
+
+    def test_only_ordered_worktree_and_release_words_reach_the_caller_check(self) -> None:
+        path, ref = self.words[:2], self.words[2:]
+        until = ("--until", "boot")
+        release = ("--release", self.worktree_id(next_run=True))
+        cases = [
+            path, ref, path + ("--ref",), path + path, ref + path, until + self.words, path + until + ref,
+            ref + until + path, until + ref + path, ref + path + until,
+            ("--worktree",), ("--ref",), ("--ref", self.ref_name, "--worktree"),
+            self.words + until + until, self.words + ref, self.words + path, self.words + ("--until",),
+            self.words + ("--until", ""), self.words + ("--until", "Boot"), self.words + ("extra",),
+            (self.tag, *self.words), (*self.words, self.tag), (*self.words, *release),
+            ("--worktree", str(self.worktree.with_name("s" * (wrapper.MAX_SLUG_LENGTH + 1))), *ref),
+            ("--release",), ("--release", ""), ("--release", self.run_id()), ("--release", "bad"),
+            (self.tag, *release), (*release, self.tag), (*release, *release), (*release, *self.words), (*release, *until), (*release, "extra"),
+            ("--release", "example-worktree-20300231T120000Z"),
+        ]
+        for name in ("", "a/b", "refs/heads/example", "refs/tags/example", "..", "a..b", "Example", "-start", "x" * 41, "a_b"):
+            cases.append((*path, "--ref", name))
+        for stage in run.STAGE_IDENTIFIERS[:run.STAGE_IDENTIFIERS.index("boot")]:
+            cases.append((*self.words, "--until", stage))
+        extras = [form.words for form in wrapper._ACCEPTANCE_FORMS if form.words]
+        extras.extend([("--transcribe-tag", self.tag), ("--synthetic-site",), ("--out", "/example"), ("--hold", "10"),
+                       ("--session-key", "example"), ("--source", "/example"),
+                       ("--name", "example"), ("--keep",), ("--dry-run",), ("--unknown",)])
+        for extra in extras:
+            cases.extend((self.words + extra, release + extra))
+        for words in cases:
+            with self.subTest(words=words):
+                self.refuse(words, "grammar")
+        for value in ("", "relative"):
+            self.refuse(("--worktree", value, *ref), "path")
+        self.assertFalse(self.state.exists())
+        self.assertEqual(self.calls, [])
+
+    def test_public_key_is_one_bounded_redirected_ed25519_line(self) -> None:
+        class Terminal(io.BytesIO):
+            def isatty(self) -> bool:
+                return True
+
+        field = self.key.encode()
+        wire = base64.b64decode(field)
+        inputs = (
+            io.BytesIO(), Terminal(self.public_key), io.BytesIO(self.public_key * 2),
+            io.BytesIO(self.public_key + b"\n"), io.BytesIO(field), io.BytesIO(b"ssh-ed25519\n"),
+            io.BytesIO(self.public_key.replace(field, field + b"X")),
+            io.BytesIO(self.public_key.replace(field, field[:-1] + b"=")),
+            io.BytesIO(self.public_key.replace(b"ssh-ed25519", b"ssh-rsa")),
+            io.BytesIO(self.public_key.replace(field, field[:-1])),
+            io.BytesIO(self.public_key.replace(field, b"!" + field[1:])),
+            io.BytesIO(self.public_key.replace(field, base64.b64encode(wire.replace(b"ed25519", b"example")))),
+            io.BytesIO(self.public_key.replace(field, base64.b64encode(wire[:18] + b"\x1f" + wire[19:]))),
+            io.BytesIO(self.public_key.rstrip() + b"x" * wrapper.MAX_KEY_BYTES),
+        )
+        for index, stream in enumerate(inputs):
+            with self.subTest(index=index):
+                self.refuse(self.words, "public key", stdin=stream)
+                self.assertLessEqual(stream.tell(), wrapper.MAX_KEY_BYTES + 1)
+        self.assertFalse(self.state.exists())
+        self.assertEqual(self.calls, [])
+
+    def test_only_the_callers_registered_worktree_is_opened(self) -> None:
+        other = self.worktree.with_name("not-registered")
+        other.mkdir()
+        self.hand_back_primary()
+        link = self.worktree.with_name("example-link")
+        link.symlink_to(self.worktree)
+        for path, problem in ((self.primary, "outside"), (other, "registered"), (link, "links")):
+            with self.subTest(path=path):
+                self.refuse(("--worktree", str(path), *self.words[2:]), problem)
+        inode = self.worktree.stat().st_ino
+        actual = os.fstat
+
+        def foreign(fd: int) -> os.stat_result:
+            info = actual(fd)
+            if info.st_ino != inode:
+                return info
+            fields = list(info)
+            fields[4] = max(self.root.uid, self.caller.uid) + 1
+            return os.stat_result(fields)
+
+        with patch.object(wrapper.os, "fstat", side_effect=foreign):
+            self.refuse(self.words, "ownership")
+        self.assertFalse(self.state.exists())
+
+    def test_branch_tag_and_primary_ref_do_not_supply_a_worktree_ref(self) -> None:
+        self.primary_git("branch", "branch-only", self.snapshot)
+        self.primary_git("tag", "tag-only", self.snapshot)
+        self.primary_git("update-ref", "refs/worktree/primary-only", self.snapshot)
+        self.hand_back_primary()
+        for name in ("branch-only", "tag-only", "primary-only"):
+            with self.subTest(name=name):
+                self.refuse((*self.words[:3], name), "bundle")
+
+    def test_two_heads_and_overlarge_bundle_stop_before_fetch(self) -> None:
+        second = "refs/worktree/extra"
+        self.tree_git("update-ref", second, self.snapshot)
+        self.hand_back_primary()
+
+        def two_heads(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if argv[1:3] == ["bundle", "create"]:
+                argv = [*argv, second]
+            return self.run_tool(argv, **kwargs)
+
+        self.refuse(self.words, "one head", run=two_heads)
+        self.refuse(self.words, "bundle", max_bundle_bytes=32)
+        self.assertFalse(any("fetch" in argv for argv, _ in self.calls))
+
+    def test_only_a_direct_parentless_product_commit_of_regular_files_can_pass(self) -> None:
+        for kind, problem in (("tag", "commit"), ("parent", "parent"), ("missing", "entrypoint"),
+                              ("link", "unsafe"), ("gitlink", "unsafe"), (".git", "worktree")):
+            with self.subTest(kind=kind):
+                self.tree_git("read-tree", self.tree)
+                self.point_at(self.unsafe_commit(kind))
+                self.refuse(self.words, problem)
+
+
+class _RowObserver(io.StringIO):
+    """Let a second invocation act on a row before the relay polls again."""
+
+    def __init__(self, observe: Callable[[str], None]):
+        super().__init__()
+        self.observe = observe
+
+    def write(self, text: str) -> int:
+        self.observe(text)
+        return super().write(text)
+
+
+class WorktreeRuns(_WorktreeFixture):
+    """The installed harness receives only a checked snapshot and fixed worktree words."""
+
+    def release_run(self, run_id: str, *, expected: int = 0) -> str:
+        code, out, err = self.call_wrapper("--release", run_id)
+        self.assertEqual(code, expected, out + err)
+        if expected:
+            self.assertEqual(out, "")
+            self.assertIn(" Fix: ", err)
+            self.assertIn(run_id, err)
+            return err
+        self.assertEqual(err, "")
+        self.assertEqual(len(out.splitlines()), 1)
+        self.assertIn(run_id, out)
+        return out
+
+    def assert_end(self, run_id: str, out: str, outcome: str, *, sink: str = "absent", directory: str = "absent") -> None:
+        line = (f"{outcome}: VM absent, run directory absent, firewall rule absent, "
+                f"sink listener {sink}, directory listener {directory}")
+        self.assertEqual(out.splitlines()[-1], line)
+        self.assertIn(SWEEP, self.rows(run_id))
+        self.assertTrue((self.private / (run_id + "-sweep")).is_dir())
+        sweep = self.observed(run_id + "-sweep")
+        self.assertEqual(sweep["cwd"], str(self.current.resolve(strict=True)))
+        self.assertEqual(sweep["argv"], [
+            self.snapshot, "--synthetic-site", "--source", str(self.repository),
+            "--until", "preconditions", "--out", str(self.private / (run_id + "-sweep")),
+        ])
+        calls = [kwargs for argv, kwargs in self.calls if argv[0] == str(self.ss)]
+        self.assertEqual(len(calls), 1)
+        self.assertGreater(calls[0]["timeout"], 0)
+        self.assertEqual(json.loads((self.base / "ss-calls").read_text())["argv"], ["-Hltn"])
+        self.assertFalse(self.mark.exists())
+        self.assert_closed()
+
+    def test_installed_harness_and_pin_drive_only_the_one_bare_snapshot(self) -> None:
+        self.configure(code=7)
+        code, out, err = self.call_wrapper(*self.words, "--until", "boot", hold_seconds=1)
+        self.assertEqual((code, err), (7, ""), out)
+        run_id = self.worktree_id()
+        self.assertIn(f"run: {run_id},", out)
+        self.assertIn("installed release's pin", out)
+        self.assertNotIn(self.key, out + err)
+        observation = self.observed(run_id)
+        self.assertEqual(observation["cwd"], str(self.release))
+        self.assertEqual(self.bundle_directories, [self.worktree])
+        bundles = [(argv, options) for argv, options in self.calls if argv[1:3] == ["bundle", "create"]]
+        self.assertEqual(len(bundles), 1)
+        argv, options = bundles[0]
+        self.assertEqual(argv[3:], ["-", self.ref])
+        self.assertEqual(options["user"], self.caller.uid)
+        self.assertEqual(options["group"], self.caller.gid)
+        self.assertEqual(options["extra_groups"], ())
+        self.assertTrue(observation["lock"])
+        self.assertFalse(observation["grandchild_lock"])
+        self.assertEqual(observation["bare"], "true")
+        self.assertEqual(observation["refs"], ["refs/heads/main"])
+        self.assertEqual(observation["commits"], [self.snapshot])
+        self.assertEqual(observation["image"], OLD_DIGEST)
+        self.assertEqual(observation["stdin"], "")
+        self.assertEqual(observation["env"], wrapper.CHILD_ENV)
+        self.assertEqual(observation["argv"], [
+            self.snapshot, "--synthetic-site", "--source", str(self.repository), "--session-key", self.key,
+            "--hold", "1", "--until", "boot", "--out", str(self.private / run_id),
+        ])
+        self.assertEqual(len(self.vectors), 2)
+        for argv in self.vectors:
+            self.assertEqual(argv[:6], [sys.executable, "-B", "-s", "-u", "-m", "tools.acceptance"])
+            self.assertNotIn(self.comment, " ".join(argv))
+        self.assertNotIn(self.comment, out + err)
+        for path in self.base.rglob("*"):
+            if path.is_file() and not path.is_symlink():
+                self.assertNotIn(self.comment.encode(), path.read_bytes(), str(path))
+        self.assertIn(wrapper.HOLD_END + " at the bound", out)
+        self.assertLess(out.index(wrapper.HOLD_END), out.index(SWEEP))
+        self.assertFalse((self.base / "interrupts").exists())
+        self.assert_end(run_id, out, "expired")
+
+    def test_failure_before_the_hold_skips_the_sweep_and_clears_a_stale_request(self) -> None:
+        self.home.mkdir(parents=True, mode=0o700)
+        self.state.chmod(0o755)
+        self.leave_mark(self.worktree_id(next_run=True))
+        self.configure(mode="normal", code=8)
+        code, out, err = self.call_wrapper(*self.words)
+        self.assertEqual((code, err), (8, ""), out)
+        self.assertFalse(self.mark.exists())
+        self.assertNotIn(wrapper.HOLD_START, out)
+        self.assertNotIn(SWEEP, out)
+        self.assertEqual(len(self.children), 1)
+        self.assertFalse((self.base / "ss-calls").exists())
+        self.assert_closed()
+
+    def test_tag_lock_record_and_release_miss_name_the_tag(self) -> None:
+        self.configure(mode="gate")
+        run_id = self.run_id(next_run=True)
+        request = self.worktree_id(next_run=True)
+
+        def check() -> None:
+            wait_for(lambda: BOOT in self.rows(run_id))
+            try:
+                stamp = run_id.rsplit("-", 1)[1]
+                self.assertEqual(self.lock.read_text(), f"{self.tag} install {stamp} {run_id}\n")
+                self.assertIn(run_id, self.release_run(request, expected=1))
+                busy, _, detail = self.call_wrapper(*self.words)
+                self.assertEqual(busy, 1)
+                self.assertIn(f"Tag {self.tag},", detail)
+                self.assertIn(run_id, detail)
+                self.assertFalse(self.mark.exists())
+            finally:
+                self.release_gate("main-gate")
+
+        code, out, err = self.during_run(check, self.tag)
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertFalse((self.base / "ss-calls").exists())
+        self.assert_closed()
+
+    def test_release_before_during_and_after_the_window(self) -> None:
+        run_id = self.worktree_id(next_run=True)
+        other = run_id.replace(self.worktree.name, "another-session")
+        self.release_run(run_id, expected=1)
+        self.assertFalse(self.home.exists())
+        run_id = self.worktree_id(next_run=True)
+        self.configure(mode="before-hold")
+        stamp = run_id.rsplit("-", 1)[1]
+        record = f"{self.worktree.name} worktree {stamp} {run_id}"
+
+        def request() -> None:
+            wait_for(lambda: BOOT in self.rows(run_id))
+            try:
+                self.assertEqual(self.lock.read_text(), record + "\n")
+                self.assertIn(run_id, self.release_run(run_id, expected=1))
+            finally:
+                self.release_gate("main-gate")
+            wait_for(lambda: wrapper.HOLD_START in self.rows(run_id))
+            self.assertEqual(self.lock.read_text(), record + " held\n")
+            self.assertIn(run_id, self.release_run(other, expected=1))
+            busy, _, detail = self.call_wrapper(self.tag)
+            self.assertEqual(busy, 1)
+            self.assertIn(f"Worktree {self.worktree.name},", detail)
+            self.assertIn(run_id, detail)
+            self.assertFalse(self.mark.exists())
+            self.leave_mark(other)
+            wait_for(lambda: not self.mark.exists())
+            self.assertIn("asked", self.release_run(run_id))
+
+        code, out, err = self.during_run(request, *self.words)
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn(wrapper.HOLD_END + " by caller", self.rows(run_id))
+        self.assertEqual((self.base / "interrupts").read_text().splitlines(), [run_id])
+        self.assert_end(run_id, out, "released")
+        self.release_run(run_id, expected=1)
+        self.assertFalse(self.mark.exists())
+
+    def test_release_refuses_a_standing_request_for_another_run(self) -> None:
+        run_id = self.worktree_id(next_run=True)
+        other = run_id.replace(self.worktree.name, "another-session")
+
+        def request(row: str) -> None:
+            if row.startswith(wrapper.HOLD_START):
+                self.leave_mark(other)
+                self.assertIn("another release request", self.release_run(run_id, expected=1))
+                self.assertEqual(self.mark.read_text(), other + "\n")
+
+        output = _RowObserver(request)
+        code, _, err = self.call_wrapper(*self.words, output=output, hold_seconds=1)
+        self.assertEqual((code, err), (0, ""), output.getvalue())
+        self.assert_end(run_id, output.getvalue(), "expired")
+
+    def test_release_publishes_a_whole_mark_and_run_start_clears_abandoned_temporaries(self) -> None:
+        run_id = self.worktree_id(next_run=True)
+        self.home.mkdir(parents=True, mode=0o700)
+        self.state.chmod(0o755)
+        abandoned = self.home / ".release-abandoned"
+        abandoned.touch(mode=0o600)
+
+        def request(row: str) -> None:
+            if row.startswith(wrapper.HOLD_START):
+                self.assertFalse(abandoned.exists())
+                self.release_run(run_id)
+                self.assertEqual(self.mark.read_bytes(), f"{run_id}\n".encode("ascii"))
+                self.assertEqual(list(self.home.glob(".release-*")), [])
+
+        output = _RowObserver(request)
+        code, _, err = self.call_wrapper(*self.words, output=output)
+        self.assertEqual((code, err), (0, ""), output.getvalue())
+        self.assert_end(run_id, output.getvalue(), "released")
+
+    def test_second_release_while_mark_stands_is_idempotent(self) -> None:
+        run_id = self.worktree_id(next_run=True)
+        replies: list[str] = []
+        # The lock is marked before the opening row is printed. The relay cannot
+        # consume the first request until both calls have returned to this writer.
+        def request(row: str) -> None:
+            if row.startswith(wrapper.HOLD_START):
+                replies.append(self.release_run(run_id))
+                self.assertEqual(self.mark.read_text(), run_id + "\n")
+                self.assertEqual(stat.S_IMODE(self.mark.stat().st_mode), 0o600)
+                replies.append(self.release_run(run_id))
+
+        output = _RowObserver(request)
+        code, _, err = self.call_wrapper(*self.words, output=output)
+        self.assertEqual((code, err), (0, ""), output.getvalue())
+        self.assertEqual(len(replies), 2)
+        self.assertNotIn("already", replies[0])
+        self.assertIn("already", replies[1])
+        self.assertEqual((self.base / "interrupts").read_text().splitlines(), [run_id])
+        self.assert_end(run_id, output.getvalue(), "released")
+
+    def test_a_request_after_the_second_row_is_discarded_without_interrupting_teardown(self) -> None:
+        run_id = self.worktree_id(next_run=True)
+        self.configure(mode="after-hold")
+
+        def late() -> None:
+            wait_for(lambda: wrapper.HOLD_END in self.rows(run_id))
+            try:
+                self.assertFalse(self.lock.read_text().endswith(" held\n"))
+                self.assertIn(run_id, self.release_run(run_id, expected=1))
+                self.leave_mark(run_id)
+            finally:
+                self.release_gate("main-gate")
+
+        code, out, err = self.during_run(late, *self.words, hold_seconds=1)
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertFalse((self.base / "interrupts").exists())
+        self.assert_end(run_id, out, "expired")
+
+    def test_teardown_stalled_after_the_hold_bound_is_killed_and_swept(self) -> None:
+        self.configure(mode="after-hold")
+        code, out, err = self.call_wrapper(*self.words, hold_seconds=1, teardown_timeout=0.25)
+        self.assertEqual(code, 1, out + err)
+        self.assertIn(wrapper.HOLD_END + " at the bound", out)
+        self.assertIn("the acceptance teardown exceeded its time bound.", err)
+        self.assertEqual(self.children[0].returncode, -signal.SIGKILL)
+        self.assert_end(self.worktree_id(), out, "expired")
+
+    def test_sweep_follows_current_when_an_upgrade_replaces_the_held_copy(self) -> None:
+        self.configure(mode="after-hold")
+        run_id = self.worktree_id(next_run=True)
+        replacement = self.base / "replacement"
+        shutil.copytree(self.release, replacement)
+
+        def upgrade() -> None:
+            wait_for(lambda: wrapper.HOLD_END in self.rows(run_id))
+            try:
+                link = self.base / "next"
+                link.symlink_to(replacement, target_is_directory=True)
+                link.replace(self.current)
+                self.release.rename(self.base / "withdrawn")
+            finally:
+                self.release_gate("main-gate")
+
+        code, out, err = self.during_run(upgrade, *self.words, hold_seconds=1)
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertEqual(self.observed(run_id)["cwd"], str(self.release))
+        self.assert_end(run_id, out, "expired")
+        for tool in (self.virsh, self.ufw, self.ss):
+            reads = [options["cwd"] for argv, options in self.calls if argv[0] == str(tool)]
+            self.assertEqual(reads, [self.private], tool.name)
+
+    def test_wrapper_deadline_interrupts_once_and_preserves_the_harness_exit(self) -> None:
+        run_id = self.worktree_id(next_run=True)
+        seconds = 43
+        bound = float(seconds + wrapper.HOLD_GRACE_SECONDS)
+        ticks = iter((0.0, bound))
+        self.configure(code=6)
+        code, out, err = self.call_wrapper(*self.words, hold_seconds=seconds, monotonic=lambda: next(ticks, bound))
+        self.assertEqual((code, err), (6, ""), out)
+        self.assertEqual((self.base / "interrupts").read_text().splitlines(), [run_id])
+        self.assert_end(run_id, out, "expired")
+
+    def test_stop_while_held_interrupts_once_and_sweeps(self) -> None:
+        run_id = self.worktree_id(next_run=True)
+
+        def stop() -> None:
+            wait_for(lambda: wrapper.HOLD_START in self.rows(run_id))
+            os.kill(os.getpid(), signal.SIGTERM)
+
+        code, out, err = self.during_run(stop, *self.words)
+        self.assertEqual((code, err), (1, ""), out)
+        self.assertEqual((self.base / "interrupts").read_text().splitlines(), [run_id])
+        self.assert_end(run_id, out, "stopped")
+
+    def test_listener_presence_and_unreadable_listings_fail_the_run(self) -> None:
+        bridge = services.ACCEPTANCE_BRIDGE_ADDRESS
+        sink, directory = services.ACCEPTANCE_SINK_PORT, services.ACCEPTANCE_STANDIN_PORT
+        for mode, listing, first, second in (
+            ("normal", f"LISTEN 0 1 {bridge}:{sink} 0.0.0.0:*\n", "present", "absent"),
+            ("normal", f"LISTEN 0 1 {bridge}:{directory} 0.0.0.0:*\n", "absent", "present"),
+            ("fail", "", "unreadable", "unreadable"),
+            ("normal", "unparseable\n", "unreadable", "unreadable"),
+        ):
+            with self.subTest(mode=mode, listing=listing):
+                self.configure(ss_mode=mode, ss_output=listing)
+                self.calls.clear()
+                (self.base / "ss-calls").unlink(missing_ok=True)
+                run_id = self.worktree_id(next_run=True)
+
+                def ask(run_id: str = run_id) -> None:
+                    wait_for(lambda: wrapper.HOLD_START in self.rows(run_id))
+                    self.release_run(run_id)
+
+                code, out, err = self.during_run(ask, *self.words)
+                self.assertEqual(code, 1, out + err)
+                self.assertIn(" Fix: ", err)
+                self.assert_end(run_id, out, "released", sink=first, directory=second)
 
 
 class RepositoryAndImages(_AcceptanceFixture):
@@ -554,7 +1010,7 @@ for name in sys.argv[1:]:
         run_ids = []
         for index in range(wrapper.RUN_RETENTION + 2):
             stamp = (START - timedelta(days=wrapper.RUN_RETENTION + 2 - index)).strftime("%Y%m%dT%H%M%SZ")
-            run_id = f"{self.tag}-install-{stamp}"
+            run_id = f"{self.tag}-install-{stamp}" if index % 2 else f"example-{index}-worktree-{stamp}"
             run_ids.append(run_id)
             (self.private / run_id if index % 2 else self.published / run_id).mkdir()
         old = run_ids[0]
@@ -746,6 +1202,16 @@ class WrapperContracts(unittest.TestCase):
         assert lock is not None
         pin = wrapper._read_image_pin(ROOT)
         self.assertEqual(wrapper.IMAGE_DIR / pin.name, acceptance_image_path(lock))
+
+    def test_worktree_stages_rows_and_listeners_match_the_harness(self) -> None:
+        self.assertEqual(wrapper._BEFORE_BOOT, run.STAGE_IDENTIFIERS[:run.STAGE_IDENTIFIERS.index("boot")])
+        self.assertNotIn(wrapper._WORKTREE_FORM, wrapper._ACCEPTANCE_FORMS)
+        self.assertEqual(wrapper._WORKTREE_FORM.vm_name, context.DEFAULT_VM_NAME)
+        self.assertEqual(wrapper.HOLD_START, stage_line(StageResult("hold", True, hold.HOLD_START, "")))
+        self.assertEqual(wrapper.HOLD_END, stage_line(StageResult("hold", True, hold.HOLD_END, "")))
+        self.assertEqual(wrapper.ACCEPTANCE_BRIDGE_ADDRESS, services.ACCEPTANCE_BRIDGE_ADDRESS)
+        self.assertEqual(wrapper.ACCEPTANCE_SINK_PORT, services.ACCEPTANCE_SINK_PORT)
+        self.assertEqual(wrapper.ACCEPTANCE_STANDIN_PORT, services.ACCEPTANCE_STANDIN_PORT)
 
     def test_standalone_imports_and_definitions(self) -> None:
         tree = ast.parse(Path(wrapper.__file__).read_text())

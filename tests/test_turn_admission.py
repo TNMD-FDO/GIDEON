@@ -5,9 +5,11 @@ import unittest
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import fields
+from unittest.mock import patch
 
 from test_turn_frozen import frozen_evidence_fixture
 
+from gideon.turn import research
 from gideon.turn.admission import (
     _GENERATION_NAME_LIMIT,
     _KB_IDS_LIMIT,
@@ -21,6 +23,7 @@ from gideon.turn.config import RETRIEVAL_CONFIG
 from gideon.turn.history import HistoryEntry
 from gideon.turn.research import (
     ANALYSIS_REPAIR,
+    INSTRUCTION,
     RELEASE_UNIT,
     RELEASE_UNITS,
     REPAIR_THINKING,
@@ -158,7 +161,7 @@ class Admission(unittest.TestCase):
             ({**body, "stop_after": "generate"}, "stage_not_built", "stop_after"),
             ({**body, "stop_after": "retrieve", "evidence": []}, "invalid_request", "evidence"),
             ({**body, "evidence": []}, "invalid_request", "evidence"),
-            (body, "kb_ids_not_built", "kb_ids"),
+            ({**body, "evidence": frozen_evidence_fixture()}, "invalid_request", "evidence"),
         ):
             with self.subTest(request_fields=request_fields):
                 request = _request(request_fields)
@@ -166,9 +169,11 @@ class Admission(unittest.TestCase):
                 with self.assert_refused(state, word):
                     settle(read_evidence(request), reranker=True)
 
-        request = _request({**body, "stop_after": "retrieve"})
-        self.assertEqual(claim(request, (IDENTITY,), IDENTITY), "eval")
-        self.assertEqual(settle(read_evidence(request), reranker=True).retrieval_config, RETRIEVAL_CONFIG)
+        for admitted in (body, {**body, "stop_after": "retrieve"}):
+            with self.subTest(request_fields=admitted):
+                request = _request(admitted)
+                self.assertEqual(claim(request, (IDENTITY,), IDENTITY), "eval")
+                self.assertEqual(settle(read_evidence(request), reranker=True).retrieval_config, RETRIEVAL_CONFIG)
 
     def test_eval_request_without_a_stop_stage_settles_to_the_release_config(self) -> None:
         request = _request(MESSAGE)
@@ -325,6 +330,39 @@ class Admission(unittest.TestCase):
                 self.assertEqual(settled.retrieval_config, RETRIEVAL_CONFIG)
                 self.assertEqual(settled.research_config, {**RESEARCH_CONFIG, **overrides})
                 self.assertEqual(request.overrides, overrides)
+
+    def test_instruction_settles_in_research_for_live_and_frozen_eval_turns(self) -> None:
+        """Admit the instruction override independently of retrieval."""
+        candidate = "legal-instruction-fictitious@1"
+        with patch.object(research, "INSTRUCTION_IDS", (*research.INSTRUCTION_IDS, candidate)):
+            for body in (MESSAGE, {**MESSAGE, "evidence": frozen_evidence_fixture()}):
+                for version_id in research.INSTRUCTION_IDS:
+                    with self.subTest(frozen="evidence" in body, version_id=version_id):
+                        overrides = {INSTRUCTION: version_id}
+                        request = _request({**body, "overrides": overrides})
+                        self.assertEqual(claim(request, (IDENTITY,), IDENTITY), "eval")
+                        settled = settle(read_evidence(request), reranker=True)
+                        self.assertEqual(settled.retrieval_config, RETRIEVAL_CONFIG)
+                        self.assertEqual(settled.research_config, {**RESEARCH_CONFIG, **overrides})
+                        self.assertEqual(request.overrides, overrides)
+
+    def test_user_claim_cannot_override_instruction(self) -> None:
+        """Reserve the instruction override for the eval identity."""
+        request = _request({**MESSAGE, "overrides": {INSTRUCTION: RESEARCH_CONFIG[INSTRUCTION]}})
+        with self.assert_refused("eval_only_field", "overrides"):
+            claim(request, ("reader@example.invalid",), IDENTITY)
+
+    def test_instruction_refuses_unregistered_ids_non_strings_and_retrieve_under_its_key(self) -> None:
+        """Name the instruction in the override refusal."""
+        values: tuple[object, ...] = (None, True, 1, [], "legal-instruction-fictitious@1")
+        invalid = [{**MESSAGE, "overrides": {INSTRUCTION: value}} for value in values]
+        invalid.append({**MESSAGE, "stop_after": "retrieve", "overrides": {INSTRUCTION: RESEARCH_CONFIG[INSTRUCTION]}})
+        for body in invalid:
+            with self.subTest(body=body):
+                request = _request(body)
+                self.assertEqual(claim(request, (IDENTITY,), IDENTITY), "eval")
+                with self.assert_refused("override_invalid", "instruction"):
+                    settle(request, reranker=True)
 
     def test_release_unit_is_admitted_for_eval_with_live_or_frozen_evidence(self) -> None:
         for body in (MESSAGE, {**MESSAGE, "evidence": frozen_evidence_fixture()}):

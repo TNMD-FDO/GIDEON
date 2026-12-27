@@ -12,12 +12,12 @@ from typing import Final, Literal
 
 from gideon.turn import partynames
 from gideon.turn.events import insert_at_offsets
-from gideon.turn.notice import UNPINCITEABLE_LINE
+from gideon.turn.notice import MATTER_DOCUMENT, UNPINCITEABLE_LINE
 from gideon.turn.scope import STATE_NAMES
 from gideon.turn.tier import AuthorityTier
 
 # Bump when rendered citation text, the section forms, or the choice of full and short forms changes.
-CITATION_FORMAT: Final = 17
+CITATION_FORMAT: Final = 18
 
 SECTION_LABELS: Final[Mapping[str, str]] = MappingProxyType({
     "syllabus": "(syllabus — not the opinion of the Court)",
@@ -33,6 +33,7 @@ SECTION_LABELS: Final[Mapping[str, str]] = MappingProxyType({
     "order": "(order)",
     "unknown": "(section not identified)",
 })
+UPLOAD_SECTION_TYPES: Final = frozenset({"heading", "body", "table", "caption", "footnote", "unknown"})
 LABELLED_SECTIONS: Final = frozenset({
     "concurrence", "dissent", "concurrence_dissent", "plurality", "syllabus", "headmatter",
 })
@@ -67,7 +68,7 @@ STATUS_BADGES: Final[Mapping[str, str]] = MappingProxyType({
 })
 _TIER_BADGES: Final[Mapping[str, str]] = MappingProxyType({"persuasive": "[persuasive]"})
 BADGE_KEYS: Final = frozenset(_TIER_BADGES) | frozenset(status for status, badge in STATUS_BADGES.items() if badge)
-_RESERVED_TIERS: Final = frozenset({"authority", "matter"})
+_RESERVED_TIERS: Final = frozenset({"authority"})
 SIGNAL_WORDS: Final[Mapping[str, str]] = MappingProxyType({
     "overruled": "overruled",
     "abrogated": "abrogated",
@@ -925,7 +926,15 @@ def _section_label(hit: CitationHit) -> str:
     return _writing_section_label(*writing_attribution(hit), writing_form(hit))
 
 
+def matter_name(name: str) -> str:
+    """Keep a file name distinct from citation markers, badges, and heading separators."""
+
+    return " ".join(name.translate(str.maketrans("[]|", "()/")).split())
+
+
 def _badges(hit: CitationHit) -> dict[str, str]:
+    if hit.authority_tier == "matter":
+        return {}
     status_badge = STATUS_BADGES.get(hit.precedential)
     if status_badge is None:
         raise ValueError("unsupported citation publication status")
@@ -988,6 +997,17 @@ def build_citation_parts(
 
     if hit.authority_tier in _RESERVED_TIERS:
         raise ValueError("reserved citation authority tier")
+    if hit.authority_tier == "matter":
+        if hit.section_type not in UPLOAD_SECTION_TYPES:
+            raise ValueError("unsupported citation section type")
+        return CitationParts(
+            lead=hit.case_name or MATTER_DOCUMENT,
+            line=None,
+            risk=None,
+            section="[matter]",
+            badges=MappingProxyType({}),
+            marker=f"[{hit.number}]",
+        )
     badges = _badges(hit)
 
     name = hit.case_name
@@ -1567,7 +1587,10 @@ class CitationRenderer:
             self._risk_counts[risk] += 1
         self._sections[hit.section_type] += 1
         self._badge_counts.update(_badges(hit).keys())
-        if hit.section_type == "footnote" and _bounded_footnote_label(hit.footnote_label) is None:
+        if (
+            hit.section_type == "footnote" and hit.authority_tier != "matter"
+            and _bounded_footnote_label(hit.footnote_label) is None
+        ):
             self._footnotes_unnumbered += 1
         pincite = use.pincite
         cite = shown_cite(hit)

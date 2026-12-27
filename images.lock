@@ -28,8 +28,8 @@ images:
   # engine has come up healthy on the box under the new image and after
   # `engine verify` passes; an engine-image change requires that check.
   vllm-openai:
-    source: docker.io/vllm/vllm-openai:v0.33.0
-    digest: sha256:d825baf9ce4b1b6bfc5ecc7b79880c7e6748c65a72d697ce3d47607aafa84c6e
+    source: docker.io/vllm/vllm-openai:v0.36.0
+    digest: sha256:690e6f539ad5745f0637f6eb0aff180733778e80c3a15fbed66952b131456aa2
   # General's metasearch:
   # SearXNG's published image, run as shipped, resolved on the box with
   # `skopeo inspect` on 2026-11-16 — a three-platform index (amd64, arm64,

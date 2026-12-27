@@ -228,6 +228,9 @@ SYSTEMCTL_ACTIVE_RETENTION_SWEEP = ("systemctl", "is-active", "gideon-retention-
 SYSTEMCTL_LINK_ANNOUNCEMENTS_SYNC = ("systemctl", "link", f"{RENDERED}/systemd/gideon-announcements-sync.service")
 SYSTEMCTL_ENABLE_ANNOUNCEMENTS_SYNC = ("systemctl", "enable", "--now", f"{RENDERED}/systemd/gideon-announcements-sync.timer")
 SYSTEMCTL_ACTIVE_ANNOUNCEMENTS_SYNC = ("systemctl", "is-active", "gideon-announcements-sync.timer")
+SYSTEMCTL_LINK_ATTENTION_COUNT = ("systemctl", "link", f"{RENDERED}/systemd/gideon-attention-count.service")
+SYSTEMCTL_ENABLE_ATTENTION_COUNT = ("systemctl", "enable", "--now", f"{RENDERED}/systemd/gideon-attention-count.timer")
+SYSTEMCTL_ACTIVE_ATTENTION_COUNT = ("systemctl", "is-active", "gideon-attention-count.timer")
 TIMER_STARTS = (
     (SYSTEMCTL_ENABLE, SYSTEMCTL_ACTIVE),
     (SYSTEMCTL_ENABLE_BACKUP, SYSTEMCTL_ACTIVE_BACKUP),
@@ -240,6 +243,7 @@ TIMER_STARTS = (
     (SYSTEMCTL_ENABLE_UPSTREAM_WATCH, SYSTEMCTL_ACTIVE_UPSTREAM_WATCH),
     (SYSTEMCTL_ENABLE_RETENTION_SWEEP, SYSTEMCTL_ACTIVE_RETENTION_SWEEP),
     (SYSTEMCTL_ENABLE_ANNOUNCEMENTS_SYNC, SYSTEMCTL_ACTIVE_ANNOUNCEMENTS_SYNC),
+    (SYSTEMCTL_ENABLE_ATTENTION_COUNT, SYSTEMCTL_ACTIVE_ATTENTION_COUNT),
 )
 
 
@@ -770,6 +774,9 @@ def healthy_commands(
         SYSTEMCTL_LINK_ANNOUNCEMENTS_SYNC: done(SYSTEMCTL_LINK_ANNOUNCEMENTS_SYNC),
         SYSTEMCTL_ENABLE_ANNOUNCEMENTS_SYNC: done(SYSTEMCTL_ENABLE_ANNOUNCEMENTS_SYNC),
         SYSTEMCTL_ACTIVE_ANNOUNCEMENTS_SYNC: done(SYSTEMCTL_ACTIVE_ANNOUNCEMENTS_SYNC, stdout="active\n"),
+        SYSTEMCTL_LINK_ATTENTION_COUNT: done(SYSTEMCTL_LINK_ATTENTION_COUNT),
+        SYSTEMCTL_ENABLE_ATTENTION_COUNT: done(SYSTEMCTL_ENABLE_ATTENTION_COUNT),
+        SYSTEMCTL_ACTIVE_ATTENTION_COUNT: done(SYSTEMCTL_ACTIVE_ATTENTION_COUNT, stdout="active\n"),
         PS: done(PS, stdout=running_rows(render_inputs=render_inputs)),
         INTEGRATION_READ: done(INTEGRATION_READ),
         PROJECT_READ: done(PROJECT_READ),
@@ -3636,7 +3643,7 @@ class NewStages(unittest.TestCase):
             "openwebui, gideon; applied migrations: 0001_audit_log",
             out,
         )
-        self.assertIn(f"gideon_retention, {stores.OWUI_READER_ROLE}; created databases:", out)
+        self.assertIn(f"gideon_retention, gideon_owners, {stores.OWUI_READER_ROLE}; created databases:", out)
 
     def test_store_tier_wait_uses_the_release_bound(self) -> None:
         rows = [json.loads(line) for line in running_rows().splitlines()]

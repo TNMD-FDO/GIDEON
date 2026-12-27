@@ -423,6 +423,471 @@
       }
     ]
   },
+  "invented-report.pdf": {
+    "end": "success",
+    "encrypted": false,
+    "repaired": false,
+    "pages": [
+      {
+        "class": "typed",
+        "content": [
+          "Bellhaven",
+          "Fruit",
+          "Exchange",
+          "Orchard",
+          "delivery",
+          "report",
+          "1.",
+          "Spring",
+          "arrivals",
+          "The",
+          "valley",
+          "depot",
+          "received",
+          "fresh",
+          "fruit",
+          "from",
+          "fifteen",
+          "orchards",
+          "this",
+          "spring.",
+          "Clerks",
+          "recorded",
+          "each",
+          "load",
+          "before",
+          "sorting",
+          "the",
+          "fruit",
+          "for",
+          "market.",
+          "Table",
+          "1.",
+          "Crates",
+          "delivered",
+          "by",
+          "grower",
+          "Orchard",
+          "Crates",
+          "Windfall",
+          "37",
+          "Honeysuckle",
+          "62",
+          "Mossbank",
+          "15",
+          "Lark",
+          "..........................................................",
+          "49",
+          "Littleford",
+          "83",
+          "Brookfield",
+          "21",
+          "Bramble",
+          "56",
+          "Greengate",
+          "74",
+          "Foxglove",
+          "18",
+          "Spring",
+          "bulletin"
+        ],
+        "annotation": [],
+        "ink": true,
+        "warned": false,
+        "cause": null,
+        "rows": [
+          [
+            "Orchard",
+            "Crates"
+          ],
+          [
+            "Windfall",
+            "37"
+          ],
+          [
+            "Honeysuckle",
+            "62"
+          ],
+          [
+            "Mossbank",
+            "15"
+          ],
+          [
+            "Lark ..........................................................",
+            "49"
+          ],
+          [
+            "Littleford",
+            "83"
+          ],
+          [
+            "Brookfield",
+            "21"
+          ],
+          [
+            "Bramble",
+            "56"
+          ],
+          [
+            "Greengate",
+            "74"
+          ],
+          [
+            "Foxglove",
+            "18"
+          ]
+        ]
+      },
+      {
+        "class": "typed",
+        "content": [
+          "Bellhaven",
+          "Fruit",
+          "Exchange",
+          "Orchard",
+          "Crates",
+          "Rosehill",
+          "42",
+          "Sunbrook",
+          "65",
+          "Stonefield",
+          "29",
+          "Whitethorn",
+          "91",
+          "Dawnridge",
+          "53",
+          "Elmstead",
+          "86",
+          "2.",
+          "Inspection",
+          "notes",
+          "Inspectors",
+          "weighed",
+          "a",
+          "sample",
+          "from",
+          "each",
+          "truck",
+          "before",
+          "unloading.",
+          "[1]",
+          "The",
+          "packing",
+          "crew",
+          "set",
+          "aside",
+          "bruised",
+          "fruit",
+          "for",
+          "the",
+          "cider",
+          "press.",
+          "[2]",
+          "[1]",
+          "The",
+          "sample",
+          "came",
+          "from",
+          "the",
+          "uppermost",
+          "crate.",
+          "[2]",
+          "The",
+          "counts",
+          "include",
+          "fruit",
+          "sent",
+          "for",
+          "pressing.",
+          "Spring",
+          "bulletin"
+        ],
+        "annotation": [],
+        "ink": true,
+        "warned": false,
+        "cause": null,
+        "rows": [
+          [
+            "Orchard",
+            "Crates"
+          ],
+          [
+            "Rosehill",
+            "42"
+          ],
+          [
+            "Sunbrook",
+            "65"
+          ],
+          [
+            "Stonefield",
+            "29"
+          ],
+          [
+            "Whitethorn",
+            "91"
+          ],
+          [
+            "Dawnridge",
+            "53"
+          ],
+          [
+            "Elmstead",
+            "86"
+          ]
+        ]
+      }
+    ],
+    "sections": [
+      "body",
+      "unknown",
+      "body",
+      "table",
+      "unknown",
+      "table",
+      "body",
+      "unknown"
+    ]
+  },
+  "report-no-margins.pdf": {
+    "end": "success",
+    "encrypted": false,
+    "repaired": false,
+    "pages": [
+      {
+        "class": "typed",
+        "content": [
+          "Orchard",
+          "delivery",
+          "report",
+          "1.",
+          "Spring",
+          "arrivals",
+          "The",
+          "valley",
+          "depot",
+          "received",
+          "fresh",
+          "fruit",
+          "from",
+          "fifteen",
+          "orchards",
+          "this",
+          "spring.",
+          "Clerks",
+          "recorded",
+          "each",
+          "load",
+          "before",
+          "sorting",
+          "the",
+          "fruit",
+          "for",
+          "market.",
+          "Table",
+          "1.",
+          "Crates",
+          "delivered",
+          "by",
+          "grower",
+          "Orchard",
+          "Crates",
+          "Windfall",
+          "37",
+          "Honeysuckle",
+          "62",
+          "Mossbank",
+          "15",
+          "Lark",
+          "..........................................................",
+          "49",
+          "Littleford",
+          "83",
+          "Brookfield",
+          "21",
+          "Bramble",
+          "56",
+          "Greengate",
+          "74",
+          "Foxglove",
+          "18"
+        ],
+        "annotation": [],
+        "ink": true,
+        "warned": false,
+        "cause": null,
+        "rows": [
+          [
+            "Orchard",
+            "Crates"
+          ],
+          [
+            "Windfall",
+            "37"
+          ],
+          [
+            "Honeysuckle",
+            "62"
+          ],
+          [
+            "Mossbank",
+            "15"
+          ],
+          [
+            "Lark ..........................................................",
+            "49"
+          ],
+          [
+            "Littleford",
+            "83"
+          ],
+          [
+            "Brookfield",
+            "21"
+          ],
+          [
+            "Bramble",
+            "56"
+          ],
+          [
+            "Greengate",
+            "74"
+          ],
+          [
+            "Foxglove",
+            "18"
+          ]
+        ]
+      },
+      {
+        "class": "typed",
+        "content": [
+          "Orchard",
+          "Crates",
+          "Rosehill",
+          "42",
+          "Sunbrook",
+          "65",
+          "Stonefield",
+          "29",
+          "Whitethorn",
+          "91",
+          "Dawnridge",
+          "53",
+          "Elmstead",
+          "86",
+          "2.",
+          "Inspection",
+          "notes",
+          "Inspectors",
+          "weighed",
+          "a",
+          "sample",
+          "from",
+          "each",
+          "truck",
+          "before",
+          "unloading.",
+          "[1]",
+          "The",
+          "packing",
+          "crew",
+          "set",
+          "aside",
+          "bruised",
+          "fruit",
+          "for",
+          "the",
+          "cider",
+          "press.",
+          "[2]",
+          "[1]",
+          "The",
+          "sample",
+          "came",
+          "from",
+          "the",
+          "uppermost",
+          "crate.",
+          "[2]",
+          "The",
+          "counts",
+          "include",
+          "fruit",
+          "sent",
+          "for",
+          "pressing."
+        ],
+        "annotation": [],
+        "ink": true,
+        "warned": false,
+        "cause": null,
+        "rows": [
+          [
+            "Orchard",
+            "Crates"
+          ],
+          [
+            "Rosehill",
+            "42"
+          ],
+          [
+            "Sunbrook",
+            "65"
+          ],
+          [
+            "Stonefield",
+            "29"
+          ],
+          [
+            "Whitethorn",
+            "91"
+          ],
+          [
+            "Dawnridge",
+            "53"
+          ],
+          [
+            "Elmstead",
+            "86"
+          ]
+        ]
+      }
+    ],
+    "sections": [
+      "unknown",
+      "body",
+      "table",
+      "body"
+    ]
+  },
+  "table-header-image.pdf": {
+    "end": "success",
+    "encrypted": false,
+    "repaired": false,
+    "pages": [
+      {
+        "class": "typed",
+        "content": [
+          "Nursery",
+          "Saplings",
+          "Oakmere",
+          "25",
+          "Pinecroft",
+          "43",
+          "Fernwood",
+          "19"
+        ],
+        "annotation": [],
+        "ink": true,
+        "warned": false,
+        "cause": null
+      }
+    ],
+    "sections": [
+      "unknown"
+    ]
+  },
   "password.pdf": {
     "end": "encrypted"
   },

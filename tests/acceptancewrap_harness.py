@@ -1,4 +1,4 @@
-"""Shared signed-tag and stand-in tools for the acceptance wrapper tests."""
+"""Shared signed tags, worktree commits and stand-in tools for the acceptance wrapper tests."""
 
 import errno
 import fcntl
@@ -16,7 +16,7 @@ from collections.abc import Callable
 from contextlib import redirect_stderr, redirect_stdout, suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any, BinaryIO, TextIO
 
 from test_siblingtree import _TagFixture
 
@@ -45,6 +45,7 @@ import signal
 import stat
 import subprocess
 import sys
+import threading
 
 control = json.loads((BASE / "control.json").read_text())
 out = Path(sys.argv[sys.argv.index("--out") + 1])
@@ -52,8 +53,10 @@ sweep = out.name.endswith("-sweep")
 mode = control["sweep_mode"] if sweep else control["mode"]
 signal.alarm(12)
 
+source = Path(sys.argv[sys.argv.index("--source") + 1]) if "--source" in sys.argv else Path.cwd()
+
 def git(*words):
-    result = subprocess.run(["/usr/bin/git", "-c", "maintenance.auto=false", *words],
+    result = subprocess.run(["/usr/bin/git", "-C", str(source), "-c", "maintenance.auto=false", *words],
                             text=True, capture_output=True, check=False)
     if result.returncode:
         raise SystemExit(result.returncode)
@@ -83,24 +86,33 @@ if lock_fd is not None:
         raise SystemExit(result.returncode)
     grandchild = result.returncode == 1
 
-entries = {}
-for path in (Path.cwd(), *Path.cwd().rglob("*")):
-    info = path.lstat()
-    entries[str(path.relative_to(Path.cwd()))] = [
-        info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode), stat.S_ISREG(info.st_mode), stat.S_ISDIR(info.st_mode),
-    ]
-tracked = git("ls-files", "-z").split("\0")[:-1]
 observation = {
     "pid": os.getpid(), "argv": sys.argv[1:], "cwd": os.getcwd(), "env": dict(os.environ),
+    "lock": lock_fd is not None, "grandchild_lock": grandchild,
     "stdin": sys.stdin.read(), "refs": git("for-each-ref", "--format=%(refname)").splitlines(),
-    "remote": git("remote"), "head": Path(".git/HEAD").read_text().strip(),
-    "tracked": tracked, "entries": entries,
-    "tracked_contents": {name: hashlib.sha256(Path(name).read_bytes()).hexdigest() for name in tracked},
-    "example": Path("example").read_text(), "lock": lock_fd is not None, "grandchild_lock": grandchild,
     "flags": [sys.dont_write_bytecode, sys.flags.no_user_site, sys.stdout.write_through],
     "initial_sigint": signal.getsignal(signal.SIGINT) == signal.default_int_handler,
     "image": hashlib.sha256(Path(control["image"]).read_bytes()).hexdigest(),
 }
+if "--source" in sys.argv:
+    observation.update({
+        "commits": git("rev-list", "--all").splitlines(),
+        "bare": git("rev-parse", "--is-bare-repository").strip(),
+    })
+else:
+    entries = {}
+    for path in (Path.cwd(), *Path.cwd().rglob("*")):
+        info = path.lstat()
+        entries[str(path.relative_to(Path.cwd()))] = [
+            info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode), stat.S_ISREG(info.st_mode), stat.S_ISDIR(info.st_mode),
+        ]
+    tracked = git("ls-files", "-z").split("\0")[:-1]
+    observation.update({
+        "remote": git("remote"), "head": Path(".git/HEAD").read_text().strip(),
+        "tracked": tracked, "entries": entries,
+        "tracked_contents": {name: hashlib.sha256(Path(name).read_bytes()).hexdigest() for name in tracked},
+        "example": Path("example").read_text(),
+    })
 (BASE / "observations" / out.name).write_text(json.dumps(observation))
 
 def interrupt(signum, frame):
@@ -144,7 +156,20 @@ if control.get("publication_failure"):
 
 try:
     print("fictitious boot row")
-    if mode == "teardown":
+    if mode in ("hold", "before-hold", "after-hold"):
+        if mode == "before-hold":
+            gate("main-gate")
+        seconds = int(sys.argv[sys.argv.index("--hold") + 1])
+        try:
+            print(control["hold_start"] + " example-vm")
+            threading.Event().wait(seconds)
+        except KeyboardInterrupt:
+            print(control["hold_end"] + " by caller")
+        else:
+            print(control["hold_end"] + " at the bound")
+        if mode == "after-hold":
+            gate("main-gate")
+    elif mode == "teardown":
         try:
             pass
         finally:
@@ -229,8 +254,9 @@ class _AcceptanceFixture(_TagFixture):
         for name in ("main-gate", "sweep-gate"):
             os.mkfifo(self.base / name, 0o600)
         (self.base / "fetch-image").write_bytes(TAG_IMAGE)
+        self.ss = self.base / "ss"
         self.wget, self.virsh, self.ufw = (self.base / name for name in ("wget", "virsh", "ufw"))
-        for path in (self.wget, self.virsh, self.ufw):
+        for path in (self.wget, self.virsh, self.ufw, self.ss):
             path.write_text("#!/usr/bin/python3\n" + HOST_TOOL.format(base=str(self.base)))
             path.chmod(0o755)
         self.write_pin(self.release, OLD_DIGEST)
@@ -271,7 +297,7 @@ class _AcceptanceFixture(_TagFixture):
 
     def run_tool(self, argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         self.calls.append((argv, kwargs.copy()))
-        self.assertIn(argv[0], ("/usr/bin/git", str(self.wget), str(self.virsh), str(self.ufw)))
+        self.assertIn(argv[0], ("/usr/bin/git", str(self.wget), str(self.virsh), str(self.ufw), str(self.ss)))
         if argv[0] == "/usr/bin/git" and os.getuid() != 0:
             for name in ("user", "group", "extra_groups"):
                 kwargs.pop(name, None)
@@ -389,7 +415,9 @@ class _AcceptanceFixture(_TagFixture):
             fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
         self.assertTrue(all(child.poll() is not None for child in self.children))
 
-    def built_process(self, *words: str, env: dict[str, str] | None = None) -> subprocess.Popen[str]:
+    def built_process(
+        self, *words: str, env: dict[str, str] | None = None, stdin: BinaryIO | None = None,
+    ) -> subprocess.Popen[str]:
         self.sequence += 1
         spec = next(spec for spec in devwrappers.WRAPPERS if spec.grammar == "acceptance")
         text = devwrappers.wrapper_text(spec)
@@ -408,7 +436,7 @@ raise SystemExit(acceptance(sys.argv[1:], release_copy=Path({str(self.release)!r
     getcwd=lambda: {str(self.primary)!r}, environ={{"SUDO_UID": {str(self.caller.uid)!r}}},
     getpwuid=lambda uid: pwd.struct_passwd(({self.caller.name!r}, "x", uid, {self.caller.gid},
                                          "", {str(self.caller.home)!r}, "/bin/sh")),
-    run=fixture_run, now=lambda: datetime.fromisoformat({self.stamp(self.sequence).isoformat()!r}),
+    ss=Path({str(self.ss)!r}), run=fixture_run, now=lambda: datetime.fromisoformat({self.stamp(self.sequence).isoformat()!r}),
     image_dir=Path({str(self.image_dir)!r}), site_path=Path({str(self.site)!r}),
     wget=Path({str(self.wget)!r}), virsh=Path({str(self.virsh)!r}), ufw=Path({str(self.ufw)!r}),
     harness_root=Path({str(self.harness_root)!r}), python=Path({sys.executable!r}),
@@ -416,7 +444,7 @@ raise SystemExit(acceptance(sys.argv[1:], release_copy=Path({str(self.release)!r
 """
         script = self.base / "gideon-dev-acceptance"
         script.write_text(text.removesuffix(closing) + launcher)
-        process = subprocess.Popen([sys.executable, "-I", str(script), *words], cwd=self.primary, env=env,
+        process = subprocess.Popen([sys.executable, "-I", str(script), *words], cwd=self.primary, env=env, stdin=stdin,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
 
         def cleanup() -> None:
@@ -433,3 +461,87 @@ raise SystemExit(acceptance(sys.argv[1:], release_copy=Path({str(self.release)!r
 
         self.addCleanup(cleanup)
         return process
+
+
+class _WorktreeFixture(_AcceptanceFixture):
+    """The installed copy drives a parentless snapshot from a registered worktree."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.current = self.base / "current"
+        self.current.symlink_to(self.release, target_is_directory=True)
+        entry = self.release / "tools/acceptance/__main__.py"
+        entry.parent.mkdir(parents=True)
+        entry.write_bytes((self.primary / "tools/acceptance/__main__.py").read_bytes())
+        self.configure(mode="hold", hold_start=wrapper.HOLD_START, hold_end=wrapper.HOLD_END)
+        self.bundle_directories: list[Path] = []
+        self.mark = self.home / "release"
+        self.ref_name = "example-1"
+        self.ref = f"refs/worktree/{self.ref_name}"
+        self.words = ("--worktree", str(self.worktree), "--ref", self.ref_name)
+        self.key = self.foreign_key.with_suffix(".pub").read_text().split()[1]
+        self.comment = "comment-only-for-this-session"
+        self.public_key = f"ssh-ed25519 {self.key} {self.comment}\n".encode()
+        product = self.worktree / "gideon/__main__.py"
+        product.parent.mkdir(exist_ok=True)
+        product.write_text("print('fictitious product')\n")
+        self.tree_git("read-tree", "--empty")
+        self.tree_git("add", "gideon/__main__.py")
+        self.tree = self.tree_git("write-tree")
+        self.snapshot = self.commit_tree(self.tree)
+        self.point_at(self.snapshot)
+
+    def run_tool(self, argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if argv[1:3] == ["bundle", "create"]:
+            self.bundle_directories.append(Path(kwargs["cwd"]).resolve(strict=True))
+        return super().run_tool(argv, **kwargs)
+
+    def leave_mark(self, run_id: str) -> None:
+        fd = os.open(self.mark, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as stream:
+            stream.write(run_id + "\n")
+
+    def tree_git(self, *words: str) -> str:
+        return self.primary_git("-C", str(self.worktree), "-c", f"safe.directory={self.worktree}", *words).strip()
+
+    def point_at(self, oid: str) -> None:
+        self.tree_git("update-ref", self.ref, oid)
+        self.hand_back_primary()
+
+    def commit_tree(self, tree: str, *, parent: str | None = None) -> str:
+        parents = ("-p", parent) if parent else ()
+        return self.tree_git("commit-tree", tree, *parents, "-m", "fictitious session")
+
+    def unsafe_commit(self, kind: str) -> str:
+        if kind == "parent":
+            return self.commit_tree(self.tree, parent=self.snapshot)
+        if kind == "tag":
+            return self.primary_git("rev-parse", f"refs/tags/{self.tag}").strip()
+        if kind == "missing":
+            return self.commit_tree(self.primary_git("rev-parse", "HEAD^{tree}").strip())
+        if kind == "link":
+            (self.worktree / "link").symlink_to("gideon/__main__.py")
+            self.tree_git("add", "link")
+        elif kind == "gitlink":
+            self.tree_git("update-index", "--add", "--cacheinfo", f"160000,{self.snapshot},nested")
+        elif kind == ".git":
+            # The normal index refuses this name. Build the raw tree directly.
+            blob = self.tree_git("rev-parse", f"{self.snapshot}:gideon/__main__.py")
+            tree = self.tree_git("rev-parse", f"{self.snapshot}:gideon")
+            listing = f"100644 blob {blob}\t.git\n040000 tree {tree}\tgideon\n"
+            result = subprocess.run(
+                ["git", "-c", f"safe.directory={self.worktree}", "mktree"], cwd=self.worktree,
+                text=True, input=listing, capture_output=True, check=False, timeout=5,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return self.commit_tree(result.stdout.strip())
+        else:
+            raise AssertionError(kind)
+        return self.commit_tree(self.tree_git("write-tree"))
+
+    def worktree_id(self, *, next_run: bool = False) -> str:
+        stamp = self.stamp(self.sequence + int(next_run)).strftime("%Y%m%dT%H%M%SZ")
+        return f"{self.worktree.name}-worktree-{stamp}"
+
+    def options(self) -> dict[str, Any]:
+        return {**super().options(), "stdin": io.BytesIO(self.public_key), "release_copy": self.current, "ss": self.ss}

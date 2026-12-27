@@ -195,6 +195,22 @@ def render_pipe(
     return asyncio.run(turn()), sources
 
 
+def door_for_look(case: dict[str, Any]) -> lastmile.DoorReading:
+    """Read the noted answer's parts and build its chips from the passages as sent."""
+    answer = case["answer"]
+    passages = tuple(research_door.Passage(
+        passage["number"], passage["chunk_id"], passage["payload"]["doc_id"], passage["document"],
+        name=passage["name"], citation=passage["citation"], bare_citation=passage["bare_citation"],
+        badges=tuple(passage["badges"]), risk_parenthetical=passage["risk_parenthetical"],
+    ) for passage in case["passages"])
+    return lastmile.DoorReading(
+        mode="parts", form="noted", end=answer["end"], paragraphs=tuple(answer["text"].split("\n\n")),
+        parts={part["kind"]: part["text"] for part in answer["parts"]},
+        chips=tuple(map(lastmile._door_chip, passages)), lockfiles=("corpus-2099-04-01",),
+        support_level="thin", closing_sentence=None,
+    )
+
+
 class LastMile(unittest.TestCase):
     def assert_difference(
         self, door: lastmile.DoorReading, content: object, sources: object, kind: lastmile.Element, position: int = 1,
@@ -560,21 +576,40 @@ class LastMile(unittest.TestCase):
             text = pairs[name]["text"]
             self.assertEqual(lastmile._undo_link_escapes(text), text)
 
+    def test_stored_source_documents_match_the_door_and_expose_a_changed_character(self) -> None:
+        case = turn_fixture("answer-looks.json")["addresses"]
+        for name, pair in turn_fixture("source-escapes.json").items():
+            with self.subTest(case=name):
+                turn = case | {"passages": [pair["passage"]]}
+                door = door_for_look(turn)
+                content, sources = render_pipe(answer_look_frames(turn))
+                stored = lastmile.read_stored(content, sources)
+                source, = stored.sources
+                assert source is not None
+                self.assertEqual((source.chip,), door.chips)
+                self.assertIsNone(lastmile.compare(door, stored).difference)
+
+                entry, = sources
+                citation, passage, *panel = entry["document"]
+                changed = {**entry, "document": [citation, passage[:-1] + "!", *panel]}
+                self.assert_difference(door, content, [changed], "source", pair["passage"]["number"])
+
+    def test_an_address_stored_before_source_escaping_reads_as_typed(self) -> None:
+        case = turn_fixture("answer-looks.json")["addresses"]
+        with patch.object(PIPE, "_escape_links", side_effect=lambda text: text):
+            content, sources = render_pipe(answer_look_frames(case))
+        entry, = sources
+        passage, = case["passages"]
+        self.assertEqual(entry["document"][1], f"**Passage**\n\n{passage['document']}")
+        stored = lastmile.read_stored(content, sources)
+        source, = stored.sources
+        assert source is not None
+        self.assertEqual((source.chip,), door_for_look(case).chips)
+
     def test_addresses_read_as_the_same_baseline_in_both_modes(self) -> None:
         case = turn_fixture("answer-looks.json")["addresses"]
-        answer = case["answer"]
         frames = answer_look_frames(case)
-        passages = tuple(research_door.Passage(
-            passage["number"], passage["chunk_id"], passage["payload"]["doc_id"], passage["document"],
-            name=passage["name"], citation=passage["citation"], bare_citation=passage["bare_citation"],
-            badges=tuple(passage["badges"]), risk_parenthetical=passage["risk_parenthetical"],
-        ) for passage in case["passages"])
-        door = lastmile.DoorReading(
-            mode="parts", form="noted", end=answer["end"], paragraphs=tuple(answer["text"].split("\n\n")),
-            parts={part["kind"]: part["text"] for part in answer["parts"]},
-            chips=tuple(map(lastmile._door_chip, passages)), lockfiles=("corpus-2099-04-01",),
-            support_level="thin", closing_sentence=None,
-        )
+        door = door_for_look(case)
         for inline in (False, True):
             with self.subTest(look="inline" if inline else "cards"):
                 content, sources = render_pipe(frames, inline=inline)

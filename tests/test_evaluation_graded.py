@@ -25,6 +25,7 @@ from gideon.evaluation.evalset import LoadedSet
 from gideon.evaluation.record import ComparandRun, GradedRun, GradeRow
 from gideon.host import report
 from gideon.host.render.ci import CI_STACK, PRODUCTION_STACK
+from gideon.turn import research
 
 SLICE = "research-qa-synthesis"
 SPEC = slices.SLICE_RUNNERS[SLICE]
@@ -96,7 +97,7 @@ class ReadGrades(unittest.TestCase):
         self.assertAlmostEqual(reading.comparand.mean_case_value or 0, 5 / 3)
         self.assertEqual(reading.tested.valued_in_every_run, 3)
         self.assertEqual(reading.tested.config_hash, reading.comparand.config_hash)
-        self.assertEqual(reading.tested.label, "baseline shipped, thinking shipped")
+        self.assertEqual(reading.tested.label, "baseline shipped, thinking shipped, sampling shipped, instruction shipped")
         self.assertEqual(reading.tested.runs[0].engine_preemptions, 0)
         self.assertIsNone(reading.tested.runs[0].engine_in_flight_max)
 
@@ -245,6 +246,37 @@ class Checks(unittest.TestCase):
         problem = self._refusal([self.tested, odd], [bad_against], "outside the", f"Pass a recorded {SLICE} run.")
         self.assertIn(self.against.metrics.run_id, problem.problem)
 
+    def test_partial_run_rebuilds_registered_research_flags_and_labels_only_recorded_ids(self) -> None:
+        for key, ids in ((research.SAMPLING, research.SAMPLING_IDS), (research.INSTRUCTION, research.INSTRUCTION_IDS)):
+            for version in ids:
+                with self.subTest(key=key, version=version):
+                    run = _facts(self.tested, DOOR_KEY, turn_overrides={key: version})
+                    partial = replace(run, metrics=replace(run.metrics, partial=True))
+                    path = f"eval run --slice {SLICE} --generation {GENERATION} --stack {PRODUCTION_STACK} --{key} {version}"
+                    problem = self._refusal([partial], [self.against], "partial", report.command(path))
+                    self.assertEqual(problem.fix, f"Run {report.command(path)} and pair the fresh run.")
+                    reading = graded.pair(self.loaded, [run], [self.against])
+                    assert isinstance(reading, graded.Reading), reading
+                    sampling = version if key == research.SAMPLING else "shipped"
+                    instruction = version if key == research.INSTRUCTION else "shipped"
+                    self.assertEqual(reading.tested.label, (
+                        f"baseline shipped, thinking shipped, sampling {sampling}, instruction {instruction}"
+                    ))
+
+    def test_unregistered_research_ids_are_named_without_offering_an_unusable_command(self) -> None:
+        for key, version in (
+            (research.SAMPLING, "fictitious-sampling@1"), (research.INSTRUCTION, "legal-instruction-fictitious@1"),
+        ):
+            with self.subTest(key=key):
+                run = _facts(self.tested, DOOR_KEY, turn_overrides={key: version})
+                partial = replace(run, metrics=replace(run.metrics, partial=True))
+                fix = f"Pass a complete {SLICE} run with a recorded generation and reproducible arm."
+                problem = self._refusal([partial], [self.against], "partial", fix)
+                self.assertEqual(problem.fix, fix)
+                reading = graded.pair(self.loaded, [run], [self.against])
+                assert isinstance(reading, graded.Reading), reading
+                self.assertIn(f", {key} {version}", reading.tested.label)
+
     def test_partial_thinking_retry_reconstructs_the_arm_flags_once(self) -> None:
         baseline = "plan-off"
         retrieval = {**baselines.BASELINES[baseline], "abstention.floor": 0}
@@ -268,7 +300,7 @@ class Checks(unittest.TestCase):
                 reading = graded.pair(self.loaded, [tested], [against])
                 assert isinstance(reading, graded.Reading), reading
                 self.assertEqual(reading.tested.label, "baseline plan-off, overrides abstention.floor"
-                                 + research_qa_slice.thinking_budget_detail(budget))
+                                 + research_qa_slice.thinking_budget_detail(budget) + ", sampling shipped, instruction shipped")
 
     def test_within_arm_checks_precede_common_ground_checks(self) -> None:
         different_ground = replace(self.against, metrics=replace(self.against.metrics, generation_id="other-fictitious"))
@@ -386,6 +418,7 @@ class Boundaries(unittest.TestCase):
     def test_reading_imports_only_scoring_and_report_dependencies(self) -> None:
         names = imports(ast.parse(inspect.getsource(graded)))
         allowed = {
+            "gideon.turn.research",
             "gideon.evaluation.baselines", "gideon.evaluation.decision", "gideon.evaluation.judge",
             "gideon.evaluation.research_qa_slice", "gideon.evaluation.evalset.LoadedSet", "gideon.evaluation.evalset.select_cases",
             "gideon.evaluation.rankmetrics2.mean_figure", "gideon.evaluation.rankmetrics2.render_figure",

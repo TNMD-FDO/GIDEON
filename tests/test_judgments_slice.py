@@ -23,6 +23,7 @@ from test_evaluation_baselines import LABEL_CASES
 from test_evaluation_record import read_psql_set
 from test_evaluation_run import (
     EVALUATION,
+    LOCAL_RESEARCH_DETAIL,
     ROOT,
     EvalHost,
     _generation_row,
@@ -75,6 +76,7 @@ from gideon.host.render.ci import CI_ROOT, CI_STACK, PRODUCTION_STACK
 from gideon.host.render.engine import RERANK
 from gideon.turn import config as turn_config
 from gideon.turn.config import OverrideRefusal, effective_config
+from gideon.turn.plan import PLAN_INTENTS
 from gideon.turn.research import turn_hash
 from gideon.turn.states import State, TurnFailure
 from tools.exportboundary import absent_from_export
@@ -282,6 +284,7 @@ class Command(unittest.TestCase):
         self.assertIn("recall_at_50 mean 0.500000 count 2", stdout)
         self.assertIn("hole_at_10 mean 0.000000 count 3", stdout)
         self.assertEqual(_summary_line(stdout, "omission:"), RANKED_FILE_OMISSION)
+        self.assertNotIn("omission route ", stdout)
         self.assertEqual(
             _summary_line(stdout, "no relevant passage:"),
             "no relevant passage: judgments-002 judgments-003",
@@ -323,6 +326,7 @@ class Command(unittest.TestCase):
             [[list(_coordinate(index))] for index in (1, 2, 3)] + [[], [list(_coordinate(1))]],
         )
         self.assertEqual([metric["omission"] for metric in metrics], [None] * len(ids))
+        self.assertEqual([metric["route"] for metric in metrics], [None] * len(ids))
         for variable, expected in (
             ("generation_id", generation["gen_id"]),
             ("corpus_lockfile", generation["corpus_lockfile"]),
@@ -1151,7 +1155,7 @@ class ResearchRunner(unittest.TestCase):
                         (f"baseline {baseline}, " if baseline else "") + f"overrides {', '.join(sorted(explicit))}"
                     )
                     clause = f"{label}, plan {plan}"
-                    self.assertTrue(_summary_line(stdout, "preconditions: ok").endswith(f"probed, {clause}"), stdout)
+                    self.assertTrue(_summary_line(stdout, "preconditions: ok").endswith(f"probed, {clause}{LOCAL_RESEARCH_DETAIL}"), stdout)
                     self.assertTrue(_summary_line(stdout, "judged queries ").endswith(f"config hash {expected_hash}, {clause}"))
                     for index in range(len(self.ids)):
                         self.assertEqual(_binding(sql, f"result_{index}_verdict"), "pass")
@@ -1218,7 +1222,7 @@ class ResearchRunner(unittest.TestCase):
                         probe_reply, dict.fromkeys(self.ids, reply), stack_name=stack_name, baseline=baseline,
                     )
                 prepare_hash.assert_called_once_with(
-                    overrides, reranker=reranker, thinking_budget=None, sampling=None, reader=treeconfig.IN_PROCESS,
+                    overrides, reranker=reranker, thinking_budget=None, sampling=None, instruction=None, reader=treeconfig.IN_PROCESS,
                 )
                 self.assertEqual((code, stderr), (0, ""), stdout)
                 self.assertEqual(self.events, ["probe", *self.ids, "pool chunks", "pool manifest", "scoring manifest"])
@@ -1275,7 +1279,7 @@ class ResearchRunner(unittest.TestCase):
                     with patch.object(baselines, "expected_config_hash", wraps=baselines.expected_config_hash) as prepare_hash:
                         code, stdout, stderr = self._command(probe_reply, replies, stack_name=stack_name)
                     prepare_hash.assert_called_once_with(
-                        None, reranker=reranker, thinking_budget=None, sampling=None, reader=treeconfig.IN_PROCESS,
+                        None, reranker=reranker, thinking_budget=None, sampling=None, instruction=None, reader=treeconfig.IN_PROCESS,
                     )
                     self.assertEqual((code, stderr), (1, ""), stdout)
                     self.assertEqual(_summary_line(stdout, "failed turns:"), f"failed turns: {self.ids[-1]}")
@@ -1323,6 +1327,24 @@ class ResearchRunner(unittest.TestCase):
                 plan = (turn_overrides or {}).get("query_plan")
                 clause = "" if plan is None else f", plan {plan}"
                 self.assertEqual(head.partition(f", config hash {expected_hash}, ")[2], label + clause)
+
+    def test_measured_routes_follow_reply_provenance(self) -> None:
+        case_id = self.ids[0]
+        loaded = replace(self.loaded, slices={"judgments": (case_id,)})
+        for route in (*PLAN_INTENTS, None):
+            with self.subTest(route=route):
+                reply = turn_pool_reply()
+                reply["provenance"]["route"] = route
+                run = self._run(loaded, self.context, {case_id: envelope(reply, HTTPStatus.OK)})
+                self.assertTrue(run.verdict, run.report)
+                row, = run.results
+                self.assertIsNotNone(row.metrics["omission"])
+                self.assertEqual(row.metrics["route"], reply["provenance"]["route"])
+                label = route or omission.NO_ROUTE
+                self.assertEqual(
+                    _summary_line(run.report, f"omission route {label}:"),
+                    _summary_line(run.report, "omission all:").replace("omission all:", f"omission route {label}:"),
+                )
 
     def test_turn_and_file_share_figures_and_assessments_in_rank_order(self) -> None:
         first, second, unsigned = self.ids[:3]
@@ -1586,7 +1608,7 @@ class ResearchRunner(unittest.TestCase):
                          (False, 1, 1))
         lines = run.report.splitlines()
         all_line = lines.index(_summary_line(run.report, "omission all:"))
-        self.assertEqual(lines[all_line + 1:all_line + 7], [
+        self.assertEqual(lines[all_line + 1:all_line + 9 + len(PLAN_INTENTS)], [
             "omission unscoped: counted gold 2, out of scope 0, court unknown 0, absent from pool 0, "
             "absent from final set 0, within depth 0, beyond depth 0, under the floor 0, "
             "pool share 0.000000, final set share 0.000000",
@@ -1596,8 +1618,14 @@ class ResearchRunner(unittest.TestCase):
             "omission harvest: counted gold 1, out of scope 1, court unknown 0, absent from pool 0, "
             "absent from final set 0, within depth 0, beyond depth 0, under the floor 0, "
             "pool share 0.000000, final set share 0.000000",
+            *(omission.pooled_line(f"route {word}", ()) for word in PLAN_INTENTS),
+            lines[all_line].replace("omission all:", "omission route no-route:"),
             "omission abstained 1: counted gold 1, absent from pool 1, within depth 0, "
             f"beyond depth 0, under the floor 0, ids {stopped}",
+            "omission route turns: " + ", ".join([
+                *(f"{word} answered 0 abstained 0" for word in PLAN_INTENTS),
+                "no-route answered 4 abstained 1",
+            ]),
             f"omission out-of-corpus scope: {harvest}",
             f"omission harvest with no relevant gold: {empty_harvest}",
         ])
@@ -1642,6 +1670,7 @@ class ResearchRunner(unittest.TestCase):
         self.assertEqual(row.verdict, "fail")
         self.assertEqual(row.metrics["foreign_ranked"], sum(entry[0] == foreign_source for entry in self.ranked))
         self.assertIsNone(row.metrics["omission"])
+        self.assertIsNone(row.metrics["route"])
         self.assertIsNone(row.metrics["top_ten"])
         self.assertIn(f"{omission.DEFINITION_ID} depth none", run.report.splitlines())
 
@@ -1702,6 +1731,7 @@ class ResearchRunner(unittest.TestCase):
                 self.assertEqual(row.verdict, "fail")
                 self.assertTrue(all(row.metrics[key] is None for key in FIGURE_KEYS))
                 self.assertIsNone(row.metrics["omission"])
+                self.assertIsNone(row.metrics["route"])
                 self.assertIsNone(row.metrics["top_ten"])
                 expected_latency = None if row.case_id in (failed, cut, invalid) else self.reply["timings_ms"]["total"]
                 self.assertEqual(row.latency_ms, expected_latency)
@@ -1776,6 +1806,7 @@ class ResearchRunner(unittest.TestCase):
 
     def test_missing_prepared_hash_refuses_before_minting_or_sending(self) -> None:
         run = self._run(self.loaded, replace(self.context, expected_config_hash=None), {})
+        self.assertNotIn("omission route ", run.report)
         self.assertFalse(run.verdict)
         self.assertEqual(run.results, tuple(
             CaseResult(case_id, 1, "fail", {"omission": None, "problem": "config-differs", "top_ten": None})

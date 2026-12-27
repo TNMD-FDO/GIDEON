@@ -299,7 +299,8 @@ def _report(
     unread_line = f"unread: {_ids(f'{row.case_id}={row.problem}' for row in unread)}"
     if unread:
         stack = f" --stack {CI_STACK}" if sibling else ""
-        retry = report.command(f"eval run --slice {slice_name}{stack}")
+        flags = baselines.research_flags(context.turn_overrides)
+        retry = report.command(f"eval run --slice {slice_name}{stack}{flags}")
         lines.extend(report.failure_lines(f"Resolve the named unread cases and problem codes, then run {retry} again.", unread_line))
     else:
         lines.append(unread_line)

@@ -78,7 +78,7 @@ def _run(
         triggers_path=fixture.TRIGGERS_PATH, client_factory=lambda **_: cast(grafana.Client, client),
         sections=sections, now=fixture.NOW,
     )
-    args = argparse.Namespace()
+    args = argparse.Namespace(record=False)
     return host_cli._guarded("status", run, args) if guarded else run(args)
 
 
@@ -169,6 +169,11 @@ class StatusPanels(unittest.TestCase):
         assert not isinstance(sibling, report.Problem)
         some_running = json.dumps([{"Service": sibling[0], "State": "running"}])
         cases: tuple[tuple[str, dict[str, Any], tuple[tuple[str, str, str], ...]], ...] = (
+            ("no unowned matters", {}, (("unowned matters", "", "none"),)),
+            ("marked matter", {"matters_reply": (0, fixture._matter_row(), "")},
+             (("unowned matters", "×", "1 — fictitious-kb"),)),
+            ("matters unread", {"matters_reply": (3, "", "")},
+             (("unowned matters", "×", "could not read"),)),
             ("window unread", {"window_reply": OSError("Fixture window unavailable")},
              (("maintenance window", "×", "could not read"),)),
             ("services unread", {"compose_rc": 3}, (("services", "×", "could not read"),)),

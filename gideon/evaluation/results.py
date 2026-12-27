@@ -151,7 +151,8 @@ class RunContext:
     ``turn_overrides`` is the mapping sent to the Research turn, or None for
     the shipped configuration. A slice whose plan decides whether it reaches
     the engine carries ``query_plan`` even on a shipped run, so the turn uses
-    the plan that decided engine admission. ``baseline`` is the selected
+    the plan that decided engine admission. ``research_ids`` names the sampling
+    set and Legal instruction when known to the run. ``baseline`` is the selected
     baseline word, or None when omitted. ``override_keys`` names the explicitly
     supplied retrieval override keys. ``turn_generation`` is the name sent to
     ``/turn``, or None for its default live read.
@@ -197,6 +198,7 @@ class RunContext:
     image: ImageAccess | None = None
     generation: GenerationAccess | None = None
     turn_overrides: Mapping[str, JSONValue] | None = field(default=None, kw_only=True)
+    research_ids: tuple[str | None, str | None] = field(default=(None, None), kw_only=True)
     baseline: str | None = field(default=None, kw_only=True)
     override_keys: tuple[str, ...] = field(default=(), kw_only=True)
     turn_generation: str | None = field(default=None, kw_only=True)

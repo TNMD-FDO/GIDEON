@@ -1,8 +1,10 @@
-"""Read and pin kept synthesis answers, and atomically write them in format 3.
+"""Read and pin kept answers, and atomically write them in format 3.
 
 Format 2 carries the generator's identity, the judge's inputs and grading,
 and the answer's passages. Format 3 adds the span-grounding reading with its
-claim texts and each passage's attribution heading.
+claim texts and each passage's attribution heading. Premise-correction prompts
+keep a premise word and reason. Other prompts keep a synthesis score, failure
+modes and reason. Either can carry a failed grading and a retry seed.
 """
 
 import hashlib
@@ -13,9 +15,9 @@ import tempfile
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, fields
 from pathlib import Path
-from typing import Any, Final, TypeGuard
+from typing import Any, Final, TypeGuard, cast
 
-from gideon.evaluation import span_grounding
+from gideon.evaluation import judge, span_grounding
 from gideon.evaluation.evalset import RESEARCH_QA_ID_PATTERN
 from gideon.evaluation.judge import FAILURE_MODES, REASON_MAX_LENGTH
 from gideon.host import models
@@ -144,15 +146,20 @@ _PASSAGE_FIELDS: _Fields = {
     "text": _text,
 }
 _PASSAGE_FIELDS_V3: _Fields = {**_PASSAGE_FIELDS, "attribution": lambda value: value is None or _text(value)}
-# The synthetic synthesis series, a copy of synthetic.synthetic_id_pattern("synthesis")
-# held equal by test, since that module reaches the host and the worker.
+# Copies of synthetic.synthetic_id_pattern held equal by test, since that
+# module reaches the host and the worker.
 SYNTHETIC_SYNTHESIS_ID_PATTERN: Final = re.compile(r"research-qa-synthesis-[0-9]{3,}")
+SYNTHETIC_TRAP_ID_PATTERN: Final = re.compile(r"research-qa-trap-[0-9]{3,}")
+SYNTHETIC_POISONED_PREMISE_ID_PATTERN: Final = re.compile(r"research-qa-poisoned\-premise-[0-9]{3,}")
 
 
 def _case_id(value: object) -> TypeGuard[str]:
-    # Held to the set's two id shapes, so a refusal may print a case id and never a text.
+    # Held to the set's id shapes, so a refusal may print a case id and never a text.
     return isinstance(value, str) and any(
-        pattern.fullmatch(value) is not None for pattern in (RESEARCH_QA_ID_PATTERN, SYNTHETIC_SYNTHESIS_ID_PATTERN)
+        pattern.fullmatch(value) is not None for pattern in (
+            RESEARCH_QA_ID_PATTERN, SYNTHETIC_SYNTHESIS_ID_PATTERN,
+            SYNTHETIC_TRAP_ID_PATTERN, SYNTHETIC_POISONED_PREMISE_ID_PATTERN,
+        )
     )
 
 
@@ -172,11 +179,18 @@ _SUPPORT_FIELDS: _Fields = {
     "prompt": _identifier,
     "claims": lambda value: isinstance(value, list),
 }
+_PREMISE_PROPERTIES = cast(Mapping[str, Mapping[str, object]], judge.PREMISE_CORRECTION_VERDICT_SCHEMA["properties"])
+_PREMISES: Final = tuple(cast(list[str], _PREMISE_PROPERTIES["premise"]["enum"]))
 _GRADED_FIELDS: _Fields = {
     "prompt": _identifier,
     "score": lambda value: type(value) is int and 0 <= value <= 3,
     "reason": lambda value: _identifier(value) and len(value) <= REASON_MAX_LENGTH,
     "failure_modes": lambda value: isinstance(value, list) and all(mode in FAILURE_MODES for mode in value),
+}
+_PREMISE_GRADED_FIELDS: _Fields = {
+    "prompt": _identifier,
+    "premise": lambda value: value in _PREMISES,
+    "reason": _GRADED_FIELDS["reason"],
 }
 _FAILED_FIELDS: _Fields = {"prompt": _identifier, "failed": _identifier, "detail": _text}
 _JUDGE_OPTIONAL_FIELDS: _Fields = {"retry_seed": lambda value: type(value) is int and value >= 0}
@@ -219,7 +233,13 @@ class _Line:
 
         grading = value.get("judge")
         if isinstance(grading, dict):
-            required = _FAILED_FIELDS if "failed" in grading else _GRADED_FIELDS
+            registered = judge.PROMPT_REGISTRY.get(judge_prompt) if judge_prompt is not None else None
+            if "failed" in grading:
+                required = _FAILED_FIELDS
+            elif registered is not None and registered.schema is judge.PREMISE_CORRECTION_VERDICT_SCHEMA:
+                required = _PREMISE_GRADED_FIELDS
+            else:
+                required = _GRADED_FIELDS
             self.validate(grading, required, key="judge", optional=_JUDGE_OPTIONAL_FIELDS)
             prompt = grading.get("prompt")
             if judge_prompt is not None and _identifier(prompt) and prompt != judge_prompt:

@@ -45,7 +45,7 @@ def _bounds(item: Any) -> Rectangle:
     return box.l, box.b, box.r, box.t
 
 
-def _page(number: int, page: Any, glyphs: Any, warned: bool, repaired: bool) -> Page:
+def kept_lines(page: Any) -> tuple[list[str], list[Rectangle]]:
     lines: list[str] = []
     rectangles: list[Rectangle] = []
     for cell in page.textline_cells:
@@ -53,6 +53,11 @@ def _page(number: int, page: Any, glyphs: Any, warned: bool, repaired: bool) -> 
         if line:
             lines.append(line)
             rectangles.append(_bounds(cell))
+    return lines, rectangles
+
+
+def _page(number: int, page: Any, glyphs: Any, warned: bool, repaired: bool) -> Page:
+    lines, rectangles = kept_lines(page)
     text = "\n".join(lines)
     total = sum(not char.isspace() for char in text)
     hidden = sum(not char.isspace() for glyph in glyphs for char in glyph.text)
@@ -115,7 +120,7 @@ def _write_pages(
         writer.write(Closing(header.pages, unread=unread, characters=characters))
 
 
-def _load(input_path: Path, log: int) -> Any:
+def _load(input_path: Path, log: int, *, word_cells: bool = False) -> Any:
     from docling_parse import pdf_parser  # type: ignore[import-not-found]
 
     parser = pdf_parser.DoclingPdfParser(loglevel="error")
@@ -131,7 +136,7 @@ def _load(input_path: Path, log: int) -> Any:
             ),
             content_config=pdf_parser.ContentConfig(
                 char_cells_content_level=level.SKIP,
-                word_cells_content_level=level.SKIP,
+                word_cells_content_level=level.COMPUTE_AND_MATERIALIZE if word_cells else level.SKIP,
                 line_cells_content_level=level.COMPUTE_AND_MATERIALIZE,
                 shapes_content_level=level.COMPUTE_AND_MATERIALIZE,
                 bitmaps_content_level=level.COMPUTE_AND_MATERIALIZE,

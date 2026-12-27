@@ -1,6 +1,7 @@
 """CLI surface for the clean-VM acceptance harness."""
 
 import argparse
+import base64
 import re
 import sys
 import time
@@ -63,6 +64,15 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="give the VM a site built from harness values and a directory for this run",
     )
+    parser.add_argument(
+        "--source", metavar="DIR", type=Path, help="read the ref and clone the mirror from DIR"
+    )
+    parser.add_argument(
+        "--session-key", metavar="KEY", help="authorize the ed25519 public key's base64 field on csa2"
+    )
+    parser.add_argument(
+        "--hold", metavar="SECONDS", help="wait after successful stages before removing the VM"
+    )
     parser.add_argument("--name", default=None, metavar="VM")
     parser.add_argument("--transcribe-tag", metavar="TAG")
     parser.add_argument("--out", metavar="DIR")
@@ -101,7 +111,23 @@ def default_out(ref: str, name: str) -> Path:
     return Path.cwd() / "acceptance-out" / leaf
 
 
-def _plan(spec: RunSpec) -> None:
+def _valid_key(key: str) -> bool:
+    # SSH encodes the algorithm and public key as two length-prefixed strings.
+    if len(key) != 68:
+        return False
+    try:
+        wire = base64.b64decode(key, validate=True)
+    except ValueError:
+        return False
+    return len(wire) == 51 and wire.startswith(b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20")
+
+
+def _refuse(problem: str, fix: str) -> int:
+    print(f"tools.acceptance: {problem}. Fix: {fix}.", file=sys.stderr)
+    return 1
+
+
+def _plan(spec: RunSpec, source: Path | None = None) -> None:
     stages = form_stages(spec)
     identifiers = ", ".join(stage.identifier for stage in stages)
     if spec.full_restore:
@@ -116,6 +142,10 @@ def _plan(spec: RunSpec) -> None:
         form = ""
     print(f"Acceptance dry run{form}:")
     print(f"stages: {identifiers}")
+    if source is not None:
+        print(f"source: {source}")
+    if spec.hold_seconds is not None:
+        print(f"hold: {spec.hold_seconds} seconds before teardown")
     print(f"run directory: {spec.run_dir}")
     print(f"output directory: {spec.out}")
     print(
@@ -194,6 +224,24 @@ def main(
             file=sys.stderr,
         )
         return 1
+    for flag, value in (("--source", options.source), ("--session-key", options.session_key)):
+        if value is not None and not options.synthetic_site:
+            return _refuse(f"{flag} requires --synthetic-site", f"add --synthetic-site or omit {flag}")
+    if options.source is not None and not options.source.is_absolute():
+        return _refuse("--source requires an absolute path", "pass the full repository path")
+    if options.session_key is not None and not _valid_key(options.session_key):
+        return _refuse("invalid --session-key", "pass only the base64 field of an ssh-ed25519 key")
+    hold_seconds = None
+    if options.hold is not None:
+        if options.session_key is None:
+            return _refuse("--hold requires --session-key", "supply --session-key or omit --hold")
+        if options.keep:
+            return _refuse("--hold conflicts with --keep", "omit --keep or --hold")
+        if options.until in selected_identifiers[: selected_identifiers.index("boot")]:
+            return _refuse("--hold requires a running VM", "use --until boot or a later stage")
+        if not (options.hold.isascii() and options.hold.isdecimal()) or int(options.hold) == 0:
+            return _refuse("invalid --hold", "pass a positive whole number of seconds")
+        hold_seconds = int(options.hold)
     checkout = root or Path(__file__).resolve().parents[2]
     io = host or RealHost()
     if options.name is not None:
@@ -247,13 +295,15 @@ def main(
         pair=options.pair or "",
         transcribe_tag=options.transcribe_tag or "",
         synthetic_site=options.synthetic_site,
+        session_key=options.session_key or "",
+        hold_seconds=hold_seconds,
     )
     if options.pair:
         spec = replace(spec, vcpus=pair.PAIR_VCPUS, memory_mib=pair.PAIR_MEMORY_MIB)
     if options.full_restore:
         spec = replace(spec, memory_mib=FULL_RESTORE_MEMORY_MIB)
     if options.dry_run:
-        _plan(spec)
+        _plan(spec, options.source)
         return 0
     chosen_sink_factory = cast(SinkFactory, sink_factory or smtpsink.SmtpSink)
     return run(
@@ -261,6 +311,7 @@ def main(
         host=io,
         fetcher=fetcher or UrllibFetcher(),
         checkout=checkout,
+        source=options.source,
         site_path=Path(site_path),
         template_path=checkout / "tools/acceptance/domain.xml.tmpl",
         sleep=sleep,

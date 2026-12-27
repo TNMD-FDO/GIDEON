@@ -46,10 +46,11 @@ ALLOWED_DEPENDENCIES = frozenset(
 # its callers import it where it is used and refuse by name when it is missing.
 _CASE_ADAPTER = "gideon.casecite.adapter"
 DEFERRED_MODULES = frozenset({_CASE_ADAPTER})
-# The converter and the PDF reader load the parse image's PDF libraries inside
+# The converter and the PDF readers load the parse image's PDF libraries inside
 # their functions alone, so the worker, which declares the package, never imports them.
 DEFERRED_DEPENDENCIES = {
     "gideon/parse/converter.py": frozenset({"docling"}),
+    "gideon/parse/layout.py": frozenset({"docling_core"}),
     "gideon/parse/pdf.py": frozenset({"docling_parse", "pypdfium2"}),
 }
 _FIX = (

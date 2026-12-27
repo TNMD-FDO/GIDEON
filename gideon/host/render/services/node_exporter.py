@@ -13,6 +13,7 @@ BUILD_BOX_UNIT_PATTERN: Final = (
     r"^(gideon-registry|actions\.runner\..+|gideon-.*)\.service$"
 )
 UNIT_PATTERN: Final = r"^gideon-.*\.service$"
+TEXTFILE_DIRECTORY: Final = "/host/run/gideon-textfile"
 
 
 class NodeExporterService(ServiceDefinition):
@@ -30,6 +31,7 @@ class NodeExporterService(ServiceDefinition):
             "pid": "host",
             "command": [
                 "--path.rootfs=/host",
+                f"--collector.textfile.directory={TEXTFILE_DIRECTORY}",
                 "--collector.systemd",
                 "--collector.systemd.unit-include="
                 + (BUILD_BOX_UNIT_PATTERN if inputs.build_box else UNIT_PATTERN),

@@ -21,7 +21,7 @@ if TYPE_CHECKING:
     from gideon.turn.citation import CitationHit, RiskState
     from gideon.turn.finalset import FinalHit
     from gideon.turn.panel import Panel
-    from gideon.turn.passages import Passage
+    from gideon.turn.passagevalue import MatterPassage, Passage
 
 HOLDING_SECTIONS: Final = ("majority", "per_curiam")
 
@@ -43,8 +43,11 @@ class Chip:
 
 
 def render_name(hit: CitationHit) -> str:
-    """Render the party's surname form, court, year, and marker for a source chip."""
+    """Render the source's short display name and passage marker."""
 
+    if hit.authority_tier == "matter":
+        parts = build_citation_parts(hit)
+        return f"{parts.lead} {parts.marker}"
     party = source_party(hit.case_name, hit.family_names) if hit.case_name else ""
     if not party:
         return render_citation(hit)
@@ -69,7 +72,7 @@ def _writing(hit: CitationHit) -> str:
 
 
 def build_chips(
-    hits: Sequence[FinalHit], passages: Sequence[Passage], citation_hits: Sequence[CitationHit],
+    hits: Sequence[FinalHit], passages: Sequence[Passage | MatterPassage], citation_hits: Sequence[CitationHit],
     treatment_panels: Sequence[Panel | None], research_config: Mapping[str, object],
 ) -> tuple[Chip, ...]:
     """Render one chip per hit in final-set order, with distinct names."""

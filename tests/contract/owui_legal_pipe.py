@@ -400,6 +400,27 @@ class LegalPipeContract(manifest_contract.FrontendContract):
         self.assertEqual(chips.get("sources"), expected_sources)
         self.assertEqual(turn.assistant.get("sources"), expected_sources)
 
+    def test_both_looks_store_the_escaped_address_in_the_passage_block(self) -> None:
+        case = self.answer_looks["addresses"]
+        passages = case["passages"]
+        assert isinstance(passages, list)
+        passage, = passages
+        chunk = passage["chunk_id"]
+        name = passage["name"].replace(" ", "\u00a0").replace("-", "\u2011")
+        expected_sources = [{
+            "source": {"name": name},
+            "document": [
+                f"**Citation**\n\n{passage['bare_citation']}\n\n*Published*",
+                "**Passage**\n\n" + passage["document"].replace("https://", "https\\://"),
+            ],
+            "metadata": [{"source": chunk}, {**passage["payload"], "source": chunk}],
+        }]
+        for look in ("inline", "cards"):
+            with self.subTest(look=look):
+                self._set_look(look)
+                turn = self._play(_fixture_group(case))
+                self.assertEqual(turn.assistant.get("sources"), expected_sources)
+
     def test_treatment_panel_stores_three_documents_under_one_source(self) -> None:
         chunk, name, citation, document, bare_citation, badges = _PASSAGES[0]
         panel: events.TreatmentPanelPayload = {

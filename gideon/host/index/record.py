@@ -181,6 +181,22 @@ WHERE gen_id = :'v_name' AND collection = 'matters';
 COMMIT;
 """
 
+_MATTERS_BUILT_SQL = """\\set QUIET on
+UPDATE public.index_generations AS generation
+SET state = 'built', lexical_built_at = now(), dense_built_at = now(), built_at = now()
+WHERE gen_id = :'v_name' AND collection = 'matters' AND state = 'building'
+RETURNING row_to_json(generation);
+"""
+
+_FILL_SQL = """\\set QUIET on
+UPDATE public.index_generations AS generation
+SET counts = counts || :'v_figures'::jsonb || jsonb_build_object(
+    'fill_checked_at', floor(extract(epoch FROM clock_timestamp()))::bigint
+)
+WHERE gen_id = :'v_name' AND collection = 'matters' AND state IN ('building', 'built')
+RETURNING row_to_json(generation);
+"""
+
 _HOLD_MATTERS_SQL = """WITH target AS (
     SELECT * FROM public.index_generations
     WHERE gen_id = :'v_name' AND collection = 'matters'
@@ -503,6 +519,47 @@ def make_matters_live(
     if row is None or row.gen_id != name:
         return Problem("matters make-live write returned an invalid row", fix)
     return row
+
+
+def _write_candidate(
+    host: Host, rendered_dir: PathLike, name: str, sql: str, command_path: str,
+    matches: Callable[[GenerationRow], bool],
+) -> GenerationRow | Problem:
+    fix = database_fix(rendered_dir, command_path)
+    if not valid_generation_name(name) or re.fullmatch(MATTERS_GENERATION_PATTERN, name) is None:
+        return Problem("invalid matters generation name", fix)
+    statement = worker.bind("v_name", name) + "\n" + sql
+    row = _read_row(host, rendered_dir, statement, command_path, lambda row: row.gen_id == name and matches(row))
+    if row is None:
+        return Problem(f"{name} is absent or no longer a candidate", f"Run {report.command(f'index report {name}')} to read its state.")
+    return row
+
+
+def make_matters_built(
+    host: Host, rendered_dir: PathLike, name: str, *, command_path: str = "apply",
+) -> GenerationRow | Problem:
+    """Finish both halves and release the build hold in the same update."""
+
+    return _write_candidate(
+        host, rendered_dir, name, _MATTERS_BUILT_SQL, command_path,
+        lambda row: row.state == "built" and row.built_at is not None,
+    )
+
+
+def write_fill(
+    host: Host, rendered_dir: PathLike, name: str, figures: Mapping[str, int], *, command_path: str = "apply",
+) -> GenerationRow | Problem:
+    """Merge a candidate pass's figures into its row's counts with the database's clock."""
+
+    if (not figures or any(not key.startswith("fill_") for key in figures)
+            or any(type(value) is not int or value < 0 for value in figures.values())):
+        return Problem("invalid fill counts", database_fix(rendered_dir, command_path))
+    sql = worker.bind("v_figures", json.dumps(dict(figures), separators=(",", ":"))) + "\n" + _FILL_SQL
+    return _write_candidate(
+        host, rendered_dir, name, sql, command_path,
+        lambda row: row.state in ("building", "built") and "fill_checked_at" in row.counts
+        and figures.items() <= row.counts.items(),
+    )
 
 
 def hold_matters(

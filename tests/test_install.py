@@ -8,11 +8,13 @@ import os
 import unittest
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import patch
 
 import test_drill
+import test_worker_verify
 from test_apply import (
     SITE,
     ApplyHost,
@@ -23,7 +25,7 @@ from test_apply import (
 )
 from test_style import FakeTerminal, drawn_output, terminal_output
 
-from gideon.host import audit, backuplock, backupset, install, nogpu, report
+from gideon.host import audit, backuplock, backupset, install, nogpu, report, worker
 from gideon.host.render.api import API_SERVICE_NAME
 from gideon.host.report import StageResult
 from gideon.host.site import load_site
@@ -32,8 +34,8 @@ from gideon.host.sysio import PathLike
 ROOT = Path(__file__).resolve().parent.parent
 EXAMPLE = ROOT / "config/site.example.yaml"
 RENDERED = "/etc/gideon/rendered"
-PHASES = ["preflight", "apply", "reconcile", "engine-verify", "backup", "drill", "audit", "url"]
-NESTED = ["preflight", "apply", "reconcile", "engine-verify", "backup", "drill"]
+NESTED = ["preflight", "apply", "reconcile", "worker-verify", "engine-verify", "backup", "drill"]
+PHASES = [*NESTED, "audit", "url"]
 SET_LABEL = "20260903T010000Z"
 NOW = datetime(2026, 9, 3, 1, 0, tzinfo=UTC)
 _site = load_site(EXAMPLE).config
@@ -101,10 +103,20 @@ class FakeHost:
     def read_bytes(self, path: PathLike) -> bytes:
         return self.read_text(path).encode("utf-8")
 
+    def lstat(self, path: PathLike) -> os.stat_result:
+        key = os.fspath(path)
+        if key in {"/data", "/etc/gideon"}:
+            return os.stat_result((0o40755, 1, 0, 1, 0, 0, 0, 0, 0, 0))
+        if key in self.files:
+            return os.stat_result((0o100644, 1, 0, 1, 0, 0, 0, 0, 0, 0))
+        raise FileNotFoundError(key)
+
     def stat(self, path: PathLike) -> os.stat_result:
         raise FileNotFoundError(os.fspath(path))
 
     def listdir(self, path: PathLike) -> list[str]:
+        if os.fspath(path) in {"/data", "/etc/gideon"}:
+            return [Path(key).name for key in self.files if Path(key).parent == Path(path)]
         if os.fspath(path) == backupset.SETS_DIR and self.sets:
             return list(self.sets)
         raise FileNotFoundError(os.fspath(path))
@@ -241,6 +253,13 @@ class InstallTests(unittest.TestCase):
                     ),
                     (
                         FakeHost(),
+                        FakeRunners(failing="worker-verify"),
+                        FakeAudit(),
+                        f"Fix: Do not go live. Run {prefix} logs gideon-worker, "
+                        f"then run {prefix} worker verify by hand. When it passes, re-run install.",
+                    ),
+                    (
+                        FakeHost(),
                         FakeRunners(failing="engine-verify", engine_rows=observed),
                         FakeAudit(),
                         f"Fix: Do not go live. Run {prefix} engine verify, correct its refusal, then re-run install.",
@@ -314,7 +333,8 @@ class InstallTests(unittest.TestCase):
         self.assertFalse(children["backup"].full)
         self.assertIsNone(children["backup"].label)
         self.assertIn("engine-verify: ok — engine verify completed", out)
-        self.assertIn("Summary: 8 phase(s); 8 ok.", out)
+        self.assertIn("worker-verify: ok — worker verify completed", out)
+        self.assertIn("Summary: 9 phase(s); 9 ok.", out)
         self.assertEqual(out.splitlines()[-1], f"https://{HOSTNAME}/")
 
         self.assertEqual([row.kind for row in backend.rows], ["install", "install"])
@@ -325,7 +345,7 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(applied.detail["set_label"], SET_LABEL)
         durations = applied.detail["durations"]
         assert isinstance(durations, Mapping)
-        self.assertEqual(list(durations), PHASES[:6])
+        self.assertEqual(list(durations), NESTED)
         self.assertEqual(intent.run_id, applied.run_id)
         for row in backend.rows:
             self.assertIsNone(row.actor_user_id)
@@ -396,6 +416,7 @@ class InstallTests(unittest.TestCase):
         backend = FakeAudit()
         with (
             patch.object(install.apply, "run_apply", apply_standin),
+            patch.object(worker, "run_worker_verify", success),
             patch.object(install.engine, "run_engine_verify", engine_standin),
             patch.object(install.preflight, "run_preflight", success),
             patch.object(install.users, "run_reconcile", reconcile_standin),
@@ -480,11 +501,66 @@ class InstallTests(unittest.TestCase):
         children = dict(runners.calls)
         self.assertEqual(children["reconcile"].command_path, "users reconcile")
         self.assertTrue(children["reconcile"].now)
+        self.assertEqual(children["worker-verify"].command_path, "worker verify")
         self.assertEqual(children["backup"].command_path, "backup run")
         self.assertFalse(children["backup"].full)
         self.assertIsNone(children["backup"].label)
         for child in children.values():
             self.assertNotIn("no_gpu", vars(child))
+
+    def test_worker_refusal_stops_both_host_kinds_before_engine_and_backup(self) -> None:
+        for no_gpu in (False, True):
+            with self.subTest(no_gpu=no_gpu):
+                host = FakeHost()
+                if no_gpu:
+                    host.files[os.fspath(nogpu.NO_GPU_PATH)] = "declared\n"
+                code, out, _, runners, backend = self.run_install(
+                    host, FakeRunners(failing="worker-verify", code=7)
+                )
+                self.assertEqual(code, 1)
+                self.assertEqual([name for name, _ in runners.calls], NESTED[:4])
+                self.assertEqual(row_names(out), [*NESTED[:4], "audit"])
+                self.assertIn("worker-verify: refuse — worker verify refused (exit 7)", out)
+                self.assertEqual([row.detail["phase"] for row in backend.rows], ["intent", "failed"])
+                self.assertEqual(backend.rows[-1].detail["failed_phase"], "worker-verify")
+                durations = backend.rows[-1].detail["durations"]
+                assert isinstance(durations, Mapping)
+                self.assertEqual(list(durations), NESTED[:4])
+
+    def test_worker_job_still_todo_at_the_bound_stops_install(self) -> None:
+        host = FakeHost()
+        queue = test_worker_verify.FakeHost(job_rows=(f"{test_worker_verify.JOB_ID}|todo|0\n",))
+        rendered = test_worker_verify.RENDERED
+        compose = f"{rendered}/compose.yaml"
+        host.files[compose] = queue.read_text(compose)
+        defaults = install._default_runners(
+            cast(install.InstallHost, host), site_path=EXAMPLE, rendered_dir=rendered
+        )
+        nested = FakeRunners()
+        runners = nested.mapping()
+        runners["worker-verify"] = defaults["worker-verify"]
+        backend = FakeAudit()
+        output = io.StringIO()
+        ticks = iter((0.0, 0.0, worker.POLL_TIMEOUT_SECONDS))
+        verify = partial(worker.run_worker_verify, clock=lambda: next(ticks), sleep=lambda _: None)
+        with (
+            patch.object(host, "run", queue.run, create=True),
+            patch.object(worker, "run_worker_verify", wraps=verify) as run,
+            contextlib.redirect_stdout(output),
+        ):
+            code = install.run_install(
+                argparse.Namespace(command_path="install"), host=cast(install.InstallHost, host),
+                site_path=EXAMPLE, rendered_dir=rendered, runners=runners, audit=backend,
+            )
+        run.assert_called_once_with(
+            argparse.Namespace(command_path="worker verify"), host=host, rendered_dir=rendered
+        )
+        self.assertEqual(code, 1, output.getvalue())
+        self.assertEqual(queue.reads, 2)
+        self.assertIn("run: refuse — worker job did not finish before the bound", output.getvalue())
+        self.assertEqual(row_names(output.getvalue()), [*NESTED[:4], "audit"])
+        self.assertEqual([name for name, _ in nested.calls], NESTED[:3])
+        self.assertEqual(backend.rows[-1].detail["failed_phase"], "worker-verify")
 
     def test_gate_row_uses_the_no_gpu_skip_observation(self) -> None:
         skipped = StageResult("engine", True, "skipped — fixture host", "")
@@ -528,7 +604,7 @@ class InstallTests(unittest.TestCase):
             "then re-run install.",
             out,
         )
-        self.assertEqual([name for name, _ in runners.calls], NESTED[:4])
+        self.assertEqual([name for name, _ in runners.calls], NESTED[:5])
         self.assertEqual(backend.rows[-1].detail["failed_phase"], "engine-verify")
 
     def test_gate_without_observed_rows_uses_the_generic_forms(self) -> None:
@@ -572,7 +648,7 @@ class InstallTests(unittest.TestCase):
     def test_a_failed_audit_write_fails_the_run(self) -> None:
         for fail_from, expected_rows, last_runner in (
             (0, ["preflight", "apply", "audit"], "apply"),
-            (1, PHASES[:6] + ["audit"], "drill"),
+            (1, NESTED + ["audit"], "drill"),
         ):
             with self.subTest(fail_from=fail_from):
                 code, out, _, runners, _ = self.run_install(

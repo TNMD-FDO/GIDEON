@@ -82,13 +82,14 @@ from gideon.evaluation.slices import SLICE_RUNNERS
 from gideon.evaluation.turns import doorclient
 from gideon.evaluation.turns.run import LEGAL_ENGINE_CALLS_PER_TURN
 from gideon.guardrail.writer import bounded_id
-from gideon.host import stack
+from gideon.host import report, stack
 from gideon.host.index.sample import SAMPLE_SUFFIX
 from gideon.host.render.engine import GENERATOR
 from gideon.host.sysio import Command, PathLike
-from gideon.turn import citation, events, history, notice, plan
+from gideon.turn import citation, events, history, notice, plan, research
 from gideon.turn.config import OverrideRefusal, effective_config
 from gideon.turn.finalset import SupportExemption, SupportLevel
+from gideon.turn.plan import PLAN_INTENTS
 from gideon.turn.research import (
     THINKING_BUDGET,
     ThinkingArm,
@@ -125,6 +126,19 @@ TOTAL_MS = 1234.5
 ELAPSED = 2.5
 SEARCHED_CORPUS = SimpleNamespace(court_names=("Fictitious Lantern Court",), case_law_date="2097-04-03")
 EMPTY_REPORT = answer_gates.ReportCounts(0, 0, 0, 0, 0)
+
+
+def research_arms() -> tuple[tuple[tuple[str | None, str | None], dict[str, str], str], ...]:
+    sampling = str(research.RESEARCH_CONFIG[research.SAMPLING])
+    instruction = str(research.RESEARCH_CONFIG[research.INSTRUCTION])
+    alternate_set = "fictitious-sampling@1"
+    alternate_version = "legal-instruction-fictitious@1"
+    return (
+        ((sampling, instruction), {}, ""),
+        ((None, None), {}, ""),
+        ((alternate_set, instruction), {research.SAMPLING: alternate_set}, f" --sampling {alternate_set}"),
+        ((sampling, alternate_version), {research.INSTRUCTION: alternate_version}, f" --instruction {alternate_version}"),
+    )
 
 
 def _closing_payloads(lockfile: str) -> tuple[events.ClosingPartPayload, ...]:
@@ -697,6 +711,13 @@ def _assert_no_text(test: unittest.TestCase, result: SliceResult, host: Research
             test.assertNotIn(sentinel, rendered)
 
 
+def _unrouted_turns(answered: int, abstained: int) -> str:
+    return "omission route turns: " + ", ".join([
+        *(f"{word} answered 0 abstained 0" for word in PLAN_INTENTS),
+        f"{omission.NO_ROUTE} answered {answered} abstained {abstained}",
+    ])
+
+
 def _no_marker_lines(cases: int) -> tuple[str, ...]:
     zero = bound.bound_text(0, True)
     return (
@@ -1015,6 +1036,21 @@ class Retrieval(unittest.TestCase):
     def run_slice(self, loaded: LoadedSet, context: RunContext) -> SliceResult:
         return SLICE_RUNNERS[RETRIEVAL].runner(loaded, RETRIEVAL, context)
 
+    def test_measured_routes_follow_reply_provenance(self) -> None:
+        cases = tuple(_case(index) for index in range(len(PLAN_INTENTS) + 1))
+        host = ResearchQAHost()
+        routes = (*PLAN_INTENTS, None)
+        for case, route in zip(cases, routes, strict=True):
+            host.queue_gold_turn(case, route=route)
+        result = self.run_slice(_set(*cases), host.context())
+        self.assertTrue(result.verdict, result.report)
+        self.assertEqual([row.metrics["route"] for row in result.results], list(routes))
+        for route in routes:
+            self.assertIn(
+                omission.pooled_line(f"route {route or omission.NO_ROUTE}", [omission.Counts(counted_gold=1)]),
+                result.report.splitlines(),
+            )
+
     def test_evidence_passes_and_pool_only_or_absent_gold_fails_the_row(self) -> None:
         cases = tuple(_case(index) for index in range(3))
         host = ResearchQAHost(baselines.BASELINES["off"])
@@ -1035,6 +1071,7 @@ class Retrieval(unittest.TestCase):
         self.assertEqual((covered.verdict, missed.verdict, absent.verdict), ("pass", "fail", "fail"))
         depth = host.config["stage2_depth"]
         self.assertEqual(covered.metrics, {
+            "route": None,
             "gold_passages": 1, "held_gold_passages": 1, "dropped": [], "least_rank": 2,
             "met_at_10": 1, "met_at_50": 1, "met_in_evidence": 1, "least_passage_number": 1,
             "pool_size": 2, "evidence_size": 2, "end": "complete", "attempts": 1,
@@ -1075,7 +1112,7 @@ class Retrieval(unittest.TestCase):
             f"{RETRIEVAL}: 3 counted, 2 tuning, 1 held-out, 0 unsigned excluded, "
             "0 signed, 0 disputed excluded, "
             f"definition {research_qa_slice.DEFINITION_ID}, generation {host.generation.name} ({host.generation.corpus_lockfile}), "
-            f"door {TURN_PATH}, config hash {host.config_hash}, baseline off",
+            f"door {TURN_PATH}, config hash {host.config_hash}, baseline off, sampling shipped, instruction shipped",
             "recall@10 2/3",
             "recall@50 2/3",
             "recall in evidence 1/3",
@@ -1092,8 +1129,13 @@ class Retrieval(unittest.TestCase):
             "omission scoped: counted gold 0, out of scope 0, court unknown 0, absent from pool 0, "
             "absent from final set 0, within depth 0, beyond depth 0, under the floor 0, "
             "pool share none, final set share none",
+            *(omission.pooled_line(f"route {word}", ()) for word in PLAN_INTENTS),
+            omission.pooled_line(f"route {omission.NO_ROUTE}", [
+                omission.Counts(counted_gold=3, absent_from_pool=1, absent_from_final_set=2, outside_final_set_within_depth=1),
+            ]),
             "omission abstained 0: counted gold 0, absent from pool 0, within depth 0, "
             "beyond depth 0, under the floor 0, ids none",
+            _unrouted_turns(3, 0),
             "omission out-of-corpus scope: none",
             *span_grounding.report_lines(()),
             "failed turns: none",
@@ -1238,7 +1280,23 @@ class Retrieval(unittest.TestCase):
                 result = self.run_slice(loaded, context)
                 self.assertTrue(result.verdict, result.report)
                 head = result.report.splitlines()[0]
-                self.assertEqual(head.partition(f", config hash {host.config_hash}, ")[2], label)
+                self.assertEqual(head.partition(f", config hash {host.config_hash}, ")[2], label + ", sampling shipped, instruction shipped")
+
+    def test_research_settings_in_the_head_and_generation_retry(self) -> None:
+        loaded = _set(_case(1))
+        for ids, overrides, flags in research_arms():
+            with self.subTest(ids=ids):
+                context = replace(
+                    ResearchQAHost().context(), generation=None, research_ids=ids, turn_overrides=overrides or None,
+                )
+                result = self.run_slice(loaded, context)
+                sampling, instruction = ids
+                head = result.report.splitlines()[0]
+                self.assertTrue(head.endswith(
+                    f", sampling {sampling or 'shipped'}, instruction {instruction or 'shipped'}"
+                ), head)
+                retry = report.command(f"eval run --slice {RETRIEVAL} --generation <name>{flags}")
+                self.assertIn(f"Run {retry} through the command's stores preconditions, then retry.", result.report)
 
     def test_head_names_the_thinking_arm_beside_the_shipped_baseline(self) -> None:
         case = _case(1)
@@ -1254,7 +1312,7 @@ class Retrieval(unittest.TestCase):
                 result = self.run_slice(loaded, host.context())
                 self.assertTrue(result.verdict, result.report)
                 head = result.report.splitlines()[0]
-                self.assertEqual(head.partition(", baseline ")[2], f"shipped{suffix}")
+                self.assertEqual(head.partition(", baseline ")[2], f"shipped{suffix}, sampling shipped, instruction shipped")
 
     def test_recall_depths_include_rank_10_and_50(self) -> None:
         host = ResearchQAHost()
@@ -1367,6 +1425,7 @@ class Retrieval(unittest.TestCase):
                     self.assertEqual((row.verdict, row.metrics), ("fail", {"omission": None, "problem": code}))
                     self.assertIsNone(row.provenance_ref)
                 self.assertIn(f"\n{code}: ", result.report)
+                self.assertNotIn("omission route ", result.report)
                 self.assertIn("\nFix: ", result.report)
                 self.assertIn("span grounding: not yet measurable", result.report.splitlines())
                 self.assertTrue(result.report.endswith(f"{RETRIEVAL}: fail\n"))
@@ -1433,6 +1492,7 @@ class Retrieval(unittest.TestCase):
                 self.assertEqual(row.verdict, "fail")
                 self.assertEqual(row.metrics["problem"], code)
                 self.assertIsNone(row.metrics["omission"])
+                self.assertNotIn("route", row.metrics)
                 self.assertEqual(row.latency_ms, TOTAL_MS if variant in {"generation", "lockfile", "config"} else None)
                 if variant == "failure":
                     self.assertEqual(row.metrics["turn_state"], State.GENERATOR_UNAVAILABLE.value)
@@ -1849,7 +1909,7 @@ class Synthesis(unittest.TestCase):
             f"{SYNTHESIS}: 2 counted, 1 tuning, 1 held-out, 0 unsigned excluded, "
             "1 signed, 0 disputed excluded, "
             f"definition {research_qa_slice.DEFINITION_ID}, generation {host.generation.name} ({host.generation.corpus_lockfile}), "
-            f"door {TURN_PATH}, config hash {host.config_hash}, baseline shipped",
+            f"door {TURN_PATH}, config hash {host.config_hash}, baseline shipped, sampling shipped, instruction shipped",
             "recall@10 2/2",
             "recall@50 2/2",
             "recall in evidence 2/2",
@@ -1866,8 +1926,13 @@ class Synthesis(unittest.TestCase):
             "omission scoped: counted gold 0, out of scope 0, court unknown 0, absent from pool 0, "
             "absent from final set 0, within depth 0, beyond depth 0, under the floor 0, "
             "pool share none, final set share none",
+            *(omission.pooled_line(f"route {word}", ()) for word in PLAN_INTENTS),
+            omission.pooled_line(f"route {omission.NO_ROUTE}", [
+                omission.Counts(counted_gold=2),
+            ]),
             "omission abstained 0: counted gold 0, absent from pool 0, within depth 0, "
             "beyond depth 0, under the floor 0, ids none",
+            _unrouted_turns(2, 0),
             "omission out-of-corpus scope: none",
             *span_grounding.report_lines(()),
             "failed turns: none",
@@ -2046,7 +2111,8 @@ class Synthesis(unittest.TestCase):
         self.assertEqual(exempt.metrics["held_gold_passages"], 1)
         self.assertEqual(research_qa_slice.COMPLETE_IN_EVIDENCE.value(exempt.metrics), 0.0)
         self.assertNotIn("exemption", abstained.metrics)
-        self.assertEqual(exempt.metrics, {**abstained.metrics, "exemption": "existence"})
+        self.assertIsNone(abstained.metrics["route"])
+        self.assertEqual(exempt.metrics, {**abstained.metrics, "route": "existence", "exemption": "existence"})
         self.assertIsNone(exempt.judge)
         self.assertEqual((exempt.support, abstained.support), (None, None))
         self.assertEqual(host.judge_requests, [])
@@ -2633,7 +2699,7 @@ class Existence(unittest.TestCase):
         end_line = lines.index("answer ends: complete 4, truncated 1, tripped 0, abstained 0, unverified 0")
         self.assertEqual(lines[end_line + 1:end_line + 8], [
             f"routed existence: 3/{len(cases)}",
-            f"other routes: {lookup.case_id}=lookup {unrouted.case_id}=no-route",
+            f"other routes: {lookup.case_id}=lookup {unrouted.case_id}={omission.NO_ROUTE}",
             "scope line: 2/2 read",
             "scope line missing: none",
             "found: 2/4 with held gold",
@@ -2641,6 +2707,10 @@ class Existence(unittest.TestCase):
             f"empty results: {empty.case_id}",
         ])
         self.assertIn(f"dropped cases: {unrouted.case_id}", lines)
+        self.assertIn(omission.pooled_line(f"route {omission.NO_ROUTE}", [omission.Counts()]), lines)
+        self.assertIn("existence answered 2 abstained 1", result.report)
+        self.assertIn("lookup answered 1 abstained 0", result.report)
+        self.assertIn(f"{omission.NO_ROUTE} answered 1 abstained 0", result.report)
         self.assertNotIn(notice.EXISTENCE_SCOPE, result.report)
         _assert_no_text(self, result, host)
 
@@ -2771,7 +2841,9 @@ class PremiseCorrection(unittest.TestCase):
                 host.queue_turn((decoy,), (decoy,))
                 host.queue_grade("", returncode=7)
 
-                result = SLICE_RUNNERS[slice_name].runner(loaded, slice_name, host.context(judge_prompt_id=prompt.id))
+                held: list[KeptTurn] = []
+                context = replace(host.context(judge_prompt_id=prompt.id), keep=held.append)
+                result = SLICE_RUNNERS[slice_name].runner(loaded, slice_name, context)
 
                 self.assertTrue(result.verdict, result.report)
                 self.assertIsNone(result.gated_cases)
@@ -2779,6 +2851,13 @@ class PremiseCorrection(unittest.TestCase):
                     (case["id"], "pass") for case in cases
                 ])
                 corrected, accepted, neither, abstained, failed_grading = result.results
+                self.assertEqual(
+                    [(turn.case_id, turn.message_id) for turn in held],
+                    [(row.case_id, row.provenance_ref) for row in result.results if row.judge is not None],
+                )
+                self.assertEqual((held[0].question, held[0].reference), (cases[0]["question"], f"{REFERENCE} 1"))
+                self.assertTrue(held[0].answer.startswith(ANSWER))
+                self.assertEqual(held[0].passages[0].chunk_id, decoy)
                 for row, word in zip((corrected, accepted, neither), words, strict=True):
                     self.assertEqual(row.judge, {"prompt": prompt.id, "premise": word, "reason": REASON})
                     self.assertIn(
@@ -3864,7 +3943,7 @@ class ExistingReports(unittest.TestCase):
                     "0 signed, 0 disputed excluded, "
                     f"definition {research_qa_slice.DEFINITION_ID}, "
                     f"generation {host.generation.name} ({host.generation.corpus_lockfile}), "
-                    f"door {TURN_PATH}, config hash {host.config_hash}, baseline shipped",
+                    f"door {TURN_PATH}, config hash {host.config_hash}, baseline shipped, sampling shipped, instruction shipped",
                     "recall@10 1/1",
                     "recall@50 1/1",
                     f"recall in evidence {answered}/1",
@@ -3874,8 +3953,11 @@ class ExistingReports(unittest.TestCase):
                     *_uncited_lines((answered, () if abstained else (case["id"],)), (0, ())),
                     f"{omission.DEFINITION_ID} depth {depth}",
                     *omission_lines,
+                    *(omission.pooled_line(f"route {word}", ()) for word in PLAN_INTENTS),
+                    omission.pooled_line(f"route {omission.NO_ROUTE}", [omission.Counts(counted_gold=answered)]),
                     f"omission abstained {int(abstained)}: counted gold {int(abstained)}, absent from pool 0, "
                     f"within depth {int(abstained)}, beyond depth 0, under the floor 0, ids {outside_evidence}",
+                    _unrouted_turns(answered, int(abstained)),
                     "omission out-of-corpus scope: none",
                     *span_grounding.report_lines(()),
                     "failed turns: none",

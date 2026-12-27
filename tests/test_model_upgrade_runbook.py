@@ -45,14 +45,14 @@ def _runbook_text(root: Path) -> str | None:
 
 
 def rule_headings(root: Path) -> list[Finding]:
-    """Require exactly thirteen consecutive numbered sections."""
+    """Require exactly fourteen consecutive numbered sections."""
 
     source = _runbook_text(root)
     if source is None:
         return [Finding(RUNBOOK, 1, "runbook is missing or unreadable")]
     numbers = [int(match.group("number")) for match in _HEADING.finditer(source)]
-    if numbers != list(range(1, 14)):
-        return [Finding(RUNBOOK, 1, f"numbered headings are {numbers}; expected 1 through 13")]
+    if numbers != list(range(1, 15)):
+        return [Finding(RUNBOOK, 1, f"numbered headings are {numbers}; expected 1 through 14")]
     return []
 
 
@@ -66,7 +66,7 @@ def rule_step_labels(root: Path) -> list[Finding]:
     findings: list[Finding] = []
     for index, heading in enumerate(headings):
         number = int(heading.group("number"))
-        if number not in range(3, 12):
+        if number not in (*range(3, 12), 14):
             continue
         end = headings[index + 1].start() if index + 1 < len(headings) else len(source)
         body = source[heading.end() : end]
@@ -190,10 +190,10 @@ def _seed(root: Path) -> None:
     path = root / RUNBOOK
     path.parent.mkdir(parents=True)
     sections = []
-    for number in range(1, 14):
+    for number in range(1, 15):
         opening = (
             "Who: Example operator.\\\nCommand: No command yet.\\\nFailure: Example refusal.\n"
-            if 3 <= number <= 11 else "Example text.\n"
+            if number in (*range(3, 12), 14) else "Example text.\n"
         )
         sections.append(f"## {number}. Example section\n\n{opening}\n")
     path.write_text("# Example runbook\n\n" + "".join(sections), encoding="utf-8")
@@ -229,7 +229,7 @@ class SeededTrees(unittest.TestCase):
             path.write_text(path.read_text(encoding="utf-8").replace("## 7.", "## 8."), encoding="utf-8")
             findings = rule_headings(root)
         self.assertEqual(len(findings), 1)
-        self.assertIn("expected 1 through 13", findings[0].problem)
+        self.assertIn("expected 1 through 14", findings[0].problem)
 
     def test_empty_step_label_is_reported(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

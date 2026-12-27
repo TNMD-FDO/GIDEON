@@ -11,6 +11,7 @@ from gideon.turn.fusion import FusionResult
 from gideon.turn.notice import OverflowCounts
 from gideon.turn.plan import PLAN_VERSION, QueryPlan
 from gideon.turn.prompt import (
+    Instruction,
     ObjectReference,
     OutOfCorpusCourt,
     OutOfCorpusObject,
@@ -306,7 +307,7 @@ def status_line_facts(
 
 
 def prompt_provenance(
-    *, lockfiles: Sequence[str], plan_outcome: PlanOutcome | None, objects: Sequence[TurnObject],
+    *, version: Instruction, lockfiles: Sequence[str], plan_outcome: PlanOutcome | None, objects: Sequence[TurnObject],
     object_leg: ObjectLegResult, stated_scope: StatedScope | None, final_set: FinalSet, court_file: CourtFile,
     searched_corpus: SearchedCorpus,
 ) -> PromptProvenance:
@@ -318,7 +319,8 @@ def prompt_provenance(
     unseated = set(_unseated_indices(final_set))
     filter_lines: tuple[str, ...] = ()
     if stated_scope is not None:
-        filter_lines = (stated_scope_line(_named_courts(stated_scope, court_file), searched_corpus.court_names),)
+        named = _named_courts(stated_scope, court_file)
+        filter_lines = (stated_scope_line(named, searched_corpus.court_names, version=version),)
     return PromptProvenance(
         lockfiles=tuple(lockfiles),
         plan_mode="off" if plan_outcome is None else plan_outcome.mode,

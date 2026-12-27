@@ -253,6 +253,20 @@ class ResearchDoor(unittest.TestCase):
                     fixture["provenance"]["route"] = route
                     self.assert_invalid_reply(fixture)
 
+    def test_reply_keeps_message_legs_beside_numbered_legs(self) -> None:
+        fixture = turn_pool_reply({"query_plan": "on", "query_plan.message_legs": "on"})
+        legs = fixture["provenance"]["legs"]
+        for index in range(1, plan.PLAN_MAX_SUB_QUERIES + 1):
+            for kind in ("dense", "lexical"):
+                name = f"{kind}_{index}"
+                legs[name] = {"returned": 1}
+                fixture["pool"][index]["leg_ranks"][name] = 1
+
+        reply = self.send(fixture)
+
+        assert isinstance(reply, research_door.Reply)
+        self.assertEqual(reply.leg_chunk_ids, expected_leg_chunk_ids(fixture))
+
     def test_reply_keeps_stated_rank_gaps_and_legs_with_no_survivors(self) -> None:
         fixture = turn_pool_reply()
         first, second = fixture["pool"][:2]
@@ -821,6 +835,18 @@ class FullResearchTurn(unittest.TestCase):
                         self.assertNotIn(sentinel, repr(reply))
                     if refusal is not None:
                         self.assertNotIn(refusal, repr(reply))
+
+    def test_full_send_refuses_a_missing_or_invalid_route(self) -> None:
+        provenance = dict(self.retrieval["provenance"])
+        del provenance["route"]
+        for facts in (provenance, {**provenance, "route": "fictional-route"}):
+            with self.subTest(route=facts.get("route", "missing")):
+                retrieval = {**self.retrieval, "provenance": facts}
+                stream = (
+                    *self.passages, events.phase("retrieve", retrieval, line=self.retrieve_line),
+                    self.generate, events.answer(self.answer, "complete", self.timings),
+                )
+                self.assert_failure(self.send(stream_envelope(stream, self.elapsed)), research_door.Failure("turn-reply-invalid"))
 
     def test_full_reply_accepts_carry_provenance_and_preserves_carry_timing(self) -> None:
         original = self.send(stream_envelope((*self.prefix, events.answer(self.answer, "complete", self.timings)), self.elapsed))
@@ -1559,6 +1585,18 @@ class FrozenResearchTurn(unittest.TestCase):
                     expected["overrides"] = options
                 self.assertEqual(json.loads(run.call_args.kwargs["input"]), {"headers": headers, "body": expected})
                 self.assert_private(argv)
+
+    def test_frozen_send_forwards_instruction_and_refuses_a_foreign_key(self) -> None:
+        overrides = {research.INSTRUCTION: research.RESEARCH_CONFIG[research.INSTRUCTION]}
+        with patch.object(self.host, "run", return_value=self.stream(self.retrieval, self.passages)) as run:
+            reply = research_door.send_frozen(self.host, RENDERED, MESSAGE, self.evidence, overrides)
+            self.assertIsInstance(reply, research_door.FrozenReply)
+            self.assertEqual(json.loads(run.call_args.kwargs["input"])["body"]["overrides"], overrides)
+            result = research_door.send_frozen(
+                self.host, RENDERED, MESSAGE, self.evidence, {**overrides, "fictitious-key": True},
+            )
+            self.assertEqual(result, research_door.Failure("turn-failed", State.OVERRIDE_NOT_ALLOWED))
+            run.assert_called_once()
 
     def test_frozen_send_refuses_retrieval_overrides_before_sending(self) -> None:
         for key in RETRIEVAL_CONFIG:

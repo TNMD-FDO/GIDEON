@@ -3,14 +3,16 @@
 import subprocess
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Final
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import gideon
 from gideon.evaluation import record
-from gideon.host import announcements, backupset, report, stack, tls, windowrecord
+from gideon.host import announcements, backupset, report, stack, tls, tree, windowrecord
 from gideon.host.checks import format_gb
 from gideon.host.checks.capacity import DATA_DF_ARGV, parse_size_and_available
+from gideon.host.owuifeedbackshapes import ID_SHAPE
 from gideon.host.report import Problem, one_line
 from gideon.host.sysio import Host, PathLike
 from gideon.improvement import sections
@@ -35,6 +37,17 @@ SELECT DISTINCT ON (kind)
 FROM audit_log
 WHERE kind IN ('backup_push', 'backup_drill')
 ORDER BY kind, at DESC
+"""
+
+# exempt: display bound for the matters listed on one status line.
+_MATTER_LIMIT: Final = 5
+_UNOWNED_MATTERS_SQL: Final = f"""\
+SELECT count(*) OVER (), kb_id,
+       to_char(unowned_since AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
+       to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+FROM public.unowned_matters
+ORDER BY expires_at, kb_id
+LIMIT {_MATTER_LIMIT}
 """
 
 
@@ -72,13 +85,10 @@ def version_fact() -> Fact:
     return Fact("version", gideon.__version__, "")
 
 
-def window_fact(host: Host, rendered_dir: PathLike, timezone: str, now: datetime) -> Fact:
-    """Report the standing maintenance window in office time."""
-
-    name = "maintenance window"
+def _office_zone(name: str, timezone: str) -> ZoneInfo | Fact:
     try:
-        zone = ZoneInfo(timezone)
-    except ZoneInfoNotFoundError:
+        return ZoneInfo(timezone)
+    except (ZoneInfoNotFoundError, ValueError):
         return failure(
             name,
             "the office timezone could not be loaded.",
@@ -86,6 +96,14 @@ def window_fact(host: Host, rendered_dir: PathLike, timezone: str, now: datetime
             f"then run {report.command('status')}.",
         )
 
+
+def window_fact(host: Host, rendered_dir: PathLike, timezone: str, now: datetime) -> Fact:
+    """Report the standing maintenance window in office time."""
+
+    name = "maintenance window"
+    zone = _office_zone(name, timezone)
+    if isinstance(zone, Fact):
+        return zone
     event = windowrecord.newest(host, rendered_dir)
     if isinstance(event, Problem):
         return failure(name, event.problem, event.fix)
@@ -202,6 +220,49 @@ def record_facts(
         _record_fact("off-box push", "backup_push", push, now, _retry_fix("backup push")),
         _record_fact("drill", "backup_drill", drill, now, _retry_fix("backup drill")),
     )
+
+
+def unowned_matters_fact(
+    host: Host, rendered_dir: PathLike, timezone: str, now: datetime, *, root: Path | None = None,
+) -> Fact:
+    """List the earliest unowned matters and their office-time delete dates."""
+
+    name = "unowned matters"
+    zone = _office_zone(name, timezone)
+    if isinstance(zone, Fact):
+        return zone
+    logs = stack.logs_fix(rendered_dir, record.POSTGRES_SERVICE)
+    rows = sections.read_rows(host, rendered_dir, _UNOWNED_MATTERS_SQL)
+    if isinstance(rows, Problem):
+        return failure(name, rows.problem, logs)
+    if not rows:
+        return Fact(name, "none", "")
+
+    invalid = failure(name, "metrics reader returned an invalid unowned matter row.", logs)
+    details: list[str] = []
+    seen: set[str] = set()
+    try:
+        total = int(rows[0].partition("|")[0])
+        if len(rows) != min(total, _MATTER_LIMIT):
+            return invalid
+        for line in rows:
+            count, kb_id, marked, expiry = line.split("|")
+            if count != str(total) or not ID_SHAPE.fullmatch(kb_id) or kb_id in seen:
+                return invalid
+            seen.add(kb_id)
+            since = _record_time(marked)
+            expires_at = _record_time(expiry)
+            if since is None or expires_at is None or expires_at <= since:
+                return invalid
+            delete_date = expires_at.astimezone(zone).date()
+            details.append(f"{kb_id} unowned {age_text(now, since)}, delete date {delete_date}")
+    except (ValueError, OverflowError):
+        return invalid
+    if total > len(rows):
+        details.append(f"{total - len(rows)} more")
+    checkout = tree.tree_root() if root is None else root
+    fix = f"See the Matter unowned row in {checkout / 'docs/runbooks/observability.md'} §4."
+    return Fact(name, f"{total} — {'; '.join(details)}", fix, failed=True)
 
 
 def tls_fact(host: Host, hostname: str, now: datetime) -> Fact:

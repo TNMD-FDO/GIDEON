@@ -888,6 +888,8 @@ def _read_passage(payload: dict[str, Any], *, keep: bool) -> tuple[dict[str, Any
             raise _PipeError(_STREAM_ERROR)
         documents.append("\n\n".join((f"**{heading}**", *paragraphs)))
         entries.append({"source": chunk_id})
+    # The pop-up renders each block as Markdown, so an address the layout completes is escaped too.
+    documents = [_escape_links(block) for block in documents]
     source = {
         "source": {"name": name.translate(_SOURCE_NAME_NO_BREAK)},
         "document": documents,

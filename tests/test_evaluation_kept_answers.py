@@ -10,7 +10,13 @@ from pathlib import Path
 from types import MappingProxyType
 from unittest.mock import patch
 
-from gideon.evaluation import judge, kept_answers, span_grounding, synthetic
+from gideon.evaluation import (
+    cross_judge,
+    judge,
+    kept_answers,
+    span_grounding,
+    synthetic,
+)
 
 QUESTION = "FICTITIOUS question: Where is the moon court?"
 REFERENCE = "FICTITIOUS reference\nBeside the lunar courthouse."
@@ -53,6 +59,13 @@ class KeptAnswers(unittest.TestCase):
         )
         failure = judge.Grading(self.header.judge_prompt, failure=judge.Failure("request-failed", DETAIL))
         self.failed = replace(self.answer, repeat=2, passages=(), judge=judge.render_judge(failure), support=None)
+        prompt = judge.PROMPT_REGISTRY["premise-correction@1"]
+        self.premise_header = replace(self.header, slice=cross_judge.PREMISE_SLICES[0], judge_prompt=prompt.id)
+        properties = prompt.schema["properties"]
+        assert isinstance(properties, dict)
+        self.words = properties["premise"]["enum"]
+        premise = judge.Grading(prompt.id, verdict=judge.Verdict({"premise": self.words[0], "reason": REASON}))
+        self.premise = replace(self.answer, case_id="research-qa-trap-901", judge=judge.render_judge(premise))
 
     def assert_content_free(self, value: object) -> None:
         for text in CONTENTS:
@@ -103,6 +116,62 @@ class KeptAnswers(unittest.TestCase):
         self.assertEqual(reread.answers, records)
         self.assertEqual(reread.pin, kept_answers.KeptPin(written.lines, hashlib.sha256(changed).hexdigest()))
         self.assertNotEqual(reread.pin, written)
+
+    def test_premise_words_and_failure_round_trip_with_the_written_pin(self) -> None:
+        prompt = self.premise_header.judge_prompt
+        records = [
+            replace(self.premise, repeat=index, judge={**self.premise.judge, "premise": word, "retry_seed": index})
+            for index, word in enumerate(self.words, 1)
+        ]
+        records.append(replace(
+            self.failed, case_id=self.premise.case_id, repeat=len(records) + 1,
+            judge={**self.failed.judge, "prompt": prompt},
+        ))
+        written = kept_answers.write(self.path, self.premise_header, records)
+        data = self.path.read_bytes()
+        self.assertEqual(written, kept_answers.KeptPin(len(records) + 1, hashlib.sha256(data).hexdigest()))
+        result = kept_answers.read(self.path)
+        self.assertEqual(result, kept_answers.KeptReadResult(self.premise_header, tuple(records), written))
+        self.assert_content_free(result)
+
+    def test_judge_findings_follow_the_header_prompt_and_expose_no_values(self) -> None:
+        for header, answer, other, invalid in (
+            (self.header, self.answer, self.premise, {"score": True, "failure_modes": [UNKNOWN_KEY]}),
+            (self.premise_header, self.premise, self.answer, {"premise": QUESTION}),
+        ):
+            path = self.path.with_name(header.slice)
+            kept_answers.write(path, header, (answer,))
+            first, row = path.read_bytes().splitlines()
+            grading = dict(answer.judge)
+            failed = {**self.failed.judge, "prompt": header.judge_prompt}
+            cases: list[tuple[dict[str, object], str, str]] = [
+                (grading | {"prompt": other.judge["prompt"]}, "judge.prompt", "differs from header"),
+                (grading | {"reason": " "}, "judge.reason", "invalid value"),
+                (grading | {"reason": REASON * (judge.REASON_MAX_LENGTH + 1)}, "judge.reason", "invalid value"),
+                (grading | {UNKNOWN_KEY: ANSWER}, "judge", "unexpected key"),
+                (failed | {"score": 1}, "judge", "unexpected key"),
+                (failed | {"failed": ""}, "judge.failed", "invalid value"),
+                (failed | {"retry_seed": -1}, "judge.retry_seed", "invalid value"),
+                (failed | {"prompt": other.judge["prompt"]}, "judge.prompt", "differs from header"),
+                ({"prompt": header.judge_prompt, "detail": DETAIL}, "judge", "unexpected key"),
+                (failed | {"detail": [DETAIL]}, "judge.detail", "invalid value"),
+                ({**other.judge, "prompt": header.judge_prompt}, "judge", "unexpected key"),
+            ]
+            for field, value in (invalid | {"prompt": "", "retry_seed": True}).items():
+                cases.append((grading | {field: value}, f"judge.{field}", "invalid value"))
+            for base in (grading, failed):
+                for field in base.keys() - {"retry_seed", "failed"}:
+                    cases.append(({k: v for k, v in base.items() if k != field}, f"judge.{field}", "missing key"))
+            for bad, key, kind in cases:
+                with self.subTest(prompt=header.judge_prompt, key=key, kind=kind):
+                    path.write_bytes(first + b"\n" + json.dumps(json.loads(row) | {"judge": bad}).encode())
+                    result = kept_answers.read(path)
+                    self.assertIn(kept_answers.Finding(2, key, kind), result.findings)
+                    self.assert_content_free(result)
+                    with self.assertRaises(kept_answers.KeptWriteError) as caught:
+                        kept_answers.write(path, header, (replace(answer, judge=bad),))
+                    self.assertEqual(caught.exception.findings, result.findings)
+                    self.assert_content_free(caught.exception)
 
     def test_format_two_reads_without_support_or_attribution(self) -> None:
         kept_answers.write(self.path, self.header, (self.answer,))
@@ -329,6 +398,20 @@ class KeptAnswers(unittest.TestCase):
         answers = [replace(self.answer, case_id=case_id) for case_id in ids]
         kept_answers.write(self.path, self.header, answers)
         self.assertEqual(kept_answers.read(self.path).findings, ())
+
+    def test_every_shipped_premise_id_is_accepted_and_the_copies_match_their_owner(self) -> None:
+        root = Path(__file__).resolve().parents[1] / "eval/sets/eval-v1/research-qa"
+        for name, pattern in zip(cross_judge.PREMISE_SLICES, (
+            kept_answers.SYNTHETIC_TRAP_ID_PATTERN, kept_answers.SYNTHETIC_POISONED_PREMISE_ID_PATTERN,
+        ), strict=True):
+            category = name.removeprefix("research-qa-")
+            self.assertEqual(pattern.pattern, synthetic.synthetic_id_pattern(category).pattern)
+            ids = [json.loads(line)["id"] for line in (root / f"synthetic-{category}.jsonl").read_text().splitlines()]
+            self.assertTrue(ids)
+            answers = tuple(replace(self.premise, case_id=case_id) for case_id in ids)
+            path = self.path.with_name(name)
+            kept_answers.write(path, replace(self.premise_header, slice=name), answers)
+            self.assertEqual(kept_answers.read(path).answers, answers)
 
     def test_missing_or_empty_file_refuses_without_the_path(self) -> None:
         private_path = self.path.with_name(QUESTION)

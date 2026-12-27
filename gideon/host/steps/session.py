@@ -53,22 +53,32 @@ _DROP_IN: Final = json.dumps({
 
 _PROOF_SESSION_ID: Final = "gideon-provision-proof"
 _PROOF_COMMAND: Final = f"stat {sessionhook.DRILL_ROOT}"
-_PROOF_CALLS: Final = {
-    "codex": {
+_PROOF_SERVER: Final = "gideon-provision-proof-server"
+
+
+def _codex_call(tool: str, inputs: dict[str, str]) -> dict[str, object]:
+    return {
         "session_id": _PROOF_SESSION_ID,
         "turn_id": "gideon-provision-turn",
         "hook_event_name": "PreToolUse",
-        "tool_name": "Bash",
+        "tool_name": tool,
         "cwd": "/",
-        "tool_input": {"command": _PROOF_COMMAND},
-    },
-    "opencode": {
+        "tool_input": inputs,
+    }
+
+
+# Each harness word, its fixed fenced call, and the rule its refusal must name.
+_PROOF_CALLS: Final = (
+    ("codex", _codex_call("Bash", {"command": _PROOF_COMMAND}), "data-path"),
+    ("opencode", {
         "tool": "shell",
         "input": {"command": _PROOF_COMMAND},
         "sessionID": _PROOF_SESSION_ID,
         "directory": "/",
-    },
-}
+    }, "data-path"),
+    ("codex", _codex_call(f"mcp__{_PROOF_SERVER}__lookup", {}), "mcp-server"),
+    ("codex", _codex_call("ReadMcpResourceTool", {}), "mcp-server"),
+)
 
 # A path, the text it holds (None for a directory), its mode, and its finding.
 _Finding = tuple[str, str | None, int, CheckResult | None]
@@ -188,11 +198,11 @@ def _findings(context: ProvisionContext) -> list[_Finding]:
 
 
 def _prove(host: Host) -> None:
-    """Require each installed adapter to refuse the fenced call by effect."""
+    """Require each installed adapter call to be refused under its expected rule."""
 
     fix = "Repair the installed session adapter or hook, then re-run provision."
-    for word, call in _PROOF_CALLS.items():
-        proof = f"{word} session adapter proof"
+    for word, call, rule in _PROOF_CALLS:
+        proof = f"{word} session adapter proof ({rule})"
         try:
             result = host.run([sessionhook.ADAPTER_PROGRAM, word], input=json.dumps(call), timeout=_HOOK_TIMEOUT)
         except subprocess.TimeoutExpired:
@@ -205,7 +215,7 @@ def _prove(host: Host) -> None:
             raise StepFailure(f"{proof} exited {result.returncode}", fix)
         if result.stdout:
             raise StepFailure(f"{proof} wrote to stdout", fix)
-        if not result.stderr.startswith(f"{sessionhook.HOOK_IDENTIFIER} (data-path):"):
+        if not result.stderr.startswith(f"{sessionhook.HOOK_IDENTIFIER} ({rule}):"):
             raise StepFailure(f"{proof} returned the wrong refusal rule", fix)
 
 
@@ -230,7 +240,7 @@ class SessionHookStep(Step):
             Disposition.CONVERGED,
             f"{sessionhook.HOOK_PROGRAM}, {sessionhook.ADAPTER_PROGRAM}, {sessionhook.PLUGIN_FILE}, "
             f"{sessionhook.HOOK_SETTINGS}, {sessionhook.CODEX_REQUIREMENTS} and {sessionhook.OPENCODE_CONFIG} "
-            "match the release and both adapter proofs passed",
+            "match the release and every adapter proof passed",
             "",
         )
 

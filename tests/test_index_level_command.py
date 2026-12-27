@@ -173,13 +173,16 @@ class LevelCommand(unittest.TestCase):
 
     def test_building_beside_another_live_generation_refuses_unchecked(self) -> None:
         self.host.generation = matters_generation(self.host.space)
-        beside = matters.EnsureResult(self.host.generation.gen_id, "building")
+        name = self.host.generation.gen_id
+        filling = matters.EnsureResult(name, "filling")
+        switched = matters.EnsureResult(name, "switched")
         for installed in (True, False):
-            with command_form(installed), patch.object(matters, "ensure_generation", return_value=beside):
+            with command_form(installed), patch.object(matters, "ensure_generation", side_effect=[filling, switched]):
                 output = self.invoke(1, repair=True)
                 self.assertIn("level: refuse", output)
-                self.assertIn("no points were checked", output)
-                self.assertIn(report.command("index report"), output)
+                self.assertIn("filling", output)
+                self.assertIn(report.command(f"index promote {name}"), output)
+                self.assertIn("switched", self.invoke(0, repair=True))
 
     def test_interrupted_census_refuses_at_read_with_the_retry(self) -> None:
         for installed in (True, False):

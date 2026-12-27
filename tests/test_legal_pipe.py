@@ -383,6 +383,50 @@ class Marking(unittest.TestCase):
         self.assertEqual(source["source"]["name"], name.replace(" ", "\u00a0").replace("-", "\u2011"))
         self.assertEqual(passage.name, name)
 
+    def test_link_escapes_in_passage_text_follow_the_passage_label(self) -> None:
+        for name, pair in turn_fixture("link-escapes.json").items():
+            with self.subTest(pair=name):
+                source, _ = PIPE._read_passage(CARDS_PASSAGE | {"document": pair["text"]}, keep=False)
+                self.assertEqual(source["document"][1], f"**Passage**\n\n{pair['escaped']}")
+
+    def test_source_escapes_leave_the_label_metadata_and_kept_passage_as_received(self) -> None:
+        site = "https://elm.invalid/leaf"
+        metadata = {"doc_id": site, "section_type": site, "case": site, "writing": site}
+        entry = CARDS_PASSAGE | {
+            "name": f"Fictitious {site}", "citation": f"Cite {site}", "bare_citation": f"Leaf {site}",
+            "document": f"Read {site}", "payload": metadata.copy(), "writing_label": site,
+            "risk_state": "caution", "risk_parenthetical": f"(see {site})",
+            "treatment_panel": {"heading": f"Signals at {site}", "paragraphs": [f"See {site}"]},
+        }
+        source, passage = PIPE._read_passage(entry, keep=True)
+        self.assertEqual(source["source"], {"name": f"Fictitious\u00a0{site}"})
+        key = {"source": entry["chunk_id"]}
+        self.assertEqual(source["metadata"], [key, metadata | key, key])
+        self.assertEqual(passage, PIPE._Passage(
+            entry["number"], site, site, f"Fictitious {site}", f"Cite {site}", "caution", f"(see {site})",
+            ("persuasive",), f"Leaf {site}", site,
+        ))
+
+    def test_only_the_addresses_passage_changes_in_the_answer_fixtures(self) -> None:
+        sites = []
+        for fixture in ("answer-looks.json", "answer-drawings.json"):
+            for name, case in turn_fixture(fixture).items():
+                for entry in case["passages"]:
+                    with self.subTest(fixture=fixture, case=name, number=entry["number"]):
+                        with patch.object(PIPE, "_escape_links", side_effect=lambda text: text):
+                            baseline, _ = PIPE._read_passage(entry, keep=True)
+                        source, _ = PIPE._read_passage(entry, keep=True)
+                        if not any(PIPE._LINK_SITE.search(block) for block in baseline["document"]):
+                            self.assertEqual(source, baseline)
+                            continue
+                        sites.append((fixture, name))
+                        citation, passage = baseline["document"]
+                        self.assertEqual(passage, f"**Passage**\n\n{entry['document']}")
+                        escaped = entry["document"].replace("https://", "https\\://")
+                        self.assertNotEqual(escaped, entry["document"])
+                        self.assertEqual(source, baseline | {"document": [citation, f"**Passage**\n\n{escaped}"]})
+        self.assertEqual(sites, [("answer-looks.json", "addresses")])
+
     def test_link_escape_pairs_go_forward_and_back(self) -> None:
         for name, pair in turn_fixture("link-escapes.json").items():
             with self.subTest(pair=name):
@@ -694,6 +738,18 @@ class Calls(unittest.IsolatedAsyncioTestCase):
                     ],
                     "metadata": [{"source": chunk_id}, metadata | {"source": chunk_id}, {"source": chunk_id}],
                 }}])
+
+    async def test_both_looks_emit_the_escaped_documents_of_each_source(self) -> None:
+        terminal = events.answer("Fictitious answer.", "complete", {})
+        for name, case in turn_fixture("source-escapes.json").items():
+            frame = events.encode("passage", case["passage"])
+            for look in LOOKS:
+                with self.subTest(case=name, look=look):
+                    self.emitted.clear()
+                    await self.invoke(frame, terminal, look=look)
+                    source, = self.emitted
+                    self.assertEqual(source["type"], "source")
+                    self.assertEqual(source["data"]["document"], case["document"])
 
     async def test_source_citation_is_a_paragraph_between_its_label_and_notes(self) -> None:
         bare_citation = "Fictitious Quay, fictitious folio 3"

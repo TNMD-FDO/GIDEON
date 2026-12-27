@@ -279,6 +279,13 @@ SYSTEMCTL_ENABLE_ANNOUNCEMENTS_SYNC = (
     "systemctl", "enable", "--now", f"{RENDERED}/systemd/gideon-announcements-sync.timer",
 )
 SYSTEMCTL_ACTIVE_ANNOUNCEMENTS_SYNC = ("systemctl", "is-active", "gideon-announcements-sync.timer")
+SYSTEMCTL_LINK_ATTENTION_COUNT = (
+    "systemctl", "link", f"{RENDERED}/systemd/gideon-attention-count.service",
+)
+SYSTEMCTL_ENABLE_ATTENTION_COUNT = (
+    "systemctl", "enable", "--now", f"{RENDERED}/systemd/gideon-attention-count.timer",
+)
+SYSTEMCTL_ACTIVE_ATTENTION_COUNT = ("systemctl", "is-active", "gideon-attention-count.timer")
 CERT = CERT_PATH
 HANDSHAKE = (
     "openssl",
@@ -792,6 +799,9 @@ def healthy_commands(
         SYSTEMCTL_LINK_ANNOUNCEMENTS_SYNC: done(SYSTEMCTL_LINK_ANNOUNCEMENTS_SYNC),
         SYSTEMCTL_ENABLE_ANNOUNCEMENTS_SYNC: done(SYSTEMCTL_ENABLE_ANNOUNCEMENTS_SYNC),
         SYSTEMCTL_ACTIVE_ANNOUNCEMENTS_SYNC: done(SYSTEMCTL_ACTIVE_ANNOUNCEMENTS_SYNC, stdout="active\n"),
+        SYSTEMCTL_LINK_ATTENTION_COUNT: done(SYSTEMCTL_LINK_ATTENTION_COUNT),
+        SYSTEMCTL_ENABLE_ATTENTION_COUNT: done(SYSTEMCTL_ENABLE_ATTENTION_COUNT),
+        SYSTEMCTL_ACTIVE_ATTENTION_COUNT: done(SYSTEMCTL_ACTIVE_ATTENTION_COUNT, stdout="active\n"),
         PS: done(PS, stdout=running_rows(render_inputs=render_inputs)),
         **healthy_ingress(),
     }

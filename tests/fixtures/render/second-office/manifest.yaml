@@ -3,7 +3,7 @@ release: "fixture"
 inputs:
   site_sha256: "98118f176ad2618bd128d25f69d5564bdee87a30adef82864f0ea65601373df5"
   host_lock_sha256: "1b6c3fa285f6fb12f872512d9ea48187ee6ffb9895a4d5536d6136ba3a947b13"
-  models_lock_sha256: "11ef57b5fb7508db42e16c623fa9c4879692f0ec63efaad0b0ecc5f4991aed13"
+  models_lock_sha256: "46d99b0acc7dc4dc0282f18b17690e72d13c416d2c4fe85d24d87d8cfbbaad6f"
   egress_sha256: "38e0120a7478c8e36af86a77a86a1f789efa4c1ebe9d505c3447b04f088f742b"
   hardware_profile: "2x96v-256d"
   images_lock_version: 1
@@ -17,7 +17,7 @@ inputs:
   build_box: false
 files:
   compose.yaml:
-    sha256: "ccbc2c64512ca078794f4a0cdfb6f7dd98cfd87a804dd35272b5671bebdbd843"
+    sha256: "44eac6256b4e7b01884291486e87b9f3d0ee1d53c378e2ba316bb54911f55e50"
     mode: "0644"
     owners: []
   "prometheus/prometheus.yml":
@@ -61,7 +61,7 @@ files:
     owners:
       - "grafana"
   "grafana/provisioning/alerting/rules.yaml":
-    sha256: "59e8066a04dc5b6ed6333f20dd39cad01ab37a8d02b60878535a5d0859db0276"
+    sha256: "aadf71b662eabe3a24b0fdd5f0851d36410a5a0fa19f67e92e0fc6a03d8cfec6"
     mode: "0644"
     owners:
       - "grafana"
@@ -101,7 +101,7 @@ files:
     owners:
       - "grafana"
   "grafana/dashboards/corpus.json":
-    sha256: "18433bed9f14284370adee7414ce366553877f9549b2bf15a3de201b78b13180"
+    sha256: "41722a4e46ab00567cf485c753a3f5458a445b6bfe5d57cdc690e289169a7ef8"
     mode: "0644"
     owners:
       - "grafana"
@@ -136,7 +136,7 @@ files:
     owners:
       - "open-webui"
   "open-webui/manifest.yaml":
-    sha256: "e8155fabcfc61355763102da2efecfb79e9fa8d919f92a3358dbd7548bafcbf6"
+    sha256: "4e464dcf17b6099dbeafa6c2a626be6b32b7ba66325395549cc9c56f9f0b1cec"
     mode: "0644"
     owners: []
   "gideon-api/instruction.txt":
@@ -289,6 +289,14 @@ files:
     sha256: "9b5cfb387d27c2f0fada1d57bde7a8c4a0b897fba9ec23dd3022d8468dbd92d5"
     mode: "0644"
     owners: []
+  "systemd/gideon-attention-count.service":
+    sha256: "73147c54cb60ea31aab9a7d7e3830bb5207e7ebf771f17596e1c4b687258950f"
+    mode: "0644"
+    owners: []
+  "systemd/gideon-attention-count.timer":
+    sha256: "d3fd99c5b96b2b0f222dda35e49bf6ee4a6b179840d55530426ae04dd789ee95"
+    mode: "0644"
+    owners: []
   "dcgm-exporter/counters.csv":
     sha256: "891c9519e8fe8aa8603d0cae763afc3bdfbf19832589d1c7019abf81afc9c4ac"
     mode: "0644"
@@ -297,15 +305,15 @@ files:
 services:
   caddy: "b93db40dbf399647b37d0c4e4f5861817e6773f56a65839d0a9722fa66acb300"
   prometheus: "a86213f62ad1d778bbffa7d0c842864d7e8f6af24426db1e17c4b8c33d04d9d6"
-  node-exporter: "7f9146a6a278a8cf789d879c8a9cce0540da04f2f69bbc19d3dd0b1d7e8fdd83"
+  node-exporter: "e9d7de8cfa0035087e1fc5294e15cf14d10b7921c61b5c55cbedf71cc49c3a5a"
   grafana: "5f3f9704025e0dce6382deca8c2183437197139a006935ef39477d683cb26fad"
   postgres: "d72f799d46e0de8058ab7061cb6650358fead56bc73e7d2f187174e821972841"
   qdrant: "4391b6a4c17e525269c221e563f99a39ac542bcf4a6a7355475d5a661fb2ea2a"
   opensearch: "1fc19743fed0e2b426dd61178edd024f732d84e5948eb0db826c76b5aec762b0"
   open-webui: "5b905b62def093ee96d2fc0da4cbf9da86f194fabf2242d87e7a6de3746a6b3d"
-  gideon-generator: "8cdb38ca9883e9689053bb4962d060c856c461d02048d210167c53f8eb4a79b0"
-  gideon-embed: "ae4a7cb34980576ffa5a8b456711f7bf13e9038efc29811fe1d0d96acef45ed5"
-  gideon-rerank-2: "58e3c6ac0c1ff0b3d360b6f8c4baaa44ff75a8aefd91915661789d36ecd374c7"
+  gideon-generator: "15c8793cd562c4cab5e87ea7aaa6f6d06c65c86d353110d474febb949348b75c"
+  gideon-embed: "6d36507455bc9cabbbeb6a8c4529540dc4b94eedf12805f9de1a2613d4caafab"
+  gideon-rerank-2: "774edbdd1c44660f5ed5bbef3165990c632bd0a01a6353722f99882e4bd74b7c"
   gideon-api: "a48b335333ba378753d4a6b1001cb1ad2a69673f8ed4db39af6e6982541ef0f1"
   gideon-worker: "ead896dbba6b3d6f4629f6948e7e8c36a99735e676e086fea0313fc2fccbc4f0"
   gideon-parse-1: "a73e7ea8ef31dac43f54052ae385741594c06391146aa50e177dc3fc39ee74e2"

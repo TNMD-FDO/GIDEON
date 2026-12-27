@@ -228,11 +228,20 @@ def rehearse(ctx: HarnessContext) -> StageResult:
         )
         if not result.ok:
             return StageResult("rehearse", False, result.detail, result.fix)
-        if "refuse" in vm.row_outcomes(text).values():
+        rows = vm.row_details(text)
+        if any(outcome == "refuse" for outcome, _ in rows.values()):
             return StageResult(
                 "rehearse",
                 False,
                 f"{transcript_name} contains a refusal row; transcript {path}",
+                f"Inspect {path}, then retry acceptance.",
+            )
+        worker_row = rows.get("worker-verify")
+        if worker_row is None or worker_row[0] != "ok":
+            return StageResult(
+                "rehearse",
+                False,
+                f"{transcript_name} lacks the required worker-verify ok row; transcript {path}",
                 f"Inspect {path}, then retry acceptance.",
             )
     transcript_text = ", ".join(str(path) for path in paths)

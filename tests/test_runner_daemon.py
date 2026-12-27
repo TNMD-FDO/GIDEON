@@ -7,6 +7,7 @@ import subprocess
 import unittest
 from collections.abc import Callable, Mapping
 from typing import Any
+from unittest.mock import patch
 
 from test_host_steps import FakeHost, context, directory_stat
 
@@ -300,6 +301,39 @@ class DaemonHost(FakeHost):
         else:
             raise AssertionError(f"unexpected systemctl command: {command}")
         return 0, ""
+
+
+class SubordinateRangeReader(unittest.TestCase):
+    def test_absent_file_is_empty(self) -> None:
+        for path in daemon.SUBID_FILES:
+            with self.subTest(path=path):
+                self.assertEqual(daemon.read_subordinate_ranges(FakeHost(), path), [])
+
+    def test_keeps_every_owner_and_returns_inclusive_endpoints_in_file_order(self) -> None:
+        path = daemon.SUBID_FILES[0]
+        host = FakeHost(files={path: "invented-one:700000:3\n\n8123:600000:1\ninvented-two:900000:9\n"})
+        self.assertEqual(daemon.read_subordinate_ranges(host, path), [
+            daemon.SubordinateRange("invented-one", 700000, 700002),
+            daemon.SubordinateRange("8123", 600000, 600000),
+            daemon.SubordinateRange("invented-two", 900000, 900008),
+        ])
+
+    def test_invalid_record_after_a_valid_one_refuses_the_whole_file(self) -> None:
+        path = daemon.SUBID_FILES[1]
+        for line in ("missing", "a:b:4", ":42:1", "a:-1:2", "a:100:0", "a:4294967294:2", "a:2:3:4"):
+            with self.subTest(line=line):
+                host = FakeHost(files={path: f"invented-one:700000:3\n{line}\n"})
+                with self.assertRaisesRegex(ValueError, f"invalid subordinate range in {path}"):
+                    daemon.read_subordinate_ranges(host, path)
+
+    def test_unreadable_file_reports_its_path(self) -> None:
+        path = daemon.SUBID_FILES[0]
+        host = FakeHost()
+        with (
+            patch.object(host, "read_text", side_effect=PermissionError("fictitious denial")),
+            self.assertRaisesRegex(ValueError, f"cannot read {path}"),
+        ):
+            daemon.read_subordinate_ranges(host, path)
 
 
 class RunnerDaemonTests(unittest.TestCase):

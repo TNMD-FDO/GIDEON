@@ -16,7 +16,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import Mock, call, patch
 
-from gideon.host import boxstate, logs
+from gideon.host import boxstate, logs, siblingtree
 from gideon.host.render.ci import CI_PROJECT, CI_STACK
 from gideon.host.render.compose import PROJECT_NAME, container_name
 from gideon.host.render.systemd import NIGHTLY_SERVICE_UNIT, NightlyTimerArtifact
@@ -42,6 +42,14 @@ def sudo_close(*, minute: str = LATER, tag: str = "731") -> str:
     return f"{minute}:00+00:00 host sudo[{tag}]: pam_unix(sudo:session): session closed for user fictitious-user"
 
 
+# These wrapper starts drive a VM. Neither reader should report them as a live product run.
+ACCEPTANCE_STARTS = (
+    ("v9875.4.3-rc.1",),
+    ("--worktree", str(Path("/example") / siblingtree.WORKTREES / "example-cycle"), "--ref", "example-1"),
+    ("--release", "example-cycle-worktree-20300102T030405Z"),
+)
+
+
 def journal_cases() -> Iterator[tuple[str, str, list[dict[str, str | bool]]]]:
     """Fabricated journals shared with the lister's two-form contract."""
 
@@ -61,6 +69,13 @@ def journal_cases() -> Iterator[tuple[str, str, list[dict[str, str | bool]]]]:
         spec, = (item for item in devwrappers.WRAPPERS if item.grammar == verb)
         command = str(devwrappers.WRAPPER_HOME / spec.name)
         yield command, sudo_start(command), [] if expected_shape is None else [{"name": expected_shape, "minute": MINUTE, "closed": False}]
+    acceptance = next(spec for spec in devwrappers.WRAPPERS if spec.grammar == "acceptance")
+    path = str(devwrappers.WRAPPER_HOME / acceptance.name)
+    for words in ACCEPTANCE_STARTS:
+        for prefix in ((), ("/usr/bin/python3", "-I")):
+            command = " ".join((*prefix, path, *words))
+            yield command, sudo_start(command), []
+
     name = "engine verify"
     vector = " ".join(("python3", *boxstate.RUN_SHAPES[name]))
     yield "closed, duplicate open, reused tag", "\n".join((

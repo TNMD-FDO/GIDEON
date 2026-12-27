@@ -17,6 +17,23 @@ FIXTURE = Path(__file__).parent / "fixtures" / "turn" / "quote-rule.json"
 
 
 class QuoteRule(unittest.TestCase):
+    def test_matter_quote_requires_the_upload_text_even_when_the_name_is_shown(self) -> None:
+        """The displayed file name cannot supply a quotation."""
+        base = fictitious_hit()
+        text = "Fictitious lanterns glow beside the inlet."
+        name = "Fictitious Inventory Index"
+        hit = replace(
+            base, authority_tier="matter", section_type="heading", case_name=name,
+            span=CanonicalSpan(base.chunk_id, base.doc_id, 0, len(text), text),
+        )
+        for words, verdict in ((text, "passed"), (name, "failed")):
+            with self.subTest(verdict=verdict):
+                reader = TagReader((hit,))
+                pieces = reader.feed(f'“{words}” [SRC:1].') + reader.finish()
+                entry, = quotes.read_quotations(pieces, {1: hit})
+                self.assertEqual(entry.verdict, verdict)
+                self.assertNotIn(words, repr(entry))
+
     def test_shared_reader_uses_paired_interiors_and_carried_state(self) -> None:
         for text, incoming, interiors, outgoing, mark in (
             ('The log says "Amber glows. "Ferry waits." \0.', False, ('Amber glows. "Ferry waits.',), False, None),

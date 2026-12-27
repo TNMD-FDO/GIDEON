@@ -13,7 +13,7 @@ from typing import cast, get_args
 from test_turn_notice import assert_no_green_state
 
 from gideon.host.render.worker import QUALIFIERS, TREATMENT_SIGNALS
-from gideon.turn import citation, prompt, tier
+from gideon.turn import citation, matterlegs, prompt, tier
 from gideon.worker import sectionforms
 
 FIXTURE = Path(__file__).parent / "fixtures" / "turn" / "rendered-citation.json"
@@ -76,7 +76,7 @@ class RenderedCitation(unittest.TestCase):
 
     def test_recorded_citations(self) -> None:
         self.assertEqual(citation.CITATION_FORMAT, self.fixture["citation_format"])
-        self.assertEqual(citation.CITATION_FORMAT, 17)
+        self.assertEqual(citation.CITATION_FORMAT, 18)
         for form, example in self.fixture["examples"].items():
             with self.subTest(form=form):
                 hit = self.hit(form)
@@ -473,6 +473,27 @@ class RenderedCitation(unittest.TestCase):
         self.assertEqual(keeper.report(tally), report)
         with self.assertRaises(TypeError):
             cast(MutableMapping[str, int], report.risk)["negative"] = 100
+
+    def test_matter_forms_keep_the_neutral_name_mark_and_number_alone(self) -> None:
+        """Full and short matter forms have no court, pincite or badges."""
+        self.assertEqual(citation.UPLOAD_SECTION_TYPES, matterlegs.UPLOAD_SECTION_TYPES)
+        pincite = self.mention("en banc with a pincite")
+        assert pincite is not None and pincite.pages
+        for example in self.fixture["matter"]:
+            stored = example["stored"]
+            shown = citation.matter_name(stored) if stored else None
+            self.assertEqual(shown, example["shown"])
+            for section in sorted(matterlegs.UPLOAD_SECTION_TYPES):
+                hit = replace(fictitious_hit(), authority_tier="matter", section_type=section, case_name=shown)
+                for short in (False, True):
+                    with self.subTest(section=section, short=short, named=bool(stored)):
+                        parts = citation.build_citation_parts(hit, short=short, pincite=pincite)
+                        self.assertEqual((parts.whole, parts.bare), (example["expected"], example["bare"]))
+                        self.assertEqual((parts.section, parts.line, parts.risk, parts.badge_keys), ("[matter]", None, None, ()))
+                        self.assert_inline_citation(hit, example["expected"], short=short, pincite=pincite)
+                        if shown:
+                            self.assertNotIn(shown, repr(parts))
+                            self.assertNotIn(shown, repr(hit))
 
     def test_reserved_tiers_refuse_to_render(self) -> None:
         base = self.hit("full controlling published opinion without a pincite")
@@ -1570,6 +1591,14 @@ class ReleaseCitations(unittest.TestCase):
         self.assertEqual(report.sections, {"footnote": 4})
         self.assertEqual(report.footnotes_unnumbered, 2)
 
+    def test_report_counts_a_matter_footnote_as_a_section_and_never_as_an_unnumbered_marker(self) -> None:
+        matter = replace(self.footnote, authority_tier="matter", case_name="Fictitious brief.pdf", footnote_label=None)
+        self.reader = citation.TagReader((matter,))
+        self.assertEqual(self.release("[SRC:2]").inline(), "Fictitious brief.pdf [matter] [2]")
+        report = self.renderer.report(self.tags)
+        self.assertEqual(report.sections, {"footnote": 1})
+        self.assertEqual(report.footnotes_unnumbered, 0)
+
     def test_entry_limit_preserves_order_and_keeps_counting(self) -> None:
         limit = citation.TAG_ENTRY_LIMIT
         self.assertEqual(self.release("[SRC:1]" * limit).inline(), self.full + f"; {self.short}" * (limit - 1))
@@ -1587,7 +1616,10 @@ class ReleaseCitations(unittest.TestCase):
         ))
 
     def test_reader_refuses_unrenderable_hits_before_any_text(self) -> None:
-        for hit in (replace(self.majority, authority_tier="matter"), replace(self.majority, precedential="pending")):
+        for hit in (
+            replace(self.majority, authority_tier="authority"), replace(self.majority, authority_tier="matter"),
+            replace(self.majority, precedential="pending"),
+        ):
             hit = replace(hit, number=2)
             with self.subTest(hit=hit), self.assertRaises(ValueError):
                 citation.TagReader((self.majority, hit))

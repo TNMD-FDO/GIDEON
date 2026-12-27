@@ -26,7 +26,7 @@ class Config(unittest.TestCase):
             "leg_limit", "pool_cap", "reservations.exact_object", "reservations.controlling", "reservations.matter",
             "exact_object_cap",
             "rrf.k", "collapse", "dense.rescore", "dense.oversampling",
-            "boilerplate_weight", "query_plan", "amendment_search", "rerank.stage1", "rerank.stage2", "stage2_depth",
+            "boilerplate_weight", "query_plan", "query_plan.message_legs", "amendment_search", "rerank.stage1", "rerank.stage2", "stage2_depth",
             "rerank.semaphore", "rerank.timeout_s", "final_k",
             "hierarchy.mode", "hierarchy.weights", "final_reserved_controlling", "final_reserved_matter", "final_reserved_exact_object",
             "per_document_cap", "per_hit_chunks",
@@ -71,6 +71,37 @@ class Config(unittest.TestCase):
         assert not isinstance(enabled, OverrideRefusal)
         self.assertEqual(enabled, {**RETRIEVAL_CONFIG, "query_plan": "on"})
         self.assertNotEqual(config_hash(enabled), config_hash(RETRIEVAL_CONFIG))
+
+    def test_message_legs_with_a_plan(self) -> None:
+        key: Final = "query_plan.message_legs"
+        self.assertEqual(RETRIEVAL_CONFIG[key], "off")
+        planned = effective_config({"query_plan": "on"}, reranker=True)
+        assert not isinstance(planned, OverrideRefusal)
+        for value in ("on", "off"):
+            for overrides in ({"query_plan": "on", key: value}, {key: value, "query_plan": "on"}):
+                with self.subTest(overrides=overrides):
+                    config = effective_config(overrides, reranker=True)
+                    assert not isinstance(config, OverrideRefusal)
+                    self.assertEqual(config, {**planned, key: value})
+                    self.assertEqual(config_hash(config) == config_hash(planned), value == "off")
+        invalid_values: tuple[object, ...] = (None, True, False, 1, 0, "ON", "", "fixture-invalid", [])
+        for invalid in invalid_values:
+            with self.subTest(invalid=invalid):
+                self.assertEqual(effective_config({"query_plan": "on", key: invalid}, reranker=True),
+                                 OverrideRefusal(key, "override_invalid"))
+
+    def test_plan_off_accepts_only_message_legs_off(self) -> None:
+        key: Final = "query_plan.message_legs"
+        for value in ("off", "on"):
+            for overrides in ({key: value}, {"query_plan": "off", key: value}, {key: value, "query_plan": "off"}):
+                with self.subTest(overrides=overrides):
+                    config = effective_config(overrides, reranker=True)
+                    if value == "on":
+                        self.assertEqual(config, OverrideRefusal(key, "override_invalid"))
+                    else:
+                        assert not isinstance(config, OverrideRefusal)
+                        self.assertEqual(config[key], "off")
+                        self.assertEqual(config_hash(config), config_hash(RETRIEVAL_CONFIG))
 
     def test_carry_default_and_overrides(self) -> None:
         key: Final = "carry.last_answer"
@@ -154,6 +185,7 @@ class Config(unittest.TestCase):
         for key, value in (
             ("collapse", collapse), ("reservations.exact_object", exact_object), ("reservations.controlling", controlling),
             ("reservations.matter", matter),
+            ("query_plan.message_legs", "on"),
             ("dense.oversampling", _OVERSAMPLING_FLOOR),
             ("exact_object_cap", 1 if first["exact_object_cap"] != 1 else _HARD_CAP),
             ("final_k", final_k), ("hierarchy.mode", "off" if first["hierarchy.mode"] != "off" else "weighted"),
@@ -167,9 +199,12 @@ class Config(unittest.TestCase):
             ("abstention.thin_below", 1 if first["abstention.thin_below"] != 1 else _HARD_CAP),
         ):
             with self.subTest(key=key):
-                changed = effective_config({key: value}, reranker=True)
+                overrides = {key: value}
+                if key == "query_plan.message_legs":
+                    overrides["query_plan"] = "on"
+                changed = effective_config(overrides, reranker=True)
                 assert not isinstance(changed, OverrideRefusal)
-                self.assertEqual(changed, {**first, key: value})
+                self.assertEqual(changed, {**first, **overrides})
                 self.assertNotEqual(digest, config_hash(changed))
         fixed_key: Final = "per_hit_chunks"
         self.assertNotEqual(digest, config_hash({key: value for key, value in first.items() if key != fixed_key}))

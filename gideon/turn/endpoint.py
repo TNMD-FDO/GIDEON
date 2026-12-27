@@ -72,7 +72,7 @@ from gideon.turn.answer import (
 )
 from gideon.turn.caller import CallerRefusal, Floor, admit_caller
 from gideon.turn.canonical import read_canonical
-from gideon.turn.citation import CitationHit, RiskSignal, render_risk
+from gideon.turn.citation import CitationHit, RiskSignal, matter_name, render_risk
 from gideon.turn.config import RetrievalConfig
 from gideon.turn.embedder import (
     EmbeddingSpace,
@@ -113,6 +113,7 @@ from gideon.turn.provenance import (
 )
 from gideon.turn.repair import ShieldedBodyStream
 from gideon.turn.research import (
+    INSTRUCTION,
     REPAIR_THINKING,
     SAMPLING,
     ThinkingArm,
@@ -152,7 +153,7 @@ class TurnClients:
 class _Retrieval:
     body: dict[str, object]
     final_set: finalset.FinalSet
-    selected: tuple[passages.Passage, ...]
+    selected: tuple[passages.Passage | MatterPassage, ...]
     object_leg: objectleg.ObjectLegResult
     through_rerank_ms: float | None
     exemption: finalset.SupportExemption | None
@@ -175,7 +176,7 @@ class _AnswerEvidence:
 
     prompt_hits: tuple[prompt.EvidenceHit, ...]
     citation_hits: tuple[CitationHit, ...]
-    passages: tuple[passages.Passage, ...]
+    passages: tuple[passages.Passage | MatterPassage, ...]
     treatment_panels: tuple[panel.Panel | None, ...]
 
 
@@ -540,6 +541,7 @@ class TurnEndpoint:
                                 assert generation is not None
                                 final_set, answer_evidence = await self._read_answer_evidence(
                                     generation, retrieval, turn_log, case_law_date=searched_corpus.case_law_date,
+                                    kb_ids=tuple(sorted(caller.floor.granted)),
                                 )
                                 turn_log.evidence = final_set.hits
                             stream = await self._prepare_answer(
@@ -847,10 +849,13 @@ class TurnEndpoint:
         rescore = config["dense.rescore"] == "on"
         oversampling = config["dense.oversampling"]
         planned = plan_outcome if isinstance(plan_outcome, plan.QueryPlan) else None
-        queries = (message,) if planned is None else planned.sub_queries
-        texts = queries if planned is None else (message, *queries)
-        query_indices = range(1, len(queries) + 1)
-        suffixes = ("",) if planned is None else tuple(f"_{index}" for index in query_indices)
+        sub_queries = () if planned is None else planned.sub_queries
+        # The message votes on an unplanned turn, and beside a valid plan's sub-queries when its legs are seated.
+        message_votes = planned is None or config["query_plan.message_legs"] == "on"
+        query_indices = range(1, len(sub_queries) + 1)
+        texts = (message, *sub_queries)
+        queries = texts if message_votes else sub_queries
+        suffixes = (*(("",) if message_votes else ()), *(f"_{index}" for index in query_indices))
         leg_spans: dict[LegWord, list[RequestSpan]] = {"dense": [], "lexical": []}
 
         async def measure_leg(
@@ -917,7 +922,7 @@ class TurnEndpoint:
                 store_tasks.append(matter_task)
 
             message_vector = embedded.vectors[0]
-            query_vectors = embedded.vectors if planned is None else embedded.vectors[1:]
+            query_vectors = embedded.vectors if message_votes else embedded.vectors[1:]
             dense_courts = frozenset(courts) if courts is not None else None
             dense_tasks = {
                 f"dense{suffix}": asyncio.create_task(measure_leg(
@@ -1179,7 +1184,7 @@ class TurnEndpoint:
             matter_run=matters.provenance(matter_reservation) if matters is not None else None,
             floor_collections=floor.collections, granted=floor.granted,
             carry=carry.provenance_entry(thread, seated=final_set.carried_count, left_out=left_out),
-            sub_queries=[{"source": "message"}] if planned is None else [
+            sub_queries=([{"source": "message"}] if message_votes else []) + [
                 {"source": "plan", "index": index} for index in query_indices
             ],
             legs={
@@ -1209,8 +1214,9 @@ class TurnEndpoint:
         turn_log.pool = cast(list[dict[str, object]], body["pool"])
         through_rerank_ms = timings_ms["total"] if run_rerank else None
         selected = tuple(
-            (amendment_passages if hit.seat == "amendment" else corpus_by_id)[hit.chunk_id]
-            for hit in final_set.hits if hit.authority_tier != "matter"
+            by_chunk_id[hit.chunk_id] if hit.authority_tier == "matter"
+            else (amendment_passages if hit.seat == "amendment" else corpus_by_id)[hit.chunk_id]
+            for hit in final_set.hits
         )
         return _Retrieval(body, final_set, selected, object_leg, through_rerank_ms, exemption, out_of_corpus_scope)
 
@@ -1262,21 +1268,27 @@ class TurnEndpoint:
 
     async def _read_answer_evidence(
         self, generation: PinnedGeneration, retrieval: _Retrieval, turn_log: TurnLog, *, case_law_date: str,
+        kb_ids: tuple[str, ...],
     ) -> tuple[finalset.FinalSet, _AnswerEvidence]:
         settings = self._settings
-        opinions_started = self._clock()
-        try:
-            evidence_record = await self._read_opinions(
-                settings.corpus_record, (hit.doc_id for hit in retrieval.final_set.hits),
-                (passage.section_id for passage in retrieval.selected if passage.section_type in SECTION_READ_TYPES),
-                pipeline=generation.pipeline,
-            )
-        finally:
-            turn_log.timings_ms["opinions"] = (self._clock() - opinions_started) * 1000
+        corpus_hits = tuple(hit for hit in retrieval.final_set.hits if hit.authority_tier != "matter")
+        matter_hits = tuple(hit for hit in retrieval.final_set.hits if hit.authority_tier == "matter")
+        evidence_record = None
+        if corpus_hits:
+            opinions_started = self._clock()
+            try:
+                evidence_record = await self._read_opinions(
+                    settings.corpus_record, (hit.doc_id for hit in corpus_hits),
+                    (passage.section_id for passage in retrieval.selected
+                     if isinstance(passage, passages.Passage) and passage.section_type in SECTION_READ_TYPES),
+                    pipeline=generation.pipeline,
+                )
+            finally:
+                turn_log.timings_ms["opinions"] = (self._clock() - opinions_started) * 1000
 
         signals: Mapping[int, risk.TreatmentSignal] = {}
         panels_by_cluster: dict[int, panel.Panel] = {}
-        if risk.RISK_DISPLAY:
+        if evidence_record is not None and risk.RISK_DISPLAY:
             treatment_started = self._clock()
             try:
                 court_ids, snapshot_dates = self._court_file.pinned_corpus(generation.lockfiles)
@@ -1296,18 +1308,46 @@ class TurnEndpoint:
 
         canonical_started = self._clock()
         try:
-            canonical = await self._read_canonical(
-                settings.corpus_record, ((hit.chunk_id, hit.doc_id) for hit in retrieval.final_set.hits),
-                settings.cas_root,
-            )
+            canonical = None
+            matter = None
+            if corpus_hits:
+                canonical = await self._read_canonical(
+                    settings.corpus_record, ((hit.chunk_id, hit.doc_id) for hit in corpus_hits), settings.cas_root,
+                )
+            if matter_hits:
+                if settings.upload_store_root is None:
+                    raise TurnFailure(State.RECORD_UNAVAILABLE, "canonical")
+                matter = await self._read_canonical(
+                    settings.record, ((hit.chunk_id, hit.doc_id) for hit in matter_hits),
+                    settings.upload_store_root, kb_ids=kb_ids,
+                )
         finally:
             turn_log.timings_ms["canonical"] = (self._clock() - canonical_started) * 1000
 
         hits = []
         prompt_hits = []
         citation_hits = []
-        treatment_panels = []
+        treatment_panels: list[panel.Panel | None] = []
         for hit, passage in zip(retrieval.final_set.hits, retrieval.selected, strict=True):
+            if hit.authority_tier == "matter":
+                assert matter is not None
+                name = matter.names.get(hit.doc_id)
+                shown = matter_name(name) if name is not None else None
+                hits.append(hit)
+                treatment_panels.append(None)
+                prompt_hits.append(prompt.EvidenceHit(
+                    number=hit.number, case_name=shown, court=None, year=None, authority_tier="matter",
+                    section_type=passage.section_type, text=passage.text,
+                ))
+                citation_hits.append(CitationHit(
+                    number=hit.number, chunk_id=hit.chunk_id, doc_id=hit.doc_id, case_name=shown,
+                    reporter_cites=(), docket=None, court_form=None, decided_date=None,
+                    section_type=passage.section_type, footnote_label=None, authority_tier="matter",
+                    precedential="unknown", span=matter.spans[hit.chunk_id],
+                ))
+                continue
+
+            assert evidence_record is not None and canonical is not None and isinstance(passage, passages.Passage)
             header = evidence_record.headers[hit.doc_id]
             case = evidence_record.cases[hit.doc_id]
             treatment_panels.append(panels_by_cluster.get(case.cluster_id))
@@ -1405,6 +1445,7 @@ class TurnEndpoint:
         assert finder is not None
 
         settings = self._settings
+        version = prompt.instruction_for(research_config.get(INSTRUCTION))
         set_id = research_config.get(SAMPLING)
         if not valid_sampling(set_id):
             raise ValueError("unsupported sampling")
@@ -1420,12 +1461,13 @@ class TurnEndpoint:
                 raise TurnFailure(State.INVALID_REQUEST, "evidence") from None
             raise
         provenance = prompt_provenance(
-            lockfiles=lockfiles, plan_outcome=plan_outcome, objects=extracted,
+            version=version, lockfiles=lockfiles, plan_outcome=plan_outcome, objects=extracted,
             object_leg=object_leg, stated_scope=stated_scope, final_set=final_set,
             court_file=self._court_file, searched_corpus=searched_corpus,
         )
         messages = prompt.legal_messages(
-            question, evidence.prompt_hits, provenance, support_level=final_set.support_level, prior_messages=prior_messages,
+            question, evidence.prompt_hits, provenance, version=version,
+            support_level=final_set.support_level, prior_messages=prior_messages,
         )
 
         def make_attempt(thinking_off: bool, thinking_budget: int | None) -> tuple[bytes, AnswerMechanics]:
@@ -1448,7 +1490,7 @@ class TurnEndpoint:
                 engine, make_attempt, final_set.hits, chips, evidence.prompt_hits, retrieval_detail, turn_log, started, send,
                 lockfiles=lockfiles, generation_id=generation_id,
                 thinking_arm=thinking_arm, mark_generator_reached=mark_generator_reached,
-                repair_attempt=repair_attempt, research_config=research_config,
+                repair_attempt=repair_attempt, research_config=research_config, version=version,
                 searched_corpus=searched_corpus, support_level=final_set.support_level,
                 route=route, every_instance=every_instance,
                 retrieve_line=retrieve_line, generate_line=generate_line, overflow=overflow,
@@ -1465,7 +1507,7 @@ class TurnEndpoint:
         *, lockfiles: Sequence[str], generation_id: str | None,
         thinking_arm: ThinkingArm, mark_generator_reached: Callable[[], None],
         repair_attempt: Callable[[ParagraphHold[guardrail.Trip]], Awaitable[repair.RepairOutcome]],
-        research_config: Mapping[str, object], retrieve_line: str, generate_line: str,
+        research_config: Mapping[str, object], version: prompt.Instruction, retrieve_line: str, generate_line: str,
         searched_corpus: scope.SearchedCorpus, support_level: finalset.SupportLevel,
         route: plan.PlanIntent | None, every_instance: bool,
         overflow: notice.OverflowCounts,
@@ -1510,7 +1552,7 @@ class TurnEndpoint:
                 await send_event(events.passage(
                     hit.number, hit.chunk_id, hit.pool_rank, name=source.name,
                     citation=source.citation, document=source.document, payload=source.payload,
-                    attribution=prompt.attribution_heading(prompt_hit),
+                    attribution=prompt.attribution_heading(prompt_hit, version=version),
                     risk_state=source.risk_state, risk_parenthetical=source.risk_parenthetical,
                     badges=source.badge_keys, bare_citation=source.bare_citation,
                     writing_label=source.writing_label,

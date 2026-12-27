@@ -23,7 +23,9 @@ from typing import Any, get_args
 import test_render
 import yaml  # type: ignore[import-untyped]
 
+from gideon.api.process import DEADLINE_SECONDS
 from gideon.evaluation.slices import SLICE_RUNNERS, CallSurface
+from gideon.host import owuitables
 from gideon.host.archive import AUDIT_KIND as ARCHIVE_AUDIT_KIND
 from gideon.host.corpus import record
 from gideon.host.courts import load_court_map
@@ -76,6 +78,9 @@ from gideon.host.render.grafana import (
     PASSING_DRILL_AGE_TITLE,
     PLUGINS_TEMPLATE,
     PUBLIC_REPOSITORY_URL,
+    RECONCILE_COMPLETE_OUTCOME,
+    RECONCILE_RUNS_METRIC,
+    RECONCILE_WINDOW_MINUTES,
     RERANK_TIMEOUTS_WINDOW_MINUTES,
     SEARCH_UNAVAILABLE_WINDOW_MINUTES,
     START_HERE_TITLE,
@@ -86,6 +91,8 @@ from gideon.host.render.grafana import (
     TURN_SLO_SHARE,
     TURN_SLO_WINDOW_MINUTES,
     TURNS_METRIC,
+    UPLOAD_DEADLINE_HITS_TABLE,
+    UPLOAD_DEADLINE_WINDOW_MINUTES,
     UPSTREAM_NOTICE_DAYS,
     UPSTREAM_REPEAT,
     UPSTREAM_RULE_UID,
@@ -123,7 +130,7 @@ from gideon.improvement import tally
 from gideon.status import attention
 from gideon.turn import caller, denial, measures, turnaudit
 from gideon.turn.states import State
-from gideon.worker import metrics
+from gideon.worker import metrics, parsing, reconcile
 from gideon.worker.lexical import LEXICAL_QUEUE
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -1042,6 +1049,150 @@ class Overview(unittest.TestCase):
 
 
 class Alerting(unittest.TestCase):
+    def test_reconcile_rule_matches_complete_worker_reads_and_liveness_period(self) -> None:
+        self.assertEqual(RECONCILE_RUNS_METRIC, metrics.RECONCILE_RUNS_METRIC)
+        snapshot = owuitables.build_snapshot([], [], [], [])
+        measures = reconcile.ReconcileMeasures()
+        measures.finish(reconcile.plan(snapshot, [], {}, set()), reconcile.Counts(), snapshot.dropped_rows)
+        body = metrics.format_metrics([], None, 1, parsing.ParseMeasures().snapshot(), measures.snapshot())
+        runs = [line for line in body.splitlines() if line.startswith(f"{RECONCILE_RUNS_METRIC}{{")]
+        self.assertEqual(
+            [line for line in runs if line.endswith(" 1")],
+            [f'{RECONCILE_RUNS_METRIC}{{outcome="{RECONCILE_COMPLETE_OUTCOME}",reason=""}} 1'],
+        )
+        self.assertEqual(sum(f'outcome="{RECONCILE_COMPLETE_OUTCOME}"' in line for line in runs), 1)
+        self.assertEqual(RECONCILE_WINDOW_MINUTES * 60, 20 * reconcile.INTERVAL_SECONDS)
+        groups = yaml.safe_load(GrafanaRulesArtifact().emit(inputs()))["groups"]
+        [target] = [rule for group in groups for rule in group["rules"] if rule["uid"] == "gideon-target-down"]
+        self.assertEqual(target["for"], f"{RECONCILE_WINDOW_MINUTES}m")
+
+    def test_frontend_reconcile_stalled_pages_on_every_host(self) -> None:
+        minutes = RECONCILE_WINDOW_MINUTES
+        series = f'{RECONCILE_RUNS_METRIC}{{job="{WORKER_JOB_NAME}",outcome="{RECONCILE_COMPLETE_OUTCOME}"}}'
+        for site_path, no_gpu, build_box in (*OVERVIEW_HOST_KINDS, (EXAMPLE, False, False), (SECOND, False, True)):
+            with self.subTest(site=site_path.name, no_gpu=no_gpu, build_box=build_box):
+                groups = yaml.safe_load(GrafanaRulesArtifact().emit(
+                    inputs(site_path, no_gpu=no_gpu, build_box=build_box),
+                ))["groups"]
+                [(group_name, rule)] = [
+                    (group["name"], rule) for group in groups for rule in group["rules"]
+                    if rule["uid"] == "gideon-frontend-reconcile-stalled"
+                ]
+                self.assertEqual(group_name, "metrics")
+                self.assertEqual(rule["title"], "Frontend reconcile stalled")
+                self.assertEqual(rule["labels"], {"class": "page"})
+                self.assertEqual(rule["for"], "0s")
+                self.assertEqual(rule["noDataState"], "OK")
+                self.assertEqual(rule["execErrState"], "OK")
+                self.assertFalse(rule["isPaused"])
+                self.assertEqual(rule["annotations"]["runbook"], "docs/runbooks/observability.md §4")
+                self.assertIn(f"{minutes} minutes", rule["annotations"]["summary"])
+                query, threshold = rule["data"]
+                self.assertEqual(query["datasourceUid"], "prometheus")
+                self.assertTrue(query["model"]["instant"])
+                self.assertEqual(query["relativeTimeRange"], {"from": minutes * 60, "to": 0})
+                self.assertEqual(
+                    query["model"]["expr"],
+                    f"sum(increase({series}[{minutes}m])) "
+                    f'and on() (up{{job="{WORKER_JOB_NAME}"}} == 1) '
+                    f"and on() {series} offset {minutes}m",
+                )
+                self.assertEqual(rule["condition"], threshold["refId"])
+                self.assertEqual(threshold["model"]["type"], "threshold")
+                self.assertEqual(threshold["model"]["expression"], query["refId"])
+                [condition] = threshold["model"]["conditions"]
+                self.assertEqual(condition["evaluator"], {"type": "lt", "params": [1]})
+
+    def test_upload_deadline_rule_counts_hits_on_every_host(self) -> None:
+        migration = (ROOT / "migrations/0080_upload_deadline_hits.sql").read_text(encoding="utf-8")
+        [table] = re.findall(r"CREATE TABLE IF NOT EXISTS (\w+) \(", migration)
+        self.assertEqual(UPLOAD_DEADLINE_HITS_TABLE, table)
+        self.assertGreater(UPLOAD_DEADLINE_WINDOW_MINUTES * 60, DEADLINE_SECONDS)
+        for site_path, no_gpu, build_box in OVERVIEW_HOST_KINDS:
+            with self.subTest(site=site_path.name, no_gpu=no_gpu, build_box=build_box):
+                groups = yaml.safe_load(GrafanaRulesArtifact().emit(
+                    inputs(site_path, no_gpu=no_gpu, build_box=build_box),
+                ))["groups"]
+                [(group_name, rule)] = [
+                    (group["name"], rule) for group in groups for rule in group["rules"]
+                    if rule["uid"] == "gideon-upload-deadline-hit"
+                ]
+                self.assertEqual(group_name, "rows")
+                self.assertEqual(rule["title"], "Upload deadline hit")
+                self.assertEqual(rule["labels"], {"class": "page"})
+                self.assertEqual(rule["for"], "0s")
+                self.assertEqual(rule["noDataState"], "OK")
+                self.assertEqual(rule["execErrState"], "OK")
+                self.assertFalse(rule["isPaused"])
+                self.assertEqual(rule["annotations"]["runbook"], "docs/runbooks/observability.md §4")
+                self.assertIn("{{ $values.B.Value }}", rule["annotations"]["summary"])
+                self.assertIn(f"{UPLOAD_DEADLINE_WINDOW_MINUTES} minutes", rule["annotations"]["summary"])
+                self.assertEqual(rule["condition"], "C")
+                self.assertEqual([step["refId"] for step in rule["data"]], ["A", "B", "C"])
+                query, reduce, threshold = rule["data"]
+                self.assertEqual(query["datasourceUid"], "gideon-rows")
+                self.assertEqual(query["model"]["datasource"], {"type": "postgres", "uid": "gideon-rows"})
+                self.assertEqual(query["model"]["format"], "table")
+                self.assertTrue(query["model"]["rawQuery"])
+                self.assertEqual(query["model"]["rawSql"].strip(), (
+                    f"SELECT count(*) AS value\nFROM {UPLOAD_DEADLINE_HITS_TABLE}\n"
+                    f"WHERE at >= now() - interval '{UPLOAD_DEADLINE_WINDOW_MINUTES} minutes'"
+                ))
+                self.assertEqual(reduce["model"]["type"], "reduce")
+                self.assertEqual(reduce["model"]["expression"], "A")
+                self.assertEqual(reduce["model"]["reducer"], "last")
+                self.assertEqual(threshold["model"]["type"], "threshold")
+                self.assertEqual(threshold["model"]["expression"], "B")
+                self.assertEqual(threshold["model"]["conditions"][0]["evaluator"], {"type": "gt", "params": [0]})
+
+    def test_matter_unowned_pages_per_id_and_office_delete_date_on_every_host(self) -> None:
+        for site_path, no_gpu, build_box in OVERVIEW_HOST_KINDS:
+            with self.subTest(site=site_path.name, no_gpu=no_gpu, build_box=build_box):
+                site_inputs = inputs(site_path, no_gpu=no_gpu, build_box=build_box)
+                groups = yaml.safe_load(GrafanaRulesArtifact().emit(site_inputs))["groups"]
+                [(group_name, rule)] = [
+                    (group["name"], rule) for group in groups for rule in group["rules"]
+                    if rule["uid"] == "gideon-matter-unowned"
+                ]
+                self.assertEqual(group_name, "rows")
+                self.assertEqual(rule["title"], "Matter unowned")
+                self.assertEqual(rule["labels"], {"class": "page"})
+                self.assertEqual(rule["for"], "0s")
+                self.assertEqual(rule["noDataState"], "OK")
+                self.assertEqual(rule["execErrState"], "Alerting")
+                self.assertFalse(rule["isPaused"])
+                self.assertEqual(rule["annotations"]["runbook"], "docs/runbooks/observability.md §4")
+                self.assertEqual(rule["condition"], "C")
+                self.assertEqual([step["refId"] for step in rule["data"]], ["A", "B", "C"])
+                query, reduce, threshold = rule["data"]
+                self.assertEqual(query["datasourceUid"], "gideon-rows")
+                model = query["model"]
+                self.assertEqual(model["datasource"], {"type": "postgres", "uid": "gideon-rows"})
+                self.assertEqual(model["format"], "table")
+                self.assertTrue(model["rawQuery"])
+                # Only the two stable text columns identify an instance. Its age changes in place.
+                sql = " ".join(model["rawSql"].split())
+                matters, standing = sql.split(" UNION ALL ")
+                self.assertEqual(matters, (
+                    "SELECT kb_id::text AS kb_id, "
+                    f"to_char(expires_at AT TIME ZONE '{site_inputs.site.office.timezone}', 'YYYY-MM-DD') AS delete_date, "
+                    "greatest(0, floor(extract(epoch FROM (now() - unowned_since)) / 86400))::bigint AS value "
+                    "FROM public.unowned_matters"
+                ))
+                self.assertEqual(standing, "SELECT '', '', -1 AS value")
+                self.assertEqual(reduce["model"]["type"], "reduce")
+                self.assertEqual(reduce["model"]["expression"], "A")
+                self.assertEqual(reduce["model"]["reducer"], "last")
+                self.assertEqual(threshold["model"]["type"], "threshold")
+                self.assertEqual(threshold["model"]["expression"], "B")
+                condition, = threshold["model"]["conditions"]
+                self.assertEqual(condition["evaluator"], {"type": "gt", "params": [-1]})
+                self.assertEqual(rule["annotations"]["summary"], (
+                    '{{ if $labels.kb_id }}Matter {{ $labels.kb_id }} — days unowned: '
+                    '{{ printf "%.0f" $values.B.Value }}, delete date: {{ $labels.delete_date }} '
+                    '{{- else }}The unowned matters cannot be read{{ end }}'
+                ))
+
     def test_conflicts_wall_incident_rule_follows_api_host_mode(self) -> None:
         uid = "gideon-conflicts-wall-incident"
         for site_path, no_gpu, build_box in OVERVIEW_HOST_KINDS:
@@ -1386,6 +1537,7 @@ class Alerting(unittest.TestCase):
             "gideon-ingress-probe-failing",
             "gideon-frontend-probe-failing",
             "gideon-opensearch-probe-failing",
+            "gideon-frontend-reconcile-stalled",
             "gideon-systemd-collector-failed",
             "gideon-data-volume-low",
             "gideon-host-filesystem-low",
@@ -1404,7 +1556,9 @@ class Alerting(unittest.TestCase):
             "gideon-nightly-run-failed",
             "gideon-nightly-run-aborted",
             "gideon-nightly-run-overdue",
+            "gideon-matter-unowned",
             "gideon-conflicts-wall-incident",
+            "gideon-upload-deadline-hit",
         }
         for site_path, build_box in (
             (EXAMPLE, False),
@@ -1552,6 +1706,7 @@ class Alerting(unittest.TestCase):
                     elif unit.suffix == ".service":
                         rendered_services.add(unit.name)
                 self.assertEqual(rendered_services, timer_services)
+                self.assertIn("gideon-attention-count.service", timer_services)
 
                 alerting_documents = (
                     yaml.safe_load(artifact.content)
@@ -1592,6 +1747,8 @@ class Alerting(unittest.TestCase):
                         if any(re.fullmatch(pattern, service) for pattern in matchers)
                     ]
                     self.assertEqual(len(matching_rules), int(service not in excluded), (service, matching_rules))
+                    if service == "gideon-attention-count.service":
+                        self.assertEqual(matching_rules, ["gideon-timer-unit-failed"])
 
     def test_timer_failure_query_bridges_retries_and_clears_on_success_by_name(self) -> None:
         rendered = render_all(test_render.inputs())

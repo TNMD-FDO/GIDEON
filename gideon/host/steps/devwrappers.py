@@ -96,7 +96,7 @@ WRAPPERS: Final = (
                 "eval-reference", False),
     WrapperSpec("gideon-dev-eval-run", "run production evaluation slices", ("eval", "run"), "eval-run", True),
     WrapperSpec("gideon-dev-turns", "run production turn cases", (), "turns", True),
-    WrapperSpec("gideon-dev-acceptance", "run a signed release tag's acceptance harness", (), "acceptance", False),
+    WrapperSpec("gideon-dev-acceptance", "run acceptance on a signed release tag or a worktree commit", (), "acceptance", False),
 )
 
 

@@ -26,7 +26,7 @@ from test_evaluation_run import (
     fixture_judge_retry,
 )
 from test_judgments_slice import _binding, _write_sql
-from test_research_qa_slice import _set
+from test_research_qa_slice import _set, research_arms
 from test_turns_legal import DATE, DECLINE, LEAK, citation_span, reply_for
 
 from gideon import guardrail
@@ -43,7 +43,7 @@ from gideon.evaluation.guardrails_legal_slice import (
 from gideon.evaluation.guardrails_slice import SEED_ROOT, load_seed_patterns
 from gideon.evaluation.results import RunContext, SliceResult
 from gideon.evaluation.turns import classify, figures, legal
-from gideon.host import models
+from gideon.host import models, report
 from gideon.host.render.services.model_server import has_reranker
 from gideon.host.sysio import Host, PathLike
 from gideon.turn import events
@@ -502,6 +502,21 @@ class LegalRunner(unittest.TestCase):
         self.assertIn(f"seed-unavailable: {missing['id']}", result.report.splitlines())
         send.assert_called_once()
         self.assertEqual(send.call_args.args[2], self.control["question"])
+
+    def test_research_settings_follow_the_config_hash_and_the_retry_names_only_the_arm(self) -> None:
+        loaded = _set(self.control, slice_name=SLICE)
+        for ids, overrides, flags in research_arms():
+            with self.subTest(ids=ids):
+                context = replace(self.context, generation=None, research_ids=ids, turn_overrides=overrides or None)
+                result = run_guardrails_legal(loaded, SLICE, context)
+                sampling, instruction = ids
+                self.assertEqual(result.report.splitlines()[1:4], [
+                    f"config hash: {context.expected_config_hash}",
+                    f"sampling: {sampling or 'shipped'}",
+                    f"instruction: {instruction or 'shipped'}",
+                ])
+                retry = report.command(f"eval run --slice {SLICE}{flags}")
+                self.assertIn(f"Run {retry} through the command's stores and Research preconditions, then retry.", result.report)
 
     def test_unprepared_ground_fails_without_host_calls(self) -> None:
         loaded = _set(self.control, slice_name=SLICE)

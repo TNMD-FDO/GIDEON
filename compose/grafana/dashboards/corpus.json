@@ -2277,12 +2277,42 @@
                 }
               }
             ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "upload"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#5FD3C9"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "binding"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#F4A6D7"
+                }
+              }
+            ]
           }
         ]
       },
       "gridPos": {
-        "h": 7,
-        "w": 12,
+        "h": 8,
+        "w": 8,
         "x": 0,
         "y": 111
       },
@@ -2409,13 +2439,43 @@
                 }
               }
             ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "upload"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#12837A"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "binding"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#B0307E"
+                }
+              }
+            ]
           }
         ]
       },
       "gridPos": {
-        "h": 7,
-        "w": 12,
-        "x": 12,
+        "h": 8,
+        "w": 8,
+        "x": 8,
         "y": 111
       },
       "options": {
@@ -2436,6 +2496,56 @@
         }
       ],
       "title": "Worker jobs running",
+      "type": "timeseries"
+    },
+    {
+      "id": 24,
+      "description": "Each hit counts one upload closed because it reached the per-file deadline. The series name tells you which operation closed the upload. With expire, the upload was still open at its deadline. With start, a run began after the deadline. With finish, a run ended after the deadline. The name alone cannot tell you why the upload took too long. Any hit sends a page. Follow docs/runbooks/observability.md §4.",
+      "datasource": {
+        "type": "postgres",
+        "uid": "gideon-rows"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "bars",
+            "fillOpacity": 80,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            }
+          },
+          "decimals": 0,
+          "min": 0,
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 111
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "postgres",
+            "uid": "gideon-rows"
+          },
+          "format": "time_series",
+          "rawQuery": true,
+          "rawSql": "WITH hits AS (\n    SELECT date_bin($__interval_ms * interval '1 millisecond', at, $__timeFrom()::timestamptz) AS bucket,\n           count(*) FILTER (WHERE closed_by = 'expire') AS expire,\n           count(*) FILTER (WHERE closed_by = 'start') AS start,\n           count(*) FILTER (WHERE closed_by = 'finish') AS finish\n    FROM upload_deadline_hits\n    WHERE at >= $__timeFrom() AND at < $__timeTo()\n    GROUP BY bucket\n)\nSELECT bucket AS time,\n       coalesce(expire, 0) AS expire,\n       coalesce(start, 0) AS start,\n       coalesce(finish, 0) AS finish\nFROM generate_series($__timeFrom()::timestamptz, $__timeTo()::timestamptz - interval '1 microsecond',\n                     $__interval_ms * interval '1 millisecond') AS slots(bucket)\nLEFT JOIN hits USING (bucket)\nORDER BY time",
+          "refId": "A"
+        }
+      ],
+      "title": "Upload deadline hits",
       "type": "timeseries"
     },
     {
@@ -2472,7 +2582,7 @@
         "h": 4,
         "w": 24,
         "x": 0,
-        "y": 118
+        "y": 119
       },
       "targets": [
         {
@@ -2566,7 +2676,7 @@
         "h": 5,
         "w": 24,
         "x": 0,
-        "y": 122
+        "y": 123
       },
       "targets": [
         {

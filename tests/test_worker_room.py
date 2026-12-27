@@ -88,6 +88,13 @@ class Reading(unittest.TestCase):
             f"room_left={left}",
         ])
 
+    def test_building_candidate_counts_as_other_beside_the_live_generation(self) -> None:
+        """Only the live generation contributes to the matters count."""
+        candidate = f"{matterslayout.COLLECTION_NAME}__m{matterslayout.LAYOUT_NUMBER + 1}__fictitious-space"
+        self.store.points = {candidate: 31, LIVE: 19}
+        room.take_reading(self.configuration, self.record, self.store)
+        self.assertEqual(self.record.readings[-1][2:5], (self.store.points[LIVE], [candidate], [self.store.points[candidate]]))
+
     def test_absent_live_row_and_disappearing_collections(self) -> None:
         for live in (None, LIVE):
             with self.subTest(live=live):
@@ -204,6 +211,7 @@ class RecordAdapter(unittest.TestCase):
         self.addCleanup(self.record.close)
 
     def test_live_read_uses_the_binding_predicate_and_accepts_no_row(self) -> None:
+        self.assertIn("AND state = 'live'", binding.LIVE_SQL)
         self.connection.rows = [(LIVE, "fictitious-space")]
         self.assertEqual(self.record.live_generation(), LIVE)
         self.connection.rows = []

@@ -23,6 +23,7 @@ from test_evaluation_sampling import (
     REPOSITORY,
     REVISION,
 )
+from test_judge import PREMISE_CORRECTION_PROMPT
 from test_pool_coordinates import SIBLING, completed
 from test_research_door import turn_pool_fixture, turn_pool_reply
 from test_turns_door import FakeHost
@@ -65,6 +66,44 @@ def _turn(case: int, passages: tuple[Passage, ...]) -> keeping.KeptTurn:
 
 
 class KeepAnswers(unittest.TestCase):
+    def test_premise_run_keeps_its_word_and_support(self) -> None:
+        name = "research-qa-trap"
+        prompt = PREMISE_CORRECTION_PROMPT
+        properties = prompt.schema["properties"]
+        assert isinstance(properties, dict)
+        word = properties["premise"]["enum"][0]
+        turn = replace(_turn(1, ()), case_id=f"{name}-901", claim_texts={1: CLAIM})
+        support = span_grounding.row_mapping(span_grounding.Reading((
+            span_grounding.ClaimOutcome(1, (), (), "passage-missing"),
+        ), unread=0, citation_only=0))
+        row = CaseResult(turn.case_id, 1, "pass", {}, {
+            "prompt": prompt.id, "premise": word, "reason": "Fictitious premise reason",
+        }, provenance_ref=turn.message_id, support=support)
+        host = FakeHost()
+        with tempfile.TemporaryDirectory() as directory, patch.object(host, "run", side_effect=_pin_replies()):
+            path = Path(directory).resolve() / "kept.jsonl"
+            collector = keeping.Collector(path)
+            collector.collect(turn)
+            outcome = keeping.write(
+                collector, (row,), run_id=RUN_ID, slice_name=name, judge_prompt_id=prompt.id,
+                generation=turn_pool_reply()["generation"]["gen_id"], host=host, production_dir=RENDERED,
+                turns_dir=SIBLING, checkout=path.parent / "fixture-checkout",
+                retry_command=f"eval run --slice {name} --keep <file>",
+            )
+            kept = kept_answers.read(path)
+        assert isinstance(outcome, keeping.KeepOutcome), outcome
+        self.assertEqual(kept.findings, ())
+        self.assertEqual(kept.pin, outcome.pin)
+        assert kept.header is not None
+        self.assertEqual((kept.header.slice, kept.header.judge_prompt), (name, prompt.id))
+        answer, = kept.answers
+        self.assertEqual(answer.judge, row.judge)
+        self.assertEqual(answer.support, kept_answers.KeptSupport(
+            span_grounding.DEFINITION_ID, span_grounding.PROMPT_ID, (
+                kept_answers.KeptClaim(1, (), "passage-missing", CLAIM),
+            ),
+        ))
+
     def test_write_keeps_judged_rows_in_row_order_with_the_running_pin_and_captions(self) -> None:
         fixture = turn_pool_fixture("coordinates.json")
         first_chunk = fixture["chunks"][0]

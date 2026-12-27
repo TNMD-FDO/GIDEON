@@ -37,7 +37,7 @@ _RECORDS: tuple[Record, ...] = (
     Sheet(3, "Invented other sheet", "very_hidden", True),
     Row(1, False, (Cell(1, "more", "text"),)),
     SheetEnd(),
-    Closing(3, 3, 8, 2, 1, 1),
+    Closing(3, 3, 8, 2, 1, 1, 0),
 )
 
 
@@ -67,7 +67,7 @@ class TableWire(unittest.TestCase):
         self.assertTrue(output.getvalue().endswith(b"\n"))
         self.assertIn("éclair".encode(), output.getvalue())
         lines = _lines()
-        self.assertEqual(lines[0], {"kind": "header", "version": TABLE_WIRE_VERSION})
+        self.assertEqual(lines[0], {"kind": "header", "version": 2})
         self.assertEqual(lines[1], {"kind": "sheet", "position": 1, "name": "Invented café",
                                     "state": "hidden", "worksheet": True})
         self.assertEqual(lines[2], {"kind": "row", "number": 3, "hidden": True, "cells": [
@@ -76,10 +76,40 @@ class TableWire(unittest.TestCase):
         ]})
         self.assertEqual(lines[4], {"kind": "sheet_end", "merged_ranges": ["B3:D4", "F5:G6"],
                                     "hidden_columns": [4], "formulas_without_cache": 2,
-                                    "drawings_not_read": 1})
+                                    "drawings_not_read": 1, "formats_not_rendered": 0})
         self.assertEqual(lines[-1], {"kind": "closing", "sheets": 3, "rows": 3, "cells": 8,
                                      "formulas_without_cache": 2, "sheets_not_read": 1,
-                                     "drawings_not_read": 1})
+                                     "drawings_not_read": 1, "formats_not_rendered": 0})
+
+    def test_only_formatted_numbers_carry_the_stored_decimal_through_assembly(self) -> None:
+        records = (
+            Header(), Sheet(1, None, "visible", True),
+            Row(1, False, (Cell(1, "-1,234.50", "number", stored="-1234.5"), Cell(2, "7", "number"))),
+            SheetEnd(formats_not_rendered=1),
+            Sheet(2, None, "visible", True),
+            Row(1, False, (Cell(1, "0.00", "number", stored="0"), Cell(2, "0.75", "number"),
+                           Cell(3, "8", "number"), Cell(4, "9", "number"))),
+            SheetEnd(formats_not_rendered=2),
+            Closing(2, 2, 6, 0, 0, 0, 3),
+        )
+        wire = _write(records)
+        lines = [json.loads(line) for line in wire.splitlines()]
+        shown, plain = lines[2]["cells"]
+        self.assertEqual(shown["stored"], "-1234.5")
+        self.assertNotIn("stored", plain)
+        self.assertEqual(lines[-1]["formats_not_rendered"], 3)
+        result = assemble(BytesIO(wire), _CEILING)
+        self.assertEqual(result.counts.formats_not_rendered, 3)
+        first, second = result.sheets
+        formatted, general = first.rows[0].cells
+        self.assertEqual(formatted.stored, "-1234.5")
+        self.assertIsNone(general.stored)
+        self.assertEqual(second.rows[0].cells[0].stored, "0")
+        self.assertNotIn("-1234.5", repr(formatted))
+        self.assertNotIn("-1234.5", repr(records))
+        lines[-1]["formats_not_rendered"] = 2
+        with self.assertRaises(TableError):
+            assemble(BytesIO(_wire(lines)), _CEILING)
 
     def test_assemble_checks_text_and_absolute_code_point_spans(self) -> None:
         table = assemble(BytesIO(_write(_RECORDS)), _CEILING)
@@ -127,9 +157,9 @@ class TableWire(unittest.TestCase):
                 {"column": 3, "text": "invented", "type": "text", "formula": False},
             ]},
             {"kind": "sheet_end", "merged_ranges": [], "hidden_columns": [],
-             "formulas_without_cache": 0, "drawings_not_read": 0},
+             "formulas_without_cache": 0, "drawings_not_read": 0, "formats_not_rendered": 0},
             {"kind": "closing", "sheets": 1, "rows": 2, "cells": 1,
-             "formulas_without_cache": 0, "sheets_not_read": 0, "drawings_not_read": 0},
+             "formulas_without_cache": 0, "sheets_not_read": 0, "drawings_not_read": 0, "formats_not_rendered": 0},
         ])
         table = assemble(BytesIO(wire), _CEILING)
         self.assertEqual(table.text, "\t\tinvented")
@@ -142,7 +172,7 @@ class TableWire(unittest.TestCase):
     def test_sheet_name_offsets_read_the_canonical_name(self) -> None:
         records = (Header(), Sheet(1, "Café", "visible", True),
                    Row(1, False, (Cell(1, "invented", "text"),)), SheetEnd(),
-                   Closing(1, 1, 1, 0, 0, 0))
+                   Closing(1, 1, 1, 0, 0, 0, 0))
         result = assemble(BytesIO(_write(records)), _CEILING)
         self.assertEqual(result.text, "Café\n\ninvented")
         sheet, = result.sheets
@@ -178,6 +208,7 @@ class AssemblyChecks(unittest.TestCase):
         lines = _lines()
         for case in (
             [], lines[1:], lines[:-1], lines[:4],
+            [dict(lines[0], version=1), *lines[1:]],
             [dict(lines[0], version=TABLE_WIRE_VERSION + 1), *lines[1:]],
             [{"kind": "header"}, *lines[1:]],
             [lines[0], lines[0], *lines[1:]],
@@ -201,6 +232,29 @@ class AssemblyChecks(unittest.TestCase):
             if key != "kind":
                 with self.subTest(key=key):
                     self.assert_refused(_wire([*lines[:-1], dict(lines[-1], **{key: value + 1})]))
+
+    def test_stored_requires_a_number_and_the_readers_plain_decimal_form(self) -> None:
+        for value in (None, 7, True, "", "1e3", "+7", "-0", "01", ".5", "7.", "12.50",
+                      " 7", "7\n", "1,234", "١", "NaN", "Infinity"):
+            with self.subTest(stored=value):
+                lines = _lines()
+                lines[2]["cells"][1]["stored"] = value
+                self.assert_refused(_wire(lines))
+        lines = _lines()
+        lines[2]["cells"][0]["stored"] = "12.5"
+        self.assert_refused(_wire(lines))
+
+    def test_sheet_count_is_bounded_by_its_own_numbers_without_stored_text(self) -> None:
+        lines = _lines()
+        lines[4]["formats_not_rendered"] = 1
+        lines[-1]["formats_not_rendered"] = 1
+        lines[2]["cells"][1]["stored"] = "12.5"
+        self.assert_refused(_wire(lines))
+        # Moving the count to a text-only sheet leaves the workbook sum unchanged.
+        del lines[2]["cells"][1]["stored"]
+        lines[4]["formats_not_rendered"] = 0
+        lines[-2]["formats_not_rendered"] = 1
+        self.assert_refused(_wire(lines))
 
     def test_invalid_sheet_name(self) -> None:
         for value in ("a\tb", "a\n\nb", "Cafe\u0301", " ", "", 7):
@@ -269,7 +323,7 @@ class OutputCeiling(unittest.TestCase):
         header = Header()
         sheet = Sheet(1, "Café", "visible", True)
         row = Row(1, False, (Cell(4_096, "é", "text"),))
-        records = (header, sheet, row, SheetEnd(), Closing(1, 1, 1, 0, 0, 0))
+        records = (header, sheet, row, SheetEnd(), Closing(1, 1, 1, 0, 0, 0, 0))
         wire = _write(records)
         expected = "Café\n\n" + "\t" * (row.cells[-1].column - 1) + "é"
         ceiling = len(expected.encode()) - 1
@@ -282,7 +336,7 @@ class OutputCeiling(unittest.TestCase):
         header = Header()
         sheet = Sheet(1, None, "visible", True)
         row = Row(1, False, tuple(Cell(column, "x", "text") for column in range(1, 101)))
-        records = (header, sheet, row, SheetEnd(), Closing(1, 1, len(row.cells), 0, 0, 0))
+        records = (header, sheet, row, SheetEnd(), Closing(1, 1, len(row.cells), 0, 0, 0, 0))
         wire = _write(records)
         expected = "\t".join(cell.text for cell in row.cells)
         ceiling = len(_write(records[:3])) - 1
@@ -296,7 +350,7 @@ class OutputCeiling(unittest.TestCase):
     def test_sparse_row_cannot_allocate_its_tabs_before_refusal(self) -> None:
         row = Row(1, False, (Cell(10**15, "x", "text"),))
         records = (Header(), Sheet(1, None, "visible", True), row, SheetEnd(),
-                   Closing(1, 1, 1, 0, 0, 0))
+                   Closing(1, 1, 1, 0, 0, 0, 0))
         # Supply the wire independently, without asking the bounded writer to emit it.
         lines = _lines()
         lines[2]["cells"] = [{"column": row.cells[0].column, "text": "x", "type": "text"}]

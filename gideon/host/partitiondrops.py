@@ -17,6 +17,7 @@ RETENTION_ROLE: Final = "gideon_retention"
 PARTITIONED_TABLES: Final = (
     "audit_log", "guardrail_trips", "eval_runs", "eval_results", "search_turns",
     "turn_log", "panel_grades", "panel_claims", "maintenance_window_events",
+    "upload_deadline_hits",
 )
 # exempt: office policy, the operational record's one-year retention.
 YEAR_DAYS: Final = 365

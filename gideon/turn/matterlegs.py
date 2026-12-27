@@ -23,7 +23,8 @@ from gideon.turn.passagevalue import MatterPassage
 from gideon.turn.provenance import MatterRun, RequestSpan
 from gideon.turn.states import StageWord, State, TurnFailure, store_failure
 
-UPLOAD_SECTION_TYPES: Final = frozenset({"heading", "table", "unknown"})
+# The upload builders' section words: a text file's, a sheet's, and a PDF's layout.
+UPLOAD_SECTION_TYPES: Final = frozenset({"heading", "body", "table", "caption", "footnote", "unknown"})
 type _Leg = Literal["matter_dense", "matter_lexical"]
 type _Word = _Leg | StageWord
 
