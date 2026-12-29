@@ -8,6 +8,7 @@ from dataclasses import asdict, replace
 from datetime import date, timedelta
 from hashlib import sha256
 from html import escape
+from io import BytesIO
 from pathlib import Path
 from subprocess import CompletedProcess
 from typing import Any
@@ -17,7 +18,7 @@ from uuid import UUID
 
 import test_panel_kit
 
-from gideon.evaluation import kept_answers, panel_record, span_grounding
+from gideon.evaluation import kept_answers, kepthome, panel_record, span_grounding
 from gideon.host.render.ci import PRODUCTION_STACK
 from tools import kits, panel
 from tools.panel import claims, claims_manifest
@@ -120,6 +121,38 @@ class ClaimsCase(test_panel_kit.KitTestCase):
         self.assertEqual(set(self.fixture.directory.iterdir()), before)
         self.assertEqual(self.fixture.kept.read_bytes(), kept)
         return result
+
+
+class HomeClaims(ClaimsCase):
+    def test_claims_match_the_path_form_and_print_only_rows_and_manifest(self) -> None:
+        fixture = self.fixture
+        paths = fixture.prepare_home()
+        named = fixture.build("--claims")
+        home = fixture.build("--claims", home=paths.home)
+        packet = self.assert_home_bytes(paths, named, home, fixture.output)
+        page = (packet / kepthome.PAGE).read_text()
+        self.assertIn(f"{test_panel_kit.SENTINEL}_claim_", page)
+        self.assert_home_refusal(paths, "occupied", "--claims")
+
+    def test_claims_refusals_leave_no_output_or_diagnostic_text(self) -> None:
+        fixture = self.fixture
+        run = fixture.prepare_home()
+        self.assert_home_refusal(run, "--claims", "--claims", "--first-packet", "a" * 64, enriched=None)
+        self.assert_home_refusal(run, "draw:", "--claims", random=0)
+        pin = fixture.host.run_row["kept_sha256"]
+        fixture.host.run_row["kept_sha256"] = sha256(b"fictional changed pin").hexdigest()
+        self.assert_home_refusal(run, "record:", "--claims")
+        fixture.host.run_row["kept_sha256"] = pin
+        with patch.object(Path, "replace", side_effect=OSError(test_panel_kit.SENTINEL)):
+            self.assert_home_refusal(run, "write:", "--claims")
+        fixture.replace_kept(tuple(replace(answer, support=None) for answer in fixture.answers))
+        run.answers.write_bytes(fixture.kept.read_bytes())
+        refused = self.assert_home_refusal(run, "kept:", "--claims")
+        self.assertIn("--keep", refused.stdout)
+        self.assertNotIn("<file>", refused.stdout)
+        run.answers.unlink()
+        self.assert_home_refusal(run, "kept:", "--claims")
+        self.assertFalse(run.packets.exists())
 
 
 class ClaimsDraw(ClaimsCase):
@@ -552,6 +585,63 @@ class ClaimsPage(ClaimsCase):
         self.assertIn(f'const header = "panel: {packet.reader} {prefix} " + state.date;', script)
         self.assertIn('const name = "panel-verdicts.txt";', script)
         self.assertIn('[header, ...state.verdicts.map((verdict, index) => items[index].dataset.ordinal + " " + verdict)]', script)
+
+
+class HomeClaimsIntake(ClaimsCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.paths = self.fixture.prepare_home()
+        built = self.fixture.build("--claims", home=self.paths.home)
+        self.assert_success(built)
+        self.document = json.loads(built.stdout.splitlines()[-1])
+        self.digest = self.document["digest"]
+        self.manifest_path = self.paths.packets / self.digest / kepthome.MANIFEST
+        self.verdicts = self.fixture.verdicts_file(self.document)
+
+    def take_home(self, *flags: str, digest: str | None = None, content: bytes | None = None) -> test_panel_kit.RunResult:
+        response = self.fixture.take(
+            Path("-"), *flags, home=self.paths.home, packet=self.digest if digest is None else digest,
+            stdin=BytesIO(self.verdicts.read_bytes() if content is None else content),
+        )
+        self.assertNotIn(test_panel_kit.SENTINEL, response.streams)
+        self.assertNotIn(str(self.paths.home.path), response.streams)
+        return response
+
+    def test_open_run_keeps_confirmed_claims_until_close(self) -> None:
+        before = self.home_contents(self.paths)
+        result = self.take_home()
+        self.assert_success(result)
+        self.assertIn("verdicts: ok", result.stdout)
+        self.assertIn("summary: ground", result.stdout)
+        self.assertEqual(len(self.fixture.host.rows), len(self.document["items"]))
+        self.assertEqual({row["packet_digest"] for row in self.fixture.host.rows}, {self.digest})
+        self.assertEqual(self.home_contents(self.paths), before)
+        self.assert_success(self.close_home(self.paths))
+        self.assertFalse(self.paths.directory.exists())
+
+    def test_closed_run_removes_manifest_only_after_recording(self) -> None:
+        self.assert_success(self.close_home(self.paths))
+        self.assertTrue(self.manifest_path.exists())
+        self.assertFalse(self.paths.answers.exists())
+        before = self.home_contents(self.paths)
+        self.assert_success(self.take_home("--dry-run"))
+        for result, stage in (
+            (self.take_home(digest=sha256(b"missing claims packet").hexdigest()), "manifest"),
+            (self.take_home(content=test_panel_kit.SENTINEL.encode()), "verdicts"),
+        ):
+            self.assertEqual(result.code, 1)
+            self.assertIn(f"{stage}: refused", result.stdout)
+        self.assertEqual(self.fixture.host.rows, [])
+        self.assertEqual(self.home_contents(self.paths), before)
+        recorded = self.take_home()
+        self.assert_success(recorded)
+        self.assertIn("read-back: ok", recorded.stdout)
+        self.assertIn("summary: ground", recorded.stdout)
+        self.assertFalse(self.paths.directory.exists())
+
+    def test_verdict_bound_in_both_forms(self) -> None:
+        self.build_claims()
+        self.assert_bounded_intake(self.paths, self.digest, self.verdicts, "verdicts")
 
 
 class ClaimsIntake(ClaimsCase):

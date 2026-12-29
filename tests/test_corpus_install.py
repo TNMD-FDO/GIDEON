@@ -1465,7 +1465,8 @@ class Install(unittest.TestCase):
         self.assertEqual((first_report["seconds"], second_report["seconds"]), (7, 12))
 
     def _assert_removal_fix(self, out: str) -> None:
-        self.assertIn(f"remove {self.file} and {self.record_file}", out.lower())
+        # The verb opens the fix or follows a repin's "Then"; the paths match exactly.
+        self.assertRegex(out, rf"[Rr]emove {re.escape(str(self.file))} and {re.escape(str(self.record_file))}")
         self.assertIn(report.command("corpus install"), out)
 
     def _lockfile(self) -> Lockfile:
@@ -2232,7 +2233,7 @@ class Install(unittest.TestCase):
         })
         self.assertEqual([args["court"] for args in self.host.caselaw_deferred], ["ca6", "scotus"])
         self.assertEqual(self.host.caselaw_events[:2], [("defer", "ca6"), ("defer", "scotus")])
-        self.assertTrue(all(set(args) == {"label", "snapshot", "court", "courts", "pipeline"}
+        self.assertTrue(all(set(args) == {"label", "snapshot", "court", "courts", "pipeline", "map_input"}
                             for args in self.host.caselaw_deferred))
         self.assertTrue(all(args["pipeline"] == worker_identity.PIPELINE_VERSION
                             for args in self.host.caselaw_deferred))
@@ -2255,8 +2256,10 @@ class Install(unittest.TestCase):
         ))
         map_name = data_file(worker_identity.AGREEMENT_TABLE, "2099-01-02")
         map_bytes = (self.snapshots / "example-2099-01-02" / map_name).read_bytes()
+        pin = {"path": map_name, "sha256": hashlib.sha256(map_bytes).hexdigest()}
+        self.assertTrue(all(args["map_input"] == pin for args in self.host.caselaw_deferred))
         self.assertTrue(all(
-            args["input"] == {"path": map_name, "sha256": hashlib.sha256(map_bytes).hexdigest()}
+            args["input"] == pin
             for args in self.host.agreement_deferred
         ))
         self.assertEqual(
@@ -2398,6 +2401,11 @@ class Install(unittest.TestCase):
     def test_agreement_prints_exact_court_rows_and_summary_without_count_gate(self) -> None:
         self._enable_stage()
         self._seed_complete_stage()
+        self.host.agreement_figures["ca6"] = {
+            "schema": 2, "documents": 1, "gideon_pairs": 4, "map_rows": 5,
+            "map_outside": 1, "map_pairs": 3, "agreed": 2, "gideon_only": 2,
+            "map_picked": 1, "map_only_seen": 0, "map_only_missed": 0,
+        }
         self.host.agreement_figures["scotus"] = {
             "documents": 0, "gideon_pairs": 0, "map_rows": 7,
             "map_outside": 7, "map_pairs": 0, "agreed": 0,
@@ -2412,11 +2420,11 @@ class Install(unittest.TestCase):
                 f"agreement: ok — ca6 agreement: 1 documents under {worker_identity.PIPELINE_VERSION}; 4 GIDEON pairs, "
                 "3 map pairs, 1 map rows beyond the label; agreed 2 "
                 "(50 % of GIDEON's, 67 % of the map's); "
-                "map-only 1 seen unresolved, 0 missed",
+                "picked 1; map-only 0 seen unresolved, 0 missed",
                 f"agreement: ok — scotus agreement: 0 documents under {worker_identity.PIPELINE_VERSION}; 0 GIDEON pairs, "
                 "0 map pairs, 7 map rows beyond the label; agreed 0 "
                 "(0 % of GIDEON's, 0 % of the map's); "
-                "map-only 0 seen unresolved, 0 missed",
+                "picked 0; map-only 0 seen unresolved, 0 missed",
                 "agreement: ok — caselaw: 2 courts measured, 0 seconds",
             ],
         )
@@ -2496,11 +2504,30 @@ class Install(unittest.TestCase):
     def test_missing_pinned_map_refuses_before_agreement_defer(self) -> None:
         self._enable_stage(missing=worker_identity.AGREEMENT_TABLE)
         self._seed_complete_stage()
-        code, out, err = self.run_install()
+        with patch.object(worker_identity, "PICK_COURTS", ()):
+            code, out, err = self.run_install()
+        self.assertEqual([args["court"] for args in self.host.caselaw_deferred], ["ca6", "scotus"])
+        self.assertTrue(all("map_input" not in args for args in self.host.caselaw_deferred))
         self.assertEqual(code, 1, out + err)
         self.assertIn("agreement: refuse", out)
         self.assertIn(data_file(worker_identity.AGREEMENT_TABLE, "2099-01-02"), out)
         self.assertIn(report.command("corpus cut"), out)
+        self.assertEqual(self.host.agreement_deferred, [])
+
+    def test_missing_map_for_second_court_refuses_ingest_before_the_first_defer(self) -> None:
+        self._enable_stage(missing=worker_identity.AGREEMENT_TABLE)
+        self._seed_complete_stage()
+        with patch.object(worker_identity, "PICK_COURTS", ("scotus",)):
+            code, out, err = self.run_install()
+        self.assertEqual(code, 1, out + err)
+        self.assertIn("ingest: refuse", out)
+        self.assertIn("scotus", out)
+        self.assertIn("pinned citation map", out)
+        self.assertIn(data_file(worker_identity.AGREEMENT_TABLE, "2099-01-02"), out)
+        self.assertIn(report.command("corpus cut"), out)
+        self.assertIn(report.command("corpus install"), out)
+        self.assertIn("new label", out)
+        self.assertEqual(self.host.caselaw_deferred, [])
         self.assertEqual(self.host.agreement_deferred, [])
 
     def test_agreement_reads_stage_record_before_deferring(self) -> None:

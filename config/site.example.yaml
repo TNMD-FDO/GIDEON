@@ -43,7 +43,7 @@ backup:
     host: nas.example.org          # any SSH host with rsync and disk; the account is an ordinary user; a NAS whose SSH service admits administrators alone (Synology and QNAP) needs the account in its administrators group
     path: /volume3/gideon-backup   # all dated snapshots live under this one path (same filesystem)
     # user: gideon-backup           # SSH account on the backup target (default; used by backup push and preflight)
-    # protected_path: "/volume3/gideon-backup/#snapshot"  # no default (unset); where the target shows its own read-only copies of path, taken on the target's schedule (read by backup push and preflight)
+    # protected_path: "/volume3/gideon-backup/#snapshot"  # no default (unset); where the target shows its own read-only copies of path, taken on the target's schedule (read by backup push and preflight, and by backup drill, which reads every file of the newest snapshot through it)
   # local_days: 7                  nightly sets kept on the server's own disk (at least 1; also the repository's point-in-time window)
   # remote_days: 30                dated snapshots kept in the target's live directory (at least 1); the target's protected copies can hold a pruned one longer
   # drill_interval: 1m             restore drill cadence: 1w | 2w | 1m | 3m | 6m | 1y (a Saturday at 04:00)

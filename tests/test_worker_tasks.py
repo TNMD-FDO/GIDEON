@@ -1000,6 +1000,7 @@ class RecoveryTask(unittest.TestCase):
             start_timestamp=0.0,
             abort_reason=lambda: None,
         )
+        map_input = {"path": "fictional-map.csv.bz2", "sha256": "a" * 64}
         failure = caselaw.CaselawFailure("store")
         with (
             patch.object(caselaw, "PsycopgRecord") as record_factory,
@@ -1007,13 +1008,13 @@ class RecoveryTask(unittest.TestCase):
             patch.object(caselaw, "write_job_failure") as file_failure,
             self.assertRaises(caselaw.CaselawFailure) as raised,
         ):
-            tasks.caselaw(context, label, snapshot, court, courts=courts,
+            tasks.caselaw(context, label, snapshot, court, courts=courts, map_input=map_input,
                           pipeline=worker.PIPELINE_VERSION)
         self.assertIs(raised.exception, failure)
         ingest.assert_called_once_with(
             staging.WORK_ROOT, cas.ROOT,
             label, snapshot, court, None, job_id, record_factory.return_value,
-            courts=courts, pipeline=worker.PIPELINE_VERSION,
+            courts=courts, pipeline=worker.PIPELINE_VERSION, map_input=map_input, snapshots_root=tasks.SNAPSHOTS_ROOT,
         )
         file_failure.assert_called_once_with(
             staging.WORK_ROOT, label, snapshot, court, job_id, failure,

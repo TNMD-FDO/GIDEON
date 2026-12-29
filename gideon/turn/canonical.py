@@ -2,7 +2,7 @@
 
 import asyncio
 from collections import defaultdict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
@@ -18,7 +18,7 @@ from gideon.host.report import Problem
 from gideon.host.sysio import PathLike, ReadBytesHost, RealHost
 from gideon.turn.citation import CanonicalSpan, PageFacts, PageRow
 from gideon.turn.generation import Connect
-from gideon.turn.states import State, TurnFailure
+from gideon.turn.states import StageWord, State, TurnFailure
 
 # exempt: a starting bound, corrected by the canonical timing.
 CANONICAL_TIMEOUT_SECONDS: Final = 2.0
@@ -88,22 +88,29 @@ def _chunks(rows: Sequence[tuple[object, ...]], requested: Mapping[str, str]) ->
     return chunks
 
 
-def _names(rows: Sequence[tuple[object, ...]], requested: set[str]) -> dict[str, str]:
+def _bound_names(
+    rows: Sequence[tuple[object, ...]], requested: Set[str], word: StageWord,
+) -> tuple[frozenset[str], dict[str, str]]:
     bound: set[str] = set()
     names: dict[str, str] = {}
     for row in rows:
         if not isinstance(row, tuple) or len(row) != 2:
-            raise TurnFailure(State.RECORD_REPLY_INVALID, "canonical")
+            raise TurnFailure(State.RECORD_REPLY_INVALID, word)
         doc_id, name = row
         # The record's check holds the name's form; the reply is held to its shape alone.
         if not (
             isinstance(doc_id, str) and doc_id in requested and doc_id not in bound
             and (name is None or (isinstance(name, str) and name))
         ):
-            raise TurnFailure(State.RECORD_REPLY_INVALID, "canonical")
+            raise TurnFailure(State.RECORD_REPLY_INVALID, word)
         bound.add(doc_id)
         if name is not None:
             names[doc_id] = name
+    return frozenset(bound), names
+
+
+def _names(rows: Sequence[tuple[object, ...]], requested: set[str]) -> dict[str, str]:
+    bound, names = _bound_names(rows, requested, "canonical")
     # A document no granted base still binds is mid-removal, so its text is never shown.
     if bound != requested:
         raise TurnFailure(State.RECORD_UNAVAILABLE, "canonical")
@@ -146,11 +153,13 @@ def _document_pages(
     return documents
 
 
-async def _fetch_rows(cursor: AsyncCursor[tuple[object, ...]]) -> list[tuple[object, ...]]:
+async def _fetch_rows(
+    cursor: AsyncCursor[tuple[object, ...]], word: StageWord = "canonical",
+) -> list[tuple[object, ...]]:
     try:
         return await cursor.fetchall()
     except DataError:
-        raise TurnFailure(State.RECORD_REPLY_INVALID, "canonical") from None
+        raise TurnFailure(State.RECORD_REPLY_INVALID, word) from None
 
 
 async def _read_spans(
@@ -244,6 +253,48 @@ async def read_canonical(
         if not task.done():
             task.cancel()
         # Close the socket before waiting for the driver, even on a caller disconnect.
+        with anyio.CancelScope(shield=True):
+            try:
+                if connection is not None:
+                    await connection.close()
+            finally:
+                await asyncio.gather(task, return_exceptions=True)
+
+
+async def read_bound_documents(
+    record: RecordCoordinates, doc_ids: Iterable[str], *, kb_ids: tuple[str, ...], word: StageWord,
+    connect: Connect = AsyncConnection.connect, timeout: float = CANONICAL_TIMEOUT_SECONDS,
+) -> frozenset[str]:
+    """Return the requested documents still bound by at least one granted base."""
+    requested = set(doc_ids)
+    connection: AsyncConnection[tuple[object, ...]] | None = None
+
+    async def read() -> frozenset[str]:
+        nonlocal connection
+        password = record.password_file.read_text(encoding="utf-8").strip()
+        if not password:
+            raise TurnFailure(State.RECORD_UNAVAILABLE, word)
+        connection = await connect(
+            host=record.host, port=record.port, dbname=record.database_name,
+            user=record.role, password=password, autocommit=True,
+        )
+        async with connection.cursor() as cursor:
+            await cursor.execute(_NAMES_SQL, (list(kb_ids), sorted(requested)))
+            rows = await _fetch_rows(cursor, word)
+        # A missing document is the answer, never a refusal: no granted base still binds it.
+        return _bound_names(rows, requested, word)[0]
+
+    task = asyncio.create_task(read())
+    try:
+        done, _ = await asyncio.wait((task,), timeout=timeout)
+        if not done:
+            raise TurnFailure(State.RETRIEVAL_TIMEOUT, word)
+        return task.result()
+    except (Error, OSError, ValueError):
+        raise TurnFailure(State.RECORD_UNAVAILABLE, word) from None
+    finally:
+        if not task.done():
+            task.cancel()
         with anyio.CancelScope(shield=True):
             try:
                 if connection is not None:

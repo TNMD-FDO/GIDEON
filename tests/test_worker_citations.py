@@ -4,6 +4,7 @@ import hashlib
 import importlib
 import unittest
 from dataclasses import dataclass, replace
+from typing import Any
 
 from gideon.casecite.found import EDGE_PATTERN_ID, CiteForm, CiteKind, FoundCitation
 from gideon.extraction.contract import (
@@ -13,7 +14,23 @@ from gideon.extraction.contract import (
     ObjectType,
     combine_extractions,
 )
-from gideon.worker.citations import CITE_TYPES, NewCitation, edges
+from gideon.worker.citations import (
+    CAPTION_STOP_WORDS,
+    CAPTION_WORD_MIN,
+    CITE_TYPES,
+    PICK_COURTS,
+    PICK_RULE_ID,
+    CaseFacts,
+    NewCitation,
+    NewPick,
+    caption_words,
+    docket_number,
+    edges,
+    one_case,
+    one_case_keys,
+    picks,
+    with_picks,
+)
 from gideon.worker.pipeline import PIPELINE_VERSION
 
 FIXTURE_TEXT = (
@@ -59,6 +76,100 @@ def found_at(
         start, start + len(fragment), form, kind, resource, volume, reporter,
         first_page, reporter_cite, pincite,
     )
+
+
+class Picks(unittest.TestCase):
+    def test_rule_and_court_gate(self) -> None:
+        self.assertRegex(PICK_RULE_ID, r"^[a-z][a-z0-9_/-]*@[1-9][0-9]*$")
+        self.assertEqual(PICK_COURTS, ("ca6", "scotus"))
+
+    def test_shared_candidates(self) -> None:
+        cite = "12 Fictional 34"
+        found = found_at(cite, cite, "full", "case", 1, first_page="34", reporter_cite=cite)
+        rows = edges(DOC_ID, PIPELINE_VERSION, cite, whole(cite), [found], [], lambda _: None)
+        pick = NewPick(rows[0].citation_id, DOC_ID, 22)
+        for label, candidates, credited, expected in (
+            ("one credited", {11, 22}, {22, 33}, (pick,)),
+            ("none credited", {11, 22}, {33}, ()),
+            ("several credited", {11, 22}, {11, 22}, ()),
+            ("no map", {11, 22}, None, ()),
+            ("unshared", {22}, {22}, ()),
+        ):
+            with self.subTest(label):
+                self.assertEqual(picks(rows, {cite: candidates}, credited), expected)
+
+    def test_only_picked_rows_gain_targets(self) -> None:
+        cite = "12 Fictional 34"
+        found = found_at(cite, cite, "full", "case", 1, first_page="34", reporter_cite=cite)
+        row, = edges(DOC_ID, PIPELINE_VERSION, cite, whole(cite), [found], [], lambda _: None)
+        resolved = replace(row, citation_id="resolved", to_cluster=44)
+        other = replace(row, citation_id="other", cite_type="law_cite")
+        missing = replace(row, citation_id="missing", reporter_cite=None)
+        rows = (other, row, resolved, missing)
+        picked = picks(rows, {cite: {11, 22}}, {22})
+        self.assertEqual(picked, (NewPick(row.citation_id, DOC_ID, 22),))
+        self.assertEqual(with_picks(rows, picked), (other, replace(row, to_cluster=22), resolved, missing))
+        self.assertIsNone(row.to_cluster)
+
+
+def facts(
+    court: str = "fictional-court", docket_id: int = 1, scdb_id: str | None = None,
+    number: str | None = None, caption: str = "",
+) -> CaseFacts:
+    return CaseFacts(court, docket_id, scdb_id, number, caption_words(caption))
+
+
+class OneCase(unittest.TestCase):
+    def test_caption_words_and_docket_numbers(self) -> None:
+        self.assertEqual(CAPTION_WORD_MIN, 4)
+        self.assertIn("united", CAPTION_STOP_WORDS)
+        self.assertEqual(caption_words("Quillmist v. United States, Brookfern Co."), {"quillmist", "brookfern"})
+        self.assertEqual(caption_words("Ott v. Ivy"), frozenset())
+        self.assertEqual(docket_number(" No. 09-1A "), "no091a")
+        self.assertIsNone(docket_number(" - "))
+
+    def test_each_joining_fact_and_each_refusal(self) -> None:
+        first_apart = {"caption": "Quillmist v. Ott"}
+        second_apart = {"docket_id": 2, "caption": "Brookfern v. Ivy"}
+        cases: tuple[tuple[str, dict[str, Any], dict[str, Any], bool], ...] = (
+            ("one docket row", {"caption": "Quillmist"}, {"caption": "Brookfern"}, True),
+            ("one SCDB id", {"scdb_id": "1999-001", **first_apart}, {"scdb_id": "1999-001", **second_apart}, True),
+            ("one docket number", {"number": "091a", **first_apart}, {"number": "091a", **second_apart}, True),
+            ("a shared caption word", first_apart, {"docket_id": 2, "caption": "In re Quillmist"}, True),
+            ("separate decisions", first_apart, second_apart, False),
+            ("blank docket numbers", {"number": None, **first_apart}, {"number": None, **second_apart}, False),
+            ("only a stop word shared", {"caption": "Quillmist v. United States"},
+             {"docket_id": 2, "caption": "Brookfern v. United States"}, False),
+            ("cross-court", {"caption": "Quillmist"}, {"court": "other-court", "caption": "Quillmist"}, False),
+        )
+        for label, first, second, expected in cases:
+            with self.subTest(label):
+                self.assertIs(one_case({11, 22}, {11: facts(**first), 22: facts(**second)}), expected)
+        staged = {11: facts(caption="Quillmist"), 22: facts(caption="Quillmist")}
+        self.assertFalse(one_case({11, 22, 33}, staged), "a candidate unstaged")
+        self.assertFalse(one_case({11}, staged), "an unshared key")
+        self.assertTrue(one_case({11, 22}, staged))
+
+    def test_only_one_case_keys_reach_the_pick(self) -> None:
+        cite, other = "12 Fictional 34", "56 Fictional 78"
+        staged = {
+            11: facts(caption="Quillmist"), 22: facts(caption="Quillmist"),
+            33: facts(docket_id=3, caption="Brookfern"), 44: facts(docket_id=4, caption="Mossgate"),
+        }
+        shared = {cite: {11, 22}, other: {33, 44}}
+        self.assertEqual(one_case_keys(shared, staged), {cite: {11, 22}})
+        text = f"{cite}. {other}."
+        found = [
+            found_at(text, cite, "full", "case", 1, first_page="34", reporter_cite=cite),
+            found_at(text, other, "full", "case", 2, first_page="78", reporter_cite=other),
+        ]
+        rows = edges(DOC_ID, PIPELINE_VERSION, text, whole(text), found, [], lambda _: None)
+        self.assertEqual(picks(rows, shared, {22, 44}), (
+            NewPick(rows[0].citation_id, DOC_ID, 22), NewPick(rows[1].citation_id, DOC_ID, 44),
+        ))
+        self.assertEqual(picks(rows, one_case_keys(shared, staged), {22, 44}), (
+            NewPick(rows[0].citation_id, DOC_ID, 22),
+        ))
 
 
 class Builder(unittest.TestCase):

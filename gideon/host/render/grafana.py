@@ -83,6 +83,7 @@ TURN_RULES_TEMPLATE: Final = "grafana/provisioning/alerting/turn-rules.yaml.tmpl
 NIGHTLY_RULE_TEMPLATE: Final = "grafana/provisioning/alerting/nightly-run-rules.yaml.tmpl"
 ARCHIVE_RULE_TEMPLATE: Final = "grafana/provisioning/alerting/archive-push-rule.yaml.tmpl"
 MATTER_RULE_TEMPLATE: Final = "grafana/provisioning/alerting/matter-unowned-rule.yaml.tmpl"
+SEARCH_ROOM_RULES_TEMPLATE: Final = "grafana/provisioning/alerting/search-room-rules.yaml.tmpl"
 UPSTREAM_RULE_TEMPLATE: Final = "grafana/provisioning/alerting/upstream-watch-rule.yaml.tmpl"
 UPSTREAM_DELETE_TEMPLATE: Final = "grafana/provisioning/alerting/upstream-watch-delete.yaml.tmpl"
 UPSTREAM_RULE_UID: Final = "gideon-upstream-watch-notice"
@@ -214,6 +215,8 @@ BACKUP_OVERDUE_SECONDS: Final = 26 * 3600
 # this percent floor. The data volume's second line comes from index/reserve.py;
 # the Overview keeps the percent since the second line depends on the record.
 FILESYSTEM_LOW_PERCENT: Final = 15
+# exempt: a starting floor for warning before uploads stop, independent of the page estimate.
+SEARCH_ROOM_LOW_PERCENT: Final = 15
 # "TLS certificate expiring": two weeks' lead time, since a renewal comes from
 # the office CA.
 CERTIFICATE_EXPIRING_SECONDS: Final = 14 * 86400
@@ -268,7 +271,7 @@ TURN_SLO_MEASURES: Final = (
     # M4: use the first-paragraph bucket at Appendix B's starting target.
     TurnSloMeasure("M4", "gideon_turn_first_paragraph_seconds", 120, "120.0"),
     # M5: use the generated-answer completion bucket at Appendix B's starting target.
-    TurnSloMeasure("M5", "gideon_turn_complete_seconds", 240, "240.0"),
+    TurnSloMeasure("M5", "gideon_turn_complete_seconds", 300, "300.0"),
 )
 
 
@@ -475,6 +478,7 @@ class GrafanaRulesArtifact(Artifact):
         NIGHTLY_RULE_TEMPLATE,
         ARCHIVE_RULE_TEMPLATE,
         MATTER_RULE_TEMPLATE,
+        SEARCH_ROOM_RULES_TEMPLATE,
         UPSTREAM_RULE_TEMPLATE,
         UPSTREAM_DELETE_TEMPLATE,
         CONFLICTS_WALL_RULE_TEMPLATE,
@@ -496,6 +500,7 @@ class GrafanaRulesArtifact(Artifact):
         # Every host records matters and reconciles their owners, so each renders the matter rule.
         # The incident rule renders where gideon-api does since only its turns write the rows.
         # Every host has the worker and the hits table. Without gideon-api no upload opens and the count is zero.
+        # Every host runs the worker and vector store and records their search room.
         # Timer unit failed covers rendered timer services without their own failure page.
         # The same reconcile rule covers every host since each runs the worker and the frontend.
         # Target down's exclusion of the engine job is one text on every host,
@@ -599,6 +604,10 @@ class GrafanaRulesArtifact(Artifact):
             if inputs.build_box
             else ""
         )
+        search_room_rules = substitute_template(
+            inputs, SEARCH_ROOM_RULES_TEMPLATE,
+            {"search_room_low_percent": SEARCH_ROOM_LOW_PERCENT},
+        ).removesuffix("\n")
         upstream_rules = (
             substitute_template(
                 inputs, UPSTREAM_RULE_TEMPLATE,
@@ -659,6 +668,7 @@ class GrafanaRulesArtifact(Artifact):
                 "nightly_rules": nightly_rules,
                 "archive_rules": archive_rules,
                 "matter_rules": matter_rules,
+                "search_room_rules": search_room_rules,
                 "incident_rules": incident_rules,
                 "upload_rules": upload_rules,
                 "engine_job": ENGINE_JOB_NAME,

@@ -29,7 +29,7 @@ from conftest import disable_git_auto_maintenance
 from test_harnesswrap import BAD_INSTRUCTIONS, RELEASE_INSTRUCTION
 
 from gideon.evaluation import command as evaluation
-from gideon.evaluation import datafile, evalset, reference
+from gideon.evaluation import datafile, evalset, kepthome, reference
 from gideon.evaluation.turns.run import STOP_SWEEP_SECONDS
 from gideon.host import courts, releasetag, report, siblingtree, stores, sysio
 from gideon.host.render import ARTIFACTS, ci, command
@@ -44,7 +44,7 @@ from tools.cistack import run as cistack
 ROOT = Path(__file__).resolve().parent.parent
 HARNESS_FORMS = (
     ("eval-run", ("--slice", "smoke", "--slice", "judgments", "--kind", "candidate", "--force", "--decision",
-                  "--unsigned", "--tuning", "--against", "12345678-1234-1234-1234-123456789abc",
+                  "--unsigned", "--tuning", "--keep", "--against", "12345678-1234-1234-1234-123456789abc",
                   "--width", "123", "--baseline", "off", "--override", "fictional=1",
                   "--override", "other_fictional=true", "--thinking-budget", "off", "--sampling", SAMPLING_IDS[0],
                   "--generation", "caselaw__corpus-2030-01-02__fictional", "--over", "example-other", "--ranked"), True),
@@ -319,7 +319,9 @@ class WorktreeTests(_SiblingFixture):
                              git_calls=0, environ={})
             for source in (("--worktree", str(self.worktree)), ("--tag", "v9876.0.0")):
                 for verb, spec in siblingtree.VERBS.items():
-                    for word in ("--keep", "--out", "--beside", "--challenger", "--stack", "--set", "--checkout",
+                    if verb != "eval-run":
+                        self.refused(*source, "--keep", verb=verb, problem="grammar", git_calls=0)
+                    for word in ("--kept", "--out", "--beside", "--challenger", "--stack", "--set", "--checkout",
                                  "--browser", "fictional-positional", "--fictional=value", "-"):
                         self.refused(*source, word, verb=verb, problem="grammar", git_calls=0)
                     for flag in spec.valued_flags:
@@ -871,6 +873,24 @@ class WorktreeTests(_SiblingFixture):
         self.assertFalse(stale.exists())
         self.assertFalse(tree.exists())
         self.assertEqual(len([argv for argv, _ in self.calls if argv[0] == str(self.docker)]), 1)
+
+    def test_prune_leaves_the_kept_home_untouched(self) -> None:
+        stale = self.seed_copy(siblingtree.TREES_HOME, "example-unused", "b" * 64)
+        home = self.state / kepthome.HOME.name
+        run = home / "abcdefab-1234-1234-1234-123456789abc"
+        files = {
+            run / kepthome.ANSWERS: b"fictional answers",
+            run / kepthome.SET / "example": b"fictional set",
+            run / kepthome.PACKETS / ("a" * 64) / kepthome.MANIFEST: b"fictional manifest",
+        }
+        for path, data in files.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+            path.chmod(0o600)
+        home.chmod(0o700)
+        self.converge()
+        self.assertFalse(stale.exists())
+        self.assertEqual({path: path.read_bytes() for path in files}, files)
 
     def test_prune_leaves_the_acceptance_homes_untouched(self) -> None:
         stale = self.seed_copy(siblingtree.TREES_HOME, "example-unused", "b" * 64)
@@ -1529,7 +1549,8 @@ class TagTests(_TagFixture):
             env = kwargs["env"].copy()
             if "GIT_INDEX_FILE" in env:
                 self.assertTrue(Path(env.pop("GIT_INDEX_FILE")).is_relative_to(self.state / siblingtree.STAGING_HOME.name))
-            self.assertEqual(env, dict(siblingtree.CHILD_ENV, HOME=str(self.root.home)))
+            self.assertEqual(env, dict(siblingtree.CHILD_ENV, HOME=str(self.root.home), GIT_CONFIG_COUNT="1",
+                                       GIT_CONFIG_KEY_0="maintenance.auto", GIT_CONFIG_VALUE_0="false"))
         fetch, = (argv for argv, _ in calls if "fetch" in argv)
         self.assertIn("transfer.fsckObjects=true", fetch)
         self.assertIn(f"refs/tags/{self.tag}:refs/tags/{self.tag}", fetch)

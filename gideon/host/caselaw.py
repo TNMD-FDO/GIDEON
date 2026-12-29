@@ -10,8 +10,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from gideon.host import report, stack, staging, worker
+from gideon.host.corpus.sources import data_file
 from gideon.host.courts import CIRCUITS, LEVELS, STATE_CODES, CourtGeography, CourtMap
+from gideon.host.render import worker as worker_identity
 from gideon.host.render.worker import (
+    AGREEMENT_TABLE,
     CASELAW_FAILURE_NAME,
     CASELAW_FAILURE_REASONS,
     CASELAW_LIMIT_MAX,
@@ -26,8 +29,10 @@ from gideon.host.render.worker import (
     PIPELINE_CHUNK_SIZES,
     PRECEDENTIAL_VALUES,
     QUALIFIERS,
+    RECORD_SUFFIX,
     SECTION_TYPES,
     SEGMENT_PATTERN,
+    SNAPSHOTS_ROOT,
     STAGE_TABLES,
     TEXT_SOURCES,
     TREATMENT_SIGNALS,
@@ -443,10 +448,35 @@ def courts_problem(
     return None
 
 
+def map_pin_fix(path: str, command_path: str) -> str:
+    """A new label can pin a map missing from the current label."""
+
+    return (
+        f"Run {report.command('corpus cut')} to pin {path}, then run "
+        f"{report.command(command_path)} with the new label."
+    )
+
+
+def map_input_problem(
+    courts: Sequence[str], snapshot: str, map_input: object, command_path: str,
+) -> Problem | None:
+    """Check all citing courts before a partial ingest can mark documents treated."""
+
+    if map_input is not None:
+        return staging.input_problem(map_input, command_path, subject="caselaw", kind="map")
+    for court in courts:
+        if court in worker_identity.PICK_COURTS:
+            return Problem(
+                f"{court}'s picks need the label's pinned citation map",
+                map_pin_fix(data_file(AGREEMENT_TABLE, snapshot[-10:]), command_path),
+            )
+    return None
+
+
 def defer_caselaw(
     host: Host, rendered_dir: PathLike, *, label: str, snapshot: str,
     court: str, courts: Mapping[str, CourtGeography], pipeline: str,
-    limit: int | None = None,
+    limit: int | None = None, map_input: dict[str, str] | None = None,
     command_path: str = COMMAND_PATH,
 ) -> int | Problem:
     """Validate one court job and defer it under its label and court lock."""
@@ -461,6 +491,9 @@ def defer_caselaw(
     ):
         if problem is not None:
             return problem
+    problem = map_input_problem((court,), snapshot, map_input, command_path)
+    if problem is not None:
+        return problem
     args: dict[str, object] = {
         "label": label, "snapshot": snapshot, "court": court, "pipeline": pipeline,
         "courts": {
@@ -470,17 +503,31 @@ def defer_caselaw(
     }
     if limit is not None:
         args["limit"] = limit
+    if map_input is not None:
+        args["map_input"] = map_input
     return worker.defer(
         host, rendered_dir, task=CASELAW_TASK, queue=CASELAW_QUEUE,
         args=args, lock=f"caselaw-{label}-{court}",
     )
 
 
+def map_input_failure(subject: str, reason: str, snapshot: str, command_path: str) -> Problem:
+    """The existing pin lets fetch restore the map under the same label."""
+
+    return Problem(
+        f"{subject} {AGREEMENT_TABLE} input is {reason}",
+        f"Remove the {AGREEMENT_TABLE} snapshot file and its {RECORD_SUFFIX} record "
+        f"under {SNAPSHOTS_ROOT / snapshot}/, then run {report.command(command_path)} again with the same label.",
+    )
+
+
 def _failure_problem(
     reason: str, table: str | None, error: str | None,
-    rendered_dir: PathLike, work_dir: Path, command_path: str,
+    rendered_dir: PathLike, snapshot: str, work_dir: Path, command_path: str,
 ) -> Problem:
     install = report.command(command_path)
+    if reason in {"missing-input", "input-mismatch"}:
+        return map_input_failure("caselaw", reason, snapshot, command_path)
     if reason in {"missing-stage", "stage-mismatch"}:
         return Problem(
             f"caselaw stage is {reason}",
@@ -571,16 +618,16 @@ def read_caselaw(
     # A prior job's file does not describe this queue row.
     if value is None or value.get("job") != job_id:
         reason = "local"
-        failure = _failure_problem(reason, None, None, rendered_dir, work_dir, command_path)
+        failure = _failure_problem(reason, None, None, rendered_dir, snapshot, work_dir, command_path)
         return CaselawRead(row, False, failure, reason)
     if not staging.court_failure_valid(
-        value, job_id, court, reasons=CASELAW_FAILURE_REASONS, tables=STAGE_TABLES,
+        value, job_id, court, reasons=CASELAW_FAILURE_REASONS, tables=(*STAGE_TABLES, AGREEMENT_TABLE),
     ):
         return Problem("caselaw failure file is invalid", worker.logs_fix(rendered_dir, command_path))
     reason = value["reason"]
     assert isinstance(reason, str)
     failure = _failure_problem(
-        reason, value["table"], value["error"], rendered_dir, work_dir, command_path,
+        reason, value["table"], value["error"], rendered_dir, snapshot, work_dir, command_path,
     )
     return CaselawRead(row, False, failure, reason)
 

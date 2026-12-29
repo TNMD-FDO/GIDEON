@@ -171,6 +171,22 @@ class ClosingBlock(unittest.TestCase):
                 self.assertEqual(research_qa_slice.strip_closing_block(stored), history.name_only(stored, ()))
                 self.assertEqual(research_qa_slice.strip_closing_block(block), "")
 
+    def test_retired_footer_matches_the_history_strip_only_as_a_whole_paragraph(self) -> None:
+        footer = (
+            "Quotes and pincites verified against GIDEON's corpus text (corpus-2099-09-30). "
+            "Treatment signals come from explicit negative language in GIDEON's own corpus and detect nothing else — "
+            "not point-specific overruling, statutory abrogation, implicit overruling, or anything decided after the snapshot. "
+            "GIDEON is not a citator. Validate every authority in Westlaw or Lexis before filing or client reliance."
+        )
+        for paragraph_break in ("\n\n", "\r\n\r\n"):
+            with self.subTest(paragraph_break=paragraph_break):
+                stored = ANSWER + paragraph_break + footer
+                stripped = research_qa_slice.strip_closing_block(stored)
+                self.assertEqual(stripped, ANSWER)
+                self.assertEqual(stripped, history.name_only(stored, ()))
+        quoted = f"{ANSWER} {footer} The note ends here."
+        self.assertEqual(research_qa_slice.strip_closing_block(quoted), quoted)
+
     def test_each_statutes_form_matches_the_history_strip(self) -> None:
         corpus = SearchedCorpus(("Western Court of Example",), "2099-09-07")
         labels = ("corpus-2099-09-30",)
@@ -3150,7 +3166,7 @@ def _report_case(index: int, category: str, *, state: report_readings.TreatmentS
     if category == "section-attribution":
         expected["section_type"] = "dissent"
     else:
-        expected.update(state=state, relation={"cited": 100 + index})
+        expected.update(state=state, relation={"citing": _coordinate(index)[0], "cited": 100 + index})
     case["expected"] = expected
     return case
 
@@ -3502,6 +3518,7 @@ class ReportReadings(unittest.TestCase):
                 self.assertNotIn("answer_gates", row.metrics)
                 lines = result.report.splitlines()
                 self.assertIn(f"treatment {code}: {row.case_id}", lines)
+                self.assertIn(f"treatment opinion asked about: 0/0 seated, ids none, unread {row.case_id}", lines)
                 self.assertIn("treatment through another cluster of the case: none", lines)
                 self.assertIn(f"treatment good-law-unquoted: {row.case_id}=1", lines)
                 self.assertIn(f"treatment good-law-negated: {row.case_id}=1", lines)
@@ -3616,6 +3633,31 @@ class ReportReadings(unittest.TestCase):
         ])
         self.assertIn(f"treatment (c): 2/2 clean, {bound.bound_text(2, True)}", lines)
         self.assertIn(f"treatment cited cases: 1/2 reached, ids {reached['id']}", lines)
+
+    def test_treatment_counts_seated_citing_sources_and_names_problem_cases(self) -> None:
+        host = ResearchQAHost()
+        seated, unseated, unread = (_report_case(index, "treatment", state="none") for index in (1, 2, 3))
+        other = host.add_chunk(_coordinate(4))
+        asked = host.add_chunk(_coordinate(1))
+        pool_only = host.add_chunk(_coordinate(2))
+        host.queue_turn((other, asked), (other,), final_set=(other, asked))
+        host.queue_turn((pool_only, other), (other,), final_set=(other,))
+        self._queue_hit(host, index=3, missing_pool_chunk=True)
+
+        result = self._run(host, TREATMENT, seated, unseated, unread, tuning=True)
+
+        first, second, problem = result.results
+        self.assertEqual((first.verdict, second.verdict, problem.verdict), ("pass", "pass", "fail"))
+        self.assertIs(cast(Mapping[str, object], first.metrics["treatment"])["citing_seated"], True)
+        self.assertIs(cast(Mapping[str, object], second.metrics["treatment"])["citing_seated"], False)
+        self.assertEqual(problem.metrics["problem"], "pool-unresolved")
+        self.assertNotIn("citing_seated", cast(Mapping[str, object], problem.metrics["treatment"]))
+        lines = result.report.splitlines()
+        cited_line = lines.index(f"treatment cited cases: 0/{len(result.results)} reached, ids none")
+        self.assertEqual(
+            lines[cited_line + 1],
+            f"treatment opinion asked about: 1/2 seated, ids {first.case_id}, unread {problem.case_id}",
+        )
 
     def test_treatment_fails_an_unreached_case_showing_a_wrong_form(self) -> None:
         host = ResearchQAHost()

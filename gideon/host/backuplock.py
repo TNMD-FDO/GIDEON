@@ -62,6 +62,11 @@ CORPUS_LOCK = Lock(
     "corpus",
     "Wait for the running corpus cut or install to finish, then retry.",
 )
+MATTERS_LOCK = Lock(
+    f"{LOCK_DIR}/matters.lock",
+    "matters",
+    "Wait for the running matters check to finish, then retry.",
+)
 MODEL_RECORDS_LOCK = Lock(
     f"{LOCK_DIR}/model-records.lock",
     "model records",

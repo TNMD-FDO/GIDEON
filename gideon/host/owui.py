@@ -65,6 +65,12 @@ _BASE_MODELS_PATH: Final[str] = "/api/v1/models/base"
 _LIVE_MODELS_PATH: Final[str] = "/api/models"
 _EVAL_API_KEY_SECRET: Final[str] = "gideon_eval_api_key"
 _KNOWLEDGE_PATH: Final[str] = "/api/v1/knowledge/"
+_SESSION_USER_PATH: Final = "/api/v1/auths/"
+# The frontend's access-prohibited detail for a verified user with no read access,
+# read at the pinned tag; a pending account answers the same, so the session read decides.
+_ACCESS_PROHIBITED: Final = (
+    "You do not have permission to access this resource. Please contact your administrator for assistance."
+)
 _MANIFEST_FIX: Final[str] = "Correct /etc/gideon/rendered/open-webui/manifest.yaml, then retry."
 
 
@@ -95,6 +101,7 @@ class Response:
 
     status: int
     body: object | None = field(default=None, repr=False)
+    media_type: str = field(default="", repr=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -259,6 +266,7 @@ class Client:
             response = connection.getresponse()
             raw = response.read()
             status = response.status
+            media_type = (response.getheader("Content-Type") or "").partition(";")[0].strip().casefold()
         except TimeoutError as exc:
             raise OwuiTimeout(
                 f"Open WebUI request for {path} timed out after {self._timeout:g} seconds.",
@@ -282,7 +290,7 @@ class Client:
                 f"Open WebUI returned invalid JSON for {path}.",
                 _RETRY_FIX,
             ) from exc
-        return Response(status, decoded)
+        return Response(status, decoded, media_type)
 
     def stream(
         self,
@@ -409,6 +417,18 @@ class Client:
             "/api/v1/auths/signin",
         )
         token = _required_text(body, "token", "/api/v1/auths/signin")
+        return token
+
+    def signin_ldap(self, account: str, password: str) -> str:
+        """Sign in with the directory account and return its session token."""
+
+        path = "/api/v1/auths/ldap"
+        body = _as_mapping(
+            self._checked("POST", path, {"user": account, "password": password}), path
+        )
+        token = _required_text(body, "token", path)
+        if not token:
+            raise _invalid_response(path)
         return token
 
     def mint_api_key(self) -> str:
@@ -551,6 +571,14 @@ class Client:
         path = "/api/v1/models/sync"
         self._checked("POST", path, {"models": list(models)})
 
+    def models_access_update(
+        self, model_id: str, name: str | None, access_grants: Sequence[Mapping[str, object]]
+    ) -> None:
+        """Replace one model record's grants whole; the listing, not the answer, is the proof."""
+
+        path = "/api/v1/models/model/access/update"
+        self._checked("POST", path, {"id": model_id, "name": name, "access_grants": list(access_grants)})
+
     def banners(self) -> list[Mapping[str, object]]:
         """Read the frontend's banner list in display order."""
 
@@ -578,6 +606,27 @@ class Client:
 
     def knowledge_all(self) -> tuple[Knowledge, ...]:
         return _whole_listing(_KNOWLEDGE_PATH, self._knowledge_pages)
+
+    def session_user(self) -> User:
+        """Read the identity and role of the caller without retaining the echoed token."""
+
+        response = self.request("GET", _SESSION_USER_PATH)
+        if response.status != 200 or response.media_type != "application/json":
+            raise _invalid_response(_SESSION_USER_PATH)
+        return _user(response.body, _SESSION_USER_PATH)
+
+    def knowledge_read(self, knowledge_id: str) -> bool:
+        """Read one id directly. A prohibited reply needs a verified session on both sides."""
+
+        if not knowledge_id or knowledge_id in (".", ".."):
+            raise _invalid_response(_KNOWLEDGE_PATH)
+        response = self.request("GET", _KNOWLEDGE_PATH + quote(knowledge_id, safe=""))
+        body = _as_mapping(response.body, _KNOWLEDGE_PATH)
+        if response.status == 200 and response.media_type == "application/json" and body.get("id") == knowledge_id:
+            return True
+        if response.status == 401 and body.get("detail") == _ACCESS_PROHIBITED:
+            return False
+        raise _invalid_response(_KNOWLEDGE_PATH)
 
     def _knowledge_pages(self) -> Iterator[tuple[object, list[Knowledge]]]:
         page = 1
@@ -932,6 +981,42 @@ def _named_grants(model: Mapping[str, object]) -> list[Mapping[str, object]]:
     return [cast(Mapping[str, object], grant) for grant in grants if _is_named_grant(grant)]
 
 
+_WIRE_GRANT_TEXT_FIELDS: Final = (
+    "id", "resource_type", "resource_id", "principal_type", "principal_id", "permission",
+)
+
+
+def _is_wire_grant(grant: object) -> bool:
+    """A grant in the sync route's own form, which has a default for none of its fields."""
+
+    if not isinstance(grant, Mapping):
+        return False
+    created_at = grant.get("created_at")
+    return (
+        all(isinstance(grant.get(key), str) for key in _WIRE_GRANT_TEXT_FIELDS)
+        and isinstance(created_at, int)
+        and not isinstance(created_at, bool)
+    )
+
+
+def _check_grant_shapes(models: Sequence[Mapping[str, object]]) -> None:
+    """Check named and resolved grants before either writer reads its key."""
+
+    for model in models:
+        field = f"Model {_model_label(model)} field access_grants"
+        grants = model.get("access_grants")
+        if not isinstance(grants, list):
+            raise OwuiError(f"{field} must be a list.", _MANIFEST_FIX)
+        for grant in grants:
+            if _is_named_grant(grant):
+                if not isinstance(grant.get("group"), str):
+                    raise OwuiError(f"{field} names an unknown group.", _MANIFEST_FIX)
+                if grant.get("permission") != "read":
+                    raise OwuiError(f"{field} requires read for a group name.", _MANIFEST_FIX)
+            elif not _is_wire_grant(grant):
+                raise OwuiError(f"{field} holds an invalid grant.", _MANIFEST_FIX)
+
+
 def _check_named_grants(
     models: Sequence[Mapping[str, object]],
     group_names: Collection[str],
@@ -950,12 +1035,8 @@ def _check_named_grants(
     for model in models:
         label = _model_label(model)
         for grant in _named_grants(model):
-            name = grant.get("group")
-            if not isinstance(name, str) or name not in group_names:
-                fix = missing_group_fix if isinstance(name, str) else _MANIFEST_FIX
-                raise OwuiError(f"Model {label} field access_grants names an unknown group.", fix)
-            if grant.get("permission") != "read":
-                raise OwuiError(f"Model {label} field access_grants requires read for a group name.", _MANIFEST_FIX)
+            if grant["group"] not in group_names:
+                raise OwuiError(f"Model {label} field access_grants names an unknown group.", missing_group_fix)
 
 
 def _resolve_model_grants(
@@ -1240,7 +1321,10 @@ class _ModelPushError(OwuiError):
 def _push_models(
     client: Client, models: Sequence[Mapping[str, object]], legal_coverage: str | None,
 ) -> tuple[str, ...]:
-    """Push the model records, verify storage, and refresh the live listing."""
+    """Sync model records and check their ids before writing grants through the access route.
+
+    Read the grants back with the other fields, then refresh the live listing.
+    """
 
     step = "models sync"
     state = ModelWriteState.NOT_WRITTEN
@@ -1274,6 +1358,18 @@ def _push_models(
         except _RequestNotSent:
             state = ModelWriteState.NOT_WRITTEN
             raise
+        _read_back("models", _ids(_listed_models(client), _MODELS_PATH), model_ids)
+
+        step = "models access"
+        for model_id, model in desired_by_id.items():
+            name = model.get("name")
+            client.models_access_update(
+                model_id,
+                name if isinstance(name, str) else None,
+                cast(list[Mapping[str, object]], model["access_grants"]),
+            )
+
+        step = "models sync"
         observed_models = _listed_models(client)
         _read_back("models", _ids(observed_models, _MODELS_PATH), model_ids)
         for model_row in observed_models:
@@ -1586,8 +1682,9 @@ def bootstrap(
     identities, manifest-owned memberships, the eval key, then the desired-state
     syncs. The eval identity needs its group membership to mint its key.
     Function rows are read back by id and valves after the Functions sync.
-    Model rows are read back by listing and fields, followed by the live
-    model listing so the frontend's per-worker cache
+    After the model sync and id check, the access route writes each model's
+    grants. The listing reads them back with the other fields, followed by
+    the live model listing so the frontend's per-worker cache
     holds the pushed records for the next turn on any path. ``legal_coverage``
     appends the corpus coverage sentence to Legal's manifest description.
     ``None`` leaves that description as rendered. Banner sync runs
@@ -1601,10 +1698,8 @@ def bootstrap(
         desired_groups = _manifest_groups(manifest)
         functions = _manifest_payload(manifest, "functions")
         models = _manifest_payload(manifest, "models")
-    except OwuiError as exc:
-        return replace(report, problem=f"manifest: {exc.problem}", fix=exc.fix)
-    desired_by_name = {group.name: group for group in desired_groups}
-    try:
+        _check_grant_shapes(models)
+        desired_by_name = {group.name: group for group in desired_groups}
         _check_named_grants(models, desired_by_name)
     except OwuiError as exc:
         return replace(report, problem=f"manifest: {exc.problem}", fix=exc.fix)
@@ -1776,7 +1871,9 @@ def sync_legal_coverage(
 
     Bootstrap checks named grants against the manifest groups it converges.
     This entry checks the groups already held by the frontend and resolves
-    grants against their ids. It uses the existing admin key.
+    grants against their ids. It uses the existing admin key. After the model
+    sync it writes grants through the access route and reads them back with
+    the other model fields.
     """
 
     try:
@@ -1787,6 +1884,10 @@ def sync_legal_coverage(
     result = CoverageSync(has_legal=has_legal)
     if not has_legal:
         return result
+    try:
+        _check_grant_shapes(models)
+    except OwuiError as exc:
+        return replace(result, problem=exc.problem, fix=exc.fix)
 
     key_name = "gideon_admin_api_key"
     key = read_secret(io, key_name)

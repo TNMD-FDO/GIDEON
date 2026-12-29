@@ -90,7 +90,7 @@ class FileTypes(unittest.TestCase):
         self.assertEqual(exercised, {row.format_key for row in rows} | returned)
         self.assertEqual(exercised, allowlist.FORMAT_VERDICTS.keys())
 
-    def test_zip_member_names_order_reports_workbooks_and_other_packages(self) -> None:
+    def test_zip_member_names_order_reports_workbooks_word_and_other_packages(self) -> None:
         for expected, names in (
             ("phone-report", ("report.xml", "files/note.txt")),
             ("phone-report", ("report.xml", "DbData/database.db")),
@@ -111,7 +111,11 @@ class FileTypes(unittest.TestCase):
             ("ooxml-package", ("[Content_Types].xml",)),
             ("zip", ("report.xml",)),
             ("zip", ("report.xml", "files/")),
-            ("ooxml-package", ("[Content_Types].xml", "_rels/.rels", "word/document.xml")),
+            ("ooxml-word", ("[Content_Types].xml", "_rels/.rels", "word/document.xml")),
+            ("ooxml-sheet", ("[Content_Types].xml", "word/document.xml", "xl/workbook.xml")),
+            ("zip", ("word/document.xml",)),
+            ("ooxml-package", ("[Content_Types].xml", "ppt/presentation.xml")),
+            ("ooxml-package", ("[Content_Types].xml", "visio/document.xml")),
             ("zip", ("note.txt", "files/item.txt")),
             ("zip", ("files/report.xml", "files/item.txt", "DbData/database.db")),
             ("zip", ("report.xml", "other/files/note.txt", "other/DbData/database.db")),

@@ -390,6 +390,75 @@ class ApiService(unittest.TestCase):
         self.assertEqual(response.status_code, 401)
         self.assertEqual(calls, [])
 
+    def test_count_posts_exact_bytes_and_shares_the_latest_window(self) -> None:
+        body = b'{"model": "fixture-served", "messages": []}'
+        replies = iter(((37, 32), (9, 80)))
+
+        def engine(request: httpx.Request) -> httpx.Response:
+            self.assertEqual(request.method, "POST")
+            self.assertEqual(request.url, httpx.URL("http://fixture-engine/tokenize"))
+            self.assertEqual(request.headers["authorization"], f"Bearer {ENGINE_KEY}")
+            self.assertEqual(request.headers["content-type"], "application/json")
+            self.assertEqual(request.content, body)
+            bounds = request.extensions["timeout"]
+            self.assertEqual(bounds["read"], upstream.UPSTREAM_COUNT_READ_TIMEOUT_SECONDS)
+            self.assertGreater(bounds["read"], upstream.UPSTREAM_READ_TIMEOUT_SECONDS)
+            self.assertEqual(bounds["write"], upstream.UPSTREAM_READ_TIMEOUT_SECONDS)
+            count, window = next(replies)
+            return httpx.Response(200, json={"count": count, "max_model_len": window})
+
+        async def run() -> None:
+            client = EngineClient(self.settings(), transport=httpx.MockTransport(engine))
+            try:
+                bound = client.with_source(guardrail.EVAL_SOURCE)
+                self.assertIsNone(bound.window)
+                self.assertEqual(await client.count(body), upstream.TokenCount(37, 32))
+                self.assertEqual(bound.window, 32)
+                self.assertEqual(await bound.count(body), upstream.TokenCount(9, 80))
+                self.assertEqual(client.window, 80)
+            finally:
+                await client.aclose()
+
+        asyncio.run(run())
+
+    def test_count_distinguishes_the_ceiling_and_logs_only_failure_class_or_status(self) -> None:
+        replies = iter((
+            httpx.Response(200, json={"count": 2, "max_model_len": 99}),
+            httpx.Response(400, json={"error": {"param": "input_tokens", "message": "private"}}),
+            httpx.Response(400, json={"error": {"param": "template", "message": "private"}}),
+            httpx.Response(503, content=b"private"),
+            httpx.Response(200, content=b"private"),
+            httpx.Response(200, json={"count": True, "max_model_len": 18}),
+            httpx.Response(200, json={"count": 3}),
+            httpx.Response(200, json={"count": 3, "max_model_len": "private"}),
+        ))
+
+        def engine(request: httpx.Request) -> httpx.Response:
+            reply = next(replies, None)
+            if reply is None:
+                raise httpx.ReadTimeout("private", request=request)
+            return reply
+
+        async def run() -> None:
+            client = EngineClient(self.settings(), transport=httpx.MockTransport(engine))
+            try:
+                body = b'{"model":"private"}'
+                self.assertEqual(await client.count(body), upstream.TokenCount(2, 99))
+                with self.assertNoLogs("gideon.api.upstream"):
+                    self.assertEqual(await client.count(body), upstream.TokenCount(over=True))
+                for reason in ("400", "503", "JSONDecodeError", "200", "200", "200", "ReadTimeout"):
+                    with self.assertLogs("gideon.api.upstream", level="WARNING") as captured:
+                        self.assertEqual(await client.count(body), upstream.TokenCount())
+                    self.assertEqual(
+                        [record.getMessage() for record in captured.records],
+                        [f"upstream count failed: {reason}"],
+                    )
+                    self.assertEqual(client.window, 99)
+            finally:
+                await client.aclose()
+
+        asyncio.run(run())
+
     def test_engine_completion_sets_priority_by_bound_source(self) -> None:
         calls: list[httpx.Request] = []
 

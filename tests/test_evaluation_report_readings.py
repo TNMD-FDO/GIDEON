@@ -481,17 +481,18 @@ class Rules(TestCase):
 
     def test_treatment_report_keeps_shown_bounds_and_phrase_counts(self) -> None:
         cases = (
-            readings.TreatmentCase("fictitious-phrase", True, ("good-law-unquoted",), 2, 1,
+            readings.TreatmentCase("fictitious-phrase", True, ("good-law-unquoted",), 2, 1, citing_seated=True,
                                    flagged_shown=1, flagged_passed=1, record_equal=True),
-            readings.TreatmentCase("fictitious-state", True, ("shown-state-differs", "record-differs"), 0, 0,
+            readings.TreatmentCase("fictitious-state", True, ("shown-state-differs", "record-differs"), 0, 0, citing_seated=False,
                                    through_another_cluster=True, flagged_shown=1, unflagged_shown=1,
                                    failing_cluster_ids=(CLUSTER + 1, CLUSTER), shown_unread=2, record_equal=False),
-            readings.TreatmentCase("fictitious-pass", True, (), 0, 2,
+            readings.TreatmentCase("fictitious-pass", True, (), 0, 2, citing_seated=True,
                                    through_another_cluster=True, flagged_shown=1, flagged_passed=1, record_equal=True),
-            readings.TreatmentCase("fictitious-unreached", False, (), 0, 0,
+            readings.TreatmentCase("fictitious-unreached", False, (), 0, 0, citing_seated=False,
                                    unflagged_shown=1, unflagged_passed=1, shown_unread=1, record_equal=True),
-            readings.TreatmentCase("fictitious-unread", False, ("turn-row-missing", "good-law-unquoted"), 1, 0),
-            readings.TreatmentCase("fictitious-turn-failed", False, ("turn-failed",), None, None),
+            readings.TreatmentCase("fictitious-unread", False, ("turn-row-missing", "good-law-unquoted"), 1, 0,
+                                   citing_seated=None),
+            readings.TreatmentCase("fictitious-turn-failed", False, ("turn-failed",), None, None, citing_seated=None),
         )
         lines = readings.treatment_lines(cases, bound_text=bound.bound_text, floor=None, sample=False)
         flagged = sum(case.flagged_shown for case in cases)
@@ -510,6 +511,8 @@ class Rules(TestCase):
             "treatment turn-row-missing: fictitious-unread",
             f"treatment shown-unread: {cases[1].case_id}={cases[1].shown_unread} {cases[3].case_id}={cases[3].shown_unread}",
             f"treatment cited cases: {len(reached)}/{len(cases)} reached, ids {' '.join(reached)}",
+            "treatment opinion asked about: 2/4 seated, ids fictitious-pass fictitious-phrase, "
+            "unread fictitious-turn-failed fictitious-unread",
             "treatment through another cluster of the case: fictitious-pass fictitious-state",
             f"treatment (c): 3/5 clean, {bound.bound_text(5, False)}",
             "treatment good-law-unquoted: fictitious-phrase=2 fictitious-unread=1",
@@ -522,12 +525,13 @@ class Rules(TestCase):
             "treatment record: 0/0 equal",
         ))
         self.assertIn("treatment cited cases: 0/0 reached, ids none", empty_lines)
+        self.assertIn("treatment opinion asked about: 0/0 seated, ids none", empty_lines)
         self.assertIn("treatment shown-unread: none", empty_lines)
         self.assertEqual(empty_lines[-1], "treatment good-law-negated: none")
         self.assertIn(
             "treatment through another cluster of the case: none",
             readings.treatment_lines(
-                (readings.TreatmentCase("fictitious-own-cluster", True, (), 0, 0),),
+                (readings.TreatmentCase("fictitious-own-cluster", True, (), 0, 0, citing_seated=True),),
                 bound_text=bound.bound_text, floor=None, sample=False,
             ),
         )
@@ -544,7 +548,7 @@ class Rules(TestCase):
         ):
             with self.subTest(count=count, floor=minimum, sample=sample, reached=reached):
                 case = readings.TreatmentCase(
-                    "fictitious-case", reached, (), 0, 0,
+                    "fictitious-case", reached, (), 0, 0, citing_seated=False,
                     flagged_shown=count, flagged_passed=count, record_equal=not sample,
                 )
                 lines = readings.treatment_lines((case,), bound_text=bound.bound_text, floor=minimum, sample=sample)
@@ -565,6 +569,7 @@ class Rules(TestCase):
                 if sample and not reached:
                     expected += ", unproven, no cited case reached"
                 self.assertEqual(cited, expected)
+                self.assertIn("treatment opinion asked about: 0/1 seated, ids none", lines)
 
 
 class Imports(TestCase):

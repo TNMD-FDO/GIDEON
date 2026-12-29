@@ -1,7 +1,8 @@
 """The feedback source that reads ratings from the pinned Open WebUI.
 
 It reads the admin ``/feedbacks/list`` route with the break-glass key, 30 rows
-per page, and copies six values from each rating. The optional reason is one
+per page, and copies six values from each rating. The chat, message, and
+model ids must each match the frontend's ID_SHAPE. The optional reason is one
 word from a closed list. Comments, tags, raters, and chats are excluded.
 """
 
@@ -71,6 +72,8 @@ def _record(listed: owuifeedbackshapes.ListedItem) -> FeedbackRecord | None:
     message_id = _text(listed.message_id)
     model_id = _text(listed.model_id)
     if chat_id is None or message_id is None or model_id is None:
+        return None
+    if not all(owuifeedbackshapes.ID_SHAPE.fullmatch(value) for value in (chat_id, message_id, model_id)):
         return None
     reason = decode_reason(rating, listed.reason)
     return FeedbackRecord(rating, chat_id, message_id, model_id, created_at, reason)

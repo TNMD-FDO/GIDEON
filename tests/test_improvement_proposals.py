@@ -974,6 +974,30 @@ triggers:
                 self.assertIn("FROM public.turn_log", join_sql)
                 self.assertEqual(sql_calls, expected_sql)
 
+    def test_guardrail_omits_the_report_for_a_listed_rating_with_a_malformed_message_id(self) -> None:
+        now = 4_000_000_000.0
+        item = _rated_item(LEGAL_PIPE_ID, "fictional-rating", -1, int(now) - 10)
+        message = "fictional.private-message"
+        cast(dict[str, object], item["meta"])["message_id"] = message
+        client = FakeClient([_response({"items": [item], "total": 1})])
+        host = self._host(run_stdout_by_sql={
+            guardrail.statement(now): "fictional-family|fictional-pattern|fictional-chat|2\n",
+        })
+        host.files[str(SITE_PATH)] = SITE_TEXT
+        host.files[str(secrets.secret_path(owuifeedback.ADMIN_KEY_SECRET))] = "fictional-admin-key"
+        output = io.StringIO()
+        with patch.object(proposals.time, "time", return_value=now), contextlib.redirect_stdout(output):
+            code = proposals.run_proposals(
+                argparse.Namespace(), host=host, checkout_root=ROOT, site_path=SITE_PATH,
+                client_factory=Mock(return_value=cast(owui.Client, client)),
+            )
+        rendered = output.getvalue()
+        self.assertEqual(code, 0, rendered)
+        self.assertIn(f"down ratings from frontend rows over the last {FEEDBACK_WINDOW_DAYS} days, 1 unreadable", rendered)
+        self.assertIn("fictional-pattern: not fired — 2 trips, 0 rated down", rendered)
+        self.assertNotIn("fictional-chat: rated", rendered)
+        self.assertNotIn(message, rendered)
+
     def test_refused_feedback_read_is_one_refuse_and_exits_one_without_writes(self) -> None:
         host = self._host(build_box=True)
         host.files[str(ROOT / "config/site.example.yaml")] = (ROOT / "config/site.example.yaml").read_text()

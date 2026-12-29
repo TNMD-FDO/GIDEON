@@ -31,7 +31,9 @@ PAYLOAD = {"kb_id": KB, "doc_id": DOC}
 class CensusHost(MattersHost):
     def __init__(self) -> None:
         super().__init__()
-        self.rows_by_read: dict[str, list[object]] = {"bindings": [], "jobs": [], "selection": [None]}
+        self.rows_by_read: dict[str, list[object]] = {
+            "bindings": [], "jobs": [], "selection": [None], "outstanding": [0], "recorded": [False],
+        }
         self.statements: list[str] = []
         self.fail = ""
         self.bad: dict[str, object] = {}
@@ -46,7 +48,9 @@ class CensusHost(MattersHost):
         timeout: float | None = None, passthrough: bool = False,
     ) -> subprocess.CompletedProcess[str]:
         assert input is not None and DOC not in str(argv) and KB not in str(argv) and OTHER not in str(argv)
-        if list(argv) == worker.psql_argv(RENDERED) and "public.index_generations" not in input:
+        record_query = "public.index_generations" in input or "FROM public.search_room" in input
+        ask_read = "SELECT to_json(EXISTS" in input and "binding_switch_asks" in input
+        if list(argv) == worker.psql_argv(RENDERED) and (ask_read or not record_query):
             self.statements.append(input)
             if "binding_reopen(" in input or "binding_fill(" in input:
                 step = "fill" if "binding_fill(" in input else "reopen"
@@ -74,7 +78,11 @@ class CensusHost(MattersHost):
                 ]
                 values = [len(self.owed)]
             else:
-                if "greatest(" in input:
+                if "binding_switch_asks" in input:
+                    step = "recorded"
+                elif "SELECT count(*) FROM (" in input and "procrastinate_jobs" in input:
+                    step = "outstanding"
+                elif "greatest(" in input:
                     step = "selection"
                 elif "procrastinate_jobs" in input:
                     step = "jobs"
@@ -116,6 +124,52 @@ def confirm(host: CensusHost) -> bindingcheck.BindingReport:
 
 
 class Reads(unittest.TestCase):
+    def test_queue_count_reads_all_tenants_and_the_ask_belongs_to_the_live_promotion(self) -> None:
+        host = CensusHost()
+        host.rows_by_read["outstanding"] = [17]
+        self.assertEqual(bindingcheck.outstanding_jobs(host, RENDERED, command_path="index promote"), 17)
+        for recorded in (False, True):
+            host.rows_by_read["recorded"] = [recorded]
+            self.assertIs(bindingcheck.switch_recorded(host, RENDERED, NAME, command_path="index promote"), recorded)
+        jobs, first, second = host.statements
+        self.assertTrue(jobs.startswith(worker.bind("tenant", "") + "\nSELECT count(*)"))
+        self.assertIn("status IN ('todo', 'doing')", jobs)
+        self.assertIn("queue_name = 'binding'", jobs)
+        for task in (BIND_TASK, UNBIND_TASK, FILL_TASK):
+            self.assertIn(task, jobs)
+        self.assertEqual(first, second)
+        self.assertTrue(first.startswith(worker.bind("v_name", NAME) + "\n"))
+        self.assertIn("FROM public.binding_switch_asks", first)
+        self.assertIn("JOIN public.index_generations", first)
+        self.assertIn("USING (gen_id, promoted_at)", first)
+        self.assertIn("g.state = 'live'", first)
+        self.assertIn("g.gen_id = :'v_name'", first)
+        self.assertNotIn("INSERT", first)
+        self.assertEqual(host.stores.events, ["outstanding", "recorded", "recorded"])
+
+    def test_queue_and_switch_reads_refuse_command_failures_and_ambiguous_answers(self) -> None:
+        for step, valid, invalid in (("outstanding", 0, [-1, True, "1", None]), ("recorded", True, [1, "true", None])):
+            replies: list[list[object]] = [[], [valid, valid], *[[value] for value in invalid]]
+            for values in [None, *replies]:
+                with self.subTest(step=step, values=values):
+                    host = CensusHost()
+                    if values is None:
+                        host.fail = step
+                        host.rows_by_read[step] = [valid]
+                    else:
+                        host.rows_by_read[step] = values
+                    if step == "outstanding":
+                        answer = bindingcheck.outstanding_jobs(host, RENDERED, command_path="index promote")
+                    else:
+                        answer = bindingcheck.switch_recorded(host, RENDERED, NAME, command_path="index promote")
+                    assert isinstance(answer, Problem), answer
+                    self.assertIn("exit 3" if host.fail else "invalid", answer.problem)
+                    self.assertIn("index promote", answer.fix)
+                    self.assertNotIn(DOC, answer.problem + answer.fix)
+        host = CensusHost()
+        self.assertIsInstance(bindingcheck.switch_recorded(host, RENDERED, "bad/name", command_path="apply"), Problem)
+        self.assertEqual(host.statements, [])
+
     def test_imports(self) -> None:
         self.assertEqual(violations(frozenset({Path(bindingcheck.__file__).resolve()}), module_level_only=False), [])
 
@@ -543,6 +597,38 @@ class Repair(unittest.TestCase):
 
 class Candidate(unittest.TestCase):
     """A candidate owes indexed pairs alone and must wait for the queue."""
+
+    def test_only_the_latest_failed_fill_blocks_a_timer_and_a_person_can_retry_it(self) -> None:
+        host = CensusHost()
+        host.rows_by_read["bindings"] = [[KB, DOC, "indexed", 1], [KB, OTHER, "indexed", 1]]
+        host.rows_by_read["jobs"] = [[KB, DOC, FILL_TASK, "failed"]]
+        result = bindingcheck.check_candidate(host, RENDERED, NAME, command_path="index promote", unattended=True)
+        assert isinstance(result, bindingcheck.CandidatePass), result
+        self.assertFalse(result.whole)
+        self.assertEqual((result.failed, result.fills, result.jobs), (1, 1, 0))
+        self.assertEqual(bindingcheck.fill_figures(result)["fill_failed"], 1)
+        self.assertEqual(host.fills, [[{**PAYLOAD, "doc_id": OTHER}]])
+        jobs = next(sql for sql in host.statements if "procrastinate_jobs" in sql)
+        self.assertIn("UNION ALL", jobs)
+        self.assertIn("DISTINCT ON (args->>'kb_id', args->>'doc_id')", jobs)
+        self.assertIn(f"task_name = '{FILL_TASK}'", jobs)
+        self.assertIn("ORDER BY args->>'kb_id', args->>'doc_id', id DESC", jobs)
+        self.assertLess(jobs.index("id DESC"), jobs.index("WHERE status = 'failed'"))
+        manual = self.check(host)
+        self.assertEqual((manual.failed, manual.fills), (0, 2))
+        self.assertIn(PAYLOAD, host.fills[-1])
+
+    def test_newest_failure_does_not_block_an_already_whole_pair(self) -> None:
+        host = CensusHost()
+        host.rows_by_read["jobs"] = [[KB, DOC, FILL_TASK, "failed"]]
+        host.rows_by_read["bindings"] = [[KB, DOC, "indexed", 1]]
+        host.stores.points = [PAYLOAD]
+        host.stores.documents = [PAYLOAD]
+        answer = bindingcheck.check_candidate(host, RENDERED, NAME, command_path="index promote", unattended=True)
+        assert isinstance(answer, bindingcheck.CandidatePass), answer
+        self.assertTrue(answer.whole)
+        self.assertEqual(answer.failed, 0)
+        self.assertFalse(host.fills)
 
     def check(self, host: CensusHost) -> bindingcheck.CandidatePass:
         result = bindingcheck.check_candidate(host, RENDERED, NAME, command_path="apply")

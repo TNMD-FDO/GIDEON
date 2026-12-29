@@ -1,14 +1,18 @@
 """Cross-judge kept answers, regrade them for self-agreement, or close the kept file.
 
+Without --kept, read the run's kept answers from the box's root-only home.
+
 research-qa-synthesis uses cross-judge@2 and admits self-agreement.
 research-qa-trap and research-qa-poisoned-premise use cross-judge-premise@1.
 """
 
 import argparse
 import os
+import stat
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import ExitStack
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Final, cast
@@ -19,6 +23,9 @@ from gideon.evaluation import (
     judge,
     keeping,
     kept_answers,
+    kepthome,
+    panel_claims,
+    panel_record,
     record,
     research_qa_slice,
     sampling,
@@ -73,23 +80,23 @@ def _stage_refusal(stage: str, problem: Problem) -> int:
     return 1
 
 
-def _kept_path(io: Host, path: Path, checkout: Path) -> Path | Problem:
-    if io.geteuid() != 0:
-        return Problem("root privileges are required", report.root_fix(_COMMAND))
-    return keeping.kept_path(io, path, checkout)
-
-
 def _read_kept(
-    path: Path, run_id: str, decoding: str | None,
+    path: Path, run_id: str, decoding: str | None, *, home: bool,
 ) -> tuple[kept_answers.KeptReadResult, judge.JudgePrompt] | Problem:
     kept = kept_answers.read(path)
     if kept.findings:
+        if home:
+            return Problem(
+                f"kept answers findings: {len(kept.findings)}",
+                "Have an administrator check the kept answers and retry.",
+            )
         for finding in kept.findings:
             print(finding, file=sys.stderr)
         return Problem("the kept answers file has findings", "Use an intact kept answers file and correct the listed findings, then retry.")
     assert kept.header is not None and kept.pin is not None
     if kept.header.run_id != run_id:
-        return Problem("the kept header names a different run", "Use --run and --kept for the same source run, then retry.")
+        fix = "Check the source run id and retry." if home else "Use --run and --kept for the same source run, then retry."
+        return Problem("the kept header names a different run", fix)
     if kept.header.slice not in cross_judge.SLICES:
         return Problem(
             "the kept header names a different slice",
@@ -117,24 +124,121 @@ def _read_kept(
     return kept, prompt
 
 
-def _close(io: Host, path: Path, checked: os.stat_result, pin: kept_answers.KeptPin, count: int) -> int:
+def _remove(io: Host, path: Path, checked: os.stat_result) -> str | Problem:
     try:
         # Recheck the file after the record read in case the path was reused.
         current = io.stat(path)
         if not os.path.samestat(current, checked) or (current.st_ctime_ns, current.st_mtime_ns) != (
             checked.st_ctime_ns, checked.st_mtime_ns,
         ):
-            return _stage_refusal("close", Problem("the kept file changed during the check", "Verify the kept path and retry."))
+            return Problem("the kept file changed during the check", "Verify the kept path and retry.")
         io.unlink(path)
         outcome = "removed kept file"
     except FileNotFoundError:
         outcome = "kept file already absent"
     except OSError:
-        return _stage_refusal("close", Problem("the kept file could not be removed", "Check access to the kept file and its directory, then retry."))
+        return Problem("the kept file could not be removed", "Check access to the kept file and its directory, then retry.")
 
-    runs = "run" if count == 1 else "runs"
-    print_stage(StageResult("close", True, f"{outcome} ({pin.lines} lines, SHA-256 {pin.sha256}), {count} recorded cross-judge {runs}", ""))
+    return outcome
+
+
+def _sweep(io: Host, rendered_dir: PathLike, run: kepthome.Run, outcome: str) -> int:
+    packets = run.packet_directories()
+    if isinstance(packets, Problem):
+        return _stage_refusal("close", packets)
+    recorded: set[str] = set()
+    failures = 0
+    for digest in sorted(packets):
+        readings = (
+            panel_record.read_sitting(io, rendered_dir, digest),
+            panel_claims.read_sitting(io, rendered_dir, digest),
+        )
+        failed = sum(isinstance(reading, Problem) for reading in readings)
+        if failed:
+            failures += failed
+        elif any(reading is not None for reading in readings):
+            recorded.add(digest)
+    sweep = run.sweep(recorded)
+    if isinstance(sweep, Problem):
+        return _stage_refusal("close", sweep)
+    detail = (
+        f"{outcome}, sets removed {sweep.sets_removed}, pages removed {sweep.pages_removed}, "
+        f"manifests removed {sweep.manifests_removed}, manifests left {sweep.manifests_left}, "
+        f"staging removed {sweep.staging_removed}, other entries left {sweep.entries_left}, "
+        f"record reads failed {failures}"
+    )
+    print_stage(StageResult("close", True, detail, ""))
     return 0
+
+
+def _absent() -> int:
+    print_stage(StageResult("kept", True, "already absent", ""))
+    return 0
+
+
+def _missing_answers() -> int:
+    keep = report.command(f"eval run --slice {cross_judge.SLICE} --keep")
+    return _stage_refusal("kept", Problem("no kept answers for this run", f"Start a new run with {keep}, then retry with its run id."))
+
+
+def _check_answers(
+    args: argparse.Namespace, io: Host, rendered_dir: PathLike, path: Path, run: kepthome.Run | None,
+) -> tuple[kept_answers.KeptReadResult, judge.JudgePrompt, cross_judge.SourceRun | None] | int:
+    """Return checked inputs for grading or the exit code of a refusal or close."""
+    file_stat = None
+    if args.close or run is not None:
+        try:
+            file_stat = io.stat(path) if run is None else path.lstat()
+        except FileNotFoundError:
+            if run is None:
+                return _absent()
+            if not args.close:
+                return _missing_answers()
+            print_stage(StageResult("kept", True, "already absent", ""))
+            return _sweep(io, rendered_dir, run, "kept file already absent")
+        except OSError:
+            return _stage_refusal("kept", Problem("the kept file could not be checked", "Check access to the kept file, then retry."))
+        if run is not None and (
+            not stat.S_ISREG(file_stat.st_mode) or stat.S_IMODE(file_stat.st_mode) != 0o600
+            or (file_stat.st_uid, file_stat.st_gid) != (run.home.uid, run.home.gid)
+        ):
+            return _stage_refusal("kept", Problem("unsafe kept file", "Have an administrator check ownership and permissions."))
+
+    decoding: str | None = args.self_agreement
+    read = _read_kept(path, args.run, decoding, home=run is not None)
+    if isinstance(read, Problem):
+        return _stage_refusal("kept", read)
+    kept, prompt = read
+    assert kept.header is not None and kept.pin is not None
+
+    source = cross_judge.read_source_run(io, rendered_dir, kept.header.run_id)
+    if isinstance(source, Problem):
+        return _stage_refusal("read", source)
+    if problem := cross_judge.hold_source_run(
+        source, kept.header, kept.answers, kept.pin, rehearsal=args.rehearsal, grading=not args.close,
+    ):
+        return _stage_refusal("read", problem)
+    if source is None:
+        read_detail = "source run unrecorded, admitted for rehearsal"
+    elif source.kept_pin is None:
+        read_detail = "source run has no recorded kept pin, admitted for rehearsal"
+    else:
+        read_detail = f"source run {source.run_id} matches the kept pin and gradings"
+    print_stage(StageResult("read", True, read_detail, ""))
+
+    if args.close:
+        assert file_stat is not None
+        outcome = _remove(io, path, file_stat)
+        if isinstance(outcome, Problem):
+            return _stage_refusal("close", outcome)
+        count = 0 if source is None else source.cross_judge_count
+        runs = "run" if count == 1 else "runs"
+        detail = f"{outcome} ({kept.pin.lines} lines, SHA-256 {kept.pin.sha256}), {count} recorded cross-judge {runs}"
+        if run is not None:
+            return _sweep(io, rendered_dir, run, detail)
+        print_stage(StageResult("close", True, detail, ""))
+        return 0
+    return kept, prompt, source
 
 
 def _grade(
@@ -216,7 +320,7 @@ def run_cross_judge(
     rendered_dir: PathLike = "/etc/gideon/rendered", site_path: PathLike = "/etc/gideon/site.yaml",
     models_path: PathLike | None = None, models_root: PathLike = weights.MODELS_ROOT,
     clock: Callable[[], datetime] | None = None, sleep: Callable[[float], None] = time.sleep,
-    conditions: ConditionsReader | None = None,
+    conditions: ConditionsReader | None = None, kept_home: kepthome.Home | None = None,
 ) -> int:
     """Check the kept file, then close it or grade and record under the engine lock."""
 
@@ -226,44 +330,45 @@ def run_cross_judge(
 
     io = RealHost() if host is None else host
     checkout = Path(__file__).parents[2] if checkout_root is None else Path(checkout_root)
-    path = _kept_path(io, Path(args.kept), checkout)
-    if isinstance(path, Problem):
-        return _stage_refusal("kept", path)
-    file_stat = None
-    if args.close:
-        try:
-            file_stat = io.stat(path)
-        except FileNotFoundError:
-            print_stage(StageResult("kept", True, "already absent", ""))
-            return 0
-        except OSError:
-            return _stage_refusal("kept", Problem("the kept file could not be checked", "Check access to the kept file, then retry."))
-
-    decoding: str | None = args.self_agreement
-    read = _read_kept(path, args.run, decoding)
-    if isinstance(read, Problem):
-        return _stage_refusal("kept", read)
-    kept, prompt = read
+    if io.geteuid() != 0:
+        return _stage_refusal("kept", Problem("root privileges are required", report.root_fix(_COMMAND)))
+    path: Path | Problem
+    with ExitStack() as locks:
+        if args.kept is None:
+            home = kepthome.Home() if kept_home is None else kept_home
+            run_paths = home.run(args.run)
+            if isinstance(run_paths, Problem):
+                return _stage_refusal("kept", run_paths)
+            if args.close:
+                lock = locks.enter_context(run_paths.lock())
+                if isinstance(lock, Problem):
+                    return _stage_refusal("kept", lock)
+                if lock is kepthome.Lock.GONE:
+                    return _absent()
+                if lock is kepthome.Lock.HELD:
+                    close = report.command(
+                        f"eval cross-judge --close --rehearsal --run {args.run}" if args.rehearsal
+                        else f"eval cross-judge --close --run {args.run}"
+                    )
+                    return _stage_refusal("kept", Problem("the run lock is held", f"Retry with {close}."))
+            else:
+                checked = run_paths.check()
+                if isinstance(checked, Problem):
+                    return _stage_refusal("kept", checked)
+                if checked is None:
+                    return _missing_answers()
+            path = run_paths.answers
+        else:
+            run_paths = None
+            path = keeping.kept_path(io, Path(args.kept), checkout)
+            if isinstance(path, Problem):
+                return _stage_refusal("kept", path)
+        read = _check_answers(args, io, rendered_dir, path, run_paths)
+    if isinstance(read, int):
+        return read
+    kept, prompt, source = read
     assert kept.header is not None and kept.pin is not None
-
-    source = cross_judge.read_source_run(io, rendered_dir, kept.header.run_id)
-    if isinstance(source, Problem):
-        return _stage_refusal("read", source)
-    if problem := cross_judge.hold_source_run(
-        source, kept.header, kept.answers, kept.pin, rehearsal=args.rehearsal, grading=not args.close,
-    ):
-        return _stage_refusal("read", problem)
-    if source is None:
-        read_detail = "source run unrecorded, admitted for rehearsal"
-    elif source.kept_pin is None:
-        read_detail = "source run has no recorded kept pin, admitted for rehearsal"
-    else:
-        read_detail = f"source run {source.run_id} matches the kept pin and gradings"
-    print_stage(StageResult("read", True, read_detail, ""))
-
-    if file_stat is not None:
-        return _close(io, path, file_stat, kept.pin, 0 if source is None else source.cross_judge_count)
-
+    decoding: str | None = args.self_agreement
     premise = kept.header.slice in cross_judge.PREMISE_SLICES
     now = clock if clock is not None else lambda: datetime.now(UTC)
     lock_path = checkout / "models.lock" if models_path is None else models_path

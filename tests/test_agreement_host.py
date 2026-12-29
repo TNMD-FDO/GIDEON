@@ -142,6 +142,7 @@ class AgreementHost(unittest.TestCase):
         self.assertIsInstance(result, agreement.AgreementRecord)
         assert isinstance(result, agreement.AgreementRecord)
         self.assertEqual((result.gideon_share(), result.map_share()), (50, 67))
+        self.assertEqual((result.schema, result.map_picked), (1, 0))
         empty = {**figure(), "gideon_pairs": 0, "map_pairs": 0, "agreed": 0,
                  "gideon_only": 0, "map_only_seen": 0}
         self.host.files[self.figure_path] = json.dumps(empty)
@@ -174,6 +175,22 @@ class AgreementHost(unittest.TestCase):
                 agreement.read_record(self.host, LABEL, SNAPSHOT, COURT, work_root=WORK_ROOT),
                 report.Problem,
             )
+
+    def test_schema_two_splits_picks_from_seen_and_missed_without_changing_shares(self) -> None:
+        picked = {**figure(), "schema": 2, "map_picked": 1, "map_only_seen": 0}
+        self.host.files[self.figure_path] = json.dumps(picked)
+        result = agreement.read_record(self.host, LABEL, SNAPSHOT, COURT, work_root=WORK_ROOT)
+        assert isinstance(result, agreement.AgreementRecord)
+        self.assertEqual((result.schema, result.map_picked, result.gideon_share(), result.map_share()), (2, 1, 50, 67))
+        for changes in (
+            {"schema": 1}, {"schema": 3}, {"schema": 2.0}, {"map_only_seen": 1}, {"map_only_missed": 1},
+            {"map_picked": 0}, {"map_picked": True}, {"map_picked": "1"}, {"map_picked": -1, "map_only_seen": 2},
+        ):
+            with self.subTest(changes=changes):
+                self.host.files[self.figure_path] = json.dumps({**picked, **changes})
+                self.assertIsInstance(
+                    agreement.read_record(self.host, LABEL, SNAPSHOT, COURT, work_root=WORK_ROOT), report.Problem,
+                )
 
     def test_read_record_fix_uses_the_run_form_and_rendered_stack(self) -> None:
         self.host.files[self.figure_path] = "{}"

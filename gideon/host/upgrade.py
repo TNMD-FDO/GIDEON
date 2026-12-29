@@ -42,7 +42,7 @@ from gideon.host import (
     style,
 )
 from gideon.host import audit as audit_module
-from gideon.host.apply import applied_units, disable_unit
+from gideon.host.apply import applied_units, disable_unit, take_matters_lock
 from gideon.host.checks import PreflightCheck, Severity
 from gideon.host.cotenants import ACKNOWLEDGE_DISRUPTION_FLAG
 from gideon.host.render.command import read_applied_manifest
@@ -56,13 +56,13 @@ from gideon.host.sysio import (
     LockingHost,
     LstatHost,
     PathLike,
-    ReadBytesHost,
     RealHost,
     SplitStreamingHost,
+    StreamingReadBytesHost,
 )
 
 
-class UpgradeHost(ReadBytesHost, LockingHost, LstatHost, Protocol):
+class UpgradeHost(StreamingReadBytesHost, LockingHost, LstatHost, Protocol):
     """The host with byte reads, backup locks and link inspection for rollback."""
 
 
@@ -1720,6 +1720,8 @@ def _run_rollback(
     audit_api: Any,
     client_factory: Callable[..., owui.Client] | None,
     backup_lock: contextlib.ExitStack,
+    matters_lock: contextlib.ExitStack,
+    sleep: Callable[[float], None],
 ) -> int:
     """Restore the pre-upgrade set and re-apply the release it describes."""
 
@@ -1743,6 +1745,12 @@ def _run_rollback(
             guard = _rollback_backup_lock(io, backup_lock, command_path=command_path, now=effective_now)
             if guard is not None:
                 preconditions = guard
+            else:
+                outcome = take_matters_lock(io, command_path=command_path, now=effective_now, sleep=sleep)
+                if outcome.problem is not None:
+                    preconditions = StageResult("preconditions", False, outcome.problem.problem, outcome.problem.fix)
+                elif outcome.state is backuplock.State.HELD:
+                    matters_lock.callback(backuplock.release, io, lock=backuplock.MATTERS_LOCK)
     print_stage(preconditions)
     if not preconditions.ok or owner is None:
         return 1
@@ -1879,6 +1887,7 @@ def _run_rollback(
                 else StageResult("stop", True, "skipped (the new release never applied)", "")
             )
         print_stage(stop_result)
+        matters_lock.close()
         if not stop_result.ok:
             return failed("stop")
         if plan.restore_needed:
@@ -2095,6 +2104,7 @@ def run_upgrade(
     now: datetime | None = None,
     audit: Any | None = None,
     client_factory: Callable[..., owui.Client] | None = None,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> int:
     """Run the forward upgrade or rollback path; exit 0 iff every stage is ok."""
 
@@ -2117,7 +2127,7 @@ def run_upgrade(
     executable = sys.executable if python is None else python
     live = style.LiveRun.inert("upgrade") if live is None else live
     if rollback:
-        with contextlib.ExitStack() as backup_lock:
+        with contextlib.ExitStack() as backup_lock, contextlib.ExitStack() as matters_lock:
             return _run_rollback(
                 args,
                 io=io,
@@ -2132,6 +2142,8 @@ def run_upgrade(
                 audit_api=audit_api,
                 client_factory=client_factory,
                 backup_lock=backup_lock,
+                matters_lock=matters_lock,
+                sleep=sleep,
             )
     acknowledge_disruption = bool(getattr(args, "acknowledge_disruption", False))
     if not isinstance(tag, str) or not tag:

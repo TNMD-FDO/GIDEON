@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import argparse
 import sys
+import tempfile
 import time
 from collections import Counter
 from collections.abc import Callable, Sequence
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Final
 
-from gideon.evaluation.turns import chromium
+from gideon.evaluation.turns import browserseat, chromium, imageframes
 from gideon.host import grafana, report, site, stack
 from gideon.host.report import Problem, StageResult, print_stage
 from gideon.host.sysio import Host, RealHost
@@ -22,10 +24,6 @@ _OUT_FIX: Final = "Pass --out with a new or empty directory, then retry."
 _WIDTH_FIX: Final = "Pass --width with a positive pixel count, then retry."
 _ROOT_FIX: Final = "Run sudo .venv/bin/python -m tools.boards --out <dir>, then retry."
 _SITE_FIX: Final = "Correct /etc/gideon/site.yaml, then retry."
-_LAUNCH_FIX: Final = (
-    "Run .venv/bin/playwright install-deps chromium for the shared libraries and "
-    f"check {chromium.BROWSERS_DIR}, then retry."
-)
 _BOARD_READ_FIX: Final = "Correct the rendered dashboard file, run apply, then retry."
 _BOARD_PANELS_FIX: Final = "Inspect the failing panel rows and screenshot, then correct the board or datasource."
 _CLIENT_FIX: Final = "Check Grafana availability and the office CA, then retry."
@@ -58,17 +56,20 @@ def _board_open_fix() -> str:
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python3 -m tools.boards")
     parser.add_argument("uids", nargs="*")
-    parser.add_argument("--out", type=Path, metavar="DIR")
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument("--out", type=Path, metavar="DIR")
+    output.add_argument("--images", action="store_true")
     parser.add_argument("--trust-ca", action="store_true")
     parser.add_argument("--width", type=int, metavar="PX", default=page.VIEWPORT_WIDTH)
     return parser
 
 
 def _launch_page(
-    hostname: str, request_log: chromium.RequestLog
+    hostname: str, request_log: chromium.RequestLog, host: Host
 ) -> tuple[page.BoardPage, Callable[[], None]]:
     return chromium.launch(
         hostname,
+        host=host,
         browsers_dir=chromium.BROWSERS_DIR,
         browser_home=chromium.BROWSER_HOME,
         request_log=request_log,
@@ -113,14 +114,16 @@ def _selected(
     return tuple(by_uid.get(uid, uid) for uid in requested)
 
 
-def _panel_row(uid: str, reading: page.PanelReading) -> StageResult:
+def _panel_row(uid: str, reading: page.PanelReading, *, images: bool) -> StageResult:
     fix = {
         "errored": _PANEL_ERROR_FIX,
         "loading": _PANEL_LOADING_FIX,
         "missing": _PANEL_MISSING_FIX,
     }.get(reading.state, "")
     detail = f"{uid}: {reading.title}: {reading.state}"
-    if reading.detail:
+    # An errored panel's detail is Grafana's own message, which can name a query or
+    # an address, so the framed form prints its state alone.
+    if reading.detail and not (images and reading.state == "errored"):
         detail += f"; {reading.detail}"
     return StageResult("panel", reading.state not in page.FAILING_STATES, detail, fix)
 
@@ -196,6 +199,7 @@ def _record(
 def _run(
     options: argparse.Namespace,
     *,
+    images: list[Path],
     host: Host,
     page_factory: PageFactory | None,
     client_factory: Callable[..., inventory.BoardClient] | None,
@@ -208,7 +212,12 @@ def _run(
         print(f"tools.boards: --out is required. Fix: {_OUT_FIX}", file=sys.stderr)
         return 1
     output: Path = options.out.resolve()
-    if _out_refusal(host, output):
+    if options.images and any(uid not in inventory.LISTED_BOARDS for uid in options.uids):
+        _refuse("preconditions", Problem(
+            "an unlisted board was requested", "Choose a listed board uid or omit the uids.",
+        ))
+        return 1
+    if not options.images and _out_refusal(host, output):
         return 1
     if options.width <= 0:
         print(
@@ -234,13 +243,17 @@ def _run(
         if problem is not None:
             _refuse("preconditions", problem)
             return 1
-    admin = grafana.administrator(
-        host, loaded_site.config.hostname, client_factory=client_factory
-    )
+    admin = grafana.administrator(host, loaded_site.config.hostname)
     if isinstance(admin, Problem):
         _refuse("preconditions", admin)
         return 1
     available = inventory.provisioned_boards(host, rendered_root=rendered_root)
+    if options.images:
+        # An unreadable file names no uid, so it stays and fails the run.
+        available = tuple(
+            board for board in available
+            if isinstance(board, inventory.Unreadable) or board.uid in inventory.LISTED_BOARDS
+        )
     if not options.uids and not available:
         _refuse(
             "preconditions", Problem("no provisioned boards are rendered", _render_fix())
@@ -257,7 +270,7 @@ def _run(
     hostname = loaded_site.config.hostname
     print_stage(
         StageResult(
-            "preconditions", True, f"{len(selected)} boards; output {output}", ""
+            "preconditions", True, f"{len(selected)} boards" + ("" if options.images else f"; output {output}"), ""
         )
     )
     if options.trust_ca:
@@ -266,7 +279,7 @@ def _run(
         except OSError:
             _refuse(
                 "trust-ca",
-                Problem("browser CA trust could not be changed", _LAUNCH_FIX),
+                Problem("browser CA trust could not be changed", chromium.browser_fix()),
             )
             return 1
         if problem is not None:
@@ -276,9 +289,15 @@ def _run(
 
     request_log = chromium.RequestLog(monotonic)
     try:
-        browser_page, close = (page_factory or _launch_page)(hostname, request_log)
+        if page_factory is None:
+            browser_page, close = _launch_page(hostname, request_log, host)
+        else:
+            browser_page, close = page_factory(hostname, request_log)
+    except browserseat.SeatFailure as exc:
+        _refuse("browser", exc.problem)
+        return 1
     except Exception:  # noqa: BLE001 - a browser launch failure must be a safe row.
-        _refuse("browser", Problem("the browser could not be launched", _LAUNCH_FIX))
+        _refuse("browser", Problem("the browser could not be launched", chromium.browser_fix()))
         return 1
     print_stage(
         StageResult(
@@ -297,31 +316,11 @@ def _run(
     boards_ok = True
     signin_ok = False
     try:
-        try:
-            outcome = page.sign_in(
-                browser_page,
-                admin.user,
-                admin.password,
-                timeout=chromium.PAGE_TIMEOUT_SECONDS,
-            )
-            signin_problem = outcome.problem
-        except Exception:  # noqa: BLE001 - no page exception text may reach a row.
-            signin_problem = Problem(
-                "Grafana sign-in page could not be read", _board_open_fix()
-            )
-        if signin_problem is not None:
-            _refuse("signin", signin_problem)
-        else:
-            signin_ok = True
+        with browserseat.board_session(host, admin) as session:
+            browser_page.set_session_cookie(session.cookie)
             detail = f"signed in as {admin.user}"
-            if outcome.attempts > 1:
-                retries = outcome.attempts - 1
-                detail += (
-                    " after one retry" if retries == 1 else f" after {retries} retries"
-                )
-            print_stage(
-                StageResult("signin", True, detail, "")
-            )
+            if session.attempts == 2:
+                detail += " after one retry"
             known_uids = sorted(
                 board.uid for board in available if isinstance(board, inventory.Board)
             )
@@ -332,6 +331,10 @@ def _run(
             )
             remote_client: inventory.BoardClient | Problem | None = None
             for item in selected:
+                if isinstance(item, str) and options.images:
+                    _refuse("board", Problem(f"{item}: listed board is not rendered", _render_fix()))
+                    boards_ok = False
+                    continue
                 if isinstance(item, str) and unreadable:
                     # The uid may be the unreadable file's own, and Grafana's stored
                     # copy would then stand in for a rendered tree that is broken.
@@ -348,7 +351,10 @@ def _run(
                 if isinstance(item, str):
                     if remote_client is None:
                         try:
-                            remote_client = admin.client()
+                            remote_client = (
+                                admin.client() if client_factory is None
+                                else client_factory(credential=(admin.user, admin.password))
+                            )
                         except grafana.GrafanaError as exc:
                             remote_client = Problem(exc.problem, exc.fix)
                         except Exception:  # noqa: BLE001 - a client failure is one safe board row.
@@ -393,6 +399,13 @@ def _run(
                     )
                 except Exception:  # noqa: BLE001 - a failed board must not stop its peers.
                     result = Problem("Grafana board could not be read", _board_open_fix())
+                if isinstance(result, page.SignInProblem):
+                    _refuse("signin", result)
+                    signin_ok = False
+                    break
+                if not signin_ok:
+                    print_stage(StageResult("signin", True, detail, ""))
+                    signin_ok = True
                 if isinstance(result, Problem):
                     _refuse(
                         "board",
@@ -401,9 +414,11 @@ def _run(
                     boards_ok = False
                     continue
                 screenshots.append(item.uid)
+                if options.images:
+                    images.append(output / f"{item.uid}.png")
                 for reading in result.panels:
                     counts[reading.state] += 1
-                    panel_row = _panel_row(item.uid, reading)
+                    panel_row = _panel_row(item.uid, reading, images=options.images)
                     print_stage(panel_row)
                 board_row = _board_row(
                     item, result.panels, options.width, result.capture_height
@@ -411,15 +426,40 @@ def _run(
                 print_stage(board_row)
                 opened += int(any(reading.state != "missing" for reading in result.panels))
                 boards_ok &= board_row.ok
+            else:
+                if not signin_ok:
+                    print_stage(StageResult("signin", True, detail, ""))
+                    signin_ok = True
+    except grafana.GrafanaError as exc:
+        _refuse("signin", Problem(exc.problem, exc.fix))
+        signin_ok = False
+    except OSError:
+        _refuse("signin", Problem("Grafana session record could not be updated", _board_open_fix()))
+        signin_ok = False
+    except chromium.PageError:
+        _refuse("signin", Problem("Grafana session could not be installed", _board_open_fix()))
+        signin_ok = False
     finally:
         try:
             close()
+        except browserseat.SeatFailure as exc:
+            _refuse("browser", exc.problem)
+            boards_ok = False
         except Exception:  # noqa: BLE001 - teardown still yields the remaining rows.
-            _refuse("browser", Problem("the browser could not be closed", _LAUNCH_FIX))
+            _refuse("browser", Problem("the browser could not be closed", chromium.browser_fix()))
             boards_ok = False
 
+    run_ok = signin_ok and boards_ok and opened == len(selected)
+    summary = f"{opened}/{len(selected)} boards opened; " + ", ".join(
+        f"{state}={counts[state]}"
+        for state in ("drawn", "empty", "errored", "loading", "missing")
+    )
+    if options.images:
+        print_stage(StageResult("summary", run_ok, summary, "" if run_ok else _SUMMARY_FIX))
+        totals = request_log.counts()
+        print_stage(StageResult("requests", True, f"{totals.on_host} kept; {totals.off_host} refused", ""))
+        return int(not run_ok)
     requests_ok = _request_row(host, output, request_log, hostname)
-    run_ok = signin_ok and boards_ok and requests_ok and opened == len(selected)
     record_row = _record(
         host,
         output,
@@ -427,11 +467,7 @@ def _run(
         screenshots=screenshots,
         requests_written=requests_ok,
     )
-    run_ok &= record_row.ok
-    summary = f"{opened}/{len(selected)} boards opened; " + ", ".join(
-        f"{state}={counts[state]}"
-        for state in ("drawn", "empty", "errored", "loading", "missing")
-    )
+    run_ok &= requests_ok and record_row.ok
     print_stage(StageResult("summary", run_ok, summary, "" if run_ok else _SUMMARY_FIX))
     print_stage(record_row)
     return int(not run_ok)
@@ -451,20 +487,35 @@ def main(
     """Run the browser check with injectable host and page boundaries."""
 
     try:
-        options = _parser().parse_args(argv)
+        options = _parser().parse_intermixed_args(argv)
     except SystemExit as exc:
         return exc.code if isinstance(exc.code, int) else 2
     try:
-        return _run(
-            options,
-            host=host or RealHost(),
-            page_factory=page_factory,
-            client_factory=client_factory,
-            site_path=site_path,
-            rendered_root=rendered_root,
-            checkout=checkout or Path(__file__).resolve().parents[2],
-            monotonic=monotonic,
-        )
+        with ExitStack() as resources:
+            images: list[Path] = []
+            if options.images:
+                options.out = Path(resources.enter_context(tempfile.TemporaryDirectory(prefix="gideon-boards-")))
+            code = _run(
+                options,
+                images=images,
+                host=host or RealHost(),
+                page_factory=page_factory,
+                client_factory=client_factory,
+                site_path=site_path,
+                rendered_root=rendered_root,
+                checkout=checkout or Path(__file__).resolve().parents[2],
+                monotonic=monotonic,
+            )
+            if options.images:
+                sys.stdout.flush()
+                try:
+                    imageframes.write_images(images, code, sys.stdout.buffer)
+                except (imageframes.FrameError, OSError):
+                    _refuse("images", Problem("board images could not be framed", _INTERNAL_FIX))
+                    sys.stdout.flush()
+                    imageframes.write_images((), 1, sys.stdout.buffer)
+                    return 1
+            return code
     except Exception:  # noqa: BLE001 - the CLI never prints an unexpected exception.
         _refuse("summary", Problem("board check could not complete", _INTERNAL_FIX))
         return 1

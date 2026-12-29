@@ -20,6 +20,7 @@ VERSION_DIGESTS = {
     2: "88ddd77fcde716d7f0f3de2406e0292c2a55c427f7b8c938cc3ac8f394ee9267",
     3: "c9b00713367970a4197926d6f191e73a1009c8aad5456ae9907e06d3485ef368",
     4: "1dc5581543d811d1be47e141f467cfd59f010ea0b99baaf158f998cf36d79a99",
+    5: "420244b4fe8750d4e571de87da38c7bd7c92b2ed9b99f8097dd192ead464582c",
 }
 
 
@@ -65,6 +66,8 @@ class Allowlist(unittest.TestCase):
             self.assertIs(allowlist.verdict_for(key), sheet)
         self.assertIs(allowlist.verdict_for("pdf"), entries["pdf"])
         self.assertEqual(entries["pdf"].reader_key, "pdf")
+        self.assertEqual(entries["word"], allowlist.AcceptedType("word", "word", "Word (.docx) documents"))
+        self.assertIs(allowlist.verdict_for("ooxml-word"), entries["word"])
         self.assertEqual(entries["zip"], allowlist.AcceptedType("zip", "zip", "zip archives", container=True))
         self.assertIs(allowlist.verdict_for("zip"), entries["zip"])
         self.assertEqual({key for key, entry in entries.items() if entry.container}, {"zip"})
@@ -93,7 +96,8 @@ class Allowlist(unittest.TestCase):
     def test_accepted_sentence(self) -> None:
         self.assertEqual(
             allowlist.accepted_sentence(),
-            "GIDEON reads plain text files, Excel (.xlsx) and CSV spreadsheets, PDF files, and zip archives.",
+            "GIDEON reads plain text files, Excel (.xlsx) and CSV spreadsheets, PDF files, "
+            "Word (.docx) documents, and zip archives.",
         )
         fictitious = {
             key: allowlist.AcceptedType(key, key, wording)

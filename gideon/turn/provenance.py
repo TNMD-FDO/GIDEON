@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
-from typing import TYPE_CHECKING, Protocol, cast
+from typing import TYPE_CHECKING, Literal, Protocol, cast
 
 from gideon.turn.fusion import FusionResult
 from gideon.turn.notice import OverflowCounts
@@ -22,8 +22,9 @@ from gideon.turn.prompt import (
 if TYPE_CHECKING:
     from gideon.turn.config import RetrievalConfig
     from gideon.turn.finalset import FinalSet, SupportExemption
+    from gideon.turn.fusion import LegHit
     from gideon.turn.history import HistoryCounts
-    from gideon.turn.objectleg import ObjectLegResult
+    from gideon.turn.objectleg import ObjectLegResult, SearchResult
     from gideon.turn.objects import TurnObject
     from gideon.turn.plan import PlanIntent, PlanOutcome
     from gideon.turn.scope import CourtFile, SearchedCorpus, StatedScope
@@ -95,6 +96,45 @@ class RequestSpan:
         return self.end - self.start
 
 
+@dataclass(frozen=True, slots=True)
+class CaseNameOccurrenceRecord:
+    """The standing form's offsets and its object index where it became one."""
+
+    start: int
+    end: int
+    object_index: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CaseNameRow:
+    """One distinct name's occurrences and the record match's outcome."""
+
+    occurrences: tuple[CaseNameOccurrenceRecord, ...]
+    outcome: Literal["searched", "past_cap", "no_case", "too_many", "past_bound", "scope_moved"]
+    candidates: int
+    matched: int
+    form: Literal["longer", "shorter"] | None = None
+    case_ids: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class CaseNameRun:
+    """The case-name search before the object leg's cap is applied, with its request spans."""
+
+    state: Literal["off", "none_read", "ran"] = "off"
+    names_read: int = 0
+    forms_sent: int = 0
+    candidates_read: int = 0
+    names_searched: int = 0
+    no_case: int = 0
+    too_many: int = 0
+    past_bound: int = 0
+    scope_moved: bool = False
+    candidates_span: RequestSpan | None = None
+    record_span: RequestSpan | None = None
+    rows: tuple[CaseNameRow, ...] = ()
+
+
 def span_union_seconds(spans: Sequence[RequestSpan | None]) -> float:
     """Return the duration covered by the request spans, counting overlap once."""
 
@@ -138,9 +178,11 @@ class TurnTimings:
     servable: Sequence[RequestSpan] = ()
     later_copies: RequestSpan | None = None
     carry: float = 0.0
+    attachments: float = 0.0
     amendment_search: float = 0.0
     matters: float | None = None
     matter_spans: tuple[RequestSpan, ...] = ()
+    case_name_spans: Sequence[RequestSpan] = ()
 
     def to_milliseconds(self) -> dict[str, float]:
         return {
@@ -155,6 +197,7 @@ class TurnTimings:
             "objects": self.objects.seconds * 1000 if self.objects is not None else 0.0,
             "later_copies": self.later_copies.seconds * 1000 if self.later_copies is not None else 0.0,
             "carry": self.carry * 1000,
+            "attachments": self.attachments * 1000,
             "fusion": self.fusion * 1000,
             "rerank_passages": self.rerank_passages * 1000,
             "rerank_queue": self.rerank_queue * 1000,
@@ -165,7 +208,7 @@ class TurnTimings:
             "retrieval": retrieval_milliseconds(
                 (
                     *self.dense, self.controlling, *self.lexical, self.objects, *self.servable, self.later_copies,
-                    *self.matter_spans,
+                    *self.matter_spans, *self.case_name_spans,
                 ),
                 self.fusion,
             ),
@@ -211,6 +254,13 @@ class _UnresolvedObject:
     citing_chunk_ids: tuple[str, ...]
 
 
+def _hits_by_name(results: Sequence[SearchResult]) -> dict[str, list[LegHit]]:
+    hits: dict[str, list[LegHit]] = {}
+    for result in results:
+        hits.setdefault(result.search.name, []).extend(result.hits)
+    return hits
+
+
 def _out_of_corpus_objects(
     objects: Sequence[TurnObject], object_leg: ObjectLegResult, stated_scope: StatedScope | None,
 ) -> dict[int, _UnresolvedObject]:
@@ -220,7 +270,7 @@ def _out_of_corpus_objects(
     for obj in objects:
         if obj.index in past_cap:
             continue
-        hits = {result.search.name: result.hits for result in object_leg.by_object.get(obj.index, ())}
+        hits = _hits_by_name(object_leg.by_object.get(obj.index, ()))
         matched = bool(hits.get("held")) if obj.exact.type == "case_cite" else any(hits.values())
         if not matched:
             unresolved[obj.index] = _UnresolvedObject(
@@ -388,7 +438,7 @@ def _matter_provenance(
 
     pool_seats: Counter[str] = Counter()
     final_hits: Counter[str] = Counter()
-    final_ids = {hit.chunk_id for hit in final_set.hits}
+    final_ids = {hit.chunk_id for hit in final_set.hits if hit.seat != "carried"}
     for entry in fusion.entries:
         if entry.matter_rank is None:
             continue
@@ -412,18 +462,51 @@ def _matter_provenance(
     }
 
 
+def _case_name_provenance(run: CaseNameRun, object_leg: ObjectLegResult) -> dict[str, object]:
+    past_cap = set(object_leg.past_cap)
+    newly_capped = 0
+    rows: list[dict[str, object]] = []
+    for row in run.rows:
+        outcome = row.outcome
+        if outcome == "searched" and any(occurrence.object_index in past_cap for occurrence in row.occurrences):
+            outcome = "past_cap"
+            newly_capped += 1
+        rows.append({
+            "occurrences": [asdict(occurrence) for occurrence in row.occurrences],
+            "outcome": outcome,
+            "candidates": row.candidates,
+            "matched": row.matched,
+            "form": row.form,
+            "case_ids": list(row.case_ids),
+        })
+    return {
+        "state": run.state,
+        "names_read": run.names_read,
+        "forms_sent": run.forms_sent,
+        "candidates_read": run.candidates_read,
+        "names_searched": run.names_searched - newly_capped,
+        "no_case": run.no_case,
+        "too_many": run.too_many,
+        "past_bound": run.past_bound,
+        "scope_moved": run.scope_moved,
+        "rows": rows,
+    }
+
+
 def retrieval_provenance(
     *, config: RetrievalConfig, collection: str, legs: Mapping[str, LegRun], fusion: FusionResult,
     objects: Sequence[TurnObject], object_leg: ObjectLegResult, stated_scope: StatedScope | None, final_set: FinalSet,
     plan_outcome: PlanOutcome | None, route: PlanIntent | None, sub_queries: Sequence[Mapping[str, str | int]],
     exemption: SupportExemption | None, out_of_corpus_scope: bool, history_counts: HistoryCounts, every_instance: bool,
     carry: dict[str, object],
+    attachments: dict[str, int],
     case_cite_outcomes: Mapping[int, CaseCiteOutcome] | None = None,
     later_copies: dict[str, object] | None = None,
     amendment_run: AmendmentRun | None = None,
     matter_run: MatterRun | None = None,
     floor_collections: Collection[str] | None = None,
     granted: Collection[str] = (),
+    case_name_run: CaseNameRun = CaseNameRun(),
 ) -> dict[str, object]:
     """Describe how the turn's search queries produced the pool and final set."""
 
@@ -435,7 +518,7 @@ def retrieval_provenance(
     for obj in objects:
         exact = obj.exact
         results = object_leg.by_object.get(obj.index, ())
-        hits = {result.search.name: len(result.hits) for result in results}
+        hits = {name: len(found) for name, found in _hits_by_name(results).items()}
         owner = object_leg.owners.get(obj.index)
         object_entries.append({
             "index": obj.index,
@@ -501,7 +584,9 @@ def retrieval_provenance(
         "tools": [],
         "later_copies": later_copies if later_copies is not None else {"read": 0, "substituted": 0, "substitutions": []},
         "carry": carry,
+        "attachments": attachments,
         "amendment_search": _amendment_provenance(amendment_run, final_set),
+        "case_names": _case_name_provenance(case_name_run, object_leg),
         "fusion": dict(fusion.counts),
         "rerank": {
             "stage1": config["rerank.stage1"],
@@ -535,12 +620,14 @@ def reply_body(
     plan_outcome: PlanOutcome | None, route: PlanIntent | None, sub_queries: Sequence[Mapping[str, str | int]],
     exemption: SupportExemption | None, out_of_corpus_scope: bool, history_counts: HistoryCounts, every_instance: bool,
     carry: dict[str, object],
+    attachments: dict[str, int],
     case_cite_outcomes: Mapping[int, CaseCiteOutcome] | None = None,
     later_copies: dict[str, object] | None = None,
     amendment_run: AmendmentRun | None = None,
     matter_run: MatterRun | None = None,
     floor_collections: Collection[str] | None = None,
     granted: Collection[str] = (),
+    case_name_run: CaseNameRun = CaseNameRun(),
 ) -> dict[str, object]:
     """Build the JSON-ready reply for a turn that reached retrieval."""
 
@@ -561,8 +648,9 @@ def reply_body(
             plan_outcome=plan_outcome, route=route, sub_queries=sub_queries, exemption=exemption,
             out_of_corpus_scope=out_of_corpus_scope, history_counts=history_counts, every_instance=every_instance,
             case_cite_outcomes=case_cite_outcomes,
-            later_copies=later_copies, carry=carry, amendment_run=amendment_run,
+            later_copies=later_copies, carry=carry, attachments=attachments, amendment_run=amendment_run,
             matter_run=matter_run, floor_collections=floor_collections, granted=granted,
+            case_name_run=case_name_run,
         ),
         "retrieval_config_hash": retrieval_config_hash,
         "timings_ms": timings.to_milliseconds(),

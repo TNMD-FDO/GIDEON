@@ -1,7 +1,7 @@
 """Deterministic identity and convergence of the matters generation."""
 
 import hashlib
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal
@@ -45,16 +45,30 @@ def inputs_hash(space_id: str) -> str:
 
 
 @dataclass(frozen=True, slots=True)
+class GuardWait:
+    """The command holding the corpus lock when the candidate was whole."""
+
+    holder: str
+
+
+BeforeGuard = Callable[[], Literal["proceed"] | GuardWait | Problem]
+FillReason = Literal["jobs", "busy", "work", "failed", "room", "corpus"]
+
+
+@dataclass(frozen=True, slots=True)
 class EnsureResult:
     """The generation's convergence outcome and any refusal."""
 
     name: str | None
-    outcome: Literal["created", "made-live", "live", "building", "filling", "switched", "held", "refused"]
+    outcome: Literal["created", "made-live", "live", "building", "filling", "switched", "held", "refused", "apply"]
     problem: Problem | None = None
     points: bindingcheck.BindingReport | None = None
     held_problem: Problem | None = None
     candidate: bindingcheck.CandidatePass | None = None
     ci: bool = False
+    reason: FillReason | None = None
+    outstanding: int = 0
+    holder: str | None = None
 
     @property
     def clause(self) -> str:
@@ -69,6 +83,7 @@ class EnsureResult:
             "filling": "filling",
             "switched": "switched, aliases converged",
             "held": "held, points unchecked",
+            "apply": f"waiting for {report.command('apply')} to check the generation",
             "refused": "refused",
         }[self.outcome]
         if self.points is not None:
@@ -81,12 +96,19 @@ class EnsureResult:
                 f"{counts.dense_deleted + counts.lexical_deleted} points deleted, "
                 f"{self.candidate.fills} fills asked, {self.candidate.jobs} jobs outstanding"
             )
+            if self.candidate.failed:
+                detail += f", {self.candidate.failed} fills failed"
         if self.outcome == "filling":
+            if self.reason == "jobs" and self.candidate is None:
+                return f"{subject}: {detail}; {self.outstanding} binding jobs outstanding"
+            if self.reason == "corpus":
+                return f"{subject}: {detail}; corpus lock held by {self.holder}"
             if self.held_problem is not None:
                 detail += f"; {self.held_problem.problem}"
             if self.candidate is None:
                 detail += "; 0 fills asked"
-            detail += f"; run {_promote_command(self.name, self.ci)} when room is available and the jobs finish"
+            if self.reason != "failed":
+                detail += f"; run {_promote_command(self.name, self.ci)} when room is available and the jobs finish"
         elif self.outcome == "switched" and self.candidate is not None:
             detail += f"; {self.candidate.report.asked} binding jobs asked"
         return f"{subject}: {detail}"
@@ -153,7 +175,7 @@ def _live_presence(host: Host, rendered_dir: PathLike, name: str, fix: str) -> P
 
 def _ensure_stores(
     host: Host, rendered_dir: PathLike, name: str, state: str, dimensions: int, command_path: str,
-    *, repair_fix: str | None = None,
+    *, repair_fix: str | None = None, read_only: bool = False,
 ) -> Problem | None:
     password = derivedstores.store_secret(host, OPENSEARCH_PASSWORD_SECRET_NAME)
     if isinstance(password, Problem):
@@ -186,10 +208,14 @@ def _ensure_stores(
         return Problem(f"{name}: qdrant configuration differs", layout_fix)
 
     if layout is None:
+        if read_only:
+            return Problem(f"{name}: opensearch index absent", f"Run {report.command('apply')} to create it.")
         problem = derivedstores.create_opensearch_index(host, rendered_dir, password, name, INDEX_BODY)
         if problem is not None:
             return problem
     if info is None:
+        if read_only:
+            return Problem(f"{name}: qdrant collection absent", f"Run {report.command('apply')} to create it.")
         problem = derivedstores.create_qdrant_collection(host, rendered_dir, key, name, body)
         if problem is not None:
             return problem
@@ -205,8 +231,9 @@ def _ensure_stores(
             missing.append(field)
         elif not _payload_matches(info.payload_schema[field], expected):
             return Problem(f"{name}: qdrant payload index {field} differs", layout_fix)
-    if state == "live" and missing:
-        return Problem(f"{name}: qdrant payload indexes absent: {', '.join(missing)}", layout_fix)
+    if missing and (state == "live" or read_only):
+        fix = f"Run {report.command('apply')} to create the missing indexes." if read_only and state != "live" else layout_fix
+        return Problem(f"{name}: qdrant payload indexes absent: {', '.join(missing)}", fix)
     for field in missing:
         problem = derivedstores.create_qdrant_payload_index(
             host, rendered_dir, key, name, field, PAYLOAD_INDEXES[field],
@@ -272,17 +299,25 @@ def _admit(
 def _candidate(
     host: Host, rendered_dir: PathLike, name: str, state: str, live: str | None,
     limits: models.ChunkGuards, command_path: str, *, ci: bool, retry: str, repair_fix: str | None,
+    unattended: bool, before_guard: BeforeGuard | None, begun: bool,
 ) -> bindingcheck.CandidatePass | EnsureResult | Problem:
     """Record a waiting pass or switch a whole candidate under the serving ceiling."""
 
+    def finished[T](result: T) -> T | Problem:
+        if begun:
+            cleared = record.write_fill_begun(host, rendered_dir, name, clear=True, command_path=command_path)
+            if isinstance(cleared, Problem):
+                return cleared
+        return result
+
     def waiting(
-        reason: Problem | None, candidate: bindingcheck.CandidatePass | None, *, busy: bool = False,
+        reason: FillReason, candidate: bindingcheck.CandidatePass | None, problem: Problem | None = None,
     ) -> EnsureResult | Problem:
-        figures = bindingcheck.fill_figures(candidate, room_refused=reason is not None and not busy, build_busy=busy)
+        figures = bindingcheck.fill_figures(candidate, room_refused=reason == "room", build_busy=reason == "busy")
         written = record.write_fill(host, rendered_dir, name, figures, command_path=command_path)
         if isinstance(written, Problem):
             return written
-        return EnsureResult(name, "filling", candidate=candidate, held_problem=reason, ci=ci)
+        return finished(EnsureResult(name, "filling", candidate=candidate, held_problem=problem, ci=ci, reason=reason))
 
     def blocked(
         verdict: guards.GuardVerdict | guards.PromotionVerdict | Problem, candidate: bindingcheck.CandidatePass | None,
@@ -291,7 +326,8 @@ def _candidate(
             # read_resident distinguishes a competing job from a failed room read.
             if not verdict.problem.endswith(" is queued or running"):
                 return verdict
-            return waiting(Problem(verdict.problem, f"Wait for the build job to finish, then run {retry} again."), candidate, busy=True)
+            wait = Problem(verdict.problem, f"Wait for the build job to finish, then run {retry} again.")
+            return waiting("busy", candidate, wait)
         counted = guards.counted_text(verdict.counted)
         figures = f"{counted}; serving ceiling {verdict.ceiling}"
         if isinstance(verdict, guards.GuardVerdict):
@@ -309,20 +345,32 @@ def _candidate(
                 f" To go back, run {report.command('upgrade --rollback')} or follow docs/runbooks/backup-restore.md §4 "
                 "with the release that reads the held generation."
             )
-        return waiting(Problem(f"{verdict.reason}; {figures}", fix), candidate)
+        return waiting("room", candidate, Problem(f"{verdict.reason}; {figures}", fix))
 
     if state == "building":
         admission = _admit(host, rendered_dir, name, live, limits, command_path)
         if admission is not None:
             return blocked(admission, None)
-    checked = bindingcheck.check_candidate(host, rendered_dir, name, command_path=command_path)
+    checked = bindingcheck.check_candidate(host, rendered_dir, name, command_path=command_path, unattended=unattended)
     if isinstance(checked, Problem):
         return checked
     if not checked.whole:
-        return waiting(None, checked)
+        if checked.failed:
+            return waiting("failed", checked)
+        return waiting("jobs" if checked.jobs else "work", checked)
     written = record.write_fill(host, rendered_dir, name, bindingcheck.fill_figures(checked), command_path=command_path)
     if isinstance(written, Problem):
         return written
+    if unattended and before_guard is None:
+        return Problem("the unattended switch lacks its corpus check", f"Run {_promote_command(name, ci)}.")
+    if before_guard is not None:
+        decision = before_guard()
+        if isinstance(decision, Problem):
+            return decision
+        if isinstance(decision, GuardWait):
+            return finished(EnsureResult(
+                name, "filling", reason="corpus", holder=decision.holder, candidate=checked, ci=ci,
+            ))
     resident = guards.read_resident(host, rendered_dir, candidate=name, command_path=command_path)
     if isinstance(resident, Problem):
         return blocked(resident, checked)
@@ -336,7 +384,7 @@ def _candidate(
     promoted = record.promote_generation(host, rendered_dir, name, COLLECTION_NAME, command_path=command_path)
     if isinstance(promoted, Problem):
         return promoted
-    return checked
+    return finished(checked)
 
 
 def ensure_generation(
@@ -347,6 +395,8 @@ def ensure_generation(
     carry_check: bool = False,
     unchecked_marker: Path | None = None,
     finish_switch: bool = False,
+    unattended: bool = False,
+    before_guard: BeforeGuard | None = None,
 ) -> EnsureResult:
     """Check the release's building generation before it can serve, then converge its aliases."""
 
@@ -384,7 +434,9 @@ def ensure_generation(
             f"collection {collection} has multiple live generations",
             repair_fix or f"Run {report.command('index report')} and restore a single live generation for {collection}.",
         ))
-    if unchecked_marker is not None and live and host.exists(unchecked_marker):
+    if unchecked_marker is not None and (live or unattended) and host.exists(unchecked_marker):
+        if unattended:
+            return EnsureResult(name, "apply")
         # A restore that stopped before its level step left a row live, of
         # this layout or another, and no check has read it since.
         holding = record.hold_matters(host, rendered_dir, live[0].gen_id, command_path=command_path)
@@ -394,14 +446,17 @@ def ensure_generation(
         live = []
     state_fix = repair_fix or f"Run {report.command(f'index report {name}')} to read its identity and state."
     matching = [row for row in matters_rows if row.gen_id == name or row.inputs_hash == digest]
-    state = "building"
+    begun = False
     created = False
     if matching:
         row = matching[0]
         if len(matching) != 1 or (row.gen_id, row.inputs_hash, row.embedding_space) != (name, digest, space.id):
             return refuse(Problem(f"{name}: generation identity differs", state_fix))
         state = row.state
-    if not matching:
+        begun = row.counts.get("fill_begun", 0) > 0
+    else:
+        if unattended:
+            return refuse(Problem(f"{name}: generation is not recorded", f"Run {report.command('apply')} to create it."))
         written = record.write_matters_building(
             host, rendered_dir, name, digest, space.id, command_path=command_path,
         )
@@ -412,13 +467,28 @@ def ensure_generation(
     if state not in ("building", "built", "live"):
         return refuse(Problem(f"{name}: generation is {state}", state_fix))
 
-    problem = _ensure_stores(host, rendered_dir, name, state, space.dimensions, command_path, repair_fix=repair_fix)
+    beside = any(other.gen_id != name and other.state in ("building", "live") for other in matters_rows)
+    if unattended and state == "building" and not beside:
+        return EnsureResult(name, "apply")
+    ci = retry_command is not None or "--stack ci" in command_path
+    if unattended and (state == "built" or (state == "building" and beside)):
+        # A fill still queued is a wait, so no store is read until the queue is empty.
+        queued = bindingcheck.outstanding_jobs(host, rendered_dir, command_path=command_path)
+        if isinstance(queued, Problem):
+            return refuse(queued)
+        if queued:
+            return EnsureResult(name, "filling", reason="jobs", outstanding=queued, ci=ci)
+        started = record.write_fill_begun(host, rendered_dir, name, clear=False, command_path=command_path)
+        if isinstance(started, Problem):
+            return refuse(started)
+        begun = True
+    problem = _ensure_stores(
+        host, rendered_dir, name, state, space.dimensions, command_path, repair_fix=repair_fix, read_only=unattended,
+    )
     if problem is not None:
         return refuse(problem)
     outcome: Literal["created", "made-live", "live", "switched"] = "live"
     candidate: bindingcheck.CandidatePass | None = None
-    ci = retry_command is not None or "--stack ci" in command_path
-    beside = any(row.gen_id != name and row.state in ("building", "live") for row in matters_rows)
     if state == "built" or (state == "building" and beside):
         previous = live[0].gen_id if live else None
         if previous is not None:
@@ -428,6 +498,7 @@ def ensure_generation(
         result = _candidate(
             host, rendered_dir, name, state, previous, selected.chunk_guards, command_path,
             ci=ci, retry=retry_command or retry, repair_fix=repair_fix,
+            unattended=unattended, before_guard=before_guard, begun=begun,
         )
         if isinstance(result, Problem):
             return refuse(result)

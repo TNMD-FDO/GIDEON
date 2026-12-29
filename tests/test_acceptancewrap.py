@@ -327,6 +327,12 @@ class WorktreeRuns(_WorktreeFixture):
         self.assertEqual(options["user"], self.caller.uid)
         self.assertEqual(options["group"], self.caller.gid)
         self.assertEqual(options["extra_groups"], ())
+        # From git 2.56 a fetch's detached maintenance outlives it in the repository the wrapper then walks.
+        roots = [kwargs["env"] for argv, kwargs in self.calls if argv[0] == "/usr/bin/git" and "user" not in kwargs]
+        self.assertTrue(any("fetch" in argv for argv, kwargs in self.calls if "user" not in kwargs))
+        for env in roots:
+            self.assertEqual({key: env.get(key) for key in ("GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0")},
+                             {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "maintenance.auto", "GIT_CONFIG_VALUE_0": "false"})
         self.assertTrue(observation["lock"])
         self.assertFalse(observation["grandchild_lock"])
         self.assertEqual(observation["bare"], "true")

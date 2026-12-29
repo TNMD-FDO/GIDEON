@@ -5,7 +5,7 @@ import re
 import subprocess
 from dataclasses import dataclass
 
-from gideon.host import agreement, caselaw, report, staging, worker
+from gideon.host import caselaw, report, staging, worker
 from gideon.host.corpus import sources
 from gideon.host.render.worker import (
     OVERRULED_COURT,
@@ -113,15 +113,10 @@ def defer_overruled(
         _snapshot_problem(snapshot, command_path),
         staging.snapshot_problem(caselaw_snapshot, command_path, subject="overruled case-law"),
         _court_problem(court, command_path),
+        staging.input_problem(input, command_path, subject="overruled", kind="capture"),
     ):
         if problem is not None:
             return problem
-    if agreement.input_problem(input, command_path) is not None:
-        return Problem(
-            "overruled input is invalid",
-            "Give one capture input with a one-segment path without a reserved suffix "
-            f"and a 64-character lowercase sha256, then run {report.command(command_path)} again.",
-        )
     result = worker.defer(
         host, rendered_dir, task=OVERRULED_TASK, queue=OVERRULED_QUEUE,
         args={"label": label, "snapshot": snapshot, "caselaw_snapshot": caselaw_snapshot,

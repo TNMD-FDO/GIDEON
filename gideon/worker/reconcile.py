@@ -40,7 +40,20 @@ LAG_BUCKETS: Final = (1, 5, 10, 15, 30, 45, 60, 90, 120, 300, 600, 1800, 3600)
 CONNECT_TIMEOUT: Final = 3
 SNAPSHOT_SQL: Final = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
 BINDINGS_SQL: Final = (
-    "SELECT kb_id, doc_id, state, learned FROM public.kb_documents WHERE NOT starts_with(kb_id, 'session:')"
+    "SELECT kb_id, doc_id, state, learned, own FROM public.kb_documents WHERE NOT starts_with(kb_id, 'session:')"
+)
+OWED_CONTAINERS_SQL: Final = (
+    "SELECT b.kb_id, b.doc_id FROM public.kb_documents AS b "
+    "JOIN public.documents AS d ON d.doc_id = b.doc_id "
+    "WHERE b.state <> 'removing' AND d.status = 'ready' AND EXISTS ("
+    "SELECT 1 FROM public.document_members AS m "
+    "JOIN public.documents AS child ON child.doc_id = m.member AND child.status = 'ready' "
+    "LEFT JOIN public.kb_documents AS held ON held.kb_id = b.kb_id AND held.doc_id = m.member "
+    "WHERE m.container = b.doc_id AND (held.doc_id IS NULL OR held.state = 'removing'))"
+)
+HELD_PENDING_SQL: Final = "SELECT kb_id, doc_id FROM public.kb_documents WHERE state = 'pending' AND NOT own"
+SESSION_REMOVING_SQL: Final = (
+    "SELECT kb_id, doc_id FROM public.kb_documents WHERE state = 'removing' AND starts_with(kb_id, 'session:')"
 )
 FILES_SQL: Final = "SELECT file_id, doc_id FROM public.owui_files WHERE file_id = ANY(%s)"
 LIVE_JOBS_SQL: Final = (
@@ -48,19 +61,11 @@ LIVE_JOBS_SQL: Final = (
     "WHERE queue_name = %s AND status IN ('todo', 'doing')"
 )
 OPEN_SQL: Final = "SELECT public.binding_open(%s, %s, %s, %s)"
-CLOSE_SQL: Final = "SELECT public.binding_close(%s, %s)"
-# A close decided from an earlier read takes the row's lock and checks it again,
-# so a binding reopened since that read is never closed. The close's own lock is
-# the same row's, so the lock order binding_open keeps is unchanged.
+CLOSE_SQL: Final = "SELECT public.binding_close(%s, %s, %s)"
+MEMBERS_SQL: Final = "SELECT opened, refused FROM public.binding_members(%s, %s)"
+ASK_SQL: Final = "SELECT public.binding_ask(%s, %s)"
 CloseGuard = Literal["learned", "removing"]
-CLOSE_GUARDS: Final[Mapping[CloseGuard, str]] = MappingProxyType({
-    "learned": (
-        "SELECT 1 FROM public.kb_documents WHERE kb_id = %s AND doc_id = %s AND learned FOR UPDATE"
-    ),
-    "removing": (
-        "SELECT 1 FROM public.kb_documents WHERE kb_id = %s AND doc_id = %s AND state = 'removing' FOR UPDATE"
-    ),
-})
+CLOSE_GUARDS: Final[tuple[CloseGuard, ...]] = ("learned", "removing")
 # The answer for a guarded close whose row no longer matches its read.
 CLOSE_CHANGED: Final = "changed"
 
@@ -83,6 +88,7 @@ class Binding:
     doc_id: str
     state: str
     learned: bool
+    own: bool
 
 
 class FrontendReader(Protocol):
@@ -96,10 +102,15 @@ class ReconcileRecord(Protocol):
     """Commit each correction alone and return None for a refused correction."""
 
     def bindings(self) -> Sequence[Binding]: ...
+    def owed_containers(self) -> Sequence[tuple[str, str]]: ...
+    def held_pending(self) -> Sequence[tuple[str, str]]: ...
+    def session_removing(self) -> Sequence[tuple[str, str]]: ...
     def documents(self, file_ids: Sequence[str]) -> Mapping[str, str]: ...
     def live_jobs(self) -> Set[tuple[str, str, str]]: ...
     def binding_open(self, kb_id: str, doc_id: str, added_by: str, learned: bool) -> str | None: ...
     def binding_close(self, kb_id: str, doc_id: str, guard: CloseGuard | None = None) -> str | None: ...
+    def binding_members(self, kb_id: str, doc_id: str) -> tuple[int, int] | None: ...
+    def binding_ask(self, kb_id: str, doc_id: str) -> str | None: ...
     def close(self) -> None: ...
 
 
@@ -153,20 +164,30 @@ class PsycopgReconcileRecord(documents.PsycopgDocumentRecord):
     def bindings(self) -> tuple[Binding, ...]:
         rows = self._read(BINDINGS_SQL, ())
         if any(
-            len(row) != 4 or not isinstance(row[0], str) or not isinstance(row[1], str)
-            or row[2] not in binding.BINDING_STATES or type(row[3]) is not bool
+            len(row) != 5 or not isinstance(row[0], str) or not isinstance(row[1], str)
+            or row[2] not in binding.BINDING_STATES or type(row[3]) is not bool or type(row[4]) is not bool
             for row in rows
         ):
             raise ReconcileFailure("database")
         return tuple(Binding(*row) for row in rows)
 
-    def documents(self, file_ids: Sequence[str]) -> dict[str, str]:
-        if not file_ids:
-            return {}
-        rows = self._read(FILES_SQL, (list(file_ids),))
+    def _pairs(self, statement: str, parameters: tuple[object, ...] = ()) -> tuple[tuple[str, str], ...]:
+        rows = self._read(statement, parameters)
         if any(len(row) != 2 or not all(isinstance(value, str) for value in row) for row in rows):
             raise ReconcileFailure("database")
-        return dict(rows)
+        return tuple((first, second) for first, second in rows)
+
+    def owed_containers(self) -> tuple[tuple[str, str], ...]:
+        return self._pairs(OWED_CONTAINERS_SQL)
+
+    def held_pending(self) -> tuple[tuple[str, str], ...]:
+        return self._pairs(HELD_PENDING_SQL)
+
+    def session_removing(self) -> tuple[tuple[str, str], ...]:
+        return self._pairs(SESSION_REMOVING_SQL)
+
+    def documents(self, file_ids: Sequence[str]) -> dict[str, str]:
+        return dict(self._pairs(FILES_SQL, (list(file_ids),))) if file_ids else {}
 
     def live_jobs(self) -> set[tuple[str, str, str]]:
         rows = self._read(LIVE_JOBS_SQL, (binding.BINDING_QUEUE,))
@@ -174,20 +195,13 @@ class PsycopgReconcileRecord(documents.PsycopgDocumentRecord):
             raise ReconcileFailure("database")
         return {(task, kb_id, doc_id) for task, kb_id, doc_id in rows}
 
-    def _correct(
-        self, statement: str, parameters: tuple[object, ...], guard: str | None = None,
-    ) -> str | None:
+    def _correct(self, statement: str, parameters: tuple[object, ...]) -> tuple[object, ...] | None:
         try:
             connection = self._get_connection()
         except documents.DocumentFailure as exc:
             raise ReconcileFailure(exc.reason, exc.error) from None
         try:
             with connection.cursor() as cursor:
-                if guard is not None:
-                    cursor.execute(guard, parameters)
-                    if not cursor.fetchall():
-                        connection.commit()
-                        return CLOSE_CHANGED
                 cursor.execute(statement, parameters)
                 rows = cursor.fetchall()
             connection.commit()
@@ -200,15 +214,40 @@ class PsycopgReconcileRecord(documents.PsycopgDocumentRecord):
             with suppress(psycopg.Error):
                 connection.rollback()
             raise ReconcileFailure("database", type(exc).__name__) from None
-        if len(rows) != 1 or len(rows[0]) != 1 or not isinstance(rows[0][0], str):
+        if len(rows) != 1:
             raise ReconcileFailure("database")
-        return str(rows[0][0])
+        return tuple(rows[0])
+
+    def _text_answer(self, statement: str, parameters: tuple[object, ...]) -> str | None:
+        row = self._correct(statement, parameters)
+        if row is None:
+            return None
+        if len(row) != 1 or not isinstance(row[0], str):
+            raise ReconcileFailure("database")
+        return row[0]
 
     def binding_open(self, kb_id: str, doc_id: str, added_by: str, learned: bool) -> str | None:
-        return self._correct(OPEN_SQL, (kb_id, doc_id, added_by, learned))
+        return self._text_answer(OPEN_SQL, (kb_id, doc_id, added_by, learned))
 
     def binding_close(self, kb_id: str, doc_id: str, guard: CloseGuard | None = None) -> str | None:
-        return self._correct(CLOSE_SQL, (kb_id, doc_id), None if guard is None else CLOSE_GUARDS[guard])
+        return self._text_answer(CLOSE_SQL, (kb_id, doc_id, guard))
+
+    def binding_members(self, kb_id: str, doc_id: str) -> tuple[int, int] | None:
+        row = self._correct(MEMBERS_SQL, (kb_id, doc_id))
+        if row is None:
+            return None
+        if len(row) != 2:
+            raise ReconcileFailure("database")
+        opened, refused = row
+        if type(opened) is not int or type(refused) is not int or opened < 0 or refused < 0:
+            raise ReconcileFailure("database")
+        return opened, refused
+
+    def binding_ask(self, kb_id: str, doc_id: str) -> str | None:
+        answer = self._text_answer(ASK_SQL, (kb_id, doc_id))
+        if answer not in (None, "asked", "waiting", "absent", "indexed", "not-live"):
+            raise ReconcileFailure("database")
+        return answer
 
 
 @dataclass(frozen=True, slots=True)
@@ -250,6 +289,10 @@ class Plan:
     present: frozenset[tuple[str, str]] = field(default=frozenset(), repr=False, compare=False)
 
 
+def _busy_pairs(live_jobs: Set[tuple[str, str, str]]) -> set[tuple[str, str]]:
+    return {(kb, doc) for task, kb, doc in live_jobs if task in (binding.BIND_TASK, binding.UNBIND_TASK)}
+
+
 def plan(
     snapshot: owuitables.Snapshot | None, bindings: Sequence[Binding], documents: Mapping[str, str],
     live_jobs: Set[tuple[str, str, str]],
@@ -278,9 +321,9 @@ def plan(
             wanted[pair] = candidate
 
     pending, indexed, removing = binding.BINDING_STATES
-    active = {(row.kb_id, row.doc_id) for row in bindings if row.state != removing}
+    active = {(row.kb_id, row.doc_id) for row in bindings if row.own and row.state != removing}
     opens = tuple((kb_id, doc_id, wanted[kb_id, doc_id][2]) for kb_id, doc_id in sorted(wanted.keys() - active))
-    busy = {(kb_id, doc_id) for task, kb_id, doc_id in live_jobs if task in (binding.BIND_TASK, binding.UNBIND_TASK)}
+    busy = _busy_pairs(live_jobs)
     outstanding: dict[tuple[str, str, str], RetryWait] = {}
     retry_opens = []
     retry_closes = []
@@ -296,7 +339,7 @@ def plan(
             elif row.learned:
                 removals.append(pair)
             continue
-        if row.state == indexed:
+        if row.state == indexed or (row.state == pending and not row.own):
             continue
 
         task = binding.BIND_TASK if row.state == pending else binding.UNBIND_TASK
@@ -327,6 +370,9 @@ def plan(
     )
 
 
+_MEMBERS: Final = "members"
+
+
 class RetryStore:
     """Share outstanding waits across the worker's synchronous task slots."""
 
@@ -344,17 +390,49 @@ class RetryStore:
             self._before, self._waits = self._waits, corrections.waits
             return corrections
 
+    def members(
+        self, owed: Sequence[tuple[str, str]], pending: Sequence[tuple[str, str]], removing: Sequence[tuple[str, str]],
+        live_jobs: Set[tuple[str, str, str]], now: float,
+    ) -> list[tuple[str, str, str]]:
+        """Ask an owed container at once and a stuck row after a wait; only a repeated ask counts as stuck."""
+
+        busy = _busy_pairs(live_jobs)
+        outstanding = {}
+        due = []
+        with self._lock:
+            for operation, pairs in ((_MEMBERS, owed), (binding.BIND_TASK, pending), (binding.UNBIND_TASK, removing)):
+                for pair in pairs:
+                    key = (operation, *pair)
+                    if operation == _MEMBERS and key not in self._waits:
+                        outstanding[key] = RetryWait(due=now + INTERVAL_SECONDS)
+                        due.append(key)
+                        continue
+                    wait = self._waits.get(key, RetryWait())
+                    outstanding[key], ready = wait.observe(now, busy=operation != _MEMBERS and pair in busy)
+                    if ready:
+                        due.append(key)
+            self._before, self._waits = self._waits, MappingProxyType(outstanding)
+        return due
+
+    def stuck(self) -> int:
+        with self._lock:
+            return sum(wait.attempts > 0 for wait in self._waits.values())
+
     def restore(self, keys: Set[tuple[str, str, str]]) -> None:
         """Keep the earlier wait for each retry a failed run never reached."""
 
         with self._lock:
             waits = dict(self._waits)
-            for key in keys & self._before.keys():
-                waits[key] = self._before[key]
+            for key in keys:
+                if key in self._before:
+                    waits[key] = self._before[key]
+                else:
+                    waits.pop(key, None)
             self._waits = MappingProxyType(waits)
 
 
 _RETRIES = RetryStore()
+_MEMBER_RETRIES = RetryStore()
 
 
 @dataclass(slots=True)
@@ -462,19 +540,19 @@ class ReconcileMeasures:
             self._buckets[bisect_left(LAG_BUCKETS, seconds)] += 1
             self._sum += seconds
 
-    def finish(self, corrections: Plan, counts: Counts, dropped: Mapping[str, int]) -> None:
+    def finish(self, corrections: Plan, counts: Counts, dropped: Mapping[str, int], *, member_stuck: int = 0) -> None:
         with self._lock:
             for kind in CORRECTION_KINDS:
                 self._last[kind] = getattr(counts, kind)
                 self._totals[kind] += self._last[kind]
             self._unmatched = corrections.unmatched
             self._room += counts.room
-            self._stuck = sum(wait.attempts > 0 for wait in corrections.waits.values())
+            self._stuck = member_stuck + sum(wait.attempts > 0 for wait in corrections.waits.values())
             for table in READ_TABLES:
                 self._dropped[table] += dropped.get(table, 0)
             self._runs[corrections.outcome, ""] += 1
 
-    def failed(self, reason: str, counts: Counts | None = None) -> None:
+    def failed(self, reason: str, counts: Counts | None = None, *, stuck: int | None = None) -> None:
         """Count a failed run, keeping the corrections it committed before failing."""
 
         with self._lock:
@@ -483,6 +561,8 @@ class ReconcileMeasures:
                 self._totals[kind] += self._last[kind]
             if counts is not None:
                 self._room += counts.room
+            if stuck is not None:
+                self._stuck = stuck
             self._unmatched = 0
             self._runs["failed", reason] += 1
 
@@ -523,13 +603,52 @@ def record_failure(reason: str) -> None:
     _MEASURES.failed(reason)
 
 
+def _members(record: ReconcileRecord, retries: RetryStore, counts: Counts, clock: Callable[[], float]) -> None:
+    """Repair container holds from the record alone, even when the frontend is down."""
+
+    owed: Sequence[tuple[str, str]] = ()
+    try:
+        owed = record.owed_containers()
+        pending = record.held_pending()
+        removing = record.session_removing()
+        jobs = record.live_jobs() if pending or removing else set()
+        due = retries.members(owed, pending, removing, jobs, clock())
+        for position, (operation, kb_id, doc_id) in enumerate(due):
+            try:
+                if operation == _MEMBERS:
+                    result = record.binding_members(kb_id, doc_id)
+                    if result is None:
+                        counts.refused += 1
+                    else:
+                        opened, refused = result
+                        counts.opened += opened
+                        counts.room += refused
+                else:
+                    answer = record.binding_ask(kb_id, doc_id)
+                    if answer is None:
+                        counts.refused += 1
+                    elif answer == "asked":
+                        counts.asked_again += 1
+            except ReconcileFailure:
+                retries.restore(set(due[position:]))
+                raise
+    finally:
+        logger.info(
+            "binding members owed=%d opened=%d room=%d asked_again=%d refused=%d",
+            len(owed), counts.opened, counts.room, counts.asked_again, counts.refused,
+        )
+
+
 def run(
     reader: FrontendReader, record: ReconcileRecord, *,
-    measures: ReconcileMeasures = _MEASURES, retries: RetryStore = _RETRIES, clock: Callable[[], float] = time.monotonic,
+    measures: ReconcileMeasures = _MEASURES, retries: RetryStore = _RETRIES,
+    member_retries: RetryStore = _MEMBER_RETRIES, clock: Callable[[], float] = time.monotonic,
 ) -> Counts:
     """Close only bindings that already stood when the frontend read began."""
 
+    counts = Counts()
     try:
+        _members(record, member_retries, counts, clock)
         bindings = record.bindings()
         # Taken before the frontend's snapshot, so a removal's lag is never understated.
         now = clock()
@@ -537,13 +656,11 @@ def run(
         documents = record.documents(sorted({file_id for _, file_id, _, _ in snapshot.memberships}))
         live_jobs = record.live_jobs()
     except ReconcileFailure as exc:
-        measures.failed(exc.reason)
+        measures.failed(exc.reason, counts, stuck=retries.stuck() + member_retries.stuck())
         raise
 
     corrections = retries.compare(snapshot, bindings, documents, live_jobs, now)
     measures.begin(corrections, now)
-    counts = Counts()
-
     attempted: set[tuple[str, str, str]] = set()
 
     def open_bindings(rows: Sequence[tuple[str, str, str]], kind: str) -> None:
@@ -561,29 +678,31 @@ def run(
         for kb_id, doc_id in pairs:
             answer = record.binding_close(kb_id, doc_id, guard)
             attempted.add((binding.UNBIND_TASK, kb_id, doc_id))
-            if answer in ("absent", CLOSE_CHANGED):
+            # A held deletion still awaits the container's unbind.
+            if answer in ("absent", CLOSE_CHANGED) or (answer == "held" and kind == "removed"):
                 measures.absent(kb_id, doc_id)
             if answer is None:
                 counts.refused += 1
-            elif answer == binding.BINDING_STATES[2]:
+            elif answer in (binding.BINDING_STATES[2], "held"):
                 setattr(counts, kind, getattr(counts, kind) + 1)
 
     try:
         open_bindings(corrections.opens, "opened")
         # A removal closes only a binding the reconcile opened; a deletion closes every one.
-        close(corrections.removals, "removed", "learned")
+        learned, removing = CLOSE_GUARDS
+        close(corrections.removals, "removed", learned)
         close(corrections.deletions, "deleted", None)
         open_bindings(corrections.retry_opens, "asked_again")
-        close(corrections.retry_closes, "asked_again", "removing")
+        close(corrections.retry_closes, "asked_again", removing)
     except ReconcileFailure as exc:
         # A lost record connection ends the run, which counts as failed.
         retries.restore({
             *((binding.BIND_TASK, kb_id, doc_id) for kb_id, doc_id, _ in corrections.retry_opens),
             *((binding.UNBIND_TASK, kb_id, doc_id) for kb_id, doc_id in corrections.retry_closes),
         } - attempted)
-        measures.failed(exc.reason, counts)
+        measures.failed(exc.reason, counts, stuck=retries.stuck() + member_retries.stuck())
         raise
-    measures.finish(corrections, counts, snapshot.dropped_rows)
+    measures.finish(corrections, counts, snapshot.dropped_rows, member_stuck=member_retries.stuck())
     logger.info(
         "binding reconcile outcome=%s opened=%d removed=%d deleted=%d unmatched=%d "
         "asked_again=%d room=%d refused=%d dropped=%d live_jobs=%d",

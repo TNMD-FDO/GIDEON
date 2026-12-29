@@ -151,7 +151,7 @@ def _rows(reply: object, word: _Word) -> list[object]:
 def _fields(row: object, word: _Word, tenants: Tenants) -> dict[str, object]:
     key = "payload" if word == "matter_dense" else "_source"
     source = row.get(key) if isinstance(row, dict) else None
-    if not isinstance(source, dict) or source.get("kb_id") not in tenants.ids:
+    if not isinstance(source, dict) or not tenants.permits(source.get("kb_id"), source.get("doc_id")):
         raise TurnFailure(State.STORE_REPLY_INVALID, word)
     return source
 
@@ -299,4 +299,45 @@ async def fetch(
         )
     if found.keys() != ranks.keys():
         raise TurnFailure(State.STORE_REPLY_INVALID, word)
+    return found
+
+
+@dataclass(frozen=True, slots=True)
+class MatterPassageWithMetadata:
+    """An unranked matter passage with its duplicate and boilerplate metadata."""
+
+    passage: MatterPassage = field(repr=False)
+    dupe_cluster: str = field(repr=False)
+    boilerplate: bool
+
+
+async def fetch_by_id(
+    client: httpx.AsyncClient, user: str, password_file: Path, index: str, chunk_ids: Sequence[str], *,
+    tenants: Tenants, word: StageWord = "carry", timeout: float = passages.PASSAGES_TIMEOUT_SECONDS,
+) -> dict[str, MatterPassageWithMetadata]:
+    """Read the requested chunks visible under the grant, allowing missing chunks."""
+    if type(tenants) is not Tenants:
+        raise TenantsRefused()
+    if not chunk_ids:
+        return {}
+    reply, _ = await _post(
+        client, f"/{index}/_search", matterquery.carry_body(chunk_ids, tenants=tenants),
+        password_file, user=user, word=word, clock=time.monotonic, timeout=timeout,
+    )
+    requested = set(chunk_ids)
+    found: dict[str, MatterPassageWithMetadata] = {}
+    for row in _rows(reply, word):
+        source = _fields(row, word, tenants)
+        chunk_id = _identifier(source, "chunk_id", word)
+        count, boilerplate = source.get("token_count"), source.get("boilerplate")
+        if (
+            chunk_id not in requested or chunk_id in found or type(count) is not int or count <= 0
+            or type(boilerplate) is not bool
+        ):
+            raise TurnFailure(State.STORE_REPLY_INVALID, word)
+        passage = MatterPassage(
+            chunk_id, 0, _section(source, word), _identifier(source, "text", word),
+            _identifier(source, "doc_id", word), count,
+        )
+        found[chunk_id] = MatterPassageWithMetadata(passage, _identifier(source, "dupe_cluster", word), boilerplate)
     return found

@@ -36,6 +36,9 @@ FILES_DIR: Final = "files"
 FRONTEND_UPLOADS: Final = "/data/bulk/openwebui"
 # The root carrying the host registry, which restore's fetch seeds from on the build box.
 REGISTRY_ROOT: Final = "data-registry"
+# The build box's archive credential, as its root's name and its path there:
+# left out of every set, and neither required nor re-owned where an older one carries it.
+ARCHIVE_CREDENTIAL: Final = ("etc-gideon", "archive-remote.conf")
 PUSH_RECORD_NAME: Final = "push.json"
 PARTIAL_SUFFIX: Final = ".partial"
 REMOVING_SUFFIX: Final = ".removing"
@@ -126,7 +129,8 @@ def etc_gideon_exclusions() -> tuple[str, ...]:
     flip the host's mode. The box identity is host state of the box that made
     the set — a set carries no key that opens it, and a rebuilt box takes the
     office identity. The unchecked-matters marker belongs to the restore that
-    wrote it, never to a set.
+    wrote it, never to a set. Only the build box's archive client reads and
+    refreshes its credential, which stays out of every backup set.
     """
 
     return (
@@ -136,6 +140,8 @@ def etc_gideon_exclusions() -> tuple[str, ...]:
         os.fspath(nogpu.BUILD_BOX_PATH.relative_to("/etc/gideon")),
         os.fspath(AGE_IDENTITY_PATH.relative_to("/etc/gideon")),
         os.fspath(UNCHECKED_MATTERS_MARKER.relative_to("/etc/gideon")),
+        # Anchored, so a file of the same name deeper in the tree stays in the set.
+        f"/{ARCHIVE_CREDENTIAL[1]}",
     )
 
 
@@ -145,7 +151,7 @@ def inventory_roots(checkout: str) -> tuple[InventoryRoot, ...]:
     # The two derived-store roots are written under their containers' own ids;
     # OwnerMap carries those ids through, and older sets may predate the roots.
     return (
-        InventoryRoot("etc-gideon", "/etc/gideon", etc_gideon_exclusions(), RootKind.SNAPSHOT, True, False),
+        InventoryRoot(ARCHIVE_CREDENTIAL[0], "/etc/gideon", etc_gideon_exclusions(), RootKind.SNAPSHOT, True, False),
         InventoryRoot("checkout", checkout, CHECKOUT_EXCLUSIONS, RootKind.SNAPSHOT, False, False),
         InventoryRoot(REGISTRY_ROOT, "/data/registry", (), RootKind.SNAPSHOT, True, False),
         InventoryRoot(

@@ -15,6 +15,11 @@ from gideon.host.report import Problem
 from gideon.host.sysio import Host
 
 RENDERED_ROOT: Final[Path] = Path("/etc/gideon/rendered")
+LISTED_BOARDS: Final = frozenset({
+    "gideon-overview", "gideon-backup", "gideon-gpu", "gideon-retrieval",
+    "gideon-generation", "gideon-evaluation", "gideon-corpus", "gideon-retention",
+})
+WITHHELD_BOARDS: Final = frozenset({"gideon-logs"})
 _DASHBOARD_DIR: Final[PurePosixPath] = PurePosixPath("grafana/dashboards")
 _REMOTE_FIX: Final = "Check Grafana availability and the dashboard, then retry."
 _DOCUMENT_FIX: Final = "Correct the dashboard in Grafana, then retry."

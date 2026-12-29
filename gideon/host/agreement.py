@@ -2,7 +2,6 @@
 
 import json
 import math
-import re
 from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Final
@@ -15,10 +14,6 @@ from gideon.host.render.worker import (
     AGREEMENT_RECORD_NAME,
     AGREEMENT_TABLE,
     AGREEMENT_TASK,
-    RECORD_SUFFIX,
-    RESERVED_SUFFIXES,
-    SEGMENT_PATTERN,
-    SNAPSHOTS_ROOT,
     STAGE_TABLES,
     WORK_ROOT,
 )
@@ -29,7 +24,7 @@ COMMAND_PATH = "corpus install"
 _DISK_FULL_ERROR: Final[str] = "DiskFull"
 _COUNTS = (
     "documents", "gideon_pairs", "map_rows", "map_outside", "map_pairs",
-    "agreed", "gideon_only", "map_only_seen", "map_only_missed",
+    "agreed", "gideon_only", "map_picked", "map_only_seen", "map_only_missed",
 )
 
 
@@ -48,6 +43,7 @@ class AgreementRecord:
     map_pairs: int
     agreed: int
     gideon_only: int
+    map_picked: int
     map_only_seen: int
     map_only_missed: int
     seconds: float
@@ -76,27 +72,6 @@ class AgreementRead:
     reason: str | None
 
 
-def input_problem(value: object, command_path: str) -> Problem | None:
-    """Refuse one pinned input outside the one-segment path and digest grammars."""
-
-    if isinstance(value, dict) and set(value) == {"path", "sha256"}:
-        path, digest = value["path"], value["sha256"]
-        if (
-            isinstance(path, str)
-            and re.fullmatch(SEGMENT_PATTERN, path) is not None
-            and not path.endswith(RESERVED_SUFFIXES)
-            and isinstance(digest, str)
-            and staging.DIGEST_PATTERN.fullmatch(digest) is not None
-        ):
-            return None
-    return Problem(
-        "agreement input is invalid",
-        "Give one map input with a one-segment path without a reserved suffix "
-        "and a 64-character lowercase sha256, then run "
-        f"{report.command(command_path)} again.",
-    )
-
-
 def defer_agreement(
     host: Host, rendered_dir: PathLike, *, label: str, snapshot: str,
     court: str, input: dict[str, str], pipeline: str, command_path: str = COMMAND_PATH,
@@ -107,7 +82,7 @@ def defer_agreement(
         staging.label_problem(label, command_path, subject="agreement"),
         staging.snapshot_problem(snapshot, command_path, subject="agreement"),
         caselaw.court_problem(court, command_path, subject="agreement"),
-        input_problem(input, command_path),
+        staging.input_problem(input, command_path, subject="agreement", kind="map"),
         caselaw.pipeline_problem(pipeline, command_path, subject="agreement"),
     ):
         if problem is not None:
@@ -122,11 +97,16 @@ def defer_agreement(
 def _record_from_json(
     value: object, label: str, snapshot: str, court: str,
 ) -> AgreementRecord | None:
-    if not isinstance(value, dict) or set(value) != {field.name for field in fields(AgreementRecord)}:
+    if not isinstance(value, dict) or type(value.get("schema")) is not int:
+        return None
+    if value["schema"] == 1 and "map_picked" not in value:
+        value = {**value, "map_picked": 0}
+    elif value["schema"] != 2:
+        return None
+    if set(value) != {field.name for field in fields(AgreementRecord)}:
         return None
     if (
-        type(value["schema"]) is not int or value["schema"] != 1
-        or value["label"] != label or value["snapshot"] != snapshot
+        value["label"] != label or value["snapshot"] != snapshot
         or value["court"] != court
         or type(value["job"]) is not int or value["job"] < 1
         or any(type(value[name]) is not int or value[name] < 0 for name in _COUNTS)
@@ -139,7 +119,7 @@ def _record_from_json(
         value["agreed"] > value["gideon_pairs"]
         or value["agreed"] > value["map_pairs"]
         or value["gideon_only"] != value["gideon_pairs"] - value["agreed"]
-        or value["map_only_seen"] + value["map_only_missed"]
+        or value["map_only_seen"] + value["map_only_missed"] + value["map_picked"]
         != value["map_pairs"] - value["agreed"]
         or value["map_outside"] > value["map_rows"]
     ):
@@ -181,11 +161,7 @@ def _failure_problem(
 ) -> Problem:
     install = report.command(command_path)
     if reason in {"missing-input", "input-mismatch"}:
-        return Problem(
-            f"agreement {AGREEMENT_TABLE} input is {reason}",
-            f"Remove the {AGREEMENT_TABLE} snapshot file and its {RECORD_SUFFIX} record "
-            f"under {SNAPSHOTS_ROOT / snapshot}/, then run {install} again.",
-        )
+        return caselaw.map_input_failure("agreement", reason, snapshot, command_path)
     if reason in {"missing-stage", "stage-mismatch"}:
         return Problem(f"agreement stage is {reason}", f"Remove {work_dir}, then run {install} again.")
     if reason == "malformed":

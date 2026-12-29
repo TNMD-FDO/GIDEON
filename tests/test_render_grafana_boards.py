@@ -2738,6 +2738,7 @@ class TurnBoards(unittest.TestCase):
                 self.assertEqual(defaults["unit"], "s")
                 bound_seconds = bounds[series]
                 self.assertEqual(defaults["custom"]["thresholdsStyle"], {"mode": "line"})
+                self.assertIn(f"{bound_seconds}-second line", panel["description"])
                 self.assertEqual(defaults["custom"]["axisSoftMax"], 1.25 * bound_seconds)
                 self.assertEqual(defaults["thresholds"], {
                     "mode": "absolute",

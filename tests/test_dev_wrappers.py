@@ -1,5 +1,6 @@
 """Run fixed wrappers with recording tools and throwaway release trees."""
 
+import argparse
 import hashlib
 import inspect
 import itertools
@@ -46,7 +47,7 @@ from test_boxstate import (
     sudo_start,
 )
 from test_evaluation_set import _case, _write
-from test_harnesswrap import FORMS, RELEASE_INSTRUCTION
+from test_harnesswrap import FORMS, RELEASE_INSTRUCTION, browser_tree
 from test_siblingtree import (
     HARNESS_FORMS,
     PROGRAM_REFUSALS,
@@ -147,6 +148,10 @@ class WrapperTests(unittest.TestCase):
             "print(json.dumps(dict(args=sys.argv[1:], cwd=os.getcwd(), env=dict(os.environ), "
             "stdin=sys.stdin.read(), bytecode=sys.dont_write_bytecode, user_site=site.ENABLE_USER_SITE)))\n"
         )
+        (self.copy / "tools/panel").mkdir(parents=True)
+        (self.copy / "tools/panel/__init__.py").write_text("")
+        for entry in ("packets.py", "intake.py"):
+            shutil.copyfile(self.copy / "gideon/__main__.py", self.copy / "tools/panel" / entry)
         (self.copy / "tools/turns").mkdir(parents=True)
         (self.copy / "tools/__init__.py").write_text("")
         (self.copy / "tools/turns/__init__.py").write_text("")
@@ -185,7 +190,7 @@ class WrapperTests(unittest.TestCase):
         self.wrapper = self.root / "wrapper"
         self.specs: dict[str, wrappers.WrapperSpec] = {spec.grammar: spec for spec in wrappers.WRAPPERS}
         services, units = logs.source_names()
-        self.scheduled = tuple(name for name, files in units.items() if any(file.endswith(".timer") for file in files))
+        self.scheduled = tuple(wrappers._LISTED_JOBS)
         self.service = next(name for name in services if name not in self.scheduled)
         self.unit_file = units[self.scheduled[0]][0]
         self.valid = {"tables-read": (), "window-show": (), "logs": (self.scheduled[0],), "locks": (),
@@ -202,6 +207,8 @@ class WrapperTests(unittest.TestCase):
                       "nightly-stop": ("--until", TIMER_UNTIL.strftime("%Y-%m-%d %H:%M")), "nightly-start": (),
                       "acceptance": ACCEPTANCE_STARTS[0]}
         self.valid.update({verb: form[0] for verb, form in FORMS.items()})
+        self.valid["boards"] = ("gideon-overview",)
+        self.valid["turns-browser"] = ("--case", "example")
         self.lock_paths = tuple(str(self.root / f"example-{index}.lock") for index in range(len(wrappers.LOCK_PATHS)))
         self.journal_log = self.root / "journal-called"
         self.systemctl_log = self.root / "systemctl-called"
@@ -238,7 +245,7 @@ class WrapperTests(unittest.TestCase):
             self.wrapper.write_text(wrappers.locks_text(spec, paths=self.lock_paths))
             argv = lock_argv(self.wrapper, uid, *arguments)
         elif spec.grammar in harnesswrap.VERBS:
-            self.write_harness(spec, uid=os.getuid() if uid == "0" else os.getuid() + 1)
+            self.write_harness(spec, python=str(self.python_tool), uid=os.getuid() if uid == "0" else os.getuid() + 1)
             argv = [sys.executable, "-I", str(self.wrapper), *arguments]
         elif spec.grammar.startswith("ci-") or spec.grammar in {"acceptance", "rendered"}:
             self.wrapper.write_text(wrappers.wrapper_text(spec))
@@ -286,7 +293,56 @@ class WrapperTests(unittest.TestCase):
         self.assertTrue(source.endswith(ending))
         self.wrapper.write_text(source.removesuffix(ending) +
             f"raise SystemExit(main({spec.grammar!r}, sys.argv[1:], release_copy=Path({str(self.current)!r}), "
+            f"browser_current=Path({str(self.root / 'browser/current')!r}), "
             f"python={python!r}, root={os.getuid()}, geteuid=lambda: {uid}))\n")
+
+    def test_boards_wrapper_runs_the_checked_copy_and_refuses_changed_bytes(self) -> None:
+        spec = self.specs["boards"]
+        entry = self.copy / harnesswrap.VERBS["boards"].entrypoint
+        entry.parent.mkdir(mode=0o755)
+        entry.parent.chmod(0o755)
+        (entry.parent / "__init__.py").write_text("")
+        shutil.copyfile(self.copy / "gideon/__main__.py", entry)
+        entry.chmod(0o644)
+        directory = browser_tree(self.copy, self.root / "browser/current")
+        uid = "gideon-overview"
+        result = self.invoke(spec, "--width", "999", uid)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        document = json.loads(result.stdout)
+        self.assertEqual(document["args"], ["--images", "--width", "999", uid])
+        self.assertEqual(document["stdin"], "")
+        self.assertEqual(document["cwd"], str(self.copy))
+        self.assertEqual(document["env"], {
+            **harnesswrap.CHILD_ENV,
+            "PYTHONPATH": str(directory / "packages"),
+            "PLAYWRIGHT_BROWSERS_PATH": str(directory / "browsers"),
+            "PLAYWRIGHT_NODEJS_PATH": str(harnesswrap.LAUNCHER),
+        })
+        (directory / "packages/sample.py").write_bytes(b"change")
+        result = self.invoke(spec, uid)
+        self.assertEqual((result.returncode, result.stdout), (2, ""))
+        self.assertIn("--only browser-env", result.stderr)
+
+    def test_turns_browser_wrapper_runs_by_path_with_stdin_and_the_verified_environment(self) -> None:
+        directory = browser_tree(self.copy, self.root / "browser/current")
+        spec = self.specs["turns-browser"]
+        words = ("--case", "one", "--case", "two", "--repeat", "12", "--beside", "--trust-ca")
+        result = self.invoke(spec, *words)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        document = json.loads(result.stdout)
+        self.assertEqual(document["args"], ["--browser", "--images", *words, "-"])
+        self.assertEqual(document["stdin"], "fictitious input\n")
+        self.assertEqual(document["cwd"], str(self.copy))
+        self.assertEqual(document["env"], {
+            **harnesswrap.CHILD_ENV, "PYTHONPATH": str(directory / "packages"),
+            "PLAYWRIGHT_BROWSERS_PATH": str(directory / "browsers"),
+            "PLAYWRIGHT_NODEJS_PATH": str(harnesswrap.LAUNCHER),
+        })
+        self.assertFalse(self.planted.exists())
+        for flag in ("--out", "--stack", "--answers", "--stream", "--service", "--model",
+                     "--concurrent", "--unfiltered", "/example/private"):
+            with self.subTest(flag=flag):
+                self.assert_refused(spec, self.invoke(spec, flag), "arguments")
 
     def test_harness_texts_run_from_the_copy(self) -> None:
         for verb, (words, expected, passes) in FORMS.items():
@@ -298,6 +354,9 @@ class WrapperTests(unittest.TestCase):
                 result = self.invoke(spec, *words)
                 self.assertEqual((result.returncode, result.stderr), (0, ""))
                 document = json.loads(result.stdout)
+                self.assertTrue(self.python_log.exists())
+                grammar = harnesswrap.VERBS[verb]
+                self.assertEqual(spec.passes_stdin, grammar.passes_stdin or bool(grammar.stdin_flags))
                 self.assertEqual(document["args"], list(expected[1:]))
                 self.assertEqual(document["cwd"], str(self.copy))
                 self.assertEqual(document["env"], harnesswrap.CHILD_ENV)
@@ -305,6 +364,27 @@ class WrapperTests(unittest.TestCase):
                 self.assertTrue(document["bytecode"])
                 self.assertFalse(document["user_site"])
                 self.assertFalse(self.planted.exists())
+
+    def test_home_wrapper_refusals_precede_every_tool(self) -> None:
+        for verb in ("eval-cross-judge", "panel-packets", "panel-intake"):
+            spec = self.specs[verb]
+            words = self.valid[verb]
+            cases = [
+                *(words[:index] + ("/example/private",) + words[index + 1:] for index in range(len(words) + 1)),
+                *(words + (flag, "fictional") for flag in ("--kept", "--out", "--first")),
+                (f"{words[0]}={words[1]}", *words[2:]), (*words, *words[:2]), (*words, "fictional"),
+            ]
+            if verb == "eval-cross-judge":
+                cases.extend(("--judge", value) for value in (
+                    "owner", "owner/name/extra", "/name", "owner/", "../name", "owner/..",
+                ))
+            if words[0] == "--run":
+                cases.extend(("--run", value) for value in (words[1].upper(), "part/" + words[1], words[1][:-1]))
+            for arguments in cases:
+                with self.subTest(verb=verb, arguments=arguments):
+                    result = self.invoke(spec, *arguments)
+                    self.assert_refused(spec, result, "arguments")
+                    self.assertEqual(len(result.stderr.splitlines()), 1)
 
     def test_eval_wrappers_check_the_instruction_by_path(self) -> None:
         spec = self.specs["eval-run"]
@@ -588,10 +668,48 @@ class WrapperTests(unittest.TestCase):
         spec = self.specs["window-show"]
         self.assert_refused(spec, self.invoke(spec, "--note", "--note"), "arguments")
 
+    def assert_jobs_cover_timers(self) -> None:
+        _, units = logs.source_names()
+        timers = {name for name, files in units.items() if any(file.endswith(".timer") for file in files)}
+        self.assertSetEqual(set(wrappers._LISTED_JOBS).union(wrappers._COUNTED_JOBS), timers)
+
+    def test_listed_and_counted_jobs_partition_rendered_timers(self) -> None:
+        self.assert_jobs_cover_timers()
+        self.assertTrue(set(wrappers._LISTED_JOBS).isdisjoint(wrappers._COUNTED_JOBS))
+        for name, statement in wrappers._LISTED_JOBS.items():
+            self.assertTrue(statement.strip(), name)
+        pattern = "|".join(map(shlex.quote, wrappers._LISTED_JOBS))
+        self.assertIn(f'case "$1" in {pattern}) ;;', wrappers.wrapper_text(self.specs["logs"]))
+
+    def test_timer_coverage_detects_missing_and_retired_jobs(self) -> None:
+        with patch.dict(wrappers._LISTED_JOBS):
+            del wrappers._LISTED_JOBS[self.scheduled[0]]
+            with self.assertRaises(AssertionError):
+                self.assert_jobs_cover_timers()
+            spec = self.specs["logs"]
+            self.assert_refused(spec, self.invoke(spec, self.scheduled[0]), "arguments")
+        with patch.dict(wrappers._LISTED_JOBS, {"fixture-retired": "Counts alone."}), self.assertRaises(AssertionError):
+            self.assert_jobs_cover_timers()
+
+    def test_logs_redirects_counted_jobs_before_running_the_copy(self) -> None:
+        spec = self.specs["logs"]
+        counts = self.specs["log-counts"]
+        fix = f"Fix: Run sudo {wrappers.WRAPPER_HOME / counts.name} NAME [NAME ...] --since TIME."
+        for job in wrappers._COUNTED_JOBS:
+            for arguments in ((job,), (self.scheduled[0], job), (job, self.scheduled[0]),
+                              (job, "--since", COUNT_SINCE, "--grep", "fixture-private")):
+                with self.subTest(arguments=arguments):
+                    result = self.invoke(spec, *arguments)
+                    self.assert_refused(spec, result, "a requested job")
+                    self.assertEqual(result.stderr, wrappers._COUNTED_REFUSAL + "\n")
+                    self.assertTrue(result.stderr.rstrip().endswith(fix))
+                    self.assertNotIn(job, result.stderr)
+            self.assert_product_call(spec, job, "--since", COUNT_SINCE, "--stack", "ci")
+
     def test_logs_refuses_invalid_names_and_flags(self) -> None:
         spec = self.specs["logs"]
         name = self.scheduled[0]
-        for arguments in ((), (self.service,), ("registry",), ("docker-user",), (self.unit_file,),
+        for arguments in ((), (self.service,), ("registry",), ("docker-user",), (self.unit_file,), (name[:-1],), (name + "*",),
                           (name, "--follow"), (name, "--stack", "drill"), (name, "--stack=ci"),
                           (name, "--stack=ci", "example"), ("--since", "example", name),
                           (name, "--since"), (name, "--grep", ""), (name, "--grep", "-example"),
@@ -612,7 +730,7 @@ class WrapperTests(unittest.TestCase):
 
     def test_logs_reads_scheduled_names_when_built_and_quotes_case_patterns(self) -> None:
         spec = self.specs["logs"]
-        with patch.object(logs, "source_names", return_value=((), {"example*": ("example.timer",)})):
+        with patch.dict(wrappers._LISTED_JOBS, {"example*": "Fixture counts."}):
             self.assert_product_call(spec, "example*")
             self.assert_refused(spec, self.invoke(spec, "example-other"), "arguments")
 
@@ -671,6 +789,7 @@ class WrapperTests(unittest.TestCase):
             for item in wrappers.WRAPPERS if item.command or item.grammar.startswith("ci-")
         }
         wrapper_runs["gideon-dev-turns"] = ("-m", "tools.turns")
+        wrapper_runs["gideon-dev-turns-browser"] = ("-m", "tools.turns", "--browser", "--images")
         facts = {"wrapper_runs": wrapper_runs}
         text = wrappers.wrapper_text(spec)
         self.assertEqual(text, "#!/usr/bin/python3 -I\n" + wrappers._HEADER
@@ -737,8 +856,15 @@ class WrapperTests(unittest.TestCase):
 
     def test_log_counts_uses_production_service_facts_and_isolated_program(self) -> None:
         spec = self.specs["log-counts"]
-        services, _ = logs.source_names()
-        facts = {"service_containers": {name: container_name(name) for name in services}}
+        services, units = logs.source_names()
+        options = argparse.Namespace(since=None, grep=None, follow=False)
+        prefix = logs._journal_argv((), options)
+        job_matches = {}
+        for job in wrappers._COUNTED_JOBS:
+            groups = [group for unit in units[job] for group in logs._unit_match_groups(unit)]
+            job_matches[job] = tuple(logs._journal_argv(groups, options)[len(prefix):])
+        facts = {"service_containers": {name: container_name(name) for name in services}, "job_matches": job_matches}
+        self.assertEqual(wrappers._boxstate_facts(spec.grammar), facts)
         self.assertEqual(wrappers.wrapper_text(spec), "#!/usr/bin/python3 -I\n" + wrappers._HEADER
                          + Path(boxstate.__file__).read_text().rstrip()
                          + f"\nraise SystemExit(main({spec.grammar!r}, sys.argv[1:], {facts!r}))\n")
@@ -958,6 +1084,11 @@ class SiblingHarnessWrapper(_SiblingFixture):
 
     def test_wrapper_by_path_runs_the_installed_harness_over_the_copy(self) -> None:
         self.assert_wrapper_run("turns", self.words)
+
+    def test_eval_run_by_path_forwards_bare_keep(self) -> None:
+        self.bind_wrapper("eval-run")
+        words, = (words for verb, words, _ in HARNESS_FORMS if verb == "eval-run" and "--keep" in words)
+        self.assert_wrapper_run("eval-run", words)
 
     def test_program_wrapper_by_path_forwards_each_service_and_its_input(self) -> None:
         self.bind_wrapper("program")

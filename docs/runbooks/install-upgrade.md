@@ -367,7 +367,7 @@ A failed `roots-wall` row at provision or preflight means the mode bits grant ot
 
 As the CSA, run `sudo find <directory> -perm /o=rwx` on the server for each named directory. Keep the results there. Compare them with the permitted entries in `gideon/host/steps/rootswall.py`. Leave other projects' trees alone. Remove unneeded entries or clear the excess permissions on the affected entries alone. Restore root's access where inspection failed.
 
-Wait for an acceptance run to end before clearing any leftover directory. For a restore, follow [docs/runbooks/backup-restore.md §4](backup-restore.md#4-restoring). Recheck with `gideon host provision --only roots-wall` and repeat the command that stopped.
+An acceptance run's directory is closed to other accounts, so an open directory under `/data/acceptance` is one an older release left. Remove it once no acceptance run is using it. For a restore, follow [docs/runbooks/backup-restore.md §4](backup-restore.md#4-restoring). Recheck with `gideon host provision --only roots-wall` and repeat the command that stopped.
 
 If the upgrade stopped at `provision`, the old stack still runs, the checkout is at the new tag, and earlier steps may have changed the host. Correct the row and re-run `gideon upgrade <tag>`, or run `gideon upgrade --rollback` to move the checkout back. Rolling back the checkout leaves earlier host changes in place.
 

@@ -1,5 +1,6 @@
 """The upstream serving engine client and the pool limits shared by the API's clients."""
 
+import json
 import logging
 from copy import copy
 from dataclasses import dataclass
@@ -9,6 +10,7 @@ import httpx
 
 from gideon import guardrail
 
+from .contextwindow import is_window_refusal
 from .priority import apply_priority
 from .settings import Settings
 
@@ -18,6 +20,8 @@ _UPSTREAM_LOG = logging.getLogger("gideon.api.upstream")
 UPSTREAM_CONNECT_TIMEOUT_SECONDS: Final[float] = 2.0
 # exempt: upstream read bound kept below the frontend's ten-second model-list timeout.
 UPSTREAM_READ_TIMEOUT_SECONDS: Final[float] = 5.0
+# exempt: rendering a full window can occupy the tokenizer thread for several seconds.
+UPSTREAM_COUNT_READ_TIMEOUT_SECONDS: Final[float] = 60.0
 # exempt: completion read bound from the host's FRONTEND_TURN_TIMEOUT_SECONDS and the discovery ruling.
 UPSTREAM_COMPLETION_READ_TIMEOUT_SECONDS: Final[float] = 600.0
 
@@ -52,6 +56,22 @@ class UpstreamResponse:
     content_type: str | None
 
 
+@dataclass(frozen=True, slots=True)
+class TokenCount:
+    """A measured prompt and window, a ceiling refusal, or an unavailable count."""
+
+    count: int | None = None
+    window: int | None = None
+    over: bool = False
+
+
+@dataclass(slots=True)
+class _Window:
+    """Source-bound copies share the last window learned from the engine."""
+
+    value: int | None = None
+
+
 class EngineClient:
     """Call the engine's OpenAI-compatible API under its ``/v1`` base URL."""
 
@@ -67,6 +87,7 @@ class EngineClient:
             trust_env=False,
         )
         self._engine_url = settings.engine_url
+        self._window = _Window()
         self._source = guardrail.USER_SOURCE
         self._owns_client = True
 
@@ -77,6 +98,43 @@ class EngineClient:
         bound._source = source
         bound._owns_client = False
         return bound
+
+    @property
+    def window(self) -> int | None:
+        """Return the most recent measured window, initially unknown."""
+
+        return self._window.value
+
+    async def count(self, body: bytes) -> TokenCount:
+        """Measure the addressed prompt and retain the window from a complete reply."""
+
+        try:
+            response = await self._client.post(
+                f"{self._engine_url.removesuffix('/v1')}/tokenize",
+                content=body,
+                headers={"content-type": "application/json"},
+                timeout=_bounds(UPSTREAM_COUNT_READ_TIMEOUT_SECONDS),
+            )
+        except httpx.RequestError as exc:
+            _UPSTREAM_LOG.warning("upstream count failed: %s", type(exc).__name__)
+            return TokenCount()
+
+        if is_window_refusal(response.status_code, response.content):
+            return TokenCount(over=True)
+        if response.status_code == 200:
+            try:
+                reply = json.loads(response.content)
+            except (ValueError, RecursionError) as exc:
+                _UPSTREAM_LOG.warning("upstream count failed: %s", type(exc).__name__)
+                return TokenCount()
+            if isinstance(reply, dict):
+                count = reply.get("count")
+                window = reply.get("max_model_len")
+                if type(count) is int and type(window) is int and count >= 0 and window > 0:
+                    self._window.value = window
+                    return TokenCount(count, window)
+        _UPSTREAM_LOG.warning("upstream count failed: %s", response.status_code)
+        return TokenCount()
 
     async def list_models(self) -> UpstreamResponse | None:
         """Return the engine response, or ``None`` for a transport failure."""

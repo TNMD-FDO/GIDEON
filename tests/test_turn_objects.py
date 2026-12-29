@@ -30,7 +30,7 @@ from gideon.casecite.found import CaseCiteExtraction, CaseCiteFacts, FoundCitati
 from gideon.extraction import OBJECT_TYPES, ExactObject, contract, extract
 from gideon.extraction.grammar import registry_types
 from gideon.extraction.scoring import active_cases
-from gideon.turn import details, freeform, history, objects
+from gideon.turn import casenames, details, freeform, history, objects
 from gideon.turn.citation import CanonicalSpan
 from gideon.turn.kinds import read_user_details
 from gideon.turn.states import State, TurnFailure
@@ -213,6 +213,120 @@ class CaptionObjects(unittest.TestCase):
         leg = objects.object_leg(obj.exact, obj.indexed_spelling, message)
         self.assertFalse(name in repr(completed))
         self.assertFalse(name in repr(leg))
+
+
+class CaseNameObjects(unittest.TestCase):
+    """The typed names are guarded by extraction and become matched captions."""
+
+    def test_full_and_short_cite_name_spans_drop_only_their_occurrences(self) -> None:
+        name = "Velquill v. Dusklark"
+        reporter = "999 Fict. 101"
+        full = f"{name}, {reporter} (2034)"
+        short = f"{name}, 999 Fict. at 104"
+        message = f"review {full}; compare {short}; about {name}."
+        full_start, short_start = message.index(full), message.index(short)
+        cite_start = message.index(reporter)
+        cite = objects.TurnObject(
+            0, ExactObject("case_cite", cite_start, cite_start + len(reporter), reporter), None,
+        )
+        extraction = objects.TurnExtraction(
+            (cite,), ((full_start, full_start + len(full)), (short_start, short_start + len(short))),
+        )
+
+        kept, = objects.case_names_for_search(message, extraction)
+        occurrence, = kept.occurrences
+        form, = occurrence.forms
+        start = message.rindex(name)
+        self.assertEqual((form.start, form.end), (start, start + len(name)))
+        self.assertEqual(message[form.start:form.end], name)
+        self.assertEqual(objects.case_names_for_search(
+            message, replace(extraction, name_spans=(*extraction.name_spans, (start, form.end))),
+        ), ())
+
+    def test_a_cite_name_span_overlapping_only_the_longer_form_drops_both_forms(self) -> None:
+        opening = "In"
+        message = f"{opening} Cloudthistle v. Frostplume held."
+        name, = objects.case_names_for_search(message, objects.TurnExtraction((), ()))
+        occurrence, = name.occurrences
+        longer, shorter = occurrence.forms
+        self.assertEqual(longer.start, 0)
+        self.assertEqual(shorter.start, len(opening) + 1)
+        extraction = objects.TurnExtraction((), ((0, len(opening)),))
+        self.assertEqual(objects.case_names_for_search(message, extraction), ())
+
+    def test_an_extracted_object_blocks_the_name_but_a_plan_caption_does_not(self) -> None:
+        rule = "Rule 999"
+        name = f"Velquill {rule} Board v. Dusklark"
+        message = f"review {name}."
+        start = message.index(rule)
+        extracted = objects.TurnObject(0, ExactObject("bare_rule", start, start + len(rule), rule), None)
+        self.assertEqual(objects.case_names_for_search(message, objects.TurnExtraction((extracted,), ())), ())
+
+        captions = objects.add_captions(message, ("Velquill",), objects.TurnExtraction((), ()))
+        self.assertEqual(len(captions), 1)
+        self.assertEqual(
+            objects.case_names_for_search(message, objects.TurnExtraction(captions, ())),
+            casenames.read_names(message),
+        )
+        other = replace(captions[0], exact=replace(captions[0].exact, pattern_id=casenames.CASE_NAME_PATTERN_ID))
+        self.assertEqual(objects.case_names_for_search(message, objects.TurnExtraction((other,), ())), ())
+
+    def test_each_standing_form_replaces_overlapping_plan_captions_and_preserves_other_objects(self) -> None:
+        name = "Velquill v. Dusklark"
+        reporter = "999 Fict. 101"
+        lone_name = "Frostplume"
+        message = f"In {name} held; see {reporter}. In {name} held; also {lone_name}."
+        cite_start = message.index(reporter)
+        facts = CaseCiteFacts(reporter="Fict.")
+        cite = objects.TurnObject(
+            0, ExactObject("case_cite", cite_start, cite_start + len(reporter), reporter), reporter, facts,
+        )
+        extraction = objects.TurnExtraction((cite,), ())
+        planned = objects.add_captions(message, ("Velquill", lone_name), extraction)
+        name_read, = objects.case_names_for_search(message, replace(extraction, objects=planned))
+        first, second = name_read.occurrences
+        _, shorter = first.forms
+        _, second_form = second.forms
+        case_ids = (101002, 101001)
+        completed = objects.add_case_names(message, ((shorter, case_ids), (second_form, case_ids)), planned)
+
+        first_start, second_start = message.index(name), message.rindex(name)
+        expected_captions = tuple(
+            objects.TurnObject(index, ExactObject(
+                "caption", start, start + len(name), name, pattern_id=casenames.CASE_NAME_PATTERN_ID,
+            ), None, case_ids=case_ids)
+            for index, start in ((0, first_start), (2, second_start))
+        )
+        self.assertEqual(completed, (expected_captions[0], replace(cite, index=1), expected_captions[1], planned[-1]))
+        self.assertIs(completed[1].case_cite_facts, facts)
+        for obj in completed:
+            self.assertNotIn("case_ids", repr(obj))
+            self.assertNotIn(name, repr(obj))
+
+    def test_invalid_standing_span_refuses(self) -> None:
+        message = "review Velquill v. Dusklark."
+        name, = casenames.read_names(message)
+        form, = name.occurrences[0].forms
+        with self.assertRaises(TurnFailure) as caught:
+            objects.add_case_names(message, ((replace(form, end=len(message) + 1), (101001,)),), ())
+        self.assertEqual((caught.exception.state, caught.exception.word), (State.EXTRACTION_FAILED, "extraction"))
+
+    def test_matched_case_leg_has_one_term_per_case_in_ascending_order(self) -> None:
+        name = "Velquill v. Dusklark"
+        message = f"review {name}."
+        start = message.index(name)
+        caption = ExactObject("caption", start, start + len(name), name, pattern_id=casenames.CASE_NAME_PATTERN_ID)
+        case_ids = (101002, 99999)
+        obj = objects.TurnObject(0, caption, None, case_ids=case_ids)
+        self.assertEqual(objects.object_leg(obj.exact, obj.indexed_spelling, message, case_ids=obj.case_ids), tuple(
+            objects.ObjectSearch("matched", "cluster_id", "term", (str(case_id),)) for case_id in sorted(case_ids)
+        ))
+        plan_caption = replace(caption, pattern_id=objects.CAPTION_PATTERN_ID)
+        planned = objects.TurnObject(0, plan_caption, None)
+        self.assertEqual(planned.case_ids, ())
+        self.assertEqual(objects.object_leg(planned.exact, planned.indexed_spelling, message, case_ids=planned.case_ids), (
+            objects.ObjectSearch("matched", "caption", "phrase", (name,)),
+        ))
 
 
 class Loader(unittest.TestCase):

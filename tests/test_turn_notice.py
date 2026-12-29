@@ -10,7 +10,7 @@ from typing import Literal, cast, get_args
 
 from test_host_import_boundary import absolute_targets
 
-from gideon.turn import notice
+from gideon.turn import attachments, notice
 from gideon.turn.hold import CHECKS
 from gideon.turn.scope import SearchedCorpus
 
@@ -118,6 +118,13 @@ def assert_no_green_state(case: unittest.TestCase, text: str) -> None:
 
 
 class TurnNotice(unittest.TestCase):
+    def test_form_request_notice_names_the_character_limit_and_both_fixes(self) -> None:
+        self.assertEqual(notice.FORM_REQUEST_TOO_LONG, (
+            f"The requested change is too long. Shorten it to {notice.FORM_REQUEST_LIMIT} characters, "
+            "or send it as a new message."
+        ))
+        self._assert_notice_constraints(notice.FORM_REQUEST_TOO_LONG)
+
     def test_unnamed_matter_document_label(self) -> None:
         self.assertEqual(notice.MATTER_DOCUMENT, "Matter document")
         self._assert_notice_constraints(notice.MATTER_DOCUMENT)
@@ -162,6 +169,8 @@ class TurnNotice(unittest.TestCase):
         labels = ("corpus-2099-09-30", "corpus-2099-09-20")
         footer = (
             "Quotes and pincites verified against GIDEON's corpus text (corpus-2099-09-30, corpus-2099-09-20). "
+            "GIDEON does not check whether a source supports the proposition it is cited for, "
+            "whether a passage states the court's holding, or whether contrary authority exists. "
             "Treatment signals come from explicit negative language in GIDEON's own corpus and detect nothing else — "
             "not point-specific overruling, statutory abrogation, implicit overruling, or anything decided after the snapshot. "
             "GIDEON is not a citator. Validate every authority in Westlaw or Lexis before filing or client reliance."
@@ -210,6 +219,39 @@ class TurnNotice(unittest.TestCase):
                     corpus, labels, checked_text=checked, cited_text=cited,
                     support_level=support_level, closing_sentence=choice, refusal=refusal, overflow=overflow,
                 ), (notice.ClosingPart("refusal", refusal), *parts))
+
+    def test_footer_is_one_paragraph_with_the_limits_second(self) -> None:
+        parts = notice.closing_parts(
+            SearchedCorpus(("Western Court of Example",), "2099-09-07"), ("corpus-2099-09-30",),
+            checked_text=True, cited_text=True, support_level="ok",
+        )
+        footer = next(part.text for part in parts if part.kind == "footer")
+        self.assertEqual(footer.splitlines(), [footer])
+        self.assertEqual(
+            footer.split(". ")[1],
+            "GIDEON does not check whether a source supports the proposition it is cited for, "
+            "whether a passage states the court's holding, or whether contrary authority exists",
+        )
+
+    def test_current_and_retired_footer_patterns_are_distinct(self) -> None:
+        for labels in (("corpus-2099-09-30",), ("corpus-2099-09-30", "corpus-2099-09-20")):
+            with self.subTest(labels=labels):
+                parts = notice.closing_parts(
+                    SearchedCorpus(("Western Court of Example",), "2099-09-07"), labels,
+                    checked_text=True, cited_text=True, support_level="ok",
+                )
+                current = next(part.text for part in parts if part.kind == "footer")
+                retired = (
+                    f"Quotes and pincites verified against GIDEON's corpus text ({', '.join(labels)}). "
+                    "Treatment signals come from explicit negative language in GIDEON's own corpus and detect nothing else — "
+                    "not point-specific overruling, statutory abrogation, implicit overruling, or anything decided after the snapshot. "
+                    "GIDEON is not a citator. Validate every authority in Westlaw or Lexis before filing or client reliance."
+                )
+                self.assertIsNotNone(re.fullmatch(notice.FOOTER_PATTERN, current))
+                self.assertIsNone(re.fullmatch(notice.FOOTER_PATTERN, retired))
+                self.assertIsNotNone(re.fullmatch(notice.RETIRED_FOOTER_PATTERN, retired))
+                self.assertIsNone(re.fullmatch(notice.RETIRED_FOOTER_PATTERN, current))
+                self.assertIsNone(re.fullmatch(notice.FIXED_PARAGRAPH_PATTERN, retired))
 
     def test_uncited_answer_keeps_refusal_removals_and_overflow_at_thin_support(self) -> None:
         parts = notice.closing_parts(
@@ -421,13 +463,36 @@ class TurnNotice(unittest.TestCase):
         self.assertEqual(part, notice.ClosingPart("removals", f"Legal removed {len(reasons)} of its own sentences: {entries}.", counts))
         self._assert_notice_constraints(part.text)
 
+    def test_attachment_notice_groups_the_three_unreadable_outcomes_and_skips_zero_counts(self) -> None:
+        for counts in (attachments.Counts(), attachments.Counts(named=2, searched=2)):
+            self.assertIsNone(notice.attachment_part(counts))
+        for counts, text in (
+            (attachments.Counts(named=1, preparing=1),
+             "1 attached file is still being prepared and was not searched for this answer. Ask again in a moment."),
+            (attachments.Counts(named=1, unconfirmed=1), "1 attached file could not be read and was not searched."),
+            (attachments.Counts(named=1, failed=1), "1 attached file could not be read and was not searched."),
+            (attachments.Counts(named=1, unmapped=1), "1 attached file could not be read and was not searched."),
+            (attachments.Counts(named=1, no_room=1),
+             "1 attached file was not searched because GIDEON has no room for more files right now. Ask your CSA to free room."),
+            (attachments.Counts(named=9, searched=2, preparing=2, unconfirmed=1, failed=1, unmapped=1, no_room=2),
+             "2 attached files are still being prepared and were not searched for this answer. Ask again in a moment. "
+             "3 attached files could not be read and were not searched. "
+             "2 attached files were not searched because GIDEON has no room for more files right now. Ask your CSA to free room."),
+        ):
+            with self.subTest(counts=counts):
+                self.assertEqual(notice.attachment_part(counts), notice.ClosingPart("attachments", text))
+                self._assert_notice_constraints(text)
+
     def test_cut_short_line_and_all_parts_in_order(self) -> None:
         corpus = SearchedCorpus(("Western Court of Example",), "2099-09-07")
         parts = notice.closing_parts(
             corpus, ("corpus-2099-09-30",), checked_text=True, cited_text=True, support_level="thin",
             refusal="Fictitious refusal.", truncated=True, removal_reasons=("source_not_found",),
+            attachments=notice.attachment_part(attachments.Counts(named=1, failed=1)),
         )
-        self.assertEqual(tuple(part.kind for part in parts), ("refusal", "thin_support", "cut_short", "removals", "reach", "footer"))
+        self.assertEqual(tuple(part.kind for part in parts), (
+            "refusal", "thin_support", "cut_short", "removals", "attachments", "reach", "footer",
+        ))
         text = parts[2].text
         self.assertEqual(text, "This answer reached Legal's length limit and was cut short. A narrower question may get a complete answer.")
         self._assert_notice_constraints(text)

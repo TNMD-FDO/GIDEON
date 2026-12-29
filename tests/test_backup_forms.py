@@ -5,6 +5,7 @@ import contextlib
 import io
 import os
 from dataclasses import asdict, replace
+from datetime import timedelta
 
 import test_backup
 import test_backup_push
@@ -26,6 +27,7 @@ from gideon.host import (
     backup,
     backuproots,
     backupset,
+    cas,
     derivedstores,
     drill,
     install,
@@ -127,6 +129,7 @@ class BackupForms(test_restore.RenderedRestoreCase):
             ("drill read", drill._read_fix, "Run sudo python3 -m gideon backup run, then retry."),
             ("physical", backuproots._physical_fix, "The fetched or restored tree does not match its manifest; re-run sudo python3 -m gideon backup push --verify-all on the source box, then retry restore."),
             ("store root", backuproots._store_root_fix, "Run sudo python3 -m gideon host provision --only disk-layout, then retry."),
+            ("restore mode hold", cas.provision_fix, "Run sudo python3 -m gideon host provision --only disk-layout, then retry."),
             ("derived provision", derivedstores._provision_fix, "Run sudo python3 -m gideon host provision --only disk-layout, then retry."),
             ("derived apply", derived_missing_secret_fix, "Run sudo python3 -m gideon apply, then retry."),
             ("box identity", age_identity_fix, "Delete /etc/gideon/backup_age_identity, keeping no copy under /etc/gideon (only that exact path is excluded from a backup set), and run sudo python3 -m gideon host provision --only age-identity to mint a new one; every earlier set then opens on this box with the office identity alone."),
@@ -295,6 +298,22 @@ class BackupForms(test_restore.RenderedRestoreCase):
                     self.assertNotIn("python3 -m gideon", out.getvalue())
                 else:
                     self.assertIn("sudo python3 -m gideon", out.getvalue())
+
+            stale = backupset.nightly_label(
+                test_drill.NOW - timedelta(hours=protectedcopy.PROTECTED_MAX_AGE_HOURS + 1)
+            )
+            for state, drill_host in (
+                ("unreadable", test_drill.protected_host(None, code=1)),
+                ("no-copy", test_drill.protected_host(None)),
+                ("stale", test_drill.protected_host(stale)),
+            ):
+                with self.subTest(installed=installed, row=state):
+                    out = io.StringIO()
+                    with contextlib.redirect_stdout(out):
+                        self.assertEqual(test_drill.run(drill_host), 1)
+                    row, = (line for line in out.getvalue().splitlines() if line.startswith("protected:"))
+                    self.assertIn(f"protected: refuse — {state}", row)
+                    self.assertTrue(row.endswith(f"then re-run {command} backup drill."), row)
 
             with self.subTest(installed=installed, row="drill missing set"):
                 drill_host = test_drill.FakeHost()

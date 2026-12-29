@@ -82,6 +82,7 @@ from gideon.host.render.grafana import (
     RECONCILE_RUNS_METRIC,
     RECONCILE_WINDOW_MINUTES,
     RERANK_TIMEOUTS_WINDOW_MINUTES,
+    SEARCH_ROOM_LOW_PERCENT,
     SEARCH_UNAVAILABLE_WINDOW_MINUTES,
     START_HERE_TITLE,
     TURN_FAILED_OUTCOME,
@@ -132,8 +133,10 @@ from gideon.turn import caller, denial, measures, turnaudit
 from gideon.turn.states import State
 from gideon.worker import metrics, parsing, reconcile
 from gideon.worker.lexical import LEXICAL_QUEUE
+from tools.exportboundary import absent_from_export
 
 ROOT = Path(__file__).resolve().parent.parent
+SPEC = Path(".scratch/greenfield-spec/spec.md")
 EXAMPLE = ROOT / "config/site.example.yaml"
 SECOND = ROOT / "tests/fixtures/site/second-office.yaml"
 FULL_DN = ROOT / "tests/fixtures/site/dn-groups.yaml"
@@ -1524,12 +1527,61 @@ class Alerting(unittest.TestCase):
                 self.assertEqual(monday["times"], [{"start_time": "08:00", "end_time": "09:00"}])
                 self.assertEqual(monday["location"], site_inputs.site.office.timezone)
 
+    def test_search_room_pages_use_fresh_room_and_independent_reading_health_on_every_host(self) -> None:
+        for path, no_gpu, build_box in (
+            (EXAMPLE, False, False), (EXAMPLE, False, True), (SECOND, False, False),
+            (SECOND, False, True), (EXAMPLE, True, False),
+        ):
+            with self.subTest(site=path.name, no_gpu=no_gpu, build_box=build_box):
+                site_inputs = inputs(path, no_gpu=no_gpu, build_box=build_box)
+                groups = yaml.safe_load(GrafanaRulesArtifact().emit(site_inputs))["groups"]
+                rows = next(group for group in groups if group["name"] == "rows")
+                rules = {rule["uid"]: rule for rule in rows["rules"]}
+                for uid, title, state, comparison, threshold in (
+                    ("gideon-search-room-low", "Search room low", "OK", "lt", SEARCH_ROOM_LOW_PERCENT),
+                    ("gideon-search-room-reading-stale", "Search room reading stale", "Alerting", "gt", 0),
+                ):
+                    rule = rules[uid]
+                    self.assertEqual(rule["title"], title)
+                    self.assertEqual(rule["labels"], {"class": "page"})
+                    self.assertEqual(rule["annotations"]["runbook"], "docs/runbooks/observability.md §4")
+                    self.assertTrue(rule["annotations"]["summary"])
+                    self.assertFalse(rule["isPaused"])
+                    self.assertEqual(rule["for"], "0s")
+                    self.assertEqual(rule["noDataState"], state)
+                    self.assertEqual(rule["execErrState"], state)
+                    query, reduce, condition = rule["data"]
+                    self.assertEqual(query["datasourceUid"], "gideon-rows")
+                    self.assertEqual(query["model"]["datasource"], {"type": "postgres", "uid": "gideon-rows"})
+                    self.assertEqual(reduce["model"]["expression"], query["refId"])
+                    self.assertEqual(condition["model"]["expression"], reduce["refId"])
+                    self.assertEqual(rule["condition"], condition["refId"])
+                    self.assertEqual(condition["model"]["conditions"][0]["evaluator"], {
+                        "type": comparison, "params": [threshold],
+                    })
+                    sql = " ".join(query["model"]["rawSql"].split())
+                    self.assertIn("FROM public.search_room", sql)
+                    self.assertIn("read_at IS NOT NULL AND", sql)
+                    self.assertIn("valid_until > statement_timestamp()", sql)
+                low = rules["gideon-search-room-low"]["data"][0]["model"]["rawSql"]
+                self.assertIn(
+                    "COALESCE(100.0 * public.room_left(r) / NULLIF(r.ceiling_chunks - r.margin_chunks, 0), 0)",
+                    " ".join(low.split()),
+                )
+                self.assertNotRegex(low, r"reserved_chunks|matters_points|other_points")
+                stale = rules["gideon-search-room-reading-stale"]["data"][0]["model"]["rawSql"]
+                self.assertNotIn("room_left", stale)
+                self.assertIn("CASE WHEN EXISTS", stale)
+                self.assertIn("THEN 0 ELSE 1 END", stale)
+
     def test_rules_have_expected_groups_thresholds_and_states(self) -> None:
         expected_uids = {
             "gideon-backup-set-overdue",
             "gideon-push-overdue",
             "gideon-drill-overdue",
             "gideon-drill-failed",
+            "gideon-search-room-low",
+            "gideon-search-room-reading-stale",
             "gideon-backup-unit-failed",
             "gideon-timer-unit-failed",
             "gideon-target-down",
@@ -1707,6 +1759,7 @@ class Alerting(unittest.TestCase):
                         rendered_services.add(unit.name)
                 self.assertEqual(rendered_services, timer_services)
                 self.assertIn("gideon-attention-count.service", timer_services)
+                self.assertIn("gideon-matters-switch.service", timer_services)
 
                 alerting_documents = (
                     yaml.safe_load(artifact.content)
@@ -1747,7 +1800,7 @@ class Alerting(unittest.TestCase):
                         if any(re.fullmatch(pattern, service) for pattern in matchers)
                     ]
                     self.assertEqual(len(matching_rules), int(service not in excluded), (service, matching_rules))
-                    if service == "gideon-attention-count.service":
+                    if service in ("gideon-attention-count.service", "gideon-matters-switch.service"):
                         self.assertEqual(matching_rules, ["gideon-timer-unit-failed"])
 
     def test_timer_failure_query_bridges_retries_and_clears_on_success_by_name(self) -> None:
@@ -2123,8 +2176,22 @@ class Alerting(unittest.TestCase):
     def test_turn_slo_bounds_match_appendix_b(self) -> None:
         self.assertEqual(
             {entry.name: entry.bound_seconds for entry in TURN_SLO_MEASURES},
-            {"M1": 1, "M2": 6, "M4": 120, "M5": 240},
+            {"M1": 1, "M2": 6, "M4": 120, "M5": 300},
         )
+
+    @unittest.skipIf(absent_from_export(SPEC, ROOT), "The build spec is omitted from the public export.")
+    def test_turn_slo_measures_match_appendix_b_rows(self) -> None:
+        _, _, appendix = (ROOT / SPEC).read_text(encoding="utf-8").partition("\n## Appendix B ")
+        register = appendix.split("\n## ", 1)[0]
+        rows = dict(re.findall(r"^\| (M[1245]) \| ([^|\n]+) \|", register, re.MULTILINE))
+        for entry in TURN_SLO_MEASURES:
+            with self.subTest(measure=entry.name):
+                row = rows[entry.name]
+                bound = re.search(r"≤ ([\d.]+) s\b", row)
+                assert bound is not None, row
+                self.assertEqual(float(bound.group(1)), entry.bound_seconds)
+                if entry.name in ("M4", "M5"):
+                    self.assertRegex(row, r"at 25 sessions\b")
 
     def test_nightly_rules_cover_each_suite_and_only_gpu_hosts(self) -> None:
         nightly_uids = {
@@ -2136,6 +2203,7 @@ class Alerting(unittest.TestCase):
         self.assertEqual(NIGHTLY_GENERATION_SUITES, generation_suites)
         suite_marks = [(suite, suite in generation_suites) for suite in NIGHTLY_SUITES]
         self.assertEqual(suite_marks[2], ("pipe-last-mile", True))
+        self.assertEqual(suite_marks[4], ("planted-instructions", False))
         collection = generations.COLLECTIONS[0].name
         self.assertEqual(NIGHTLY_LIVE_STATE, "live")
         self.assertIn(NIGHTLY_LIVE_STATE, GENERATION_STATES)

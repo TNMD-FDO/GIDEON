@@ -1,4 +1,4 @@
-"""Identify an upload's byte format, including workbooks and delimited text, and apply the allowlist."""
+"""Identify an upload's byte format, including workbooks, Word documents and delimited text, and apply the allowlist."""
 
 import codecs
 import re
@@ -25,8 +25,8 @@ class Signature:
 ZIP_SIGNATURES: Final = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08", b"PK00PK", b"PK\x06\x06", b"PK\x06\x08")
 
 # More specific container signatures precede their general signatures. Phone
-# reports precede workbooks within ZIPs. Marked text precedes the delimited rule;
-# weak signatures follow the text rules.
+# reports precede workbooks, then Word documents within ZIPs. Marked text
+# precedes the delimited rule; weak signatures follow the text rules.
 STRONG_SIGNATURES: Final = (
     Signature("avi", ((0, b"RIFF"), (8, b"AVI "))),
     Signature("wav", ((0, b"RIFF"), (8, b"WAVE"))),
@@ -192,7 +192,7 @@ def _signature_format(source: BinaryIO, rows: tuple[Signature, ...]) -> str | No
 
 
 def _zip_format(source: BinaryIO) -> str:
-    """Distinguish reports, workbooks and other document packages by member names alone."""
+    """Distinguish reports, workbooks, Word documents and other packages by member names alone."""
     try:
         with zipfile.ZipFile(source) as archive:
             names = archive.namelist()
@@ -207,6 +207,8 @@ def _zip_format(source: BinaryIO) -> str:
         return "phone-report"
     if "[Content_Types].xml" in names and "xl/workbook.xml" in names:
         return "ooxml-sheet"
+    if "[Content_Types].xml" in names and "word/document.xml" in names:
+        return "ooxml-word"
     if "[Content_Types].xml" in names:
         return "ooxml-package"
     if "mimetype" in names and "META-INF/manifest.xml" in names:

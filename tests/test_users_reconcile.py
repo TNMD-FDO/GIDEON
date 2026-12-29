@@ -14,14 +14,20 @@ from typing import Any
 from forms_harness import assert_logs_fix, command_form
 from test_backuplock import LockFake
 
-from gideon.host import backuplock, keptturns, matterowners, report
+from gideon.host import backuplock, keptturns, matterowners, report, site
 from gideon.host.ldap import ldapsearch_argv
-from gideon.host.owui import Client, Response
+from gideon.host.owui import Client, Response, User
 from gideon.host.render.owui import BREAK_GLASS, EVAL_IDENTITY
 from gideon.host.render.stackroots import PRODUCTION_STACK
 from gideon.host.stack import exec_argv
 from gideon.host.sysio import Command, PathLike
-from gideon.host.users import run_reconcile
+from gideon.host.users import (
+    Correction,
+    RoleReading,
+    departed,
+    read_roles,
+    run_reconcile,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
 EXAMPLE = ROOT / "config/site.example.yaml"
@@ -204,6 +210,88 @@ def reconcile(host: FakeHost, front: Frontend, *, now: bool) -> tuple[int, str, 
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
         code = run_reconcile(argparse.Namespace(now=now), host=host, client_factory=factory, sleep=lambda _: None)
     return code, out.getvalue(), err.getvalue()
+
+
+class SharedReading(unittest.TestCase):
+    def setUp(self) -> None:
+        self.host = FakeHost(directory(), files())
+        config = site.load_site(SITE, host=self.host).config
+        assert config is not None
+        self.ldap = config.auth.ldap
+        self.front = frontend()
+
+    def test_reading_preserves_current_accounts_and_projects_roles_without_writing(self) -> None:
+        def admin_client() -> Client:
+            self.assertEqual(self.host.calls, [search(USERS_DN), search(ADMINS_DN)])
+            return FakeClient(self.front, api_key=ADMIN_KEY)
+
+        # A short knowledge listing would refuse the command after this reading.
+        self.front.knowledge_total = len(self.front.knowledge) + 1
+        reading = read_roles(self.host, self.ldap, admin_client)
+        assert isinstance(reading, RoleReading), reading
+        accounts = tuple(User(**row) for row in self.front.users)
+        self.assertEqual(reading.frontend_users, accounts)
+        self.assertEqual(reading.users_by_upn, {account.email.casefold(): account for account in accounts[2:]})
+        self.assertEqual(reading.users_by_upn["erin@example.org"].email, "Erin@EXAMPLE.ORG")
+        self.assertEqual(reading.corrections, (
+            Correction("u-alice", "user", "admin", "in GIDEON-Admins"),
+            Correction("u-bob", "admin", "user", "not in GIDEON-Admins"),
+            Correction("u-carol", "user", "pending", "not in GIDEON-Users"),
+            Correction("u-dave", "pending", "user", "in GIDEON-Users"),
+            Correction("u-frank", "user", "pending", "not in GIDEON-Users"),
+        ))
+        self.assertEqual(reading.inconsistencies, (
+            "inconsistency: zed is in GIDEON-Admins but not GIDEON-Users",
+            "inconsistency: frank has no userPrincipalName",
+        ))
+        users, admins = reading.directory_groups
+        self.assertEqual((users.configured_value, admins.configured_value), (self.ldap.users_group, self.ldap.admins_group))
+        self.assertEqual([(member.account, member.upn) for member in users.members[-2:]], [
+            ("frank", None), ("newbie", "newbie@example.org"),
+        ])
+        self.assertEqual([member.account for member in admins.members], ["alice", "zed"])
+        self.assertEqual(reading.final_role, {
+            "u-admin": "admin", "u-eval": "user", "u-alice": "admin", "u-bob": "user",
+            "u-carol": "pending", "u-dave": "user", "u-erin": "user", "u-frank": "pending",
+        })
+        self.assertEqual(self.front.role_updates, [])
+        self.assertEqual(self.host.calls, [search(USERS_DN), search(ADMINS_DN)])
+
+    def test_departed_uses_only_pending_and_missing(self) -> None:
+        for role in ("pending", "missing"):
+            self.assertTrue(departed(role))
+        for role in ("user", "admin", "unknown"):
+            self.assertFalse(departed(role))
+
+    def test_failed_directory_read_stops_before_opening_the_frontend(self) -> None:
+        command = search(ADMINS_DN)
+        self.host.commands[command] = subprocess.CompletedProcess(list(command), 49, "", "invalid credentials")
+
+        def unexpected_client() -> Client:
+            self.fail("A failed directory read reached the frontend.")
+
+        problem = read_roles(self.host, self.ldap, unexpected_client)
+        assert isinstance(problem, report.Problem), problem
+        self.assertEqual(problem.problem, "LDAP membership search failed for auth.ldap.admins_group (exit 49).")
+        self.assertIn("docs/runbooks/office-services-setup.md", problem.fix)
+
+    def test_incomplete_user_list_returns_the_frontend_refusal(self) -> None:
+        count = len(self.front.users)
+        self.front.user_total = count + 1
+        problem = read_roles(self.host, self.ldap, lambda: FakeClient(self.front, api_key=ADMIN_KEY))
+        assert isinstance(problem, report.Problem), problem
+        self.assertIn(f"{count} distinct ids, reported total {count + 1}", problem.problem)
+        self.assertTrue(problem.fix)
+        self.assertEqual(self.front.role_updates, [])
+
+    def test_failed_client_construction_returns_the_logs_fix(self) -> None:
+        def unavailable() -> Client:
+            raise OSError("invented connection failure")
+
+        problem = read_roles(self.host, self.ldap, unavailable)
+        assert isinstance(problem, report.Problem), problem
+        self.assertEqual(problem.problem, "Open WebUI request failed.")
+        assert_logs_fix(self, problem.fix, ("open-webui",), PRODUCTION_STACK)
 
 
 class Report(unittest.TestCase):

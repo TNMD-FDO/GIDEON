@@ -1146,6 +1146,7 @@ class InstallBuild(unittest.TestCase):
             patch.object(announcesync, "sync", return_value=banner_result) as synced,
             # The frontend reader's converge runs before the manifest; tests/test_stores.py holds it.
             patch.object(stores, "converge_owui_reader", return_value="frontend reader grants are current"),
+            patch.object(stores, "converge_owui_owner_change", return_value="frontend owner change is current"),
             ThreadPoolExecutor(max_workers=2) as pool,
         ):
             first_run = pool.submit(writers[first], lambda _seconds: None)

@@ -17,6 +17,10 @@ copies the source root filesystem into the new root LV.  A single
 and runs ``grub-install --target=i386-pc /dev/sda``, ``update-grub``, and
 ``dracut --force --no-hostonly --regenerate-all``.  The data disk is a sparse
 2 TiB qcow2, larger than the OS disk and the disk-layout reserve.
+
+Both disks are written inside the run's directory, which the stage first makes
+or closes as root's with group ``kvm`` at 0710: QEMU's account traverses it
+through that group, and no other account reaches the disks.
 """
 
 import shlex
@@ -28,7 +32,8 @@ from typing import Final
 from gideon.host.report import StageResult, command_detail
 from gideon.host.steps.services import acceptance_image_path
 from gideon.host.sysio import Host
-from tools.acceptance.context import HarnessContext, checkout_git
+from tools.acceptance.context import HARNESS_ROOT, HarnessContext, checkout_git
+from tools.acceptance.domain import make_run_dir
 
 # The root LV holds the loopback backup target (`/srv/gideon-backup`), so the
 # full restore's snapshot of the box's set lands there: 36 GB at v0.1.77, the
@@ -304,13 +309,15 @@ def _mirror(ctx: HarnessContext, mirror: Path) -> StageResult:
 
 
 def build(ctx: HarnessContext) -> StageResult:
-    """Create the OS/data disks, mirror the checkout, and customize the OS."""
+    """Close the run directory, create the OS/data disks, mirror the checkout, and customize the OS."""
 
     if ctx.lock is None or not ctx.run_id:
         return StageResult("image", False, "image inputs were not resolved", IMAGE_FIX)
     run_dir = ctx.spec.run_dir
-    ctx.host.mkdir(run_dir, mode=0o755, parents=True, exist_ok=True)
-    ctx.run_dir_created = True
+    directory = make_run_dir(ctx.host, run_dir, HARNESS_ROOT, "image")
+    ctx.run_dir_created = directory.stands
+    if directory.failure is not None:
+        return directory.failure
     os_disk = run_dir / "os.qcow2"
     data_disk = run_dir / "data.qcow2"
     source = acceptance_image_path(ctx.lock)

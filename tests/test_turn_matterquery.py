@@ -2,6 +2,7 @@
 
 import ast
 import inspect
+import json
 import re
 import sys
 import unittest
@@ -19,6 +20,7 @@ from gideon.worker import binding
 
 ROOT = Path(__file__).resolve().parents[1]
 IDS = ("session:fictitious-chat", "Fictitious-KB", "fictitious_kb-2", "Fictitious-KB")
+DOCS = ("cafefeed" * 8, "feedface" * 8)
 
 
 class TenantValue(unittest.TestCase):
@@ -79,6 +81,35 @@ class TenantValue(unittest.TestCase):
         tenants = matterquery.Tenants.of(IDS)
         self.assertEqual([single.ids for single in tenants.singles()], [(kb,) for kb in sorted(set(IDS))])
 
+    def test_restriction_follows_only_its_tenant_and_normalizes_documents(self) -> None:
+        chat, kb = IDS[:2]
+        first, second = DOCS
+        tenants = matterquery.Tenants.of(IDS, restriction=(chat, (second, first, second)))
+        self.assertEqual(tenants.restriction, (chat, DOCS))
+        for single in tenants.singles():
+            self.assertEqual(single.restriction, (chat, DOCS) if single.ids == (chat,) else None)
+        self.assertTrue(tenants.permits(chat, first))
+        self.assertFalse(tenants.permits(chat, "badc0ffe" * 8))
+        self.assertTrue(tenants.permits(kb, "badc0ffe" * 8))
+        self.assertFalse(tenants.permits("fixture-outside", first))
+        with self.assertRaises(matterquery.TenantsRefused):
+            matterquery._tenant_ids(tenants)
+
+    def test_both_constructors_refuse_malformed_restrictions_without_echoing_values(self) -> None:
+        chat = IDS[0]
+        invalid: tuple[object, ...] = (
+            (), (chat,), [chat, DOCS], ("fixture-outside", DOCS), (chat, ()), (chat, DOCS[0]),
+            (chat, [DOCS[0]]), (chat, (None,)), (chat, (DOCS[0], DOCS[1].upper())),
+            (chat, (DOCS[0][1:],)), (chat, (DOCS[0] + "a",)), (chat, ("z" * 64,)),
+        )
+        for value in invalid:
+            restriction = cast(matterquery.Restriction, value)
+            for constructor in (matterquery.Tenants, matterquery.Tenants.of):
+                with self.subTest(), self.assertRaises(matterquery.TenantsRefused) as raised:
+                    constructor(IDS, restriction=restriction)
+                for secret in (chat, *DOCS, "fixture-outside"):
+                    self.assertNotIn(secret, repr(raised.exception))
+
     def test_only_the_floor_builds_tenants_from_grants_in_the_package(self) -> None:
         package = ROOT / "gideon"
         factories = []
@@ -96,6 +127,48 @@ class TenantValue(unittest.TestCase):
 
 
 class QueryBuilders(unittest.TestCase):
+    def test_every_public_builder_uses_its_store_filter_and_never_reads_grants_directly(self) -> None:
+        tree = ast.parse(inspect.getsource(matterquery))
+        for node in tree.body:
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) or node.name.startswith("_"):
+                continue
+            expected = "_dense_filter" if node.name == "dense_body" else "_lexical_filter"
+            calls = [ast.unparse(call) for call in ast.walk(node) if isinstance(call, ast.Call)]
+            self.assertIn(f"{expected}(tenants)", calls, node.name)
+            for attribute in ast.walk(node):
+                if isinstance(attribute, ast.Attribute):
+                    self.assertNotIn(attribute.attr, ("ids", "restriction"), node.name)
+
+    def test_document_filter_stays_paired_with_its_tenant_in_each_store(self) -> None:
+        chat = IDS[0]
+        whole = sorted(set(IDS) - {chat})
+        dense: dict[str, object] = {"must": [
+            {"key": "kb_id", "match": {"any": [chat]}},
+            {"key": "doc_id", "match": {"any": list(DOCS)}},
+        ]}
+        lexical: list[dict[str, object]] = [{"terms": {"kb_id": [chat]}}, {"terms": {"doc_id": list(DOCS)}}]
+        for ids in ((chat,), IDS):
+            tenants = matterquery.Tenants.of(ids, restriction=(chat, DOCS))
+            expected_dense = dense
+            expected_lexical = lexical
+            if ids == IDS:
+                expected_dense = {"should": [{"key": "kb_id", "match": {"any": whole}}, dense]}
+                expected_lexical = [{"bool": {
+                    "should": [{"terms": {"kb_id": whole}}, {"bool": {"filter": lexical}}],
+                    "minimum_should_match": 1,
+                }}]
+            self.assertEqual(matterquery.dense_body([0.1], 1, tenants=tenants)["filter"], expected_dense)
+            self.assertEqual(matterquery.lexical_body("fixture", 1, tenants=tenants)["query"], {"bool": {
+                "must": [{"match": {"text": "fixture"}}], "filter": expected_lexical,
+            }})
+            self.assertEqual(matterquery.passages_body(["fixture"], tenants=tenants)["query"], {"bool": {
+                "filter": [*expected_lexical, {"terms": {"chunk_id": ["fixture"]}}],
+            }})
+
+    def assert_body(self, actual: dict[str, object], expected: dict[str, object]) -> None:
+        self.assertEqual(actual, expected)
+        self.assertEqual(json.dumps(actual).encode(), json.dumps(expected).encode())
+
     def test_passage_read_requires_tenants_and_collapses_shared_chunks(self) -> None:
         signature = inspect.signature(matterquery.passages_body)
         self.assertEqual(tuple(signature.parameters), ("chunk_ids", "tenants"))
@@ -106,7 +179,7 @@ class QueryBuilders(unittest.TestCase):
         chunks = ["fixture-b", "fixture-a"]
         fields = ["text", "section_type", "doc_id", "token_count", "chunk_id", "kb_id"]
         self.assertLessEqual(set(fields), set(matterslayout.LEXICAL_FIELDS))
-        self.assertEqual(matterquery.passages_body([*chunks, chunks[0]], tenants=tenants), {
+        self.assert_body(matterquery.passages_body([*chunks, chunks[0]], tenants=tenants), {
             "query": {"bool": {"filter": [
                 {"terms": {"kb_id": sorted(set(IDS))}},
                 {"terms": {"chunk_id": chunks}},
@@ -121,6 +194,32 @@ class QueryBuilders(unittest.TestCase):
                 matterquery.passages_body(empty, tenants=tenants)
         with self.assertRaises(matterquery.TenantsRefused):
             matterquery.passages_body(chunks, tenants=cast(matterquery.Tenants, IDS))
+
+    def test_carry_read_requires_tenants_and_adds_cluster_and_boilerplate(self) -> None:
+        signature = inspect.signature(matterquery.carry_body)
+        self.assertEqual(tuple(signature.parameters), ("chunk_ids", "tenants"))
+        parameter = signature.parameters["tenants"]
+        self.assertIs(parameter.kind, inspect.Parameter.KEYWORD_ONLY)
+        self.assertIs(parameter.default, inspect.Parameter.empty)
+        tenants = matterquery.Tenants.of(IDS)
+        chunks = ["fixture-b", "fixture-a"]
+        fields = ["text", "section_type", "doc_id", "token_count", "chunk_id", "kb_id", "dupe_cluster", "boilerplate"]
+        self.assertLessEqual(set(fields), set(matterslayout.LEXICAL_FIELDS))
+        self.assertEqual(matterquery.carry_body([*chunks, chunks[0]], tenants=tenants), {
+            "query": {"bool": {"filter": [
+                {"terms": {"kb_id": sorted(set(IDS))}},
+                {"terms": {"chunk_id": chunks}},
+            ]}},
+            "collapse": {"field": "chunk_id"},
+            "size": len(chunks),
+            "_source": fields,
+        })
+        empty: Sequence[str]
+        for empty in ((), "fixture-a"):
+            with self.subTest(chunk_ids=empty), self.assertRaises(ValueError):
+                matterquery.carry_body(empty, tenants=tenants)
+        with self.assertRaises(matterquery.TenantsRefused):
+            matterquery.carry_body(chunks, tenants=cast(matterquery.Tenants, IDS))
 
     def test_tenants_is_required_keyword_only_and_only_filter_parameter(self) -> None:
         for builder, argument in ((matterquery.dense_body, "vector"), (matterquery.lexical_body, "message")):
@@ -140,12 +239,12 @@ class QueryBuilders(unittest.TestCase):
         ids = sorted(set(IDS))
         vector, limit, message = (0.1, 0.2, 0.3), 7, "Fictitious matter query"
         fields = ["chunk_id", "doc_id", "kb_id", "dupe_cluster", "boilerplate", "section_type"]
-        self.assertEqual(matterquery.dense_body(vector, limit, tenants=tenants), {
+        self.assert_body(matterquery.dense_body(vector, limit, tenants=tenants), {
             "query": list(vector), "limit": limit,
             "with_payload": fields, "with_vector": False,
             "filter": {"must": [{"key": "kb_id", "match": {"any": ids}}]},
         })
-        self.assertEqual(matterquery.lexical_body(message, limit, tenants=tenants), {
+        self.assert_body(matterquery.lexical_body(message, limit, tenants=tenants), {
             "query": {"bool": {
                 "must": [{"match": {"text": message}}],
                 "filter": [{"terms": {"kb_id": ids}}],

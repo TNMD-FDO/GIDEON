@@ -324,13 +324,14 @@ def _rule_case_sidecars(root: Path, suffix: str, label: str, kind: str) -> list[
 
 
 def rule_intake_files(root: Path) -> list[Finding]:
-    """Find candidates, judgments queries, and sign-offs files the export keeps."""
+    """Find candidates, judgments queries and follow-ups, and sign-offs the export keeps."""
 
     findings: list[Finding] = []
     case, queries, ids, reference = candidate_paths("eval-v*", ("*",), ("*",))
     for pattern, label in (
         (case, "candidates case file"),
         (queries, "judgments queries file"),
+        ("eval/sets/eval-v*/judgments/followups.jsonl", "judgments follow-ups file"),
         (ids, "candidate slice list"),
         (reference, "candidate reference"),
         ("eval/sets/eval-v*/research-qa/signoffs.jsonl", "sign-offs file"),
@@ -694,7 +695,14 @@ class CommittedTree(unittest.TestCase):
         self.assertTrue(is_excluded((documents / "discovery-001.pdf").as_posix()))
         self.assertFalse(is_excluded(documents.with_suffix(".jsonl").as_posix()))
         self.assertFalse(is_excluded((evalset.SET_ROOT / "slices" / "discovery-50" / "sample.ids").as_posix()))
-        self.assertIn(f"{documents.as_posix()}/ export-ignore", (ROOT / ATTRIBUTES_PATH).read_text().splitlines())
+        marks = documents.with_suffix(".marks.jsonl")
+        transcriptions = documents.with_suffix(".transcriptions.jsonl")
+        self.assertFalse(is_excluded(marks.as_posix()))
+        self.assertTrue(is_excluded(transcriptions.as_posix()))
+        attributes = (ROOT / ATTRIBUTES_PATH).read_text().splitlines()
+        self.assertIn(f"{documents.as_posix()}/ export-ignore", attributes)
+        self.assertIn(f"{transcriptions.as_posix()} export-ignore", attributes)
+        self.assertNotIn(f"{marks.as_posix()} export-ignore", attributes)
 
     def test_committed_archive(self) -> None:
         if in_export_tree(ROOT):
@@ -803,6 +811,7 @@ class SeededTrees(unittest.TestCase):
             for filename, problem in (
                 ("research-qa/candidates.jsonl", "candidates case file is kept in the export"),
                 ("judgments/queries.jsonl", "judgments queries file is kept in the export"),
+                ("judgments/followups.jsonl", "judgments follow-ups file is kept in the export"),
                 ("slices/fictitious-slice/candidates.ids", "candidate slice list is kept in the export"),
                 ("research-qa/signoffs.jsonl", "sign-offs file is kept in the export"),
             )

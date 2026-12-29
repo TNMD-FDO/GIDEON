@@ -1079,6 +1079,9 @@ groups:
   archive:
     - host: archive.invalid
       probe_url: https://archive.invalid/
+  browser-tools:
+    - host: browser.invalid
+      probe_url: https://browser.invalid/
 """
 
 FICTITIOUS_SITE_TEXT = """\

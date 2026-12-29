@@ -198,13 +198,14 @@ class CaselawHost(unittest.TestCase):
         )
 
     def test_defer_binds_the_job_and_lock_on_stdin(self) -> None:
+        pin = {"path": "fictional-map.csv.bz2", "sha256": "a" * 64}
         for limit in (None, 7):
-            with self.subTest(limit=limit):
+            with self.subTest(limit=limit), patch.object(identity, "PICK_COURTS", (COURT,)):
                 self.host.calls.clear()
                 result = caselaw.defer_caselaw(
                     self.host, RENDERED, label=LABEL, snapshot=SNAPSHOT,
                     court=COURT, courts=GEOGRAPHY,
-                    pipeline=identity.PIPELINE_VERSION, limit=limit,
+                    pipeline=identity.PIPELINE_VERSION, limit=limit, map_input=pin,
                 )
                 self.assertEqual(result, JOB_ID)
                 self.assertEqual(len(self.host.calls), 1)
@@ -212,13 +213,14 @@ class CaselawHost(unittest.TestCase):
                 self.assertEqual(argv, worker.psql_argv(RENDERED))
                 assert sql is not None
                 for value in (LABEL, SNAPSHOT, COURT, identity.CASELAW_TASK,
-                              identity.CASELAW_QUEUE):
+                              identity.CASELAW_QUEUE, pin["path"], pin["sha256"]):
                     self.assertNotIn(value, " ".join(argv))
                     self.assertIn(value, sql)
                 self.assertIn(f"\\set v_lock 'caselaw-{LABEL}-{COURT}'", sql)
                 self.assertIn("ROW(:'v_queue', :'v_task', 0, :'v_lock', NULL, :'v_args'::jsonb, NULL)", sql)
                 args = json.loads(sql.split("\\set v_args '", 1)[1].split("'\n", 1)[0])
                 expected: dict[str, object] = {
+                    "map_input": pin,
                     "label": LABEL, "snapshot": SNAPSHOT, "court": COURT,
                     "pipeline": identity.PIPELINE_VERSION,
                     "courts": {COURT: {"level": "circuit", "circuit": "ca6", "state": None}},
@@ -226,6 +228,35 @@ class CaselawHost(unittest.TestCase):
                 if limit is not None:
                     expected["limit"] = limit
                 self.assertEqual(args, expected)
+
+    def test_defer_refuses_invalid_map_pins_before_psql(self) -> None:
+        pin = {"path": "fictional-map.csv.bz2", "sha256": "a" * 64}
+        for item in ({}, {**pin, "path": "../map"}, {**pin, "path": "map.partial"},
+                     {**pin, "sha256": "A" * 64}, {**pin, "extra": "field"}):
+            with self.subTest(item=item):
+                result = caselaw.defer_caselaw(
+                    self.host, RENDERED, label=LABEL, snapshot=SNAPSHOT, court=COURT,
+                    courts=GEOGRAPHY, pipeline=identity.PIPELINE_VERSION, map_input=item,
+                )
+                assert isinstance(result, report.Problem)
+                self.assertIn("input", result.problem)
+                self.assertIn("one-segment", result.fix)
+                self.assertIn("lowercase sha256", result.fix)
+                self.assertEqual(self.host.calls, [])
+
+    def test_defer_requires_the_pinned_map_for_a_picking_court_before_psql(self) -> None:
+        with patch.object(identity, "PICK_COURTS", (COURT,)):
+            result = caselaw.defer_caselaw(
+                self.host, RENDERED, label=LABEL, snapshot=SNAPSHOT, court=COURT,
+                courts=GEOGRAPHY, pipeline=identity.PIPELINE_VERSION,
+            )
+        assert isinstance(result, report.Problem)
+        self.assertIn(COURT, result.problem)
+        self.assertIn("pinned citation map", result.problem)
+        self.assertIn(report.command("corpus cut"), result.fix)
+        self.assertIn(report.command("corpus install"), result.fix)
+        self.assertIn("new label", result.fix)
+        self.assertEqual(self.host.calls, [])
 
     def test_defer_refuses_each_argument_grammar_before_psql(self) -> None:
         base: dict[str, object] = {
@@ -289,11 +320,30 @@ class CaselawHost(unittest.TestCase):
                         assert_logs_fix(self, read, (identity.WORKER_SERVICE_NAME,), stack_name)
                         self.assertEqual(separator + tail, f", then run {report.command('corpus install')} again.")
 
+    def test_map_snapshot_failure_retries_the_same_label_without_a_cut(self) -> None:
+        self.host.status = "failed"
+        for reason in ("missing-input", "input-mismatch"):
+            with self.subTest(reason=reason):
+                self.host.files[self.failure_path] = json.dumps({
+                    **failure_for(reason), "table": identity.AGREEMENT_TABLE,
+                })
+                result = self.read_job()
+                assert isinstance(result, caselaw.CaselawRead) and result.failure is not None
+                self.assertEqual(result.reason, reason)
+                self.assertIn(identity.AGREEMENT_TABLE, result.failure.problem)
+                self.assertIn(str(identity.SNAPSHOTS_ROOT / SNAPSHOT), result.failure.fix)
+                self.assertIn(identity.RECORD_SUFFIX, result.failure.fix)
+                self.assertIn(report.command("corpus install"), result.failure.fix)
+                self.assertIn("same label", result.failure.fix)
+                self.assertNotIn("corpus cut", result.failure.fix)
+
     def test_each_filed_reason_has_its_specific_fix(self) -> None:
         self.host.status = "failed"
         expected = {
             "missing-stage": (str(WORK_ROOT / LABEL / SOURCE), "corpus install"),
             "stage-mismatch": (str(WORK_ROOT / LABEL / SOURCE), "corpus install"),
+            "missing-input": (identity.AGREEMENT_TABLE, identity.RECORD_SUFFIX, "corpus install"),
+            "input-mismatch": (identity.AGREEMENT_TABLE, identity.RECORD_SUFFIX, "corpus install"),
             "malformed": ("logs", "corpus install"),
             "store": ("host provision --only disk-layout", "apply", "corpus install"),
             "database": ("host provision", "apply", "corpus install"),

@@ -19,7 +19,7 @@ import yaml  # type: ignore[import-untyped]
 from test_api_stamp import cases as citation_seed_cases
 
 from gideon import guardrail
-from gideon.api import progress, stamp
+from gideon.api import contextwindow, progress, stamp
 from gideon.api.judged import (
     CHUNK_OBJECT,
     StreamMechanics,
@@ -430,6 +430,98 @@ class ApiJudged(unittest.TestCase):
                     self.assertEqual(
                         released.count(stamp.CITATION_STAMP), 1 if shaped else 0
                     )
+
+    def test_clear_history_flag_preserves_seed_payloads_and_whole_bytes(self) -> None:
+        for case in citation_seed_cases():
+            answer = case["answer"]
+            assert isinstance(answer, str)
+            prompt = "Explain this visibly fictitious answer."
+            body = completion_body([{"message": {"content": answer}}])
+            with self.subTest(case=case["id"]):
+                expected = answer + stamp.STAMP_TAIL if case["kind"] == "shaped" else answer
+                self.assertEqual(
+                    judge_completion(body, state_for_prompt(prompt), history_left=False),
+                    (completion_body([{"message": {"content": expected}}]), None),
+                )
+            for granularity in (1, 7, 0):
+                with self.subTest(case=case["id"], granularity=granularity):
+                    default = StreamMechanics(state_for_prompt(prompt))
+                    clear = StreamMechanics(state_for_prompt(prompt), history_left=False)
+                    for payload in seed_chunks("", answer, granularity):
+                        self.assertEqual(clear.process(payload), default.process(payload))
+
+    def test_history_note_once_before_any_label_at_each_stream_end(self) -> None:
+        citing = "The invented reporter is 17 F.3d 204."
+        note = contextwindow.left_out_note()
+        for answer in (citing, "A fictitious answer.", ""):
+            expected = (answer + stamp.STAMP_SEPARATOR if answer else "") + note
+            if answer == citing:
+                expected += stamp.STAMP_TAIL
+            for granularity in (1, 7, 0):
+                for end in ("finish chunk", "marker", "transport", "engine error"):
+                    with self.subTest(answer=answer, granularity=granularity, end=end):
+                        mechanics = StreamMechanics(state_for_prompt("Explain."), history_left=True)
+                        events = seed_chunks("", answer, granularity)[:-2]
+                        if end == "finish chunk":
+                            events.append(chunk({}, finish_reason="stop"))
+                        elif end == "engine error":
+                            events.append({"error": {"message": "fixture error"}})
+                        if end != "transport":
+                            events.append(DONE_EVENT)
+                        output: list[dict[str, object] | str] = []
+                        for event in events:
+                            emitted, tripped = mechanics.process(event)
+                            self.assertFalse(tripped)
+                            output.extend(emitted)
+                        tail, tripped = mechanics.finish()
+                        self.assertFalse(tripped)
+                        output.extend(tail)
+                        self.assertEqual("".join(content_from_payload(p) for p in output), expected)
+
+    def test_history_note_ends_the_refusal_chunk_on_a_trip_or_failure(self) -> None:
+        for granularity in (1, 7, 0):
+            for failure in (False, True):
+                with self.subTest(granularity=granularity, failure=failure):
+                    state = state_for_prompt("Explain a fictitious legal rule.")
+                    mechanics = StreamMechanics(state, history_left=True)
+                    if failure:
+                        for piece in pieces("Held fixture text.", granularity):
+                            self.assertEqual(mechanics.process(chunk({"content": piece})), ([], False))
+                        result = mechanics.fail_closed()
+                    else:
+                        for event in seed_chunks("", "The deadline is June 5, 2027.", granularity):
+                            result = mechanics.process(event)
+                            if result[1]:
+                                break
+                    self._assert_trip_ending(result)
+                    assert state.trip is not None
+                    refusal = guardrail.refusal_for(state.trip.family)
+                    self.assertEqual(
+                        content_from_payload(result[0][0]),
+                        refusal + stamp.STAMP_SEPARATOR + contextwindow.left_out_note(),
+                    )
+                    self.assertEqual(mechanics.process(DONE_EVENT)[0], [])
+                    self.assertEqual(mechanics.finish()[0], [])
+
+    def test_whole_history_note_follows_each_text_or_refusal_and_preserves_null(self) -> None:
+        citing = "The invented reporter is 17 F.3d 204."
+        plain = "A fictitious answer."
+        contents = (citing, plain, "", None, "The deadline is June 5, 2027.")
+        body = completion_body([
+            {"index": index, "message": {"role": "assistant", "content": content}}
+            for index, content in enumerate(contents)
+        ])
+        output, failure = judge_completion(
+            body, state_for_prompt("Explain a fictitious legal rule."), history_left=True
+        )
+        self.assertIsNone(failure)
+        assert output is not None
+        note = contextwindow.left_out_note()
+        suffix = stamp.STAMP_SEPARATOR + note
+        self.assertEqual(
+            [choice["message"]["content"] for choice in json.loads(output)["choices"]],
+            [citing + suffix + stamp.STAMP_TAIL, plain + suffix, note, None, guardrail.DEADLINE_FAMILY.refusal + suffix],
+        )
 
     def test_request_state_uses_body_context_and_empty_stash_fallbacks(self) -> None:
         positive_path = next(path for path, _document in seed_documents())

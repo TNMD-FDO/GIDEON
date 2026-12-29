@@ -44,7 +44,7 @@ from gideon.host import (
 )
 from gideon.host.checks.capacity import DATA_DF_ARGV
 from gideon.host.owuifeedbackshapes import page_path
-from gideon.host.render import systemd
+from gideon.host.render import systemd, worker
 from gideon.host.render.ci import CI_ROOT
 from gideon.host.render.grafana import GRAFANA_ADMIN_USER
 from gideon.host.render.owui import LEGAL_PIPE_ID
@@ -215,6 +215,7 @@ class ReadOnlyHost:
         sibling_compose_stdout: str | None = None,
         psql_rc: int = 0,
         psql_stdout: str = "",
+        room_stdout: str = "t|12345|4321|3456|47\n",
         window_reply: tuple[int, str, str] | OSError = (0, "", ""),
         matters_reply: tuple[int, str, str] | OSError = (0, "", ""),
         eval_run_rc: int = 0,
@@ -259,6 +260,7 @@ class ReadOnlyHost:
         )
         self.psql_rc = psql_rc
         self.psql_stdout = psql_stdout
+        self.room_stdout = room_stdout
         self.window_reply = window_reply
         self.matters_reply = matters_reply
         self.eval_run_rc = eval_run_rc
@@ -335,6 +337,8 @@ class ReadOnlyHost:
                     return self._completed(command_argv, self.psql_rc, self.upstream_stdout)
                 if input == DEMAND_SQL:
                     return self._completed(command_argv, self.demand_rc, self.demand_stdout)
+                if input is not None and "FROM public.search_room" in input:
+                    return self._completed(command_argv, self.psql_rc, self.room_stdout)
                 return self._completed(command_argv, self.psql_rc, self.psql_stdout)
             if "ps" in command_argv:
                 project = command_argv[command_argv.index("--project-directory") + 1]
@@ -778,7 +782,7 @@ class Status(unittest.TestCase):
         self.assertTrue(stdout.rstrip().endswith("status: nothing needs attention"))
         self.assertEqual(fake.reads, 1)
         psql_calls = [(argv, sql) for argv, sql in host.calls if "psql" in argv]
-        self.assertEqual(len(psql_calls), 3)
+        self.assertEqual(len(psql_calls), 4)
         [(matter_argv, query)] = [
             (argv, sql) for argv, sql in psql_calls if sql is not None and "public.unowned_matters" in sql
         ]
@@ -788,6 +792,14 @@ class Status(unittest.TestCase):
         self.assertIn(f"LIMIT {glance._MATTER_LIMIT}", query)
         self.assertNotRegex(query, r"\b(?:INSERT|UPDATE|DELETE|MERGE|TRUNCATE|owner_user_id)\b")
         self.assertIn("unowned matters: none", stdout.splitlines())
+        [(argv, sql)] = [
+            (args, query) for args, query in psql_calls if query and "FROM public.search_room" in query
+        ]
+        self.assertEqual(argv[argv.index("-U") + 1], METRICS_ROLE)
+        self.assertIn("public.room_left(r)", sql)
+        self.assertIn("valid_until > statement_timestamp()", sql)
+        self.assertIn("statement_timestamp() - r.read_at", sql)
+        self.assertNotIn("ceiling_chunks", sql)
         window_reads = [
             (argv, sql) for argv, sql in psql_calls
             if sql is not None and "maintenance_window_events" in sql
@@ -806,7 +818,7 @@ class Status(unittest.TestCase):
         self.assertEqual(fact, glance.Fact("unowned matters", "none", ""))
         self.assertFalse(fact.failed)
 
-    def test_unowned_matters_show_ages_and_office_delete_dates_with_the_running_tree_fix(self) -> None:
+    def test_unowned_matters_show_ages_and_office_delete_dates_with_reassignment_in_both_forms(self) -> None:
         expiry = datetime(2099, 3, 25, 2, tzinfo=UTC)
         rows = (
             _matter_row("sample-A", total=3, expiry=expiry)
@@ -817,11 +829,12 @@ class Status(unittest.TestCase):
             "3 — sample-A unowned 12d 3h, delete date 2099-03-24; "
             "sample_B unowned 7h, delete date 2099-03-24; sample-C unowned 18m, delete date 2099-03-25"
         )
-        fix = f"See the Matter unowned row in {CHECKOUT / 'docs/runbooks/observability.md'} §4."
         for installed in (False, True):
             with self.subTest(installed=installed), command_form(installed):
+                prefix = "gideon" if installed else "sudo python3 -m gideon"
+                fix = f"Run {prefix} matters reassign <matter-id> <address>."
                 host = self.make_host(matters_reply=(0, rows, ""))
-                fact = glance.unowned_matters_fact(host, RENDERED, OFFICE_TIMEZONE, NOW, root=CHECKOUT)
+                fact = glance.unowned_matters_fact(host, RENDERED, OFFICE_TIMEZONE, NOW)
                 self.assertTrue(fact.failed)
                 self.assertEqual(fact, glance.Fact("unowned matters", detail, fix))
                 code, stdout, stderr, _ = self.run_status(host)
@@ -840,7 +853,7 @@ class Status(unittest.TestCase):
         self.assertTrue(fact.detail.startswith(f"{total} — "))
         self.assertEqual(fact.detail.count(" unowned "), glance._MATTER_LIMIT)
         self.assertTrue(fact.detail.endswith("; 2 more"))
-        self.assertIn(str(ROOT / "docs/runbooks/observability.md"), fact.fix)
+        self.assertIn(report.command("matters reassign <matter-id> <address>"), fact.fix)
 
     def test_unowned_matters_failure_has_the_postgres_fix_in_each_form(self) -> None:
         for installed, reply in product((False, True), ((3, "", "private diagnostic"), OSError("private diagnostic"))):
@@ -905,7 +918,59 @@ class Status(unittest.TestCase):
                 row, = [line for line in lines if line.startswith("unowned matters:")]
                 last = lines.index("developer") if build_box else len(lines) - 1
                 self.assertEqual(lines[last - 1], row)
-                self.assertTrue(lines[last - 2].startswith("/data:"))
+                self.assertTrue(lines[last - 2].startswith("search room:"))
+                self.assertTrue(lines[last - 3].startswith("/data:"))
+
+    def test_search_room_follows_data_and_shows_only_estimated_pages_for_room_and_both_counts(self) -> None:
+        pages = 12345 // worker.ROOM_CHUNKS_PER_PAGE
+        code, stdout, stderr, _ = self.run_status(self.make_host())
+        self.assertEqual((code, stderr), (0, ""))
+        lines = stdout.splitlines()
+        self.assertTrue(lines[-4].startswith("/data: "))
+        self.assertTrue(lines[-2].startswith("unowned matters:"))
+        self.assertEqual(
+            lines[-3],
+            f"search room: about {pages:,} pages left before uploads stop "
+            "(reading 0m old; 4,321 chunks reserved, 3,456 matters points)",
+        )
+
+    def test_search_room_rounds_down_and_clamps_without_failing_at_the_upload_line(self) -> None:
+        with patch.object(worker, "ROOM_CHUNKS_PER_PAGE", 7):
+            for chunks, pages in ((23, 3), (0, 0), (-13, 0)):
+                with self.subTest(chunks=chunks):
+                    fact = glance.search_room_fact(self.make_host(room_stdout=f"t|{chunks}|8|9|89\n"), RENDERED)
+                    self.assertFalse(fact.failed)
+                    self.assertEqual(fact.fix, "")
+                    self.assertEqual(
+                        fact.detail,
+                        f"about {pages} pages left before uploads stop "
+                        "(reading 1m old; 8 chunks reserved, 9 matters points)",
+                    )
+
+    def test_expired_and_absent_readings_hide_room_and_leave_the_alert_exit_code_clear(self) -> None:
+        fix = stack.logs_fix(RENDERED, worker.WORKER_SERVICE_NAME)
+        for row, detail in (
+            ("f|12345|8|9|93600", "reading expired (1d 2h old)"),
+            ("f||8||", "no reading taken yet"),
+        ):
+            with self.subTest(row=row):
+                host = self.make_host(room_stdout=row)
+                code, stdout, stderr, _ = self.run_status(host)
+                self.assertEqual((code, stderr), (0, ""))
+                self.assertEqual(stdout.splitlines()[-3], f"search room: {detail} Fix: {fix}")
+
+    def test_unreadable_search_room_points_to_postgres(self) -> None:
+        for rc, rows in (
+            (1, "t|12|3|4|5"), (0, ""), (0, "t|12|3|4|5\nf||0||"), (0, "t|12"),
+            (0, "t||0||"), (0, "x|12|3|4|5"), (0, "f|12|3|4|bad"), (0, "t|bad|3|4|5"),
+            (0, "t|12|-3|4|5"), (0, "t|12|3||5"),
+        ):
+            with self.subTest(rc=rc, rows=rows):
+                host = self.make_host(psql_rc=rc, room_stdout=rows)
+                fact = glance.search_room_fact(host, RENDERED)
+                self.assertTrue(fact.failed)
+                self.assertTrue(fact.detail.startswith("could not read — "))
+                self.assertEqual(fact.fix, stack.logs_fix(RENDERED, "postgres"))
 
     def test_window_line_uses_office_time_at_the_phase_edges(self) -> None:
         """The start's instant is under way and the end's instant reads none."""
@@ -1522,6 +1587,12 @@ class Status(unittest.TestCase):
                 report.set_installed_form(installed)
                 prefix = "gideon" if installed else "sudo python3 -m gideon"
                 printed: list[str] = []
+
+                for room, service in (("f||0||", worker.WORKER_SERVICE_NAME), ("", "postgres")):
+                    code, stdout, stderr, _ = self.run_status(self.make_host(room_stdout=room))
+                    self.assertEqual((code, stderr), (0, ""))
+                    line = next(line for line in stdout.splitlines() if line.startswith("search room:"))
+                    assert_logs_fix(self, line.partition(" Fix: ")[2], (service,), PRODUCTION_STACK)
 
                 # The installed wrapper re-executes under sudo before status,
                 # so this installed-form non-root refusal is reachable in-process only.

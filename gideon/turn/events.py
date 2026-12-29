@@ -16,7 +16,7 @@ CitationForm = Literal["full", "short"]
 PinciteWord = Literal["found", "unavailable", "none"]
 
 # exempt: the wire vocabulary for closing parts.
-ClosingPartKind = Literal["refusal", "thin_support", "cut_short", "removals", "reach", "statutes", "footer"]
+ClosingPartKind = Literal["refusal", "thin_support", "cut_short", "removals", "attachments", "reach", "statutes", "footer"]
 
 
 class CitationPayload(TypedDict):

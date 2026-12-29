@@ -3,6 +3,7 @@
 import argparse
 import base64
 import contextlib
+import errno
 import hashlib
 import io
 import json
@@ -11,7 +12,7 @@ import re
 import subprocess
 import sys
 import unittest
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from dataclasses import asdict, replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -38,6 +39,7 @@ from test_stores import OWUI_LARGE_OBJECT_FENCE
 from gideon.evaluation.turns import doorclient
 from gideon.host import (
     backuplock,
+    backuproots,
     backupset,
     cas,
     derivedstores,
@@ -46,18 +48,21 @@ from gideon.host import (
     nogpu,
     owui,
     pgbackrest,
+    protectedcopy,
     report,
+    sshtarget,
     stack,
     stores,
     worker,
 )
-from gideon.host.index import bindingcheck
+from gideon.host.index import bindingcheck, reserve
 from gideon.host.index.record import DemotionOutcome, GenerationRow
 from gideon.host.render import ARTIFACTS
 from gideon.host.render.api import API_SERVICE_NAME
 from gideon.host.render.drill import (
     DRILL_OPENSEARCH_DATA_ROOT,
     DRILL_OPENSEARCH_SNAPSHOTS_ROOT,
+    DRILL_PROTECTED_ROOT,
     DRILL_QDRANT_DATA_ROOT,
     DRILL_QDRANT_SNAPSHOTS_ROOT,
     DRILL_ROOT,
@@ -87,7 +92,7 @@ from gideon.host.render.systemd import (
     DRILL_RETRY_TIME,
     NIGHTLY_SERVICE_UNIT,
 )
-from gideon.host.report import StageResult
+from gideon.host.report import Problem, StageResult
 from gideon.host.steps.disk import data_directory_permissions
 from gideon.host.sysio import Command, Host, PathLike
 from gideon.turn import events
@@ -96,6 +101,8 @@ from gideon.turn.states import State, TurnFailure
 ROOT = Path(__file__).resolve().parent.parent
 RENDERED = "/etc/gideon/rendered"
 SITE_PATH = "/etc/gideon/site.yaml"
+PROTECTED_PATH = "/fictitious/protected copies"
+COPY = "fictitious protected copy"
 SET_LABEL = "20260902T110000Z"
 NOW = datetime(2026, 9, 2, 12, 0, tzinfo=UTC)
 NIGHTLY_STATE_ARGV = ("systemctl", "show", "--property=ActiveState", "--value", NIGHTLY_SERVICE_UNIT)
@@ -253,6 +260,8 @@ class FakeHost:
         euid: int = 0,
         leftover: bool = False,
         fail_audit: bool = False,
+        protected_path: str | None = None,
+        protected_listing: tuple[int, str] = (0, ""),
         fail_tarball: bool = False,
         fail_age_probe: bool = False,
         fail_verify: bool = False,
@@ -268,6 +277,18 @@ class FakeHost:
         self.manifest = manifest or make_manifest()
         self.euid = euid
         self.fail_audit = fail_audit
+        self.protected_listing = protected_listing
+        self.free_bytes = 200
+        self.transferred_bytes = 73
+        self.fetch_code = 0
+        self.fetch_error: Exception | None = None
+        self.fail_cleanup = False
+        self.snapshot_files: dict[str, str] = {}
+        self.stray_store_file: str | None = None
+        self.snapshot_bytes: dict[str, bytes] = {}
+        self.verify_documents: list[str] = []
+        self.protected_failure = ""
+        self.fetched = False
         self.fail_tarball = fail_tarball
         self.fail_age_probe = fail_age_probe
         self.fail_verify = fail_verify
@@ -319,6 +340,10 @@ class FakeHost:
         ] = []
         self.writes: list[tuple[str, str, int]] = []
         self.mkdir_calls: list[tuple[str, int]] = []
+        self.chmod_calls: list[tuple[str, int]] = []
+        self.lchown_calls: list[tuple[str, int, int]] = []
+        self.snapshot_links: dict[str, backupset.Entry] = {}
+        self.fail_owner: str | None = None
         self.chown_calls: list[tuple[str, int, int]] = []
         self.files: dict[str, str] = {
             SITE_PATH: SITE,
@@ -328,6 +353,11 @@ class FakeHost:
                 backupset.set_dir(SET_LABEL), backupset.MANIFEST_NAME
             ): self.manifest.to_json(),
         }
+        if protected_path is not None:
+            self.files[SITE_PATH] = SITE.replace(
+                "    path: /backup/snapshots\n",
+                f"    path: /backup/snapshots\n    protected_path: {json.dumps(protected_path)}\n",
+            )
         self.files[os.path.join(backupset.set_dir(SET_LABEL), STORE_PIN.file)] = STORE_LISTING
         if leftover:
             self.files[os.path.join(DRILL_ROOT, "compose.yaml")] = "old\n"
@@ -364,6 +394,45 @@ class FakeHost:
         )
         if command and command[0] == "docker" and "gideon_audit" in command:
             return completed(command, returncode=int(self.fail_audit))
+        if command[0] == "ssh":
+            code, listing = self.protected_listing
+            return completed(command, returncode=code, stdout=listing, stderr=command[-1] if code else "")
+        if command[:4] == ("stat", "-c", "%f", "--"):
+            kinds = (
+                "81a4" if path in self.files or path.endswith("/" + backupset.TARBALL_NAME) else "41ed"
+                for path in command[4:]
+            )
+            return completed(command, stdout="".join(f"{kind}\n" for kind in kinds))
+        if command == (*reserve.DATA_DF_ARGV[:-1], DRILL_ROOT):
+            return completed(command, stdout=f"Size Avail\n1000 {self.free_bytes}\n")
+        if command[:2] == ("rm", "-rf") and command[-1].startswith(DRILL_ROOT + "/"):
+            path = command[-1]
+            if path == DRILL_PROTECTED_ROOT and self.fail_cleanup and any(key in self.files for key in self.snapshot_files):
+                return completed(command, returncode=1, stderr="fictitious cleanup failure")
+            for tree in (self.files, self.object_bytes):
+                for key in tuple(tree):
+                    if key == path or key.startswith(path + "/"):
+                        del tree[key]
+            return completed(command)
+        if command[:2] == ("rsync", "-aH"):
+            if "--dry-run" not in command:
+                self.fetched = True
+                self.files.update(self.snapshot_files)
+                self.object_bytes.update(self.snapshot_bytes)
+                self.fail_tarball = self.protected_failure == "tarball"
+                self.fail_verify = self.protected_failure == "verify"
+                self.fail_postgres = self.protected_failure == "postgres"
+                self.fail_counts = self.protected_failure == "counts"
+                if self.protected_failure == "cas-walk":
+                    self.documents = [(DOCUMENT_ID, hashlib.sha256(b"fictitious absent object").hexdigest(), "")]
+                self.fail_down = self.protected_failure == "teardown"
+                if self.fetch_error:
+                    raise self.fetch_error
+                if self.fetch_code:
+                    return completed(command, returncode=self.fetch_code, stdout=command[-2], stderr=command[-2])
+            return completed(
+                command, stdout=f"Total file size: 100 bytes\nTotal transferred file size: {self.transferred_bytes} bytes\n",
+            )
         if command == NIGHTLY_STATE_ARGV:
             returncode, stdout = self.nightly_reply
             return completed(command, returncode=returncode, stdout=stdout)
@@ -380,7 +449,22 @@ class FakeHost:
             if command[-1].rstrip("/") in (DRILL_QDRANT_SNAPSHOTS_ROOT, DRILL_OPENSEARCH_SNAPSHOTS_ROOT):
                 self.copied_snapshots.add(command[-1].rstrip("/"))
             return completed(command)
+        if command[:1] == ("find",) and command[2:] == ("-printf", backupset.FIND_FORMAT):
+            base = command[1].rstrip("/") + "/"
+            listing = "".join(
+                f"f\t{len(data)}\t1000\t1000\t644\t100.0\t{path.removeprefix(base)}\0"
+                for path, data in self.object_bytes.items() if path.startswith(base)
+            )
+            if self.fetched:
+                for path, link in self.snapshot_links.items():
+                    if path.startswith(base):
+                        listing += (
+                            f"l\t{link.size}\t{link.uid}\t{link.gid}\t{link.mode:o}\t{link.mtime}\t{link.path}\0"
+                        )
+            return completed(command, stdout=listing)
         if command[:2] == ("find", "."):
+            if "-quit" in command and self.fetched and self.stray_store_file:
+                return completed(command, stdout=f"./{self.stray_store_file}\n")
             if "-fprintf" in command:
                 assert cwd is not None
                 path = command[command.index("-fprintf") + 1]
@@ -425,6 +509,7 @@ class FakeHost:
                 stdout="" if self.fail_age_probe else base64.b64encode(AGE_HEADER_TWO).decode(),
             )
         if "pgbackrest" in command and "verify" in command:
+            self.verify_documents.append(self.files[os.path.join(DRILL_ROOT, "compose.yaml")])
             return completed(command, returncode=int(self.fail_verify), stdout="status: error\n" if self.fail_verify else "status: ok\n")
         if "pgbackrest" in command and "info" in command and "--output=json" in command:
             return completed(command, stdout=self.repository_info)
@@ -476,6 +561,10 @@ class FakeHost:
             if input is not None and "FROM public.procrastinate_jobs" in input:
                 assert command == tuple(worker.psql_argv(DRILL_ROOT))
                 assert self.tenant and input.startswith(worker.bind("tenant", self.tenant))
+                return completed(command)
+            if input is not None and "pg_terminate_backend" in input:
+                return completed(command, stdout="0\n0\n")
+            if database == "openwebui" and input == stores._owner_revoke_sql():
                 return completed(command)
             if input is not None and "count(*)" in input:
                 assert "ON_ERROR_STOP=1" in command
@@ -593,6 +682,11 @@ class FakeHost:
             })
         return recovered
 
+    def read_pieces(self, path: PathLike, piece_size: int) -> Generator[bytes, None, None]:
+        data = self.read_bytes(path)
+        for start in range(0, len(data), piece_size):
+            yield data[start : start + piece_size]
+
     def read_text(self, path: PathLike, *, encoding: str = "utf-8") -> str:
         del encoding
         key = os.fspath(path)
@@ -621,6 +715,8 @@ class FakeHost:
     ) -> None:
         del encoding
         key = os.fspath(path)
+        if self.fetched and self.protected_failure == "compose" and key == os.path.join(DRILL_ROOT, "compose.yaml"):
+            raise OSError("fictitious document refusal")
         self.files[key] = text
         self.writes.append((key, text, mode))
 
@@ -655,10 +751,17 @@ class FakeHost:
         raise FileNotFoundError(key)
 
     def chmod(self, path: PathLike, mode: int) -> None:
-        del path, mode
+        self.chmod_calls.append((os.fspath(path), mode))
+
+    def lchown(self, path: PathLike, uid: int, gid: int) -> None:
+        self.lchown_calls.append((os.fspath(path), uid, gid))
 
     def chown(self, path: PathLike, uid: int, gid: int) -> None:
+        if self.fetched and self.protected_failure == "directory" and os.fspath(path) == os.path.join(DRILL_ROOT, "postgres"):
+            raise OSError("fictitious directory refusal")
         self.chown_calls.append((os.fspath(path), uid, gid))
+        if os.fspath(path) == self.fail_owner:
+            raise PermissionError(errno.EACCES, f"denied {path}", path)
 
     def mkdir(
         self,
@@ -828,7 +931,7 @@ class Preconditions(unittest.TestCase):
         self.assertEqual(host.locks, {})
 
 
-class StoreChecks(unittest.TestCase):
+class DrillReading(unittest.TestCase):
     def _observe(
         self, host: FakeHost, *, now: datetime | None = NOW, clock: Callable[[], float] = lambda: 0.0,
         sleep: Callable[[float], None] = lambda seconds: None,
@@ -839,6 +942,556 @@ class StoreChecks(unittest.TestCase):
         writer.assert_called_once()
         return code, out.getvalue(), writer.call_args.args[2][0].detail
 
+
+def protected_host(label: str | None, *, code: int = 0) -> FakeHost:
+    listing = f"copy\t{COPY}\t1\n"
+    if label:
+        listing += f"snapshot\t{COPY}\t{label}\t1\n"
+    return FakeHost(protected_path=PROTECTED_PATH, protected_listing=(code, listing))
+
+
+class ProtectedPass(DrillReading):
+    def test_outcome_separates_the_local_result_and_protected_state(self) -> None:
+        for host, expected in (
+            (FakeHost(), drill.DrillOutcome(True, "unset")),
+            (protected_host(None), drill.DrillOutcome(True, "no-copy")),
+            (FakeHost(fail_counts=True), drill.DrillOutcome(False, "unset")),
+            (FakeHost(fail_audit=True), drill.DrillOutcome(False, "not-run")),
+            (FakeHost(euid=1), drill.DrillOutcome(False, "not-run")),
+        ):
+            with (
+                self.subTest(expected=expected, audit_failure=host.fail_audit),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                outcome = drill.run_backup_drill_outcome(
+                    argparse.Namespace(), host=host, root=ROOT, now=NOW,
+                    client_factory=lambda: cast(owui.Client, FakeClient(True)),
+                )
+                self.assertEqual(outcome, expected)
+                self.assertEqual(outcome.ok, expected.local_ok and expected.protected_state == "unset")
+                self.assertEqual(host.locks, {})
+        self.assertTrue(drill.DrillOutcome(True, "ok").ok)
+        self.assertFalse(drill.DrillOutcome(False, "ok").ok)
+
+    def test_failed_audit_write_fails_the_local_exit_and_keeps_the_pass_state(self) -> None:
+        with (
+            mock.patch.object(drill.audit, "write_rows", return_value="fictitious write refusal") as writer,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            outcome = drill.run_backup_drill_outcome(
+                argparse.Namespace(), host=FakeHost(), root=ROOT, now=NOW,
+                client_factory=lambda: cast(owui.Client, FakeClient(True)),
+            )
+        writer.assert_called_once()
+        self.assertEqual(writer.call_args.args[2][0].detail["result"], "pass")
+        self.assertEqual(outcome, drill.DrillOutcome(False, "unset"))
+        self.assertFalse(outcome.ok)
+
+    def test_unset_does_no_work(self) -> None:
+        host = FakeHost()
+        context = drill._context(host, rendered_dir=RENDERED, site_path=SITE_PATH, checkout=ROOT)
+        assert context is not None
+        host.calls.clear()
+        clock = mock.Mock(side_effect=AssertionError("unexpected clock read"))
+        stage, record = drill._protected_stage(
+            host, context, rendered_dir=RENDERED, now=NOW, clock=clock, sleep=mock.Mock(),
+        )
+        self.assertTrue(stage.ok)
+        self.assertEqual(stage.detail, protectedcopy.protected_unset_sentence())
+        self.assertTrue(record.passed)
+        self.assertEqual(host.calls, [])
+        self.assertEqual(host.writes, [])
+        self.assertEqual(host.mkdir_calls, [])
+        clock.assert_not_called()
+        code, output, detail = self._observe(host, clock=clock)
+        self.assertEqual(code, 0)
+        self.assertIn("protected: ok", output)
+        self.assertFalse(any(call[0][0] == "ssh" for call in host.calls))
+        self.assertEqual(detail["protected"], {
+            "state": "unset", "snapshot_label": None, "snapshot_age_hours": None,
+            "set_label": None, "checks": {}, "seconds": {"fetch": None, "total": None},
+            "fetched_bytes": None,
+        })
+
+    def test_selection_keeps_the_local_reading_and_target_private(self) -> None:
+        _, _, local = self._observe(FakeHost())
+        age = protectedcopy.PROTECTED_MAX_AGE_HOURS + 1
+        stale = backupset.nightly_label(NOW - timedelta(hours=age))
+        for state, code, label in (
+            ("unreadable", 1, SET_LABEL), ("no-copy", 0, None),
+            ("stale", 0, stale), ("failed", 0, SET_LABEL),
+        ):
+            with self.subTest(state=state):
+                host = protected_host(label, code=code)
+                with mock.patch.object(
+                    drill._ProtectedPass, "audit_detail", autospec=True, side_effect=drill._ProtectedPass.audit_detail,
+                ) as project:
+                    exit_code, output, detail = self._observe(host)
+                self.assertEqual(exit_code, 1)
+                self.assertIn(f"protected: refuse — {state}", output)
+                if state == "failed":
+                    self.assertIn("space pass", output)
+                    self.assertIn(drill._protected_pass_fix(), output)
+                else:
+                    self.assertIn(protectedcopy.protected_fix("backup drill"), output)
+                for key in ("result", "checks", "seconds", "duration_s"):
+                    self.assertEqual(detail[key], local[key])
+                record, = project.call_args.args
+                self.assertEqual(record.state, state)
+                self.assertEqual(record.checks["select"], "pass" if state == "failed" else "failed")
+                self.assertEqual(detail["protected"], record.audit_detail())
+                if state == "stale":
+                    self.assertEqual(record.snapshot_label, stale)
+                    self.assertEqual(record.snapshot_age_hours, age)
+                    self.assertIn(stale, output)
+                target = yaml.safe_load(host.files[SITE_PATH])["backup"]["target"]
+                for value in (COPY, PROTECTED_PATH, target["host"]):
+                    for text in (output, repr(detail), repr(record)):
+                        self.assertNotIn(value, text)
+
+    def test_local_finish_precedes_selection_even_after_a_local_failure(self) -> None:
+        host = FakeHost(fail_counts=True, protected_path=PROTECTED_PATH)
+        finished = NOW + timedelta(seconds=17)
+        with (
+            mock.patch.object(drill, "aware_now", return_value=NOW),
+            mock.patch.object(drill, "datetime", wraps=datetime) as dates,
+        ):
+            dates.now.side_effect = (finished, finished + timedelta(hours=1))
+            code, output, detail = self._observe(host, now=None, clock=mock.Mock(side_effect=(1.0, 61.0)))
+        self.assertEqual(code, 1)
+        self.assertIn("protected: refuse — no-copy", output)
+        self.assertEqual(detail["result"], "failed")
+        self.assertEqual(detail["duration_s"], (finished - NOW).total_seconds())
+        self.assertEqual(cast(dict[str, object], detail["protected"])["seconds"], {"fetch": None, "total": 60.0})
+
+    def test_either_failed_teardown_prevents_selection(self) -> None:
+        for leftover in (True, False):
+            with self.subTest(leftover=leftover):
+                host = FakeHost(leftover=leftover, protected_path=PROTECTED_PATH)
+                host.fail_down = True
+                code, output, detail = self._observe(host)
+                self.assertEqual(code, 1)
+                self.assertNotIn("protected:", output)
+                self.assertFalse(any(call[0][0] == "ssh" for call in host.calls))
+                self.assertEqual(cast(dict[str, object], detail["protected"])["state"], "not-run")
+
+
+def snapshot_host(*, listed: str = SET_LABEL, snapshot: str | None = None, newest: str = SET_LABEL) -> FakeHost:
+    host = protected_host(listed)
+    push = backupset.PushRecord(snapshot or listed, NOW, newest, NOW)
+    set_path = os.path.join(backupset.sets_dir(DRILL_PROTECTED_ROOT), SET_LABEL)
+    data = b"fictitious fetched data"
+    digest = hashlib.sha256(data).hexdigest()
+    inventory = {
+        name: tuple(replace(item, size=len(data), sha256=digest) for item in entries)
+        for name, entries in host.manifest.inventory.items()
+    }
+    manifest = replace(host.manifest, inventory=inventory)
+    ref = backupset.SetRef(manifest.label, set_path, manifest.finished, True, manifest)
+    for root in backuproots.held(host, backupset.inventory_roots(manifest.checkout), ref):
+        for item in root.entries:
+            host.snapshot_bytes[os.path.join(root.copy, item.path)] = data
+    store = backupset.store_copy(DRILL_PROTECTED_ROOT, set_path, manifest, "data-bulk-cas")
+    host.snapshot_bytes.update({os.fspath(cas.object_path(name, store)): value for name, value in STORE_OBJECTS.items()})
+    host.snapshot_files = {
+        os.path.join(DRILL_PROTECTED_ROOT, backupset.PUSH_RECORD_NAME): push.to_json(),
+        os.path.join(set_path, backupset.MANIFEST_NAME): manifest.to_json(),
+        os.path.join(set_path, STORE_PIN.file): STORE_LISTING,
+    }
+    return host
+
+
+class ProtectedFetch(DrillReading):
+    def _refusal(
+        self, host: FakeHost, check: str, *, local_row: Mapping[str, object] | None = None,
+    ) -> tuple[str, dict[str, Any]]:
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code, output, detail = self._observe(host)
+        self.assertEqual(code, 1, output)
+        self.assertEqual(detail["result"], "pass")
+        if local_row is not None:
+            for key in ("result", "checks", "seconds", "duration_s"):
+                self.assertEqual(detail[key], local_row[key])
+        protected = cast(dict[str, Any], detail["protected"])
+        self.assertEqual(protected["state"], "failed")
+        self.assertEqual(protected["checks"][check], "failed")
+        self.assertIn(f"{check} failed", output)
+        for value in (COPY, PROTECTED_PATH, "nas.test", DRILL_PROTECTED_ROOT):
+            for text in (output, err.getvalue(), repr(detail)):
+                self.assertNotIn(value, text)
+        self.assertEqual(host.lock_events, [
+            ("take", backuplock.DRILL_LOCK.path, 0),
+            ("release", backuplock.DRILL_LOCK.path, len(host.calls)),
+        ])
+        if check != "space":
+            self.assertEqual(protected["checks"]["teardown"], "pass")
+            self.assertTrue(host.snapshot_files.keys().isdisjoint(host.files))
+            self.assertTrue(host.snapshot_bytes.keys().isdisjoint(host.object_bytes))
+            self._assert_clean(host)
+        return output, protected
+
+    def _assert_clean(self, host: FakeHost) -> None:
+        names = {
+            "compose.yaml", "postgres", "openwebui", "walk", os.path.basename(DRILL_PROTECTED_ROOT),
+            *(os.path.basename(path) for path in (
+                DRILL_QDRANT_DATA_ROOT, DRILL_QDRANT_SNAPSHOTS_ROOT,
+                DRILL_OPENSEARCH_DATA_ROOT, DRILL_OPENSEARCH_SNAPSHOTS_ROOT,
+            )),
+        }
+        cleanup = [argv for argv, *_ in host.calls[-len(names):]]
+        self.assertCountEqual(cleanup, [("rm", "-rf", os.path.join(DRILL_ROOT, name)) for name in names])
+        self.assertFalse(any(path.startswith(DRILL_ROOT + "/") for path in (*host.files, *host.object_bytes)))
+
+    def _pass_commands(self, host: FakeHost) -> list[tuple[str, ...]]:
+        start = next(index for index, call in enumerate(host.calls) if call[0][0] == "ssh")
+        return [argv for argv, *_ in host.calls[start:]]
+
+    def test_space_below_twice_the_total_runs_only_the_dry_run(self) -> None:
+        host = snapshot_host()
+        host.free_bytes -= 1
+        output, record = self._refusal(host, "space")
+        self.assertIn(f"{host.free_bytes} bytes free", output)
+        self.assertIsNone(record["fetched_bytes"])
+        self.assertIsNone(record["seconds"]["fetch"])
+        dry, = [argv for argv, *_ in host.calls if argv[:2] == ("rsync", "-aH")]
+        self.assertIn("--dry-run", dry)
+        self.assertIn("--stats", dry)
+        self.assertIn(f"--timeout={protectedcopy.REMOTE_TIMEOUT_SECONDS}", dry)
+
+    def test_failed_fetch_hides_both_streams_and_keeps_the_local_reading(self) -> None:
+        for installed in (False, True):
+            with self.subTest(installed=installed), command_form(installed):
+                host = snapshot_host()
+                host.fetch_code = 23
+                output, record = self._refusal(host, "fetch")
+                self.assertIn(f"rsync exited with status {host.fetch_code}", output)
+                self.assertIsNone(record["fetched_bytes"])
+                self.assertIn(report.command("backup push"), output)
+                self.assertIn(report.command("backup drill"), output)
+                self.assertIn("docs/runbooks/backup-restore.md §3", output)
+                self.assertEqual(record["seconds"], {"fetch": 0.0, "total": 0.0})
+                dry, fetch = [argv for argv, *_ in host.calls if argv[:2] == ("rsync", "-aH")]
+                self.assertEqual(dry[-2:], fetch[-2:])
+                self.assertTrue(fetch[-2].endswith(f":{PROTECTED_PATH}/{COPY}/{SET_LABEL}/"))
+                self.assertEqual(fetch[-1], DRILL_PROTECTED_ROOT + "/")
+                for option in (
+                    "--delete", "--checksum", "--stats", f"--timeout={protectedcopy.REMOTE_TIMEOUT_SECONDS}",
+                    "-e", sshtarget.rsync_ssh_option(),
+                ):
+                    self.assertIn(option, fetch)
+                self.assertFalse(any(word.startswith("--link-dest") for word in fetch))
+                self.assertNotIn("--dry-run", fetch)
+
+    def test_settled_tree_is_removed_and_only_the_local_drill_takes_locks(self) -> None:
+        local = FakeHost(
+            manifest=make_manifest(snapshots=(QDRANT_SNAPSHOTS_ROOT, OPENSEARCH_SNAPSHOTS_ROOT)),
+            generations=(generation("live"),),
+        )
+        label = backupset.nightly_label(NOW)
+        target = snapshot_host(listed=label)
+        host = FakeHost(
+            manifest=local.manifest, generations=(generation("live"),),
+            protected_path=PROTECTED_PATH, protected_listing=target.protected_listing,
+        )
+        host.snapshot_files = target.snapshot_files
+        host.snapshot_bytes = target.snapshot_bytes
+        local_code, _, local_row = self._observe(local)
+        self.assertEqual(local_code, 0)
+        code, output, detail = self._observe(host, clock=mock.Mock(side_effect=AssertionError("unexpected clock read")))
+        self.assertEqual(code, 0, output)
+        for key in ("result", "checks", "seconds", "duration_s"):
+            self.assertEqual(detail[key], local_row[key])
+        record = cast(dict[str, Any], detail["protected"])
+        self.assertEqual(record["state"], "ok")
+        self.assertEqual(record["checks"], {
+            "select": "pass", "space": "pass", "fetch": "pass", "set": "pass", "settle": "pass",
+            "tarball": "pass", "manifest": "pass", "verify": "pass", "postgres": "pass",
+            "counts": "pass", "cas_walk": "pass", "teardown": "pass",
+        })
+        self.assertEqual(host.lock_events[:-1], local.lock_events[:-1])
+        self.assertEqual(host.lock_events[-1], ("release", backuplock.DRILL_LOCK.path, len(host.calls)))
+        self.assertEqual(host.locks, {})
+        self.assertTrue(host.snapshot_files.keys().isdisjoint(host.files))
+        self.assertTrue(host.snapshot_bytes.keys().isdisjoint(host.object_bytes))
+        self._assert_clean(host)
+        row, = [line for line in output.splitlines() if line.startswith("protected:")]
+        self.assertIn("protected: ok — ok", row)
+        self.assertNotIn("Fix:", row)
+        for name, word in record["checks"].items():
+            self.assertIn(f"{name} {word}", row)
+        for key, prefix, expected in (("snapshot_label", "snapshot", label), ("set_label", "set", SET_LABEL)):
+            self.assertEqual(record[key], expected)
+            self.assertIn(f"{prefix} {record[key]}", row)
+        self.assertEqual(record["seconds"], {"fetch": 0.0, "total": 0.0})
+        self.assertEqual(record["fetched_bytes"], host.transferred_bytes)
+        self.assertIn(f"{record['fetched_bytes']} bytes fetched", row)
+        self.assertIn("fetch 0.0 s, 0.0 s", row)
+        local_document, fetched_document = map(yaml.safe_load, host.verify_documents)
+        local_mounts = local_document["services"]["postgres"]["volumes"]
+        mounts = fetched_document["services"]["postgres"]["volumes"]
+        source = os.path.join(DRILL_PROTECTED_ROOT, os.path.relpath(REPOSITORY_PATH, backupset.STAGING))
+        self.assertIn(f"{REPOSITORY_PATH}:{REPOSITORY_PATH}:ro", local_mounts)
+        self.assertIn(f"{source}:{REPOSITORY_PATH}:ro", mounts)
+        self.assertNotIn(f"{REPOSITORY_PATH}:{REPOSITORY_PATH}:ro", mounts)
+        commands = self._pass_commands(host)
+        self.assertEqual([argv[argv.index("-d") + 1:] for argv in commands if "up" in argv], [("postgres",)])
+        self.assertFalse(any(argv[0] == "rsync" and "-a" in argv for argv in commands))
+        self.assertTrue(any("verify" in argv and "pgbackrest" in argv for argv in commands))
+        self.assertEqual(sum("down" in argv for argv in commands), 1)
+        self.assertEqual(sum("FROM chunks" in (sql or "") for _, sql, *_ in host.calls), 1)
+        self.assertEqual(len(host.turn_ids), len(local.turn_ids))
+        self.assertEqual(host.mkdir_calls.count((os.path.join(DRILL_ROOT, "postgres"), 0o750)), 2)
+        frontend_mode = data_directory_permissions(OWUI_DATA_DIR)[2]
+        self.assertEqual(host.mkdir_calls.count((os.path.join(DRILL_ROOT, "openwebui"), frontend_mode)), 1)
+
+    def test_protected_settle_applies_the_inventory_without_naming_entries_in_argv(self) -> None:
+        host = snapshot_host()
+        directory = os.path.join(backupset.sets_dir(DRILL_PROTECTED_ROOT), SET_LABEL)
+        record = os.path.join(directory, backupset.MANIFEST_NAME)
+        manifest = backupset.parse_manifest(host.snapshot_files[record])
+        assert isinstance(manifest, backupset.Manifest)
+        link = backupset.Entry("example-link", "l", 1, 1000, 1000, 0o777, 100.0, None)
+        inventory = dict(manifest.inventory)
+        inventory["etc-gideon"] = (*inventory["etc-gideon"], link)
+        files = backupset.files_dir(directory)
+        link_path = os.path.join(files, "etc-gideon", link.path)
+        host.snapshot_links[link_path] = link
+        host.snapshot_files[record] = replace(manifest, inventory=inventory).to_json()
+
+        code, output, _ = self._observe(host)
+        self.assertEqual(code, 0, output)
+        self.assertIn("settle pass", output)
+        self.assertEqual(host.lchown_calls, [(link_path, link.uid, link.gid)])
+        self.assertNotIn(link_path, [path for path, _ in host.chmod_calls])
+        self.assertNotIn(link_path, [path for path, _, _ in host.chown_calls])
+        self.assertIn((directory, 0, 0), host.chown_calls)
+        self.assertIn((directory, 0o755), host.chmod_calls)
+        for name, entries in inventory.items():
+            for item in entries:
+                for argv, *_ in host.calls:
+                    self.assertFalse(any(item.path in arg for arg in argv), argv)
+                if name != CIPHER_REPOSITORY_ROOT and item.kind == "f":
+                    path = os.path.join(files, name, item.path)
+                    self.assertIn((path, item.uid, item.gid), host.chown_calls)
+                    self.assertIn((path, item.mode), host.chmod_calls)
+
+    def test_protected_seconds_include_the_measured_store_walk_and_teardown(self) -> None:
+        host = snapshot_host()
+        context = drill._context(host, rendered_dir=RENDERED, site_path=SITE_PATH, checkout=ROOT)
+        assert context is not None
+        times = iter((1.0, 2.0, 5.5, 10.0, 11.0, 18.0))
+        stage, record = drill._protected_stage(
+            host, context, rendered_dir=RENDERED, now=NOW, clock=lambda: next(times), sleep=lambda _: None,
+        )
+        self.assertTrue(stage.ok, stage.detail)
+        self.assertEqual(stage.fix, "")
+        self.assertEqual(record.audit_detail()["seconds"], {"fetch": 3.5, "total": 17.0})
+        self.assertIn("fetch 3.5 s, 17.0 s", stage.detail)
+        self._assert_clean(host)
+
+    def test_manifest_refuses_changed_bytes_and_an_extra_upload_without_printing_a_name(self) -> None:
+        private = "fictitious client correspondence.pdf"
+        for unexpected in (False, True):
+            with self.subTest(unexpected=unexpected):
+                host = snapshot_host()
+                roots = backupset.inventory_roots(host.manifest.checkout)
+                uploads = next(root for root in roots if root.source == backupset.FRONTEND_UPLOADS)
+                base = Path(backupset.files_dir(os.path.join(backupset.sets_dir(DRILL_PROTECTED_ROOT), SET_LABEL))) / uploads.name
+                path = base / host.manifest.inventory[uploads.name][0].path
+                if unexpected:
+                    host.snapshot_bytes[str(base / private)] = b"fictitious extra file"
+                else:
+                    original = host.snapshot_bytes[str(path)]
+                    host.snapshot_bytes[str(path)] = b"x" * len(original)
+                stderr = io.StringIO()
+                with (
+                    contextlib.redirect_stderr(stderr),
+                    mock.patch.object(drill._ProtectedPass, "audit_detail", autospec=True, side_effect=drill._ProtectedPass.audit_detail) as project,
+                ):
+                    code, output, detail = self._observe(host)
+                self.assertEqual(code, 1, output)
+                self.assertEqual(detail["result"], "pass")
+                self.assertIn(f"{uploads.name} does not match the manifest", output)
+                self.assertIn(drill._protected_pass_fix(), output)
+                record, = project.call_args.args
+                self.assertEqual(record.checks["manifest"], "failed")
+                self.assertEqual(record.checks["teardown"], "pass")
+                self.assertNotIn("verify", record.checks)
+                for text in (output, stderr.getvalue(), repr(detail), repr(record)):
+                    self.assertNotIn(private, text)
+                    self.assertNotIn(DRILL_PROTECTED_ROOT, text)
+                self.assertFalse(any("down" in argv for argv in self._pass_commands(host)))
+                self._assert_clean(host)
+
+    def test_stray_store_name_stays_out_of_both_streams_and_the_audit_detail(self) -> None:
+        host = snapshot_host()
+        private = "fictitious client correspondence.pdf"
+        host.stray_store_file = private
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code, output, detail = self._observe(host)
+        self.assertEqual(code, 1, output)
+        self.assertEqual(detail["result"], "pass")
+        protected = cast(dict[str, Any], detail["protected"])
+        self.assertEqual(protected["checks"]["cas_walk"], "failed")
+        self.assertEqual(protected["checks"]["teardown"], "pass")
+        self.assertIn("the fetched store copy does not match its listing or the restored documents", output)
+        self.assertIn(drill._protected_pass_fix(), output)
+        for text in (output, err.getvalue(), repr(detail)):
+            self.assertNotIn(private, text)
+            self.assertNotIn(DRILL_PROTECTED_ROOT, text)
+        self._assert_clean(host)
+
+    def test_restore_stops_at_the_first_refusal_and_keeps_the_local_checks(self) -> None:
+        local = FakeHost()
+        _, _, local_row = self._observe(local)
+        for failure in ("tarball", "compose", "directory", "verify", "postgres", "counts", "cas-walk"):
+            with self.subTest(failure=failure):
+                host = snapshot_host()
+                host.protected_failure = failure
+                check = "verify" if failure in ("compose", "directory") else failure.replace("-", "_")
+                output, protected = self._refusal(host, check, local_row=local_row)
+                self.assertEqual(list(protected["checks"])[-2:], [check, "teardown"])
+                commands = self._pass_commands(host)
+                self.assertEqual(sum("down" in argv for argv in commands), int(failure not in ("tarball", "compose")))
+                self.assertEqual(host.lock_events[:-1], local.lock_events[:-1])
+                if failure == "compose":
+                    self.assertIn("fictitious document refusal", output)
+                    self.assertIn(drill._PREPARE_FIX, output)
+                elif failure == "directory":
+                    self.assertIn("fictitious directory refusal", output)
+                    self.assertIn(drill._PREPARE_FIX, output)
+                else:
+                    self.assertIn(drill._protected_pass_fix(), output)
+                    if failure == "tarball":
+                        self.assertIn("tarball hash does not match the manifest", output)
+                    elif failure == "cas-walk":
+                        self.assertIn("the fetched store copy does not match its listing or the restored documents", output)
+
+    def test_teardown_refusal_preserves_the_first_failure(self) -> None:
+        for earlier in (False, True):
+            with self.subTest(earlier=earlier):
+                host = snapshot_host()
+                host.protected_failure = "teardown"
+                if earlier:
+                    name = next(iter(STORE_OBJECTS))
+                    path, = (path for path in host.snapshot_bytes if path.endswith(name))
+                    host.snapshot_bytes[path] = b"fictitious corrupt object"
+                code, output, detail = self._observe(host)
+                self.assertEqual(code, 1, output)
+                self.assertEqual(detail["result"], "pass")
+                record = cast(dict[str, Any], detail["protected"])
+                self.assertEqual(record["checks"]["teardown"], "failed")
+                if earlier:
+                    self.assertEqual(record["checks"]["cas_walk"], "failed")
+                    self.assertNotIn("fictitious compose teardown failure", output)
+                    self.assertIn(drill._protected_pass_fix(), output)
+                else:
+                    self.assertIn("fictitious compose teardown failure", output)
+                    self.assertIn(drill._PREPARE_FIX, output)
+                    self.assertEqual(record["checks"]["cas_walk"], "pass")
+                self._assert_clean(host)
+
+    def test_fetch_exception_exposes_only_its_type(self) -> None:
+        host = snapshot_host()
+        host.fetch_error = subprocess.TimeoutExpired([COPY, PROTECTED_PATH], 1)
+        output, _ = self._refusal(host, "fetch")
+        self.assertIn(type(host.fetch_error).__name__, output)
+
+    def test_damaged_newest_set_cannot_fall_back_to_an_older_manifest(self) -> None:
+        host = snapshot_host()
+        earlier = backupset.nightly_label(NOW - timedelta(days=1))
+        older = replace(
+            host.manifest, label=earlier, started=NOW - timedelta(days=1, hours=1),
+            finished=NOW - timedelta(days=1),
+        )
+        sets = Path(backupset.sets_dir(DRILL_PROTECTED_ROOT))
+        host.snapshot_files[str(sets / earlier / backupset.MANIFEST_NAME)] = older.to_json()
+        host.snapshot_files[str(sets / SET_LABEL / backupset.MANIFEST_NAME)] = COPY
+        output, record = self._refusal(host, "set")
+        self.assertIn(earlier, output)
+        self.assertIn(SET_LABEL, output)
+        self.assertNotIn("settle", record["checks"])
+
+    def test_push_record_must_agree_with_snapshot_and_set(self) -> None:
+        other = backupset.nightly_label(NOW - timedelta(days=2))
+        for host in (snapshot_host(snapshot=other), snapshot_host(newest=other)):
+            with self.subTest(push=host.snapshot_files):
+                output, record = self._refusal(host, "set")
+                self.assertIn(other, output)
+                self.assertNotIn("settle", record["checks"])
+
+    def test_fetched_plaintext_set_uses_the_pass_fix_before_settle(self) -> None:
+        host = snapshot_host()
+        inventory = dict(host.manifest.inventory)
+        inventory[PLAIN_REPOSITORY_ROOT] = inventory.pop(CIPHER_REPOSITORY_ROOT)
+        plain = replace(host.manifest, inventory=inventory)
+        path = Path(backupset.sets_dir(DRILL_PROTECTED_ROOT)) / SET_LABEL / backupset.MANIFEST_NAME
+        host.snapshot_files[str(path)] = plain.to_json()
+        output, record = self._refusal(host, "set")
+        self.assertIn(backupset.predates_cipher_detail(plain), output)
+        self.assertIn(drill._protected_pass_fix(), output)
+        self.assertEqual(record["set_label"], plain.label)
+        self.assertNotIn("settle", record["checks"])
+
+    def test_protected_owner_failure_keeps_the_fixed_settle_wording(self) -> None:
+        host = snapshot_host()
+        directory = os.path.join(backupset.sets_dir(DRILL_PROTECTED_ROOT), SET_LABEL)
+        root = "data-bulk-openwebui"
+        item, = host.manifest.inventory[root]
+        host.fail_owner = os.path.join(backupset.files_dir(directory), root, item.path)
+        output, record = self._refusal(host, "settle")
+        self.assertEqual(host.chown_calls[-1], (host.fail_owner, item.uid, item.gid))
+        self.assertIn("the fetched tree could not be re-owned to its manifest", output)
+        self.assertIn(drill._protected_pass_fix(), output)
+        for text in (output, repr(record)):
+            self.assertNotIn(item.path, text)
+            self.assertNotIn("PermissionError", text)
+
+    def test_settle_failure_uses_the_fetched_tree_and_the_pass_fix(self) -> None:
+        for fix in ("", "Repair the fictitious owner."):
+            with self.subTest(fix=fix):
+                host = snapshot_host()
+                problem = Problem("unexpected path under the root: fictitious client letter.pdf", fix)
+                with mock.patch.object(backuproots, "settle", return_value=problem) as settle:
+                    output, record = self._refusal(host, "settle")
+                settle.assert_called_once()
+                _, roots, tree, sets, ids, rendered = settle.call_args.args
+                self.assertEqual(roots, backupset.inventory_roots(host.manifest.checkout))
+                self.assertEqual(tree, DRILL_PROTECTED_ROOT)
+                self.assertEqual(sets[0].path, os.path.join(backupset.sets_dir(tree), SET_LABEL))
+                self.assertEqual((ids, rendered), (GIDEON_IDS, RENDERED))
+                self.assertIn("the fetched tree could not be re-owned to its manifest", output)
+                self.assertNotIn("fictitious client letter", output)
+                self.assertNotIn("fictitious client letter", repr(record))
+                self.assertIn(drill._protected_pass_fix(), output)
+                if fix:
+                    self.assertNotIn(fix, output)
+                self.assertEqual(record["fetched_bytes"], host.transferred_bytes)
+                self.assertIn(f"{host.transferred_bytes} bytes fetched", output)
+                self.assertEqual(record["set_label"], SET_LABEL)
+
+    def test_cleanup_failure_is_secondary_to_a_failed_fetch(self) -> None:
+        for code in (0, 23):
+            with self.subTest(code=code):
+                host = snapshot_host()
+                host.fetch_code = code
+                host.fail_cleanup = True
+                exit_code, output, detail = self._observe(host)
+                self.assertEqual(exit_code, 1)
+                checks = cast(dict[str, Any], detail["protected"])["checks"]
+                self.assertEqual(checks["teardown"], "failed")
+                if code:
+                    self.assertIn(f"rsync exited with status {code}", output)
+                    self.assertNotIn("cleanup exited", output)
+                else:
+                    self.assertEqual(checks["settle"], "pass")
+                    self.assertIn("cleanup exited", output)
+
+
+class StoreChecks(DrillReading):
     def test_walk_row_and_audit_hold_objects_documents_and_zero_seconds_with_supplied_now(self) -> None:
         host = FakeHost()
         code, output, detail = self._observe(host, clock=mock.Mock(side_effect=AssertionError("clock must not run")))
@@ -1703,7 +2356,7 @@ class DrillContracts(unittest.TestCase):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             self.assertEqual(run(operations), 0)
-        document = yaml.safe_load(host.files[os.path.join(DRILL_ROOT, "compose.yaml")])
+        document = yaml.safe_load(host.verify_documents[0])
         self.assertEqual(document["name"], "gideon-drill")
         self.assertIn("command", document["services"]["postgres"])
         self.assertEqual(document["services"]["postgres"]["shm_size"], POSTGRES_SHM_SIZE_BYTES)
@@ -1732,6 +2385,7 @@ class DrillContracts(unittest.TestCase):
         self.assertEqual(sum(command[0:2] == ("docker", "compose") and "down" in command for command in commands), 2)
         for path in (
             *(f"{DRILL_ROOT}/{name}" for name in ("postgres", "openwebui", "compose.yaml", "walk")),
+            DRILL_PROTECTED_ROOT,
             DRILL_QDRANT_DATA_ROOT, DRILL_QDRANT_SNAPSHOTS_ROOT,
             DRILL_OPENSEARCH_DATA_ROOT, DRILL_OPENSEARCH_SNAPSHOTS_ROOT,
         ):

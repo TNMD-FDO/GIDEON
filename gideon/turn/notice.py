@@ -45,6 +45,15 @@ _STATUTES_CHECK_MANY: Final = "Check each statute's text before you rely on this
 STATUTE_SECTION_CAP: Final = 3
 _FOOTER: Final = (
     "Quotes and pincites verified against GIDEON's corpus text ({labels}). "
+    "GIDEON does not check whether a source supports the proposition it is cited for, "
+    "whether a passage states the court's holding, or whether contrary authority exists. "
+    "Treatment signals come from explicit negative language in GIDEON's own corpus and detect nothing else — "
+    "not point-specific overruling, statutory abrogation, implicit overruling, or anything decided after the snapshot. "
+    "GIDEON is not a citator. Validate every authority in Westlaw or Lexis before filing or client reliance."
+)
+# Stored chats and kept answers files still hold the footer from v0.4.13 to v0.5.9.
+_RETIRED_FOOTER: Final = (
+    "Quotes and pincites verified against GIDEON's corpus text ({labels}). "
     "Treatment signals come from explicit negative language in GIDEON's own corpus and detect nothing else — "
     "not point-specific overruling, statutory abrogation, implicit overruling, or anything decided after the snapshot. "
     "GIDEON is not a citator. Validate every authority in Westlaw or Lexis before filing or client reliance."
@@ -58,6 +67,12 @@ _SCOPE_CLOSING: Final = "To search what GIDEON holds, ask the question again wit
 _CLOSING: Final = "Rephrasing may help. A question about a source GIDEON does not hold cannot be answered here."
 _EMPTY_RESULT_OPENING: Final = "Legal found no holding on this in GIDEON's corpus."
 SEARCH_UNAVAILABLE: Final = "Legal's search is unavailable right now. Try again later."
+# exempt: a starting bound, the developer's ruling of 2026-12-27; the pinned frontend's longest label is 24 characters.
+FORM_REQUEST_LIMIT: Final = 500
+FORM_REQUEST_TOO_LONG: Final = (
+    f"The requested change is too long. Shorten it to {FORM_REQUEST_LIMIT} characters, "
+    "or send it as a new message."
+)
 _MESSAGE_TOO_LONG: Final = (
     "This message is too long for Legal to search. "
     "Legal searches GIDEON's corpus from a question of up to about {words:,} words. "
@@ -177,6 +192,7 @@ STATUTES_PATTERN: Final = "(?:" + "|".join(
     )
 ) + ")"
 FOOTER_PATTERN: Final = re.escape(_FOOTER).replace(re.escape("{labels}"), LOCKFILE_LABELS_PATTERN)
+RETIRED_FOOTER_PATTERN: Final = re.escape(_RETIRED_FOOTER).replace(re.escape("{labels}"), LOCKFILE_LABELS_PATTERN)
 _OUT_OF_CORPUS_COURT_PATTERN = re.escape(_OUT_OF_CORPUS_COURT).replace(re.escape("{court}"), r"[^\r\n]+")
 FIXED_PARAGRAPH_PATTERN: Final = "|".join((
     THIN_SUPPORT_PATTERN,
@@ -250,7 +266,7 @@ class StatuteFacts:
 class ClosingPart:
     """One labelled paragraph of an answer's close."""
 
-    kind: Literal["refusal", "thin_support", "cut_short", "removals", "reach", "statutes", "footer"]
+    kind: Literal["refusal", "thin_support", "cut_short", "removals", "attachments", "reach", "statutes", "footer"]
     text: str = field(repr=False)
     counts: tuple[tuple[RemovalReason, int], ...] = ()
 
@@ -262,6 +278,49 @@ def removal_reason(check: str, reason: str) -> RemovalReason:
     if word is None:
         raise ValueError("unknown removal reason")
     return word
+
+
+class _AttachmentCounts(Protocol):
+    @property
+    def preparing(self) -> int: ...
+
+    @property
+    def unconfirmed(self) -> int: ...
+
+    @property
+    def failed(self) -> int: ...
+
+    @property
+    def unmapped(self) -> int: ...
+
+    @property
+    def no_room(self) -> int: ...
+
+
+def attachment_part(counts: _AttachmentCounts) -> ClosingPart | None:
+    """Group unreadable files together because a missing file and a denied read look alike."""
+    sentences = []
+    if counts.preparing:
+        sentences.append(
+            "1 attached file is still being prepared and was not searched for this answer. Ask again in a moment."
+            if counts.preparing == 1 else
+            f"{counts.preparing} attached files are still being prepared and were not searched for this answer. "
+            "Ask again in a moment."
+        )
+    unreadable = counts.unconfirmed + counts.failed + counts.unmapped
+    if unreadable:
+        sentences.append(
+            "1 attached file could not be read and was not searched." if unreadable == 1 else
+            f"{unreadable} attached files could not be read and were not searched."
+        )
+    if counts.no_room:
+        sentences.append(
+            "1 attached file was not searched because GIDEON has no room for more files right now. Ask your CSA to free room."
+            if counts.no_room == 1 else
+            f"{counts.no_room} attached files were not searched because GIDEON has no room for more files right now. "
+            "Ask your CSA to free room."
+        )
+    return ClosingPart("attachments", " ".join(sentences)) if sentences else None
 
 
 def _removals_part(reasons: Sequence[RemovalReason]) -> ClosingPart:
@@ -345,6 +404,7 @@ def closing_parts(
     corpus: _SearchedCorpus, lockfiles: Sequence[str], *, checked_text: bool, cited_text: bool, support_level: str,
     closing_sentence: Literal["scope", "every_instance"] | None = None, refusal: str | None = None,
     truncated: bool = False, removal_reasons: Sequence[RemovalReason] = (),
+    attachments: ClosingPart | None = None,
     overflow: OverflowCounts = _NO_OVERFLOW, statutes: StatuteFacts | None = None,
 ) -> tuple[ClosingPart, ...]:
     """Label the closing paragraphs in display order."""
@@ -362,6 +422,8 @@ def closing_parts(
         parts.append(ClosingPart("cut_short", _CUT_SHORT))
     if removal_reasons:
         parts.append(_removals_part(removal_reasons))
+    if attachments is not None:
+        parts.append(attachments)
     searched = ""
     if corpus.court_names and (carries_notes or not checked_text):
         searched = searched_sentence(corpus.court_names, corpus.case_law_date)

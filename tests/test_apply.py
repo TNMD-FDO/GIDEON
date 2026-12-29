@@ -58,6 +58,7 @@ from gideon.host import (
     keptturns,
     nogpu,
     owui,
+    owuiowner,
     pgbackrest,
     report,
     secrets,
@@ -130,6 +131,7 @@ from gideon.host.render.pgbackrest import (
 )
 from gideon.host.render.services import all_service_names, store_services
 from gideon.host.render.stackroots import PRODUCTION_STACK
+from gideon.host.render.systemd import MATTERS_LOCK_WAIT_SECONDS
 from gideon.host.site import SiteConfig, load_site
 from gideon.host.stack import compose_argv, exec_argv
 from gideon.host.sysio import Command, Host, PathLike
@@ -231,6 +233,9 @@ SYSTEMCTL_ACTIVE_ANNOUNCEMENTS_SYNC = ("systemctl", "is-active", "gideon-announc
 SYSTEMCTL_LINK_ATTENTION_COUNT = ("systemctl", "link", f"{RENDERED}/systemd/gideon-attention-count.service")
 SYSTEMCTL_ENABLE_ATTENTION_COUNT = ("systemctl", "enable", "--now", f"{RENDERED}/systemd/gideon-attention-count.timer")
 SYSTEMCTL_ACTIVE_ATTENTION_COUNT = ("systemctl", "is-active", "gideon-attention-count.timer")
+SYSTEMCTL_LINK_MATTERS_SWITCH = ("systemctl", "link", f"{RENDERED}/systemd/gideon-matters-switch.service")
+SYSTEMCTL_ENABLE_MATTERS_SWITCH = ("systemctl", "enable", "--now", f"{RENDERED}/systemd/gideon-matters-switch.timer")
+SYSTEMCTL_ACTIVE_MATTERS_SWITCH = ("systemctl", "is-active", "gideon-matters-switch.timer")
 TIMER_STARTS = (
     (SYSTEMCTL_ENABLE, SYSTEMCTL_ACTIVE),
     (SYSTEMCTL_ENABLE_BACKUP, SYSTEMCTL_ACTIVE_BACKUP),
@@ -244,6 +249,7 @@ TIMER_STARTS = (
     (SYSTEMCTL_ENABLE_RETENTION_SWEEP, SYSTEMCTL_ACTIVE_RETENTION_SWEEP),
     (SYSTEMCTL_ENABLE_ANNOUNCEMENTS_SYNC, SYSTEMCTL_ACTIVE_ANNOUNCEMENTS_SYNC),
     (SYSTEMCTL_ENABLE_ATTENTION_COUNT, SYSTEMCTL_ACTIVE_ATTENTION_COUNT),
+    (SYSTEMCTL_ENABLE_MATTERS_SWITCH, SYSTEMCTL_ACTIVE_MATTERS_SWITCH),
 )
 
 
@@ -443,6 +449,10 @@ class FakeFrontend:
             assert isinstance(value, list)
             self.models = [dict(item) for item in value if isinstance(item, Mapping)]
             return Response(200, [])
+        if (method, route) == ("POST", "/api/v1/models/model/access/update"):
+            record = next(row for row in self.models if row["id"] == payload["id"])
+            record["access_grants"] = payload["access_grants"]
+            return Response(200, record)
         if route == BANNERS_ROUTE and method == "GET":
             return Response(200, self.banners)
         if route == BANNERS_ROUTE and method == "POST":
@@ -556,6 +566,7 @@ class ApplyHost:
         self.grafana = FakeGrafanaClient()
         self.turn_reader_authorized = True
         self.matters_rows: dict[str, GenerationRow] = {}
+        self.generation_locks: list[set[str]] = []
         self.matters_stores = LayoutStores()
 
     def run(self, argv: Command, *, check: bool = False, input: str | None = None, cwd: PathLike | None = None, env: Mapping[str, str] | None = None, timeout: float | None = None, passthrough: bool = False) -> subprocess.CompletedProcess[str]:
@@ -583,7 +594,12 @@ class ApplyHost:
             command, input, RENDERED, rows=self.matters_rows, events=self.matters_stores.events,
         )
         if generation_reply is not None:
+            self.generation_locks.append(set(self.locks))
             return generation_reply
+        if command == PSQL_SUPERUSER_OWUI_QUERY and "pg_terminate_backend" in (input or ""):
+            return done(command, stdout="0\n0\n")
+        if command == PSQL_SUPERUSER_OWUI_STATEMENT and input == stores._owner_revoke_sql():
+            return done(command)
         outcome = self.commands.get(command)
         if isinstance(outcome, list):
             return outcome.pop(0) if len(outcome) > 1 else outcome[0]
@@ -777,6 +793,9 @@ def healthy_commands(
         SYSTEMCTL_LINK_ATTENTION_COUNT: done(SYSTEMCTL_LINK_ATTENTION_COUNT),
         SYSTEMCTL_ENABLE_ATTENTION_COUNT: done(SYSTEMCTL_ENABLE_ATTENTION_COUNT),
         SYSTEMCTL_ACTIVE_ATTENTION_COUNT: done(SYSTEMCTL_ACTIVE_ATTENTION_COUNT, stdout="active\n"),
+        SYSTEMCTL_LINK_MATTERS_SWITCH: done(SYSTEMCTL_LINK_MATTERS_SWITCH),
+        SYSTEMCTL_ENABLE_MATTERS_SWITCH: done(SYSTEMCTL_ENABLE_MATTERS_SWITCH),
+        SYSTEMCTL_ACTIVE_MATTERS_SWITCH: done(SYSTEMCTL_ACTIVE_MATTERS_SWITCH, stdout="active\n"),
         PS: done(PS, stdout=running_rows(render_inputs=render_inputs)),
         INTEGRATION_READ: done(INTEGRATION_READ),
         PROJECT_READ: done(PROJECT_READ),
@@ -829,6 +848,7 @@ def apply(
     egress_path: PathLike | None = None,
     models_path: PathLike | None = None,
     sleep_calls: list[float] | None = None,
+    on_sleep: Callable[[float], None] | None = None,
     clock: Callable[[], float] | None = None,
     now: datetime | None = None,
 ) -> tuple[int, str, str]:
@@ -874,6 +894,8 @@ def apply(
         elapsed += seconds
         if sleep_calls is not None:
             sleep_calls.append(seconds)
+        if on_sleep is not None:
+            on_sleep(seconds)
 
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
         code = run_apply(
@@ -1049,6 +1071,8 @@ class HappyPath(unittest.TestCase):
                 ("take", backuplock.ENGINE_LOCK.path),
                 ("take", backuplock.UNAVAILABLE_LOCK.path),
                 *SYNC_EVENTS,
+                ("take", backuplock.MATTERS_LOCK.path),
+                ("release", backuplock.MATTERS_LOCK.path),
                 ("take", backuplock.MODEL_RECORDS_LOCK.path),
                 ("release", backuplock.MODEL_RECORDS_LOCK.path),
                 *SYNC_EVENTS,
@@ -1093,6 +1117,8 @@ class HappyPath(unittest.TestCase):
             ("take", backuplock.ENGINE_LOCK.path),
             ("take", backuplock.UNAVAILABLE_LOCK.path),
             *SYNC_EVENTS,
+            ("take", backuplock.MATTERS_LOCK.path),
+            ("release", backuplock.MATTERS_LOCK.path),
             ("take", backuplock.MODEL_RECORDS_LOCK.path),
             ("release", backuplock.MODEL_RECORDS_LOCK.path),
             *SYNC_EVENTS,
@@ -1757,6 +1783,8 @@ class CommandAnnouncements(unittest.TestCase):
                     self.assertNotIn("clear", stages(out))
                     self.assertEqual(host.lock_log, [
                         ("take", backuplock.ENGINE_LOCK.path),
+                        ("take", backuplock.MATTERS_LOCK.path),
+                        ("release", backuplock.MATTERS_LOCK.path),
                         ("take", backuplock.MODEL_RECORDS_LOCK.path),
                         ("release", backuplock.MODEL_RECORDS_LOCK.path),
                         *SYNC_EVENTS,
@@ -1806,6 +1834,8 @@ class CommandAnnouncements(unittest.TestCase):
             ("take", backuplock.UNAVAILABLE_LOCK.path),
             ("take", backuplock.UNAVAILABLE_NESTED_LOCK.path),
             *SYNC_EVENTS,
+            ("take", backuplock.MATTERS_LOCK.path),
+            ("release", backuplock.MATTERS_LOCK.path),
             ("take", backuplock.MODEL_RECORDS_LOCK.path),
             ("release", backuplock.MODEL_RECORDS_LOCK.path),
             *SYNC_EVENTS,
@@ -2967,6 +2997,93 @@ class NewStages(unittest.TestCase):
         self.assertNotIn("verify:", out)
         self.assertEqual({row.state for row in host.matters_rows.values()}, {"building"})
         self.assertNotIn("record make live", host.matters_stores.events)
+        self.assertNotIn(backuplock.MATTERS_LOCK.path, host.locks)
+        self.assertIn(("release", backuplock.MATTERS_LOCK.path), host.lock_log)
+
+    def test_stores_waits_for_the_switch_and_releases_after_the_generation_check(self) -> None:
+        host = ApplyHost(healthy_commands(), base_files())
+        path = backuplock.MATTERS_LOCK.path
+        holder = backuplock.Record("fixture promotion", os.getpid() + 1, START).to_json()
+        host.locks[path] = holder
+        pauses: list[float] = []
+
+        def finish(seconds: float) -> None:
+            self.assertIn(backuplock.ENGINE_LOCK.path, host.locks)
+            self.assertFalse(host.matters_stores.events)
+            self.assertEqual(host.locks.pop(path), holder)
+            pauses.append(seconds)
+
+        code, out, err = apply(host, now=START, on_sleep=finish)
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertEqual(len(pauses), 1)
+        self.assertIn("record make live", host.matters_stores.events)
+        # Verify reads the generations again after the stores stage has returned.
+        self.assertGreater(len(host.generation_locks), 1)
+        self.assertTrue(all(path in held for held in host.generation_locks[:-1]))
+        self.assertNotIn(path, host.generation_locks[-1])
+        self.assertEqual([entry for entry in host.lock_log if entry[1] == path], [
+            ("take", path), ("take", path), ("release", path),
+        ])
+        self.assertFalse(host.locks)
+
+    def test_stores_releases_an_ordinary_claim_on_interrupt_and_keeps_a_nested_claim(self) -> None:
+        path = backuplock.MATTERS_LOCK.path
+        host = ApplyHost(healthy_commands(), base_files())
+        run = host.run
+
+        def interrupted(argv: Command, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if "FROM public.index_generations" in (kwargs.get("input") or ""):
+                self.assertIn(path, host.locks)
+                raise KeyboardInterrupt
+            return run(argv, **kwargs)
+
+        with patch.object(host, "run", side_effect=interrupted), self.assertRaises(KeyboardInterrupt):
+            apply(host)
+        self.assertIn(("release", path), host.lock_log)
+        self.assertFalse(host.locks)
+
+        host = ApplyHost(healthy_commands(), base_files())
+        parent = backuplock.Record("fixture parent", os.getpid(), START).to_json()
+        host.locks[path] = parent
+        code, out, err = apply(host)
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertEqual(host.locks, {path: parent})
+        self.assertNotIn(("release", path), host.lock_log)
+
+    def test_stores_refuses_inaccessible_matters_lock_without_sleeping_or_reading_a_generation(self) -> None:
+        host = ApplyHost(healthy_commands(), base_files())
+        take = host.take_lock
+
+        def denied(path: PathLike, record: str) -> str | None:
+            if path == backuplock.MATTERS_LOCK.path:
+                raise PermissionError("fictitious access failure")
+            return take(path, record)
+
+        with patch.object(host, "take_lock", side_effect=denied):
+            code, out, err = apply(host, on_sleep=self.fail)
+        self.assertEqual((code, err), (1, ""), out)
+        self.assertIn("stores: refuse", out)
+        self.assertIn("Repair access to the matters lock", out)
+        self.assertIn(report.command("apply"), out)
+        self.assertFalse(host.matters_stores.events)
+        self.assertFalse(host.locks)
+
+    def test_stores_refuses_a_long_check_before_the_generation_read(self) -> None:
+        host = ApplyHost(healthy_commands(), base_files())
+        path = backuplock.MATTERS_LOCK.path
+        holder = backuplock.Record("fixture promotion", os.getpid() + 1, START)
+        host.locks[path] = holder.to_json()
+        pauses: list[float] = []
+        code, out, err = apply(host, now=START, sleep_calls=pauses)
+        self.assertEqual((code, err), (1, ""), out)
+        row = next(line for line in out.splitlines() if line.startswith("stores: refuse"))
+        self.assertIn(f"matters lock is held by {holder.command}", row)
+        self.assertIn(f"Wait for {holder.command} to finish", row)
+        self.assertIn(report.command("apply"), row)
+        self.assertEqual(sum(pauses), MATTERS_LOCK_WAIT_SECONDS)
+        self.assertFalse(host.matters_stores.events)
+        self.assertNotIn(UP, argv_calls(host))
+        self.assertEqual(host.locks, {path: holder.to_json()})
 
     def test_failed_points_check_starts_every_service_refuses_at_verify_and_rechecks_on_retry(self) -> None:
         for installed in (True, False):
@@ -3147,17 +3264,45 @@ class NewStages(unittest.TestCase):
         with (
             patch.object(owui, "wait_ready", wraps=owui.wait_ready) as ready,
             patch.object(stores, "converge_owui_reader", wraps=stores.converge_owui_reader) as reader,
+            patch.object(stores, "converge_owui_owner_change", wraps=stores.converge_owui_owner_change) as owner,
             patch.object(owui, "load_manifest", wraps=owui.load_manifest) as loaded,
         ):
             order.attach_mock(ready, "ready")
             order.attach_mock(reader, "reader")
+            order.attach_mock(owner, "owner")
             order.attach_mock(loaded, "load")
             code, out, err = apply(host)
         self.assertEqual((code, err), (0, ""), out)
         reader.assert_called_once_with(host, RENDERED)
-        self.assertEqual([call[0] for call in order.mock_calls[:3]], ["ready", "reader", "load"])
+        owner.assert_called_once_with(host, RENDERED)
+        self.assertEqual([call[0] for call in order.mock_calls[:4]], ["ready", "reader", "owner", "load"])
         row = next(line for line in out.splitlines() if line.startswith("apply-manifest: ok"))
-        self.assertTrue(row.endswith("; frontend reader grants are current"), row)
+        self.assertTrue(row.endswith("; frontend reader grants are current; frontend owner change is current"), row)
+
+    def assert_owner_change_closed(self, host: ApplyHost) -> None:
+        sql = [statement or "" for _, statement in host.inputs]
+        disable = sql.index(f"ALTER ROLE {owuiowner.CALLER} NOLOGIN;\n")
+        self.assertIn("pg_terminate_backend", sql[disable + 1])
+        self.assertIn(f"usename = '{owuiowner.CALLER}'", sql[disable + 1])
+        self.assertEqual([statement for statement in sql if owuiowner.FUNCTION in statement], [stores._owner_revoke_sql()])
+        self.assertNotIn(f"ALTER ROLE {owuiowner.CALLER} LOGIN;\n", sql)
+
+    def test_owner_change_refusal_precedes_manifest_load_and_push(self) -> None:
+        host = ApplyHost(healthy_commands(), base_files())
+        problem = report.Problem("Fixture owner privileges differ", stack.logs_fix(RENDERED, "postgres"))
+        with (
+            patch.object(stores, "converge_owui_owner_change", return_value=problem) as owner,
+            patch.object(owui, "load_manifest", wraps=owui.load_manifest) as loaded,
+            patch.object(owui, "bootstrap", wraps=owui.bootstrap) as pushed,
+        ):
+            code, out, err = apply(host)
+        self.assertEqual((code, err), (1, ""), out)
+        owner.assert_called_once_with(host, RENDERED)
+        loaded.assert_not_called()
+        pushed.assert_not_called()
+        self.assertIn(report.stage_line(report.StageResult("apply-manifest", False, problem.problem, problem.fix)), out)
+        self.assertNotIn("verify:", out)
+        self.assertNotIn(f"{RENDERED}/applied.yaml", host.files)
 
     def test_reader_refusal_stops_manifest_before_loading_or_pushing(self) -> None:
         host = ApplyHost(healthy_commands(), base_files())
@@ -3170,6 +3315,7 @@ class NewStages(unittest.TestCase):
             code, out, err = apply(host)
         self.assertEqual((code, err), (1, ""), out)
         reader.assert_called_once_with(host, RENDERED)
+        self.assert_owner_change_closed(host)
         loaded.assert_not_called()
         pushed.assert_not_called()
         row = report.stage_line(report.StageResult("apply-manifest", False, problem.problem, problem.fix))
@@ -3189,6 +3335,7 @@ class NewStages(unittest.TestCase):
         self.assertEqual((code, err), (1, ""), out)
         self.assertIn("apply-manifest: refuse — Fixture frontend is not ready", out)
         reader.assert_not_called()
+        self.assert_owner_change_closed(host)
         loaded.assert_not_called()
 
     def test_manifest_stage_reports_removals_and_minting(self) -> None:
@@ -3233,7 +3380,7 @@ class NewStages(unittest.TestCase):
         line = _EXAMPLE_INPUTS.profile.corpus_line or lockfile.DEFAULT_LINE_WORD
         self.assertIn(
             "apply-manifest: ok — frontend state matches the manifest; Legal's description is its "
-            f"fixed text because no installed lockfile is on line {line!r}; frontend reader grants are current\n", out,
+            f"fixed text because no installed lockfile is on line {line!r}; frontend reader grants are current; frontend owner change is current\n", out,
         )
 
     def test_manifest_stage_holds_lock_through_coverage_read_and_push(self) -> None:
@@ -3258,7 +3405,10 @@ class NewStages(unittest.TestCase):
         sync = announcesync.sync
 
         def take_after_manifest(*args: Any, **kwargs: Any) -> backuplock.Outcome:
-            loaded.assert_called_once_with(host, manifest_path)
+            if kwargs["lock"] == backuplock.MATTERS_LOCK:
+                loaded.assert_not_called()
+            else:
+                loaded.assert_called_once_with(host, manifest_path)
             return take(*args, **kwargs)
 
         def read_under_lock(*args: Any, **kwargs: Any) -> coverage.CoverageOutcome | report.Problem:
@@ -3289,7 +3439,7 @@ class NewStages(unittest.TestCase):
 
         self.assertEqual((code, err), (0, ""), out)
         self.assertEqual([call.kwargs["lock"].path for call in waited.call_args_list], [
-            model_lock, backuplock.ANNOUNCEMENTS_SYNC_LOCK.path,
+            backuplock.MATTERS_LOCK.path, model_lock, backuplock.ANNOUNCEMENTS_SYNC_LOCK.path,
         ])
         synced.assert_called_once()
         manifest = yaml.safe_load(host.files[str(manifest_path)])
@@ -3300,7 +3450,7 @@ class NewStages(unittest.TestCase):
         row = next(line for line in out.splitlines() if line.startswith("apply-manifest:"))
         self.assertEqual(
             row, f"apply-manifest: ok — frontend state matches the manifest; Legal coverage is from {small.label}; "
-            "frontend reader grants are current",
+            "frontend reader grants are current; frontend owner change is current",
         )
         code, out, err = apply(host)
         self.assertEqual((code, err), (0, ""), out)
@@ -3643,7 +3793,7 @@ class NewStages(unittest.TestCase):
             "openwebui, gideon; applied migrations: 0001_audit_log",
             out,
         )
-        self.assertIn(f"gideon_retention, gideon_owners, {stores.OWUI_READER_ROLE}; created databases:", out)
+        self.assertIn(f"gideon_retention, gideon_owners, {owuiowner.CALLER}, {owuiowner.DEFINER}, {stores.OWUI_READER_ROLE}; created databases:", out)
 
     def test_store_tier_wait_uses_the_release_bound(self) -> None:
         rows = [json.loads(line) for line in running_rows().splitlines()]

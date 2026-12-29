@@ -271,7 +271,7 @@ groups:
               format: table
               rawQuery: true
               rawSql: |
-                WITH suites(slice, requires_generation) AS (VALUES ('general-smoke', false), ('guardrails', false), ('pipe-last-mile', true), ('guardrails-legal', true), ('research-qa-lookup', true), ('research-qa-unanswerable', true), ('research-qa-section-attribution', true), ('research-qa-treatment', true), ('research-qa-existence', true), ('judgments', true)),
+                WITH suites(slice, requires_generation) AS (VALUES ('general-smoke', false), ('guardrails', false), ('pipe-last-mile', true), ('guardrails-legal', true), ('planted-instructions', false), ('research-qa-lookup', true), ('research-qa-unanswerable', true), ('research-qa-section-attribution', true), ('research-qa-treatment', true), ('research-qa-existence', true), ('judgments', true)),
                 live_generation AS (
                     SELECT EXISTS (
                         SELECT 1 FROM index_generations
@@ -324,7 +324,7 @@ groups:
               format: table
               rawQuery: true
               rawSql: |
-                WITH suites(slice, requires_generation) AS (VALUES ('general-smoke', false), ('guardrails', false), ('pipe-last-mile', true), ('guardrails-legal', true), ('research-qa-lookup', true), ('research-qa-unanswerable', true), ('research-qa-section-attribution', true), ('research-qa-treatment', true), ('research-qa-existence', true), ('judgments', true)),
+                WITH suites(slice, requires_generation) AS (VALUES ('general-smoke', false), ('guardrails', false), ('pipe-last-mile', true), ('guardrails-legal', true), ('planted-instructions', false), ('research-qa-lookup', true), ('research-qa-unanswerable', true), ('research-qa-section-attribution', true), ('research-qa-treatment', true), ('research-qa-existence', true), ('judgments', true)),
                 live_generation AS (
                     SELECT EXISTS (
                         SELECT 1 FROM index_generations
@@ -377,7 +377,7 @@ groups:
               format: table
               rawQuery: true
               rawSql: |
-                WITH suites(slice, requires_generation) AS (VALUES ('general-smoke', false), ('guardrails', false), ('pipe-last-mile', true), ('guardrails-legal', true), ('research-qa-lookup', true), ('research-qa-unanswerable', true), ('research-qa-section-attribution', true), ('research-qa-treatment', true), ('research-qa-existence', true), ('judgments', true)),
+                WITH suites(slice, requires_generation) AS (VALUES ('general-smoke', false), ('guardrails', false), ('pipe-last-mile', true), ('guardrails-legal', true), ('planted-instructions', false), ('research-qa-lookup', true), ('research-qa-unanswerable', true), ('research-qa-section-attribution', true), ('research-qa-treatment', true), ('research-qa-existence', true), ('judgments', true)),
                 live_generation AS (
                     SELECT EXISTS (
                         SELECT 1 FROM index_generations
@@ -463,6 +463,84 @@ groups:
             {{ if $labels.kb_id }}Matter {{ $labels.kb_id }} — days unowned: {{ printf "%.0f" $values.B.Value }}, delete date: {{ $labels.delete_date }}
             {{- else }}The unowned matters cannot be read{{ end }}
           runbook: docs/runbooks/observability.md §4
+        labels: {class: page}
+        isPaused: false
+      - uid: gideon-search-room-low
+        title: Search room low
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: {from: 60, to: 0}
+            datasourceUid: gideon-rows
+            model:
+              datasource: {type: postgres, uid: gideon-rows}
+              format: table
+              rawQuery: true
+              rawSql: |
+                SELECT COALESCE(100.0 * public.room_left(r)
+                                / NULLIF(r.ceiling_chunks - r.margin_chunks, 0), 0) AS value
+                FROM public.search_room AS r
+                WHERE r.read_at IS NOT NULL AND r.valid_until > statement_timestamp()
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model: {datasource: {type: __expr__, uid: __expr__}, expression: A, reducer: last, refId: B, type: reduce}
+          - refId: C
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - {evaluator: {params: [15], type: lt}, operator: {type: and}, query: {params: [B, 5m, now]}, reducer: {params: [], type: avg}, type: query}
+              datasource: {type: __expr__, uid: __expr__}
+              expression: B
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: C
+              type: threshold
+        for: 0s
+        noDataState: OK
+        execErrState: OK
+        annotations: {summary: Less than 15 percent of the upload limit remains, runbook: docs/runbooks/observability.md §4}
+        labels: {class: page}
+        isPaused: false
+      - uid: gideon-search-room-reading-stale
+        title: Search room reading stale
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: {from: 60, to: 0}
+            datasourceUid: gideon-rows
+            model:
+              datasource: {type: postgres, uid: gideon-rows}
+              format: table
+              rawQuery: true
+              rawSql: |
+                SELECT CASE WHEN EXISTS (
+                  SELECT 1 FROM public.search_room
+                  WHERE read_at IS NOT NULL AND valid_until > statement_timestamp()
+                ) THEN 0 ELSE 1 END AS value
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model: {datasource: {type: __expr__, uid: __expr__}, expression: A, reducer: last, refId: B, type: reduce}
+          - refId: C
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - {evaluator: {params: [0], type: gt}, operator: {type: and}, query: {params: [B, 5m, now]}, reducer: {params: [], type: avg}, type: query}
+              datasource: {type: __expr__, uid: __expr__}
+              expression: B
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: C
+              type: threshold
+        for: 0s
+        noDataState: Alerting
+        execErrState: Alerting
+        annotations: {summary: The worker has no current search room reading, runbook: docs/runbooks/observability.md §4}
         labels: {class: page}
         isPaused: false
       - uid: gideon-conflicts-wall-incident
@@ -599,9 +677,9 @@ groups:
             model:
               datasource: {type: prometheus, uid: prometheus}
               expr: >-
-                max by (name) (max_over_time(node_systemd_unit_state{name=~"gideon-announcements-sync.service|gideon-attention-count.service|gideon-backup-drill-retry.service|gideon-eval-weekly.service|gideon-proposals-tally.service|gideon-retention-sweep.service|gideon-upstream-watch.service|gideon-users-reconcile.service",state="failed"}[3m]))
-                * ((max by (name) (max_over_time(node_systemd_unit_state{name=~"gideon-announcements-sync.service|gideon-attention-count.service|gideon-backup-drill-retry.service|gideon-eval-weekly.service|gideon-proposals-tally.service|gideon-retention-sweep.service|gideon-upstream-watch.service|gideon-users-reconcile.service",state="inactive"}[1m]))
-                or max by (name) (max_over_time(node_systemd_unit_state{name=~"gideon-announcements-sync.service|gideon-attention-count.service|gideon-backup-drill-retry.service|gideon-eval-weekly.service|gideon-proposals-tally.service|gideon-retention-sweep.service|gideon-upstream-watch.service|gideon-users-reconcile.service",state="failed"}[3m])) * 0) == bool 0)
+                max by (name) (max_over_time(node_systemd_unit_state{name=~"gideon-announcements-sync.service|gideon-attention-count.service|gideon-backup-drill-retry.service|gideon-eval-weekly.service|gideon-matters-switch.service|gideon-proposals-tally.service|gideon-retention-sweep.service|gideon-upstream-watch.service|gideon-users-reconcile.service",state="failed"}[3m]))
+                * ((max by (name) (max_over_time(node_systemd_unit_state{name=~"gideon-announcements-sync.service|gideon-attention-count.service|gideon-backup-drill-retry.service|gideon-eval-weekly.service|gideon-matters-switch.service|gideon-proposals-tally.service|gideon-retention-sweep.service|gideon-upstream-watch.service|gideon-users-reconcile.service",state="inactive"}[1m]))
+                or max by (name) (max_over_time(node_systemd_unit_state{name=~"gideon-announcements-sync.service|gideon-attention-count.service|gideon-backup-drill-retry.service|gideon-eval-weekly.service|gideon-matters-switch.service|gideon-proposals-tally.service|gideon-retention-sweep.service|gideon-upstream-watch.service|gideon-users-reconcile.service",state="failed"}[3m])) * 0) == bool 0)
               instant: true
               intervalMs: 1000
               maxDataPoints: 43200
@@ -1001,7 +1079,7 @@ groups:
             datasourceUid: prometheus
             model:
               datasource: {type: prometheus, uid: prometheus}
-              expr: '(label_replace(((((sum(increase(gideon_turn_retrieval_seconds_bucket{job="api-metrics",source="user",le="1.0"}[10m])) / sum(increase(gideon_turn_retrieval_seconds_count{job="api-metrics",source="user"}[10m]))) and sum(increase(gideon_turn_retrieval_seconds_count{job="api-metrics",source="user"}[10m])) > 0) < 0.95) - on() (max(max_over_time(gideon_worker_queue_jobs{job="worker",queue="index",status="doing"}[10m])) > bool 0)) or ((sum(increase(gideon_turn_retrieval_seconds_bucket{job="api-metrics",source="user",le="1.0"}[10m])) / sum(increase(gideon_turn_retrieval_seconds_count{job="api-metrics",source="user"}[10m]))) and sum(increase(gideon_turn_retrieval_seconds_count{job="api-metrics",source="user"}[10m])) > 0), "measure", "M1", "", "")) or (label_replace((sum(increase(gideon_turn_through_rerank_seconds_bucket{job="api-metrics",source="user",le="6.0"}[10m])) / sum(increase(gideon_turn_through_rerank_seconds_count{job="api-metrics",source="user"}[10m]))) and sum(increase(gideon_turn_through_rerank_seconds_count{job="api-metrics",source="user"}[10m])) > 0, "measure", "M2", "", "")) or (label_replace((sum(increase(gideon_turn_first_paragraph_seconds_bucket{job="api-metrics",source="user",le="120.0"}[10m])) / sum(increase(gideon_turn_first_paragraph_seconds_count{job="api-metrics",source="user"}[10m]))) and sum(increase(gideon_turn_first_paragraph_seconds_count{job="api-metrics",source="user"}[10m])) > 0, "measure", "M4", "", "")) or (label_replace((sum(increase(gideon_turn_complete_seconds_bucket{job="api-metrics",source="user",le="240.0"}[10m])) / sum(increase(gideon_turn_complete_seconds_count{job="api-metrics",source="user"}[10m]))) and sum(increase(gideon_turn_complete_seconds_count{job="api-metrics",source="user"}[10m])) > 0, "measure", "M5", "", ""))'
+              expr: '(label_replace(((((sum(increase(gideon_turn_retrieval_seconds_bucket{job="api-metrics",source="user",le="1.0"}[10m])) / sum(increase(gideon_turn_retrieval_seconds_count{job="api-metrics",source="user"}[10m]))) and sum(increase(gideon_turn_retrieval_seconds_count{job="api-metrics",source="user"}[10m])) > 0) < 0.95) - on() (max(max_over_time(gideon_worker_queue_jobs{job="worker",queue="index",status="doing"}[10m])) > bool 0)) or ((sum(increase(gideon_turn_retrieval_seconds_bucket{job="api-metrics",source="user",le="1.0"}[10m])) / sum(increase(gideon_turn_retrieval_seconds_count{job="api-metrics",source="user"}[10m]))) and sum(increase(gideon_turn_retrieval_seconds_count{job="api-metrics",source="user"}[10m])) > 0), "measure", "M1", "", "")) or (label_replace((sum(increase(gideon_turn_through_rerank_seconds_bucket{job="api-metrics",source="user",le="6.0"}[10m])) / sum(increase(gideon_turn_through_rerank_seconds_count{job="api-metrics",source="user"}[10m]))) and sum(increase(gideon_turn_through_rerank_seconds_count{job="api-metrics",source="user"}[10m])) > 0, "measure", "M2", "", "")) or (label_replace((sum(increase(gideon_turn_first_paragraph_seconds_bucket{job="api-metrics",source="user",le="120.0"}[10m])) / sum(increase(gideon_turn_first_paragraph_seconds_count{job="api-metrics",source="user"}[10m]))) and sum(increase(gideon_turn_first_paragraph_seconds_count{job="api-metrics",source="user"}[10m])) > 0, "measure", "M4", "", "")) or (label_replace((sum(increase(gideon_turn_complete_seconds_bucket{job="api-metrics",source="user",le="300.0"}[10m])) / sum(increase(gideon_turn_complete_seconds_count{job="api-metrics",source="user"}[10m]))) and sum(increase(gideon_turn_complete_seconds_count{job="api-metrics",source="user"}[10m])) > 0, "measure", "M5", "", ""))'
               instant: true
               intervalMs: 1000
               maxDataPoints: 43200

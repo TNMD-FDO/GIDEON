@@ -17,6 +17,7 @@ from gideon.host import (
     nogpu,
     report,
     restore,
+    secrets,
     stack,
     stages,
 )
@@ -26,6 +27,10 @@ from gideon.host.render.engine import MODEL_SERVERS
 from gideon.host.render.opensearch import (
     OPENSEARCH_SERVICE_NAME,
     OPENSEARCH_SNAPSHOTS_ROOT,
+)
+from gideon.host.render.pgbackrest import (
+    CIPHER_REPOSITORY_ROOT,
+    REPOSITORY_PASSPHRASE_NAME,
 )
 from gideon.host.render.qdrant import QDRANT_SERVICE_NAME, QDRANT_SNAPSHOTS_ROOT
 from gideon.host.report import Problem, StageResult, command_detail
@@ -151,6 +156,11 @@ def select_set(ctx: HarnessContext) -> StageResult:
     manifest = selected.manifest
     if manifest is None:
         return _failure(f"selected set {selected.label} has no manifest")
+    if backupset.predates_cipher(manifest):
+        return _failure(
+            backupset.predates_cipher_detail(manifest),
+            backupset.predates_cipher_fix(new_set=True),
+        )
 
     if not ctx.host.exists(AGE_IDENTITY_PATH):
         return _failure(
@@ -252,21 +262,33 @@ def _product_stage(
     return result, text
 
 
-def _apply(ctx: HarnessContext, transcript_name: str) -> StageResult:
-    result, _text = _product_stage(
+def _apply(ctx: HarnessContext, transcript_name: str) -> tuple[StageResult, str]:
+    return _product_stage(
         ctx,
         "apply",
         transcript_name,
         ["python3", "-m", "gideon", "apply"],
         timeout=APPLY_TIMEOUT_SECONDS,
     )
-    return result
 
 
 def apply_fresh(ctx: HarnessContext) -> StageResult:
     """Apply the fresh no-GPU stack in the clean VM."""
 
-    return _apply(ctx, "apply.txt")
+    result, text = _apply(ctx, "apply.txt")
+    if not result.ok:
+        return result
+    transcript = ctx.spec.out / f"{ctx.stage_index:02d}-apply.txt"
+    row = vm.row_details(text).get("secrets")
+    if row is None:
+        return _stage_failure("apply", f"missing secrets row in transcript {transcript}")
+    # apply mints a generated secret only when its file is absent, and its row
+    # names each one it created, so the name here means the placement was lost.
+    if re.search(rf"\b{re.escape(REPOSITORY_PASSPHRASE_NAME)}\b", row[1]):
+        return _stage_failure(
+            "apply", f"apply created {REPOSITORY_PASSPHRASE_NAME}; transcript {transcript}"
+        )
+    return result
 
 
 def snapshot(ctx: HarnessContext) -> StageResult:
@@ -307,7 +329,7 @@ def snapshot(ctx: HarnessContext) -> StageResult:
         "--rsync-path",
         "sudo rsync",
         f"{backupset.STAGING}/./sets/{ref.label}",
-        f"{backupset.STAGING}/./pgbackrest",
+        f"{backupset.STAGING}/./{CIPHER_REPOSITORY_ROOT}",
         *_staged_store(manifest),
         destination,
     ]
@@ -692,6 +714,48 @@ def _decrypt_fix(label: str) -> str:
     return f"Run age -d for set {label} with the box identity, then retry acceptance."
 
 
+def _decrypt_pipeline(ctx: HarnessContext, ref: backupset.SetRef, script: str) -> list[str]:
+    tarball = f"{ref.path}/{backupset.TARBALL_NAME}"
+    age = shlex.join(["age", "-d", "-i", str(AGE_IDENTITY_PATH), tarball])
+    extract = shlex.join(vm.ssh_argv(ctx, script))
+    pipeline = f"{age} | {extract}"
+    return ["bash", "-o", "pipefail", "-c", pipeline]
+
+
+def place_passphrase(ctx: HarnessContext) -> StageResult:
+    """Place the set's repository passphrase before apply generates missing secrets."""
+
+    selected = _selected_manifest(ctx)
+    if selected is None:
+        return _stage_failure("passphrase", "the set stage did not select a manifest")
+    if ctx.address is None:
+        return _stage_failure("passphrase", "the VM has no address for passphrase placement")
+    ref, _manifest = selected
+    path = secrets.secret_path(REPOSITORY_PASSPHRASE_NAME)
+    root = path.parent.parent
+    member = str(path.relative_to(root))
+    owner = f"root:{secrets.SERVICE_GROUP}"
+    inner = (
+        f'tar -x -C {shlex.quote(str(root))} "$1" && chown {shlex.quote(owner)} "$2" && '
+        'chmod 0440 "$2" && test -s "$2"'
+    )
+    script = shlex.join(["sudo", "sh", "-c", inner, "sh", member, str(path)])
+    argv = _decrypt_pipeline(ctx, ref, script)
+    fix = (
+        f"Check set {ref.label}'s {ref.path}/{backupset.TARBALL_NAME} for {member} "
+        "and the VM's secrets directory, then retry acceptance."
+    )
+    # As at decrypt: the identity reaches age by path and neither stream is
+    # echoed, since a decoder's diagnostic may quote its input.
+    try:
+        result = ctx.host.run(argv, timeout=COPY_TIMEOUT_SECONDS)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return _stage_failure("passphrase", f"passphrase did not run ({type(exc).__name__})", fix)
+    if result.returncode != 0:
+        return _stage_failure("passphrase", f"passphrase exited {result.returncode}", fix)
+    return StageResult("passphrase", True, f"placed {path} from set {ref.label} as {owner} 0440", "")
+
+
 def decrypt(ctx: HarnessContext) -> StageResult:
     """Decrypt the set's secret tarball directly into the VM."""
 
@@ -699,11 +763,7 @@ def decrypt(ctx: HarnessContext) -> StageResult:
     if selected is None:
         return _stage_failure("decrypt", "the set stage did not select a manifest")
     ref, _manifest = selected
-    tarball = f"{ref.path}/{backupset.TARBALL_NAME}"
-    age = shlex.join(["age", "-d", "-i", str(AGE_IDENTITY_PATH), tarball])
-    extract = shlex.join(vm.ssh_argv(ctx, "sudo tar -xv -C /etc/gideon"))
-    pipeline = f"{age} | {extract}"
-    argv = ["bash", "-o", "pipefail", "-c", pipeline]
+    argv = _decrypt_pipeline(ctx, ref, "sudo tar -xv -C /etc/gideon")
     # The identity reaches age by path and neither stream is echoed, since a
     # decoder's diagnostic may quote its input (backup run's rule).
     try:
@@ -735,7 +795,8 @@ def reinstall(ctx: HarnessContext) -> StageResult:
 def apply_again(ctx: HarnessContext) -> StageResult:
     """Apply again after restoring and reinstalling the box material."""
 
-    return _apply(ctx, "apply-2.txt")
+    result, _text = _apply(ctx, "apply-2.txt")
+    return result
 
 
 def _expected_release(ctx: HarnessContext) -> tuple[str | None, StageResult | None]:

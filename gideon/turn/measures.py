@@ -55,7 +55,8 @@ LOOP_LAG_HELP: Final = "Delay past the API event loop's scheduled wake-up in sec
 # M1 and M2 include their bounds. Other edges are exempt: histogram resolution.
 RETRIEVAL_BUCKETS: Final = (0.05, 0.1, 0.25, 0.5, 0.75, 1.0, 1.5, 2.5, 5.0, 10.0)
 THROUGH_RERANK_BUCKETS: Final = (0.25, 0.5, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 20.0, 30.0)
-# The M4 target of 120 s and the M5 target of 240 s are bounds. Other edges are exempt: histogram resolution.
+# The M4 target of 120 s and the M5 target of 300 s are bounds.
+# Other edges, including 240 s, are exempt: histogram resolution.
 ANSWER_BUCKETS: Final = (1.0, 2.5, 5.0, 10.0, 20.0, 30.0, 45.0, 60.0, 90.0, 120.0, 180.0, 240.0, 300.0, 600.0)
 # Includes the read deadlines. Other edges are exempt: histogram resolution.
 LOOP_LAG_BUCKETS: Final = (0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 3.0, 5.0, 10.0)

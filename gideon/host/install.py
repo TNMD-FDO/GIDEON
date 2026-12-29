@@ -32,10 +32,17 @@ from gideon.host import audit as audit_module
 from gideon.host.render.worker import WORKER_SERVICE_NAME
 from gideon.host.report import StageResult, print_stage, refusal
 from gideon.host.stages import site_problem
-from gideon.host.sysio import Host, LockingHost, PathLike, ReadBytesHost, RealHost
+from gideon.host.sysio import (
+    Host,
+    LchownHost,
+    LockingHost,
+    PathLike,
+    RealHost,
+    StreamingReadBytesHost,
+)
 
 
-class InstallHost(ReadBytesHost, LockingHost, Protocol):
+class InstallHost(StreamingReadBytesHost, LockingHost, LchownHost, Protocol):
     """The locking host with byte reads needed by install's preflight."""
 
 
@@ -101,6 +108,15 @@ def _default_runners(
 ) -> dict[str, Runner]:
     """The real commands, each given the keyword arguments its signature takes."""
 
+    def run_drill(child: argparse.Namespace) -> int:
+        outcome = drill.run_backup_drill_outcome(
+            child, host=io, site_path=site_path, rendered_dir=rendered_dir
+        )
+        observe = getattr(child, "observe", None)
+        if observe is not None:
+            observe(outcome)
+        return int(not outcome.local_ok)
+
     return {
         "preflight": lambda child: preflight.run_preflight(
             child, host=io, site_path=site_path
@@ -124,9 +140,7 @@ def _default_runners(
         "backup": lambda child: backup.run_backup_run(
             child, host=io, site_path=site_path, rendered_dir=rendered_dir
         ),
-        "drill": lambda child: drill.run_backup_drill(
-            child, host=io, site_path=site_path, rendered_dir=rendered_dir
-        ),
+        "drill": run_drill,
     }
 
 
@@ -177,6 +191,14 @@ def _gate_result(phase: _Phase, code: int, observed: list[StageResult]) -> Stage
     return StageResult(
         phase.name, False, f"engine verify refused (exit {code}): {failed_names}", _gate_fix()
     )
+
+
+def _drill_result(phase: _Phase, code: int, observed: list[drill.DrillOutcome]) -> StageResult:
+    if code == 0 and observed and not observed[-1].ok:
+        return StageResult(
+            phase.name, True, f"backup drill completed; the protected pass failed ({observed[-1].protected_state}) and does not stop install", "",
+        )
+    return _phase_result(phase, code)
 
 
 def _newest_label(io: Host) -> str | None:
@@ -269,6 +291,10 @@ def run_install(
             observed: list[StageResult] = []
             child = argparse.Namespace(**vars(phase.child), observe=observed.append)
             result = show(_gate_result(phase, phase_runners[phase.name](child), observed))
+        elif phase.name == "drill":
+            outcomes: list[drill.DrillOutcome] = []
+            child = argparse.Namespace(**vars(phase.child), observe=outcomes.append)
+            result = show(_drill_result(phase, phase_runners[phase.name](child), outcomes))
         else:
             result = show(_phase_result(phase, phase_runners[phase.name](phase.child)))
         durations[phase.name] = round(time.monotonic() - started, 3)

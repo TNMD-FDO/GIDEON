@@ -19,7 +19,7 @@ from gideon.casecite.found import (
     fold_whitespace,
 )
 from gideon.extraction import contract, extract
-from gideon.turn import freeform, history
+from gideon.turn import casenames, freeform, history
 from gideon.turn.citation import CitationHit
 from gideon.turn.kinds import UserDetails
 from gideon.turn.plan import case_name_occurrences
@@ -57,12 +57,13 @@ class CitationReading:
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class TurnObject:
-    """An exact object in message order with its optional citation details."""
+    """An exact object in message order with its optional citation details and matched cases."""
 
     index: int
     exact: contract.ExactObject = dataclasses.field(repr=False)
     indexed_spelling: str | None = dataclasses.field(repr=False)
     case_cite_facts: CaseCiteFacts | None = dataclasses.field(default=None, repr=False)
+    case_ids: tuple[int, ...] = dataclasses.field(default=(), repr=False)
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -86,7 +87,7 @@ class ObjectSearch:
     """One search against a lexical field for an exact object."""
 
     name: Literal["held", "citing", "matched"]
-    field: Literal["caption", "cites", "text"]
+    field: Literal["caption", "cites", "text", "cluster_id"]
     kind: Literal["phrase", "term"]
     values: tuple[str, ...] = dataclasses.field(repr=False)
 
@@ -304,8 +305,62 @@ def add_captions(
     )
 
 
+def _is_plan_caption(obj: TurnObject) -> bool:
+    return obj.exact.type == "caption" and obj.exact.pattern_id == CAPTION_PATTERN_ID
+
+
+def case_names_for_search(message: str, extraction: TurnExtraction) -> tuple[casenames.CaseName, ...]:
+    """Keep occurrences whose longer forms overlap neither cite names nor extracted objects."""
+
+    blocked = extraction.name_spans + tuple(
+        (obj.exact.start, obj.exact.end) for obj in extraction.objects if not _is_plan_caption(obj)
+    )
+    names = []
+    for name in casenames.read_names(message):
+        occurrences = tuple(
+            occurrence for occurrence in name.occurrences
+            if not any(
+                occurrence.forms[0].start < end and start < occurrence.forms[0].end
+                for start, end in blocked
+            )
+        )
+        if occurrences:
+            names.append(casenames.CaseName(occurrences))
+    return tuple(names)
+
+
+def add_case_names(
+    message: str, matches: Sequence[tuple[casenames.CaseNameForm, tuple[int, ...]]],
+    extracted: tuple[TurnObject, ...],
+) -> tuple[TurnObject, ...]:
+    """Add each standing matched form, replacing overlapping plan captions."""
+
+    candidates = {
+        contract.ExactObject(
+            "caption", form.start, form.end, message[form.start:form.end], pattern_id=casenames.CASE_NAME_PATTERN_ID,
+        ): case_ids
+        for form, case_ids in matches
+    }
+    kept = tuple(
+        obj for obj in extracted
+        if not (_is_plan_caption(obj) and any(
+            candidate.start < obj.exact.end and obj.exact.start < candidate.end for candidate in candidates
+        ))
+    )
+    combined = contract.combine_extractions(tuple(obj.exact for obj in kept), tuple(candidates))
+    if _has_violations(message, combined):
+        raise TurnFailure(State.EXTRACTION_FAILED, "extraction")
+    by_exact = {obj.exact: obj for obj in kept}
+    return tuple(
+        dataclasses.replace(by_exact[obj], index=index) if obj in by_exact
+        else TurnObject(index, obj, None, case_ids=candidates[obj])
+        for index, obj in enumerate(combined)
+    )
+
+
 def object_leg(
     obj: contract.ExactObject, indexed_spelling: str | None, message: str,
+    *, case_ids: tuple[int, ...] = (),
 ) -> tuple[ObjectSearch, ...]:
     """Describe the searches for an object in pin order."""
 
@@ -323,6 +378,8 @@ def object_leg(
         return (ObjectSearch("matched", "cites", "term", (obj.key,)),)
     if obj.type in ("bare_section", "bare_rule"):
         return (ObjectSearch("matched", "text", "phrase", (typed,)),)
+    if obj.type == "caption" and case_ids:
+        return tuple(ObjectSearch("matched", "cluster_id", "term", (str(case_id),)) for case_id in sorted(case_ids))
     if obj.type in ("docket", "caption"):
         return (ObjectSearch("matched", "caption", "phrase", (typed,)),)
     return ()

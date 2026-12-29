@@ -61,18 +61,19 @@ class TurnLog(unittest.TestCase):
         )
 
     def test_thread_is_kept_with_or_without_reply_provenance(self) -> None:
-        ids = ("a" * 64, SENTINEL, "b" * 64, "x" * 129)
-        thread = Thread("held", ids)
+        ids = ("a" * 64, SENTINEL, "b" * 64, "x" * 129, "c" * 64)
+        thread = Thread("held", ids, frozenset(ids[1:]))
+        held = {"held_ids": [ids[0], ids[2], ids[4]], "held_matter_ids": [ids[2], ids[4]]}
         self.turn.thread = thread
         self.turn.provenance = None
         kept = turnlog.kept_values(self.turn, elapsed_ms=lambda: 17.0)
-        self.assertEqual(kept["provenance"], {"carry": {"state": "held", "thread_size": len(ids), "held_ids": [ids[0], ids[2]]}})
+        self.assertEqual(kept["provenance"], {"carry": {"state": "held", "thread_size": len(ids), **held}})
 
         reply = {"carry": provenance_entry(thread, seated=1), "history": {"entries": 2}}
         copy = json.loads(json.dumps(reply))
         self.turn.provenance = reply
         kept = turnlog.kept_values(self.turn, elapsed_ms=lambda: 17.0)
-        self.assertEqual(kept["provenance"], {**copy, "carry": {**copy["carry"], "held_ids": [ids[0], ids[2]]}})
+        self.assertEqual(kept["provenance"], {**copy, "carry": {**copy["carry"], **held}})
         self.assertEqual(reply, copy)
         self.assertNotIn(SENTINEL, repr(kept))
 
@@ -168,6 +169,32 @@ class TurnLog(unittest.TestCase):
         self.turn.failure_state = State.STORE_REPLY_INVALID
         self.turn.failure_cause = TurnFailure(State.STORE_REPLY_INVALID, "dense", cause="503").cause
         self.assertIsNone(turnlog.kept_values(self.turn, elapsed_ms=lambda: 17.0)["failure_cause"])
+
+    def test_form_request_marks_only_the_log_copy_of_provenance(self) -> None:
+        reply: dict[str, object] = {"history": {"entries": 2}}
+        self.turn.provenance = reply
+        kept = turnlog.kept_values(self.turn, elapsed_ms=lambda: 17.0)
+        self.assertEqual(kept["provenance"], reply)
+        self.assertNotIn("form_request", reply)
+        self.turn.has_form_request = True
+        # A stray text value under the same key must never survive the projection.
+        reply["form_request"] = SENTINEL
+        recorded = turnlog.record_turn(self.turn, elapsed_ms=lambda: 17.0)
+        assert recorded is not None
+        self.assertEqual(recorded["provenance"], {"history": {"entries": 2}, "form_request": True})
+        self.assertNotIn(SENTINEL, repr(self.dispatch.call_args.args))
+        self.assertEqual(reply["form_request"], SENTINEL)
+
+    def test_form_request_creates_provenance_on_an_early_failure(self) -> None:
+        self.turn.outcome = "failed"
+        self.turn.failure_state = State.STORE_REPLY_INVALID
+        kept = turnlog.kept_values(self.turn, elapsed_ms=lambda: 17.0)
+        self.assertIsNone(kept["provenance"])
+        self.turn.has_form_request = True
+        recorded = turnlog.record_turn(self.turn, elapsed_ms=lambda: 17.0)
+        assert recorded is not None
+        self.assertEqual(recorded["provenance"], {"form_request": True})
+        self.assertIsNone(self.turn.provenance)
 
     def test_plan_mode_is_kept_in_the_dispatched_row(self) -> None:
         for mode in ("on", "fallback"):
@@ -805,6 +832,19 @@ class TurnLog(unittest.TestCase):
         self.assertEqual(invalid, {**entry.to_wire(), "matter_rank": None, "reserved": None})
         self.assertEqual(json.loads(row["provenance"]), self.turn.provenance)
         self.assertEqual(json.loads(row["timings_ms"])["matters"], self.turn.timings_ms["matters"])
+
+    def test_attachment_counts_and_elapsed_milliseconds_survive_row_projection(self) -> None:
+        counts = {
+            "named": 9, "searched": 2, "preparing": 3, "unconfirmed": 1, "failed": 1, "unmapped": 1, "no_room": 1,
+        }
+        self.turn.timings_ms = {"attachments": 625.0}
+        self.turn.provenance = {"attachments": counts}
+        turnlog.record_turn(self.turn, elapsed_ms=lambda: 750.0)
+        self.dispatch.assert_called_once()
+        _, _, columns, values = self.dispatch.call_args.args
+        row = dict(zip(columns, values, strict=True))
+        self.assertEqual(json.loads(row["provenance"]), {"attachments": counts})
+        self.assertEqual(json.loads(row["timings_ms"])["attachments"], 625.0)
 
     def test_controlling_rank_requires_a_positive_integer(self) -> None:
         values = (None, 0, -1, True, 2.0, "2", 2)

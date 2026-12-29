@@ -39,9 +39,16 @@ from test_index_record import row_for
 from test_owui import Frontend, factory_for
 from test_render import artifact_source_files, trial_inputs
 from test_render_ci import inputs
+from test_servedpins import (
+    EXAMPLE_PROFILE,
+    EXAMPLE_RENDERED_FILES,
+    LOCK_NAME,
+    MODELS_LOCK_TEXT,
+    lock_with_altered_generator,
+)
 
 from gideon.cli import build_parser
-from gideon.evaluation import baselines, datafile, treeconfig
+from gideon.evaluation import baselines, cross_judge, datafile, keeping, treeconfig
 from gideon.evaluation import sample as evaluation_sample
 from gideon.host import cas, nogpu, owui, report, siblingtree, worker
 from gideon.host import stack as host_stack
@@ -91,6 +98,7 @@ from gideon.host.render.egress import INTERNAL_NETWORK_NAME
 from gideon.host.render.engine import (
     EMBED_SECRET_NAME,
     ENGINE_SECRET_NAME,
+    GENERATOR,
     INTEGRATION_NETWORK_NAME,
     RERANK_SECRET_NAME,
 )
@@ -127,6 +135,8 @@ from tools.cistack import run as cistack_run
 
 ROOT = Path(__file__).resolve().parents[1]
 SITE_PATH = Path("/etc/gideon/site.yaml")
+PRODUCTION_RENDERED = Path("/etc/gideon/rendered")
+INSTALLED_LOCK = os.fspath(INSTALL_HOME / LOCK_NAME)
 TEMPLATE_PATHS = tuple(
     dict.fromkeys(path for artifact in ARTIFACTS for path in artifact.template_paths)
 )
@@ -194,6 +204,11 @@ class FakeHost:
             path = ROOT / relative
             self.files[os.fspath(path)] = path.read_text(encoding="utf-8")
         self.files.update(artifact_source_files())
+        # Production serves the installed release's own pins unless a test says otherwise.
+        self.files.update(
+            {os.fspath(PRODUCTION_RENDERED / Path(path).name): text for path, text in EXAMPLE_RENDERED_FILES.items()}
+        )
+        self.files[INSTALLED_LOCK] = MODELS_LOCK_TEXT
 
     def run(
         self,
@@ -1371,6 +1386,150 @@ class SmokeCommand(unittest.TestCase):
         self.assertEqual(host.commands, [])
         self.assertNotIn(cistack_run.backuplock.ENGINE_LOCK.path, host.locks)
 
+    def test_served_candidate_skips_last_with_the_sibling_untouched(self) -> None:
+        """The sibling's relays reach production's generator, so a push never smokes a candidate served there."""
+        host = FakeHost()
+        host.files[INSTALLED_LOCK] = lock_with_altered_generator(MODELS_LOCK_TEXT, EXAMPLE_PROFILE)
+        before_files = host.files.copy()
+        before_directories = host.directories.copy()
+        output = io.StringIO()
+
+        with (
+            patch.object(cistack_run, "_up_stages") as up_stages,
+            contextlib.redirect_stdout(output),
+        ):
+            code = cistack_run.smoke(
+                replace(ci_stack(), checkout=TREES_HOME / PUSH_TREE_NAME / ("a" * 64)), host, site_path=SITE_PATH,
+                run_eval=lambda *args, **kwargs: self.fail("evaluated a served candidate"),
+            )
+
+        self.assertEqual(code, 0)
+        self.assertEqual(output.getvalue().splitlines(), [
+            "preconditions: ok — engine lock taken",
+            f"skipped: ok — the box serves a candidate model, {GENERATOR.service_name} "
+            "pinned apart from the installed release; "
+            "the sibling untouched, nothing evaluated, nothing recorded",
+        ])
+        up_stages.assert_not_called()
+        self.assertEqual(host.commands, [
+            ("docker", "network", "inspect", network_name(key))
+            for key in (INTEGRATION_NETWORK_NAME, INTERNAL_NETWORK_NAME)
+        ])
+        self.assertEqual(host.files, before_files)
+        self.assertEqual(host.directories, before_directories)
+        self.assertEqual(host.writes, [])
+        engine_path = cistack_run.backuplock.ENGINE_LOCK.path
+        self.assertEqual(host.lock_events, [("take", engine_path), ("release", engine_path)])
+        self.assertEqual(host.locks, {})
+
+    def test_every_earlier_skip_wins_over_a_served_candidate(self) -> None:
+        engine_path = cistack_run.backuplock.ENGINE_LOCK.path
+        network = network_name(INTEGRATION_NETWORK_NAME)
+        push = replace(ci_stack(), checkout=TREES_HOME / PUSH_TREE_NAME / ("a" * 64))
+        mounted = f"{TREES_HOME}/a-cycle/{'b' * 64}/gideon:{API_MOUNT_TARGET}:ro"
+        for condition, reason in (
+            ("engine", "engine busy"),
+            ("backup", "the backup lock is held"),
+            ("mount", "the sibling mounts the tree copy of a-cycle"),
+            ("job", "a sample build is running"),
+            ("network", "the production stack is down"),
+        ):
+            with self.subTest(condition):
+                host = FakeHost()
+                host.files[INSTALLED_LOCK] = lock_with_altered_generator(MODELS_LOCK_TEXT, EXAMPLE_PROFILE)
+                host.files[f"{CI_ROOT}/compose.yaml"] = (
+                    f"services:\n  gideon-api:\n    volumes:\n    - {mounted}\n"
+                    if condition == "mount" else "services: {}\n"
+                )
+                if condition == "engine":
+                    host.locks[engine_path] = cistack_run.backuplock.Record(
+                        "fixture evaluation", os.getpid() + 1, datetime(2026, 1, 1, tzinfo=UTC),
+                    ).to_json()
+                if condition == "backup":
+                    host.hold_backup_lock("unreadable fixture record")
+                if condition == "job":
+                    host.job_id = 12345
+                if condition == "network":
+                    host.network_results[network] = completed(
+                        ["docker", "network", "inspect", network], returncode=1,
+                        stderr=f"network {network} not found\n",
+                    )
+                output = io.StringIO()
+                with (
+                    patch.object(cistack_run.servedpins, "differing_pins", wraps=cistack_run.servedpins.differing_pins)
+                    as read_pins,
+                    contextlib.redirect_stdout(output),
+                ):
+                    code = cistack_run.smoke(
+                        push, host, site_path=SITE_PATH,
+                        run_eval=lambda *args, **kwargs: self.fail("evaluated despite a skip"),
+                    )
+                self.assertEqual(code, 0)
+                rows = output.getvalue().splitlines()
+                self.assertEqual(len(rows), 2)
+                self.assertTrue(rows[1].startswith(f"skipped: ok — {reason}"), rows[1])
+                read_pins.assert_not_called()
+
+    def test_unreadable_served_pins_refuse_with_the_readers_fix(self) -> None:
+        compose = os.fspath(PRODUCTION_RENDERED / "compose.yaml")
+        for source in ("rendered compose", "installed lock"):
+            with self.subTest(source):
+                host = FakeHost()
+                if source == "rendered compose":
+                    host.read_errors[compose] = PermissionError("fixture denial")
+                    expected = (
+                        "preconditions: refuse — rendered Compose file is unavailable "
+                        f"Fix: Run {report.command('apply')} to regenerate {compose}, then retry."
+                    )
+                else:
+                    del host.files[INSTALLED_LOCK]
+                    expected = (
+                        f"preconditions: refuse — the installed models lock could not be loaded from {INSTALLED_LOCK} "
+                        f"Fix: Restore models.lock from the installed release checkout in {INSTALL_HOME}, then retry."
+                    )
+                output = io.StringIO()
+                with (
+                    patch.object(cistack_run, "_up_stages") as up_stages,
+                    contextlib.redirect_stdout(output),
+                ):
+                    code = cistack_run.smoke(
+                        replace(ci_stack(), checkout=TREES_HOME / PUSH_TREE_NAME / ("a" * 64)),
+                        host, site_path=SITE_PATH,
+                        run_eval=lambda *args, **kwargs: self.fail("evaluated over unread pins"),
+                    )
+                self.assertEqual(code, 1)
+                self.assertEqual(output.getvalue().splitlines(), [expected])
+                up_stages.assert_not_called()
+                self.assertEqual(host.writes, [])
+                engine_path = cistack_run.backuplock.ENGINE_LOCK.path
+                self.assertEqual(host.lock_events, [("take", engine_path), ("release", engine_path)])
+                self.assertEqual(host.locks, {})
+
+    def test_a_smoke_outside_the_push_copy_evaluates_over_a_served_candidate(self) -> None:
+        """A release's smoke of a model upgrade runs while the box serves the proposed pin."""
+        host = FakeHost()
+        host.files[INSTALLED_LOCK] = lock_with_altered_generator(MODELS_LOCK_TEXT, EXAMPLE_PROFILE)
+        host.read_errors[os.fspath(PRODUCTION_RENDERED / "compose.yaml")] = PermissionError("must not read")
+        evaluated: list[bool] = []
+
+        def run_eval(*args: object, **kwargs: object) -> int:
+            evaluated.append(True)
+            return 0
+
+        for checkout in (ROOT, TREES_HOME / "a-cycle" / ("c" * 64), INSTALL_HOME):
+            with self.subTest(checkout=checkout):
+                evaluated.clear()
+                with (
+                    patch.object(cistack_run, "_up_stages", return_value=0) as up_stages,
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    code = cistack_run.smoke(
+                        replace(ci_stack(), checkout=checkout), host, site_path=SITE_PATH, run_eval=run_eval,
+                    )
+                self.assertEqual(code, 0)
+                up_stages.assert_called_once()
+                self.assertEqual(evaluated, [True])
+
     def test_smoke_converges_then_calls_eval_with_selected_checkout(self) -> None:
         host = FakeHost()
         events: list[str] = []
@@ -2435,6 +2594,26 @@ class LockedRun(unittest.TestCase):
                 self.assertEqual(code, 0)
                 harness.assert_called_once_with([*words, "--stack", CI_STACK, "-"], host=host, checkout=self.checkout)
                 self.assertNotIn(self.lock, host.locks)
+
+    def test_eval_run_carries_the_bare_keep_to_the_body(self) -> None:
+        host = HarnessHost()
+
+        def converge(sibling: cistack_run.CiStack, io: HarnessHost, **_: object) -> int:
+            io.mount(sibling.checkout)
+            return 0
+
+        with (
+            patch.object(cistack_run, "_up_stages", side_effect=converge),
+            patch.object(cistack_run.evaluation_command, "run_eval", return_value=0) as body,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            code = cli.main([
+                "eval-run", "--checkout", str(self.checkout), "--slice", cross_judge.SLICE, "--keep",
+            ], host=host, site_path=SITE_PATH)
+        self.assertEqual(code, 0)
+        body.assert_called_once()
+        args = body.call_args.args[0]
+        self.assertEqual((args.keep, args.stack, args.slice), (keeping.KEEP_HOME, CI_STACK, [cross_judge.SLICE]))
 
     def test_eval_run_carries_the_instruction_to_the_body_and_sibling_request(self) -> None:
         version = str(RESEARCH_CONFIG[INSTRUCTION])

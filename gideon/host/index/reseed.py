@@ -25,7 +25,7 @@ from gideon.host import (
     site,
     stack,
 )
-from gideon.host.index import lexical, record, reserve
+from gideon.host.index import bindingcheck, lexical, record, reserve
 from gideon.host.render.opensearch import (
     OPENSEARCH_DATA_ROOT,
     OPENSEARCH_PASSWORD_SECRET_NAME,
@@ -260,6 +260,10 @@ def _check_project(io: Host, rendered_dir: PathLike, command_path: str) -> None:
     job = _require(lexical.live_index_job(io, rendered_dir, report.command(command_path)))
     if job is not None:
         raise _Refusal(Problem(f"index job {job} is queued or running", "Wait for the job to finish."))
+    if command_path == COMMAND_PATH:
+        outstanding = _require(bindingcheck.outstanding_jobs(io, rendered_dir, command_path=command_path))
+        if outstanding:
+            raise _Refusal(Problem(f"{outstanding} binding jobs are queued or running", "Wait for the binding jobs to finish."))
     services = _require(stack.declared_services(io, rendered_dir))
     if OPENSEARCH_SERVICE_NAME not in services:
         raise _Refusal(Problem(
@@ -677,6 +681,11 @@ def run_index_reseed(
         if not engine.taken:
             raise _Refusal(Problem("an engine command is already running in this process", "Wait for it to finish."))
         locks.callback(backuplock.release_claim, io, engine, lock=backuplock.ENGINE_LOCK)
+        outcome = apply.take_matters_lock(io, command_path=command_path, now=clock(), sleep=sleep)
+        if outcome.problem is not None:
+            raise _Refusal(outcome.problem)
+        if outcome.state is backuplock.State.HELD:
+            locks.callback(backuplock.release, io, lock=backuplock.MATTERS_LOCK)
         lock_detail = f"{corpus.detail}; {backup_detail}; {engine.detail}"
         config = loaded.config
         announcement = _Announcement(

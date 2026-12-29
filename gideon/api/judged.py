@@ -8,7 +8,7 @@ from typing import Final
 
 from gideon import guardrail
 
-from . import progress, stamp
+from . import contextwindow, progress, stamp
 from .errors import error_body
 from .progress import REASONING_KEYS
 from .sse import DONE_EVENT
@@ -91,8 +91,16 @@ def stream_state_from_body(
     )
 
 
+def _history_note(text: str, history_left: bool) -> str:
+    """Separate the Note from preceding text only when there is text."""
+
+    if not history_left:
+        return ""
+    return (stamp.STAMP_SEPARATOR if text else "") + contextwindow.left_out_note()
+
+
 def judge_completion(
-    body: bytes, state: guardrail.StreamState
+    body: bytes, state: guardrail.StreamState, *, history_left: bool = False
 ) -> tuple[bytes | None, str | None]:
     """Judge and rebuild a complete Chat Completions response body.
 
@@ -101,7 +109,8 @@ def judge_completion(
     judgement itself never logs, since everything it holds is model text.  A
     valid body is compactly re-serialized even when no choice trips, so every
     message passes through the same withholding boundary and an untripped text
-    receives the citation stamp's tail.
+    receives the citation stamp's tail. When the request omitted earlier messages,
+    each text carries the Note before any label or after a refusal.
     """
 
     try:
@@ -135,9 +144,12 @@ def judge_completion(
                 )
                 if isinstance(result, guardrail.Trip):
                     guardrail.record_stream_trip(state, result)
-                    rebuilt_message["content"] = guardrail.refusal_for(result.family)
+                    refusal = guardrail.refusal_for(result.family)
+                    rebuilt_message["content"] = refusal + _history_note(refusal, history_left)
                 else:
-                    rebuilt_message["content"] = content + stamp.tail_for(content)
+                    rebuilt_message["content"] = (
+                        content + _history_note(content, history_left) + stamp.tail_for(content)
+                    )
             # The choice is rebuilt here as it is on the stream: a `logprobs`
             # or a token id the engine adds beside the message cannot carry
             # text the window refused.
@@ -168,7 +180,9 @@ class StreamMechanics:
 
     The citation label is decided only after the finished answer settles at a
     finish chunk or an unfinished end.  A trip returns through the refusal
-    path before that decision and never reaches the stamp.  The first reasoning
+    path before that decision and never reaches the stamp.  When the request's
+    earliest messages were left out, the Note follows the answer or the refusal
+    and precedes any label, which is still decided over the answer alone.  The first reasoning
     delta under any reasoning name is withheld whole and opens the progress
     line, the seat's one sign of reasoning. Later deltas tick it, and the first
     answer or any end closes it with text built by ``progress``. Nothing leaves
@@ -179,9 +193,11 @@ class StreamMechanics:
         self,
         state: guardrail.StreamState,
         *,
+        history_left: bool = False,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.state = state
+        self._history_left = history_left
         # The exception class of a failure the mechanics caught themselves, for
         # the relay to log: a class name, never a payload's text.
         self.failure: str | None = None
@@ -326,7 +342,7 @@ class StreamMechanics:
             self._ended = True
             return leading + self._trip_payloads(envelope), True
         if is_finished and not was_finished:
-            released += stamp.tail_for(self._finished_answer())
+            released += self._closing_tail()
 
         output_delta: dict[str, object] = {
             key: delta[key] for key in RELAYED_DELTA_KEYS if key in delta
@@ -382,15 +398,16 @@ class StreamMechanics:
         self.state.finished = True
         if self._tripped():
             return self._trip_payloads(envelope)
-        tail += stamp.tail_for(self._finished_answer())
+        tail += self._closing_tail()
         if not tail:
             return []
         return [self._content_chunk(envelope, tail)]
 
-    def _finished_answer(self) -> str:
-        """Read the accumulated content text."""
+    def _closing_tail(self) -> str:
+        """Decide the label over the settled answer alone so the Note cannot affect it."""
 
-        return self.state.content.text
+        answer = self.state.content.text
+        return _history_note(answer, self._history_left) + stamp.tail_for(answer)
 
     @staticmethod
     def _envelope(event: Mapping[str, object]) -> dict[str, object]:
@@ -470,6 +487,7 @@ class StreamMechanics:
         answer_released = self.state.content.released > 0
         trip = self.state.trip
         refusal = guardrail.refusal_for(trip.family if trip is not None else None)
+        refusal += _history_note(refusal, self._history_left)
         if answer_released:
             refusal = guardrail.REFUSAL_SEPARATOR + refusal
         base = self._base(envelope)

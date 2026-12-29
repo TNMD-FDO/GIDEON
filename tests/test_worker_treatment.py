@@ -12,7 +12,7 @@ from gideon.evaluation import synthetic
 from gideon.host.courts import CIRCUITS, STATE_CODES
 from gideon.host.courts import LEVELS as HOST_LEVELS
 from gideon.worker import treatment
-from gideon.worker.citations import NewCitation
+from gideon.worker.citations import NewCitation, NewPick, with_picks
 from gideon.worker.treatment import (
     CIRCUIT_PATTERN,
     LEVELS,
@@ -270,7 +270,7 @@ class ShippedSet(unittest.TestCase):
             comma_skip=True, actor_skip=True, trailing_history=True, overruling_case=True,
             finding_before=True,
         ))
-        self.assertEqual(PATTERN_SET_ID, "treatment/patterns@6")
+        self.assertEqual(PATTERN_SET_ID, "treatment/patterns@7")
 
     def test_procedural_words_and_phrases_before_performed_verbs(self) -> None:
         previous_rules = replace(RULES, procedural_before=False)
@@ -690,6 +690,28 @@ class ReportedAgent(unittest.TestCase):
     cited_case = "Fictitious Quillwhistle, 11 Example 22"
     acting_case = "Imaginary Moonquill, 33 Example 44"
     earlier_actor = "Moonquill, 33 Example at 45"
+
+    def test_picked_target_takes_the_standing_of_its_court(self) -> None:
+        text = f"We overruled {self.cited_case}."
+        edge = citation(text, self.cited_case, cluster=None)
+        unresolved, = findings(text, (edge,), rules=RULES)
+        self.assertEqual(unresolved.no_state_reason, "unresolved")
+        targets = with_picks((edge,), (NewPick(edge.citation_id, DOC_ID, 1),))
+        for cited, state in ((SAME_CIRCUIT, "negative"), (Geography("circuit", "ca5", None), "caution")):
+            with self.subTest(cited=cited):
+                hit, = findings(text, targets, cited=cited, rules=RULES)
+                self.assertEqual((hit.citation_id, hit.state, hit.no_state_reason), (edge.citation_id, state, None))
+
+    def test_picked_actor_skips_its_earlier_cite_and_identifies_the_acting_edge(self) -> None:
+        text = f"After citing {self.earlier_actor}, we said {self.cited_case} was overruled by {self.acting_case}."
+        earlier = citation(text, self.earlier_actor, cluster=2)
+        cited = citation(text, self.cited_case, ordinal=1)
+        acting = citation(text, self.acting_case, cluster=None, ordinal=2)
+        rows = (earlier, cited, acting)
+        self.assertIn(earlier.citation_id, [hit.citation_id for hit in findings(text, rows, rules=RULES)])
+        targets = with_picks(rows, (NewPick(acting.citation_id, DOC_ID, 2),))
+        hit, = findings(text, targets, rules=RULES)
+        self.assertEqual((hit.citation_id, hit.actor_citation_id), (cited.citation_id, acting.citation_id))
 
     def test_synthetic_uses_worker_objects(self) -> None:
         self.assertIs(synthetic.direction_phrase, treatment.direction_phrase)

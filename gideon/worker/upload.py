@@ -1,5 +1,6 @@
 """Process a queued upload into its canonical document and chunks."""
 
+import collections
 import hashlib
 import io
 import logging
@@ -17,11 +18,12 @@ from typing import Final
 import gideon.host.cas
 from gideon.host.report import Problem
 from gideon.host.sysio import RealHost
-from gideon.parse import allowlist, layoutwire, limits, pagewire, table
+from gideon.parse import allowlist, docwire, layoutwire, limits, pagewire, table
 from gideon.parse.client import ParseFailure
 from gideon.parse.members import MemberError
 
 from . import (
+    assertions,
     chunker,
     dense,
     documents,
@@ -32,6 +34,7 @@ from . import (
     sections,
     settings,
     sheets,
+    worddocs,
 )
 from .caselaw import MODELS_ROOT
 from .pipeline import PIPELINE_VERSION, PIPELINES, Pipeline, TokenizerPin
@@ -82,6 +85,7 @@ _LOGGER = logging.getLogger(__name__)
 type _Rows = tuple[tuple[documents.NewSection, ...], tuple[documents.NewAnchor, ...], tuple[chunker.NewChunk, ...]]
 type _Output = tuple[
     str, tuple[documents.SectionSpan, ...], tuple[documents.AnchorSpan, ...], tuple[tuple[str, int], ...],
+    tuple[tuple[int, int], ...],
 ]
 
 
@@ -103,7 +107,7 @@ def _text_output(path: Path, layout: Path | None, pipeline: Pipeline, count: Cou
 
 def _plain_output(text: str) -> _Output:
     section = sections.Section("unknown", "none", 0, len(text), None, None, None)
-    return text, (section,), (), _sheet_counts(table.Closing(0, 0, 0, 0, 0, 0, 0))
+    return text, (section,), (), _sheet_counts(table.Closing(0, 0, 0, 0, 0, 0, 0)), ()
 
 
 def _sheet_output(path: Path, layout: Path | None, pipeline: Pipeline, count: Counter) -> _Output:
@@ -111,7 +115,20 @@ def _sheet_output(path: Path, layout: Path | None, pipeline: Pipeline, count: Co
     with path.open("rb") as source:
         assembled = table.assemble(source, limits.SHEET_OUTPUT_BYTES)
     text, section_spans, anchor_spans = sheets.build(assembled, pipeline, count)
-    return text, section_spans, anchor_spans, _sheet_counts(assembled.counts)
+    return text, section_spans, anchor_spans, _sheet_counts(assembled.counts), ()
+
+
+def _word_output(path: Path, layout: Path | None, pipeline: Pipeline, count: Counter) -> _Output:
+    del layout
+    with path.open("rb") as source:
+        assembled = docwire.assemble(source, limits.WORD_OUTPUT_BYTES)
+    return worddocs.build(assembled, pipeline, count, ceiling_bytes=limits.WORD_OUTPUT_BYTES)
+
+
+def _pdf_result(
+    result: tuple[str, tuple[sections.Section, ...], tuple[pdfpages.PageAnchor, ...], tuple[tuple[str, int], ...]],
+) -> _Output:
+    return *result, ()
 
 
 def _pdf_output(path: Path, layout: Path | None, pipeline: Pipeline, count: Counter) -> _Output:
@@ -119,13 +136,14 @@ def _pdf_output(path: Path, layout: Path | None, pipeline: Pipeline, count: Coun
         path.open("rb") as source,
         layout.open("rb") if layout is not None else nullcontext() as layout_source,
     ):
-        return pdfpages.build(source, pipeline, count, layout_source)
+        return _pdf_result(pdfpages.build(source, pipeline, count, layout_source))
 
 
 OUTPUT_BUILDERS: Final[Mapping[str, Callable[[Path, Path | None, Pipeline, Counter], _Output]]] = MappingProxyType({
     "text": _text_output,
     "sheet": _sheet_output,
     "pdf": _pdf_output,
+    "word": _word_output,
 })
 
 
@@ -244,6 +262,7 @@ def ingest(
     clock: Callable[[], datetime] = _clock,
     monotonic: Callable[[], float] = time.monotonic,
     reading: Callable[[], None] | None = None,
+    finder: assertions.Finder | None = None,
 ) -> None:
     """Process one upload under its job's guarded document transitions."""
 
@@ -254,7 +273,7 @@ def ingest(
             _ingest(
                 store_root, parse_sockets, parse_client_directory, doc_id, sha256, job_id,
                 record, depth, attempt, parse_call, counter_loader, clock, monotonic, started,
-                record.read_room if reading is None else reading,
+                record.read_room if reading is None else reading, finder,
             )
         except BaseException:
             with suppress(documents.DocumentFailure):
@@ -279,6 +298,7 @@ def _finish_ready(
     host: RealHost, store_root: Path, record: PsycopgContainerRecord, doc_id: str, job_id: int,
     sha256: str, pipeline: Pipeline, text: str, rows: _Rows, clock: Callable[[], datetime],
     closing: tuple[tuple[str, tuple[object, ...]], ...] = (),
+    *, asserted: tuple[assertions.AssertedCitation, ...] | None = None,
 ) -> None:
     """Store the canonical text and commit the reserved rows under the attempt's guarded update."""
 
@@ -288,15 +308,25 @@ def _finish_ready(
     record.finish_document_ready(
         doc_id, pipeline.version, sha256, canonical, at, section_rows, anchor_rows, chunk_rows,
         update=(FINISH_READY_SQL, (doc_id, job_id, sha256, canonical, at)),
+        extra_statements=assertions.statements(doc_id, asserted, at) if asserted is not None else (),
         closing_statements=((SETTLE_SQL, (doc_id, job_id)), *closing),
     )
 
 
 def _rows(doc_id: str, pipeline: Pipeline, count: Counter, output: _Output) -> _Rows:
-    text, section_spans, anchor_spans, _ = output
+    text, section_spans, anchor_spans, _, protected = output
     section_rows = documents.section_rows(doc_id, pipeline.version, section_spans)
     anchor_rows = documents.anchor_rows(doc_id, pipeline.version, anchor_spans)
-    return section_rows, anchor_rows, documents.chunk_rows(doc_id, pipeline, text, section_rows, (), count)
+    chunks = documents.chunk_rows(doc_id, pipeline, text, section_rows, (), count, protected=protected)
+    return section_rows, anchor_rows, chunks
+
+
+def _default_finder() -> assertions.Finder:
+    try:
+        from gideon.casecite.adapter import find_citations
+    except ImportError:
+        raise documents.DocumentFailure("citations") from None
+    return find_citations
 
 
 def _ingest(
@@ -305,7 +335,7 @@ def _ingest(
     attempt: int | None, parse_call: parsing.ParseFileCall,
     counter_loader: Callable[[TokenizerPin, Path], Counter], clock: Callable[[], datetime],
     monotonic: Callable[[], float], started: float,
-    reading: Callable[[], None],
+    reading: Callable[[], None], finder: assertions.Finder | None,
 ) -> None:
     if attempt is not None:
         _close(store_root, doc_id, sha256, attempt, record, counter_loader, clock, started, reading)
@@ -384,11 +414,22 @@ def _ingest(
                 # Only the layout was refused. Recheck the page wire independently.
                 fallback = "wire"
                 with destination.open("rb") as source:
-                    output = pdfpages.build(source, pipeline, count, layout_refused=True)
+                    output = _pdf_result(pdfpages.build(source, pipeline, count, layout_refused=True))
             if fallback is not None:
                 _LOGGER.info("upload job_id=%d doc_id=%s layout_fallback=%s", job_id, doc_id, fallback)
         rows = _rows(doc_id, pipeline, count, output)
         chunk_count = len(rows[2])
+        if finder is None:
+            finder = _default_finder()
+        pass_started = time.monotonic()
+        asserted = assertions.build(doc_id, pipeline.version, output[0], rows[0], finder)
+        pass_seconds = time.monotonic() - pass_started
+        by_type = collections.Counter(row.cite_type for row in asserted)
+        counts_by_type = "".join(f" {name}={by_type[name]}" for name in sorted(by_type))
+        _LOGGER.info(
+            "upload job_id=%d doc_id=%s chars=%d citations=%d%s seconds=%.3f",
+            job_id, doc_id, len(output[0]), len(asserted), counts_by_type, pass_seconds,
+        )
         reserve_answer = record.reserve(doc_id, job_id, chunk_count)
         if reserve_answer == "unread":
             reading()
@@ -398,7 +439,10 @@ def _ingest(
                          job_id, doc_id, reserve_answer, chunk_count, time.monotonic() - started)
             return
         if reserve_answer == "reserved":
-            _finish_ready(host, store_root, record, doc_id, job_id, sha256, pipeline, output[0], rows, clock)
+            _finish_ready(
+                host, store_root, record, doc_id, job_id, sha256, pipeline, output[0], rows, clock,
+                asserted=asserted,
+            )
             counts = output[3]
             _LOGGER.info(
                 "upload job_id=%d doc_id=%s state=ready type=%s reserve=%s chars=%d sections=%d chunks=%d "
@@ -414,9 +458,11 @@ def _ingest(
         reason = PARSE_ROW_REASONS[parse_reason]
         if parse_reason == "cancelled" and monotonic() >= deadline:
             reason = "deadline"
+    except worddocs.WordOutputError:
+        reason = "written"
     except (
         documents.DocumentFailure, room.RoomFailure, OSError, UnicodeDecodeError,
-        table.TableError, pagewire.PageWireError, limits.LimitExceeded, MemberError,
+        table.TableError, pagewire.PageWireError, docwire.DocumentWireError, limits.LimitExceeded, MemberError,
     ) as exc:
         reason = "interrupted"
         _LOGGER.info("upload job_id=%d doc_id=%s reason=%s", job_id, doc_id,

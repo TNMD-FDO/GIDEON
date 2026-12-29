@@ -2,20 +2,22 @@
 
 import argparse
 import os
+import stat
 import sys
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Mapping, Sequence
-from contextlib import suppress
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import ExitStack, suppress
 from dataclasses import asdict, dataclass, field, replace
+from functools import partial
 from html import escape
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Final, TextIO, TypedDict, cast
 
-from gideon.evaluation import evalset, kept_answers, panel_record
+from gideon.evaluation import evalset, kept_answers, kepthome, panel_record
 from gideon.evaluation.judgments import ATTORNEY_ROLE_PATTERN
 from gideon.host.index.sample import source_id
-from gideon.host.report import Problem
+from gideon.host.report import Problem, command
 from gideon.host.sysio import Host, PathLike, RealHost
 from tools import kits, ownership, recordread
 from tools.panel import (
@@ -120,7 +122,24 @@ class _Item:
         return hash_json(asdict(self))
 
 
-def _prepare(host: Host, root: Path, options: argparse.Namespace) -> tuple[Path, Path, Path]:
+def _prepare(
+    host: Host, root: Path, options: argparse.Namespace, home: kepthome.Home,
+) -> tuple[Path, Path, Path] | kepthome.Run:
+    if options.home:
+        if options.kept is not None or options.out is not None or options.first is not None:
+            raise kits.DraftError(
+                "kept", "--home cannot be combined with a kept file, --out or --first",
+                "Use --home with --run and no paths, then retry.",
+            )
+        if options.run is None:
+            raise kits.DraftError("kept", "--run is required with --home", "Supply the recorded synthesis run id with --run.")
+        if options.first_packet is not None:
+            if options.claims:
+                raise kits.DraftError("first", "--first-packet cannot be combined with --claims", "Remove --first-packet and retry.")
+            if options.enriched is not None:
+                raise kits.DraftError("first", "--enriched cannot be used with --first-packet", "Remove --enriched and retry.")
+    elif options.first_packet is not None:
+        raise kits.DraftError("first", "--first-packet requires --home", "Use --first for a first manifest by path.")
     if options.claims and options.first is not None:
         raise kits.DraftError(
             "kept", "--first cannot be used with --claims",
@@ -131,7 +150,7 @@ def _prepare(host: Host, root: Path, options: argparse.Namespace) -> tuple[Path,
         raise kits.DraftError("kept", "root privileges are required", f"Run {_COMMAND} with the packet arguments.")
     if ATTORNEY_ROLE_PATTERN.fullmatch(options.reader) is None:
         raise kits.DraftError("kept", "reader is not an attorney role id", "Use a CHU or TRAD attorney role id with --reader.")
-    if options.first is None:
+    if options.first is None and options.first_packet is None:
         kind = "claims" if options.claims else "first-reader"
         if options.run is None:
             raise kits.DraftError(
@@ -145,12 +164,19 @@ def _prepare(host: Host, root: Path, options: argparse.Namespace) -> tuple[Path,
             )
         if options.random < 0 or options.enriched < 0:
             raise kits.DraftError("draw", "draw counts cannot be negative", "Set --random and --enriched to non-negative counts.")
-    elif options.run is not None or options.enriched is not None:
+    elif options.first is not None and (options.run is not None or options.enriched is not None):
         raise kits.DraftError(
             "first", "--run and --enriched cannot be used with --first",
             f"Use {_COMMAND} <kept file> --first <manifest> --reader <role id> --random <n> --seed <int> --out <dir> "
             "[--rehearsal] and retry.",
         )
+    if options.home:
+        run = home.run(options.run)
+        if isinstance(run, Problem):
+            raise kits.DraftError("kept", run.problem, run.fix)
+        return run
+    if options.kept is None or options.out is None:
+        raise kits.DraftError("kept", "a kept file and --out are required", "Supply both paths or use --home with --run.")
     try:
         checkout = root.expanduser().resolve()
         kept_path = options.kept.expanduser().resolve()
@@ -166,19 +192,64 @@ def _prepare(host: Host, root: Path, options: argparse.Namespace) -> tuple[Path,
     return checkout, kept_path, out
 
 
-def _read_first(path: Path, checkout: Path, *, reader: str, rehearsal: bool) -> Manifest:
+def _private_file(path: Path, home: kepthome.Home, stage: str) -> None:
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600
+            or (info.st_uid, info.st_gid) != (home.uid, home.gid)):
+        raise kits.DraftError(stage, "unsafe packet input", "Have an administrator check ownership and permissions.")
+
+
+def _lock_answers(run: kepthome.Run, locks: ExitStack) -> Path:
+    """Hold the run from the first kept-file check through publication."""
+    lock = locks.enter_context(run.lock())
+    if isinstance(lock, Problem):
+        raise kits.DraftError("kept", lock.problem, lock.fix)
+    if lock is kepthome.Lock.HELD:
+        raise kits.DraftError("kept", "the run lock is held", "Wait for the holder to finish and retry the build.")
     try:
-        path = path.expanduser().resolve()
-    except (OSError, ValueError, RuntimeError) as error:
-        raise kits.DraftError("first", "first manifest path cannot be resolved", _FIRST_MANIFEST_FIX) from error
-    if path.is_relative_to(checkout):
-        raise kits.DraftError(
-            "first", "first manifest is inside the checkout", "Move the first packet's manifest outside the checkout, then retry.",
-        )
+        if lock is kepthome.Lock.GONE:
+            raise FileNotFoundError
+        _private_file(run.answers, run.home, "kept")
+    except FileNotFoundError as error:
+        keep = command(f"eval run --slice {_packet.SLICE} --keep")
+        raise kits.DraftError("kept", "kept answers are absent", f"Start a new run with {keep}, then retry.") from error
+    except OSError as error:
+        raise kits.DraftError("kept", "kept answers cannot be checked", "Check the kept file's permissions.") from error
+    return run.answers
+
+
+def _read_first(checkout: Path, options: argparse.Namespace, run: kepthome.Run | None) -> Manifest:
+    reader, rehearsal = options.reader, options.rehearsal
+    if run is not None:
+        packet = run.home.find_packet(options.first_packet)
+        if isinstance(packet, Problem):
+            raise kits.DraftError("first", packet.problem, packet.fix)
+        if packet.parent != run.packets:
+            raise kits.DraftError("first", "packet belongs to another run", "Use a first packet from the selected run.")
+        path = packet / kepthome.MANIFEST
+        try:
+            _private_file(path, run.home, "first")
+        except OSError as error:
+            raise kits.DraftError("first", "first manifest cannot be checked", _FIRST_MANIFEST_FIX) from error
+    else:
+        path = options.first
+        try:
+            path = path.expanduser().resolve()
+        except (OSError, ValueError, RuntimeError) as error:
+            raise kits.DraftError("first", "first manifest path cannot be resolved", _FIRST_MANIFEST_FIX) from error
+        if path.is_relative_to(checkout):
+            raise kits.DraftError(
+                "first", "first manifest is inside the checkout", "Move the first packet's manifest outside the checkout, then retry.",
+            )
     try:
         first = load_manifest(path)
     except ManifestError as error:
         raise kits.DraftError("first", error.problem, error.fix) from error
+    if run is not None:
+        if first.run_id != options.run:
+            raise kits.DraftError("first", "packet belongs to another run", "Use a first packet from the selected run.")
+        if first.digest != options.first_packet:
+            raise kits.DraftError("first", "first packet digest differs from the selected digest", _FIRST_MANIFEST_FIX)
     if first.kind == panel_record.SECOND_READER:
         raise kits.DraftError("first", "the manifest is for a second-reader packet", _FIRST_MANIFEST_FIX)
     first_is_rehearsal = first.kind == panel_record.REHEARSAL
@@ -197,10 +268,19 @@ def _read_first(path: Path, checkout: Path, *, reader: str, rehearsal: bool) -> 
 
 
 def _read_kept(
-    path: Path, run_id: str, *, run_fix: str,
+    path: Path, run_id: str, *, run_fix: str, home: bool, claims_packet: bool,
 ) -> tuple[kept_answers.KeptHeader, tuple[kept_answers.KeptAnswer, ...], kept_answers.KeptPin]:
-    header, answers, pin = _packet.read_kept(path, run_id, run_fix=run_fix)
-    if header.judge_prompt not in _RUBRICS:
+    if home:
+        kept = kept_answers.read(path)
+        if kept.findings:
+            raise kits.DraftError("kept", f"kept answers findings: {len(kept.findings)}", _packet.KEPT_FIX)
+        assert kept.header is not None and kept.pin is not None
+        header, answers, pin = kept.header, kept.answers, kept.pin
+        if header.run_id != run_id or header.slice != _packet.SLICE:
+            raise kits.DraftError("kept", "kept header does not name the selected synthesis run", run_fix)
+    else:
+        header, answers, pin = _packet.read_kept(path, run_id, run_fix=run_fix)
+    if not claims_packet and header.judge_prompt not in _RUBRICS:
         raise kits.DraftError("kept", "judge prompt has no packet grading scale", "Use a kept run with a supported synthesis judge prompt.")
     return header, answers, pin
 
@@ -333,10 +413,10 @@ def _gold_captions(host: Host, production_dir: PathLike, sources: set[str]) -> d
 
 
 def _gold(
-    host: Host, production_dir: PathLike, checkout: Path, picks: Sequence[_Pick], recorded_digest: str,
+    host: Host, production_dir: PathLike, set_root: Path, picks: Sequence[_Pick], recorded_digest: str,
     *, rehearsal: bool, first_set_digest: str | None, stdout: TextIO,
 ) -> tuple[str, dict[str, _GoldPassage]]:
-    result = evalset.load_set(checkout / evalset.SET_ROOT)
+    result = evalset.load_set(set_root)
     loaded = result.loaded
     if not result.ok or loaded is None:
         raise kits.DraftError("gold", "the evaluation set has findings", _SET_FIX)
@@ -447,7 +527,7 @@ def _render_page(items: Sequence[_Item], *, reader: str, rehearsal: bool, digest
     ).encode("utf-8")
 
 
-def _publish(out: Path, page: bytes, manifest: bytes) -> None:
+def _publish_path(out: Path, page: bytes, manifest: bytes) -> None:
     owner = ownership.sudo_ids() or kits.owner_of(out)
     missing_parents = [path for path in out.parents if not path.exists()]
     published = False
@@ -455,8 +535,8 @@ def _publish(out: Path, page: bytes, manifest: bytes) -> None:
         kits.make_directory(out.parent, owner)
         with TemporaryDirectory(prefix=".panel-", dir=out.parent) as directory:
             staging = Path(directory)
-            kits.write_atomic(staging / "packet.html", page, owner=owner, new_mode=0o600)
-            kits.write_atomic(staging / "manifest.json", manifest, owner=owner)
+            kits.write_atomic(staging / kepthome.PAGE, page, owner=owner, new_mode=0o600)
+            kits.write_atomic(staging / kepthome.MANIFEST, manifest, owner=owner)
             os.chown(staging, *owner)
             staging.replace(out)
             published = True
@@ -467,11 +547,64 @@ def _publish(out: Path, page: bytes, manifest: bytes) -> None:
                     path.rmdir()
 
 
+def _publish_home(run: kepthome.Run, digest: str, page: bytes, manifest: bytes) -> None:
+    """Stage beside the digest under the locked run and publish with one rename."""
+    packets = run.packet_directories()
+    if isinstance(packets, Problem):
+        raise kits.DraftError("write", packets.problem, packets.fix)
+    if digest in packets:
+        raise kits.DraftError("write", "packet destination is occupied", "Use the existing packet or change the draw.")
+    created = False
+    published = False
+    try:
+        if not run.packets.exists():
+            run.packets.mkdir(mode=0o700)
+            created = True
+            os.chown(run.packets, run.home.uid, run.home.gid, follow_symlinks=False)
+            run.packets.chmod(0o700)
+        out = run.packets / digest
+        with TemporaryDirectory(prefix=kepthome.STAGING, dir=run.packets) as directory:
+            staging = Path(directory)
+            os.chown(staging, run.home.uid, run.home.gid)
+            staging.chmod(0o700)
+            for name, data in ((kepthome.PAGE, page), (kepthome.MANIFEST, manifest)):
+                with (staging / name).open("xb") as stream:
+                    os.fchown(stream.fileno(), run.home.uid, run.home.gid)
+                    os.fchmod(stream.fileno(), 0o600)
+                    stream.write(data)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+            staging.replace(out)
+            published = True
+    finally:
+        if created and not published:
+            with suppress(OSError):
+                run.packets.rmdir()
+
+
+def _publish(
+    destination: Path | kepthome.Run, stdout: TextIO, digest: str, page: bytes, manifest: bytes,
+) -> None:
+    try:
+        if isinstance(destination, kepthome.Run):
+            _publish_home(destination, digest, page, manifest)
+        else:
+            _publish_path(destination, page, manifest)
+    except OSError as error:
+        fix = "Have an administrator check space and permissions, then retry." if isinstance(destination, kepthome.Run) else (
+            "Choose a writable, empty output directory outside the checkout."
+        )
+        raise kits.DraftError("write", "packet files could not be published", fix) from error
+    print(f"write: ok → {kepthome.PAGE} and {kepthome.MANIFEST}, {digest}", file=stdout)
+    if isinstance(destination, kepthome.Run):
+        stdout.write(manifest.decode("utf-8"))
+
+
 def _write_packet(
-    out: Path, header: kept_answers.KeptHeader, run: panel_record.RunGradings, picks: Sequence[_Pick],
+    publish: Callable[[str, bytes, bytes], None], header: kept_answers.KeptHeader, run: panel_record.RunGradings, picks: Sequence[_Pick],
     *, set_digest: str, kept_file_pin: kept_answers.KeptPin, gold_passages: Mapping[str, _GoldPassage],
     first: Manifest | None, rehearsal: bool, reader: str, seed: int, asked: dict[str, int], drawn: dict[str, int],
-) -> str:
+) -> None:
     originals = {} if first is None else {(item.case_id, item.repeat): item for item in first.items}
     rubric = _RUBRICS[header.judge_prompt]
     items: list[_Item] = []
@@ -512,31 +645,31 @@ def _write_packet(
         page = _render_page(items, reader=reader, rehearsal=rehearsal, digest=digest)
     except (OSError, KeyError, ValueError) as error:
         raise kits.DraftError("write", "packet template could not be rendered", "Restore the kit's packet template, then retry.") from error
-    try:
-        _publish(out, page, _packet.manifest_bytes(manifest, MANIFEST_KEYS))
-    except OSError as error:
-        raise kits.DraftError(
-            "write", "packet files could not be published", "Choose a writable, empty output directory outside the checkout.",
-        ) from error
-    return digest
+    publish(digest, page, _packet.manifest_bytes(manifest, MANIFEST_KEYS))
 
 
 def _run(
-    host: Host, production_dir: PathLike, checkout: Path, kept_path: Path, out: Path,
+    host: Host, production_dir: PathLike, checkout: Path, kept_path: Path, destination: Path | kepthome.Run,
     options: argparse.Namespace, stdout: TextIO,
 ) -> None:
+    home_run = destination if isinstance(destination, kepthome.Run) else None
+    publish = partial(_publish, destination, stdout)
     first = None
-    if options.first is not None:
-        first = _read_first(options.first, checkout, reader=options.reader, rehearsal=options.rehearsal)
+    if options.first is not None or options.first_packet is not None:
+        first = _read_first(checkout, options, home_run)
         first_random_count = sum(item.part == panel_record.RANDOM for item in first.items)
         print(f"first: ok → {first.kind}, {first.digest[:DIGEST_PREFIX_LENGTH]}, random {first_random_count}", file=stdout)
 
-    if first is None:
-        header, answers, pin = _read_kept(kept_path, options.run, run_fix=_packet.RUN_FIX)
-    else:
-        header, answers, pin = _read_kept(kept_path, first.run_id, run_fix=_FIRST_KEPT_FIX)
-        if pin != first.kept_file_pin:
-            raise kits.DraftError("kept", "kept file differs from the first packet's kept file pin", _FIRST_KEPT_FIX)
+    run_id = options.run if first is None else first.run_id
+    header, answers, pin = _read_kept(
+        kept_path, run_id, run_fix=_packet.RUN_FIX if first is None else _FIRST_KEPT_FIX,
+        home=options.home, claims_packet=options.claims,
+    )
+    if options.claims:
+        claims.build(host, production_dir, header, answers, pin, options, stdout, publish=publish)
+        return
+    if first is not None and pin != first.kept_file_pin:
+        raise kits.DraftError("kept", "kept file differs from the first packet's kept file pin", _FIRST_KEPT_FIX)
     print(f"kept: ok → {len(answers)} answers", file=stdout)
     run = _hold_record(host, production_dir, header, answers, pin, rehearsal=options.rehearsal, first=first)
     pin_status = "unpinned rehearsal" if run.kept_pin is None else "kept pin matches"
@@ -547,16 +680,22 @@ def _run(
     else:
         picks, drawn, detail = _draw_second(first, answers, seed=options.seed, random_count=options.random)
     print(f"draw: ok → {detail}", file=stdout)
+    if home_run is None:
+        set_root = checkout / evalset.SET_ROOT
+    else:
+        version = home_run.set_root()
+        if isinstance(version, Problem):
+            raise kits.DraftError("gold", version.problem, version.fix)
+        set_root = version
     set_digest, passages = _gold(
-        host, production_dir, checkout, picks, run.set_digest, rehearsal=options.rehearsal,
+        host, production_dir, set_root, picks, run.set_digest, rehearsal=options.rehearsal,
         first_set_digest=None if first is None else first.set_digest, stdout=stdout,
     )
-    digest = _write_packet(
-        out, header, run, picks, set_digest=set_digest, kept_file_pin=pin, gold_passages=passages,
+    _write_packet(
+        publish, header, run, picks, set_digest=set_digest, kept_file_pin=pin, gold_passages=passages,
         first=first, rehearsal=options.rehearsal, reader=options.reader, seed=options.seed,
         asked={panel_record.RANDOM: options.random, panel_record.FAILURE_ENRICHED: enriched_count}, drawn=drawn,
     )
-    print(f"write: ok → packet.html and manifest.json, {digest}", file=stdout)
 
 
 def _parser(errors: TextIO) -> argparse.ArgumentParser:
@@ -564,22 +703,25 @@ def _parser(errors: TextIO) -> argparse.ArgumentParser:
         "panel packets", errors, error_message=f"panel packets: invalid arguments. Fix: Run {_COMMAND} --help.",
         description="Build a synthesis panel packet from a recorded run's kept answers.",
     )
-    parser.add_argument("kept", type=Path, metavar="KEPT_FILE")
+    parser.add_argument("--home", action="store_true", help="Read the run's kept answers and publish by digest in the root-only home.")
+    parser.add_argument("kept", type=Path, nargs="?", metavar="KEPT_FILE")
     parser.add_argument("--claims", action="store_true", help="Build a span-grounding claims packet.")
     parser.add_argument("--run", metavar="RUN_ID")
+    parser.add_argument("--first-packet", metavar="DIGEST", help="Use the first reader's packet digest with --home.")
     parser.add_argument("--first", type=Path, metavar="MANIFEST", help="Build a second-reader packet from the first packet's manifest.")
     parser.add_argument("--reader", required=True, metavar="ROLE_ID")
     parser.add_argument("--random", type=int, required=True, metavar="N")
     parser.add_argument("--enriched", type=int, metavar="N")
     parser.add_argument("--seed", type=int, required=True)
-    parser.add_argument("--out", type=Path, required=True, metavar="DIR")
+    parser.add_argument("--out", type=Path, metavar="DIR")
     parser.add_argument("--rehearsal", action="store_true")
     return parser
 
 
 def main(
     argv: Sequence[str] | None = None, *, root: Path | None = None, stdout: TextIO | None = None,
-    stderr: TextIO | None = None, host: Host | None = None, production_dir: PathLike = "/etc/gideon/rendered",
+    stderr: TextIO | None = None, host: Host | None = None, kept_home: kepthome.Home | None = None,
+    production_dir: PathLike = "/etc/gideon/rendered",
 ) -> int:
     """Build one packet and return its command exit code."""
 
@@ -591,15 +733,20 @@ def main(
         return int(error.code) if isinstance(error.code, int) else 2
     io = RealHost() if host is None else host
     try:
-        checkout, kept_path, out = _prepare(io, DEFAULT_ROOT if root is None else root, options)
+        checkout_root = DEFAULT_ROOT if root is None else root
+        home = kepthome.Home() if kept_home is None else kept_home
+        inputs = _prepare(io, checkout_root, options, home)
     except kits.DraftError as error:
         print(f"panel packets: {error.problem}. Fix: {error.fix}", file=errors)
         return 1
     try:
-        if options.claims:
-            claims.build(io, production_dir, kept_path, out, options, output, publish=_publish)
-        else:
-            _run(io, production_dir, checkout, kept_path, out, options, output)
+        destination: Path | kepthome.Run
+        with ExitStack() as locks:
+            if isinstance(inputs, kepthome.Run):
+                checkout, kept_path, destination = checkout_root, _lock_answers(inputs, locks), inputs
+            else:
+                checkout, kept_path, destination = inputs
+            _run(io, production_dir, checkout, kept_path, destination, options, output)
     except kits.DraftError as error:
         print(f"{error.stage}: refused — {error.problem.rstrip('.')}. Fix: {error.fix}", file=output)
         return 1

@@ -25,10 +25,10 @@ class CommittedArtifact(unittest.TestCase):
 
         self.assertTrue(result.ok, render_errors(result.errors))
         assert result.allowlist is not None
-        self.assertEqual(result.allowlist.version, 9)
+        self.assertEqual(result.allowlist.version, 10)
         self.assertEqual(
             [group.name for group in result.allowlist.groups],
-            ["host-provisioning", "install-upgrade", "corpus", "image-build", "archive"],
+            ["host-provisioning", "install-upgrade", "corpus", "image-build", "archive", "browser-tools"],
         )
 
     def test_archive_group_has_the_box_endpoints_without_status_overrides(self) -> None:
@@ -137,6 +137,7 @@ def _document(**overrides: object) -> dict[str, object]:
             "corpus": [{"host": "c.example", "probe_url": "https://c.example/"}],
             "image-build": [{"host": "d.example", "probe_url": "https://d.example/"}],
             "archive": [{"host": "archive.example", "probe_url": "https://archive.example/"}],
+            "browser-tools": [{"host": "e.example", "probe_url": "https://e.example/"}],
         },
     }
     document.update(overrides)

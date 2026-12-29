@@ -210,6 +210,66 @@ def managed_turn(
         body["chat_id"] = chat_id
     if features is not None:
         body["features"] = dict(features)
+    return _post(client, body, rendered_dir)
+
+
+def managed_regeneration(
+    client: Client,
+    *,
+    listed_model: ListedModel,
+    chat_id: str,
+    user_id: str,
+    previous_assistant_id: str,
+    assistant_id: str,
+    regeneration_prompt: str,
+    before_post: Callable[[], None] | None = None,
+    rendered_dir: PathLike = PRODUCTION_RENDERED_DIR,
+) -> Problem | None:
+    """Request a sibling answer to the stored question in a saved chat."""
+
+    try:
+        path, _, messages = _history(client, chat_id)
+        question = messages.get(user_id)
+        answer = messages.get(previous_assistant_id)
+        if (
+            not isinstance(question, Mapping)
+            or question.get("id") != user_id
+            or question.get("role") != "user"
+            or not isinstance(answer, Mapping)
+            or answer.get("role") != "assistant"
+            or answer.get("parentId") != user_id
+        ):
+            raise _invalid(path)
+        children = question.get("childrenIds")
+        if (
+            not isinstance(children, list)
+            or not all(isinstance(child, str) and child for child in children)
+            or previous_assistant_id not in children
+        ):
+            raise _invalid(path)
+        chain = _parent_chain(path, messages, previous_assistant_id)
+    except OwuiTimeout as exc:
+        return Timeout(exc.problem, logs_fix(rendered_dir))
+    except OwuiError as exc:
+        return Problem(exc.problem, logs_fix(rendered_dir))
+
+    if before_post is not None:
+        before_post()
+    return _post(client, {
+        "model": listed_model.id,
+        "stream": True,
+        "messages": chain,
+        "parent_id": question["parentId"],
+        "user_message": {**question, "childrenIds": [*children, assistant_id]},
+        "id": assistant_id,
+        "chat_id": chat_id,
+        "regeneration_prompt": regeneration_prompt,
+    }, rendered_dir)
+
+
+def _post(client: Client, body: Mapping[str, object], rendered_dir: PathLike) -> Problem | None:
+    """Require a successful managed completion with a null body."""
+
     try:
         response = client.request("POST", COMPLETIONS_PATH, body)
     except OwuiTimeout as exc:
@@ -400,6 +460,12 @@ def chat_history(client: Client, chat_id: str, assistant_id: str) -> list[dict[s
     """Read role and content along the stored parent chain ending at an assistant."""
 
     path, _history_value, messages = _history(client, chat_id)
+    return _parent_chain(path, messages, assistant_id)
+
+
+def _parent_chain(path: str, messages: Mapping[str, object], assistant_id: str) -> list[dict[str, str]]:
+    """Walk one branch of a decoded chat through the named answer."""
+
     chain: list[dict[str, str]] = []
     seen: set[str] = set()
     message_id: str | None = assistant_id

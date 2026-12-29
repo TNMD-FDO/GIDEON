@@ -389,7 +389,7 @@ class Compose(unittest.TestCase):
         self.assertNotEqual(origin, owui_environment(render_inputs)["CORS_ALLOW_ORIGIN"])
         self.assertEqual(
             json.loads(str(environment["DEFAULT_INTERFACE_SETTINGS"])),
-            {"richTextInput": False},
+            {"richTextInput": False, "insertSuggestionPrompt": True},
         )
         self.assertEqual(environment["VECTOR_DB"], QDRANT_SERVICE_NAME)
         self.assertEqual(urlsplit(str(environment["QDRANT_URI"])).hostname, QDRANT_SERVICE_NAME)

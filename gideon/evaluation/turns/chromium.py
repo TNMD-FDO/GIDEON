@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.metadata
 import os
 import socket
+import stat
 import subprocess
 import time
 from collections.abc import Callable, Mapping
@@ -12,13 +13,16 @@ from contextlib import ExitStack, closing
 from dataclasses import dataclass, replace
 from ipaddress import IPv4Address
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, Literal
+from typing import TYPE_CHECKING, Final, Literal, cast
 from urllib.parse import urlsplit
 
+from gideon.evaluation.turns import browserseat
 from gideon.evaluation.turns.browser import PageDrain, PageError
-from gideon.host import tls
+from gideon.host import grafana, report, tls
+from gideon.host.render.grafana import GRAFANA_SUB_PATH
 from gideon.host.report import Problem
-from gideon.host.sysio import Host
+from gideon.host.steps.browserenv import CURRENT, HOME, LAUNCHER, RUN_VARIABLE
+from gideon.host.sysio import Host, LstatHost, RealHost
 
 if TYPE_CHECKING:
     import playwright.sync_api
@@ -26,12 +30,14 @@ if TYPE_CHECKING:
 
 # Playwright 1.62.0 bundles Chromium 151.0.7922.34 at revision 1234.
 PLAYWRIGHT_VERSION: Final[str] = "1.62.0"
+# Only the test account's password file stays under the root harness home.
 HARNESS_HOME: Final[Path] = Path("/root/.config/gideon-turns")
 PASSWORD_FILE: Final[Path] = HARNESS_HOME / "gideon-test-user.password"
-BROWSERS_DIR: Final[Path] = HARNESS_HOME / "browsers"
-BROWSER_HOME: Final[Path] = HARNESS_HOME / "home"
+BROWSERS_DIR: Final[Path] = CURRENT / "browsers"
+BROWSER_HOME: Final[Path] = HOME
 # Chromium's Linux NSS database default has been this path since M146.
-TRUST_STORE_PATH: Final[Path] = BROWSER_HOME / ".local/share/pki/nssdb"
+STORE_RELATIVE: Final[Path] = Path(".local/share/pki/nssdb")
+TRUST_STORE_PATH: Final[Path] = BROWSER_HOME / STORE_RELATIVE
 TRUST_NICKNAME: Final[str] = "gideon-office-ca"
 PAGE_TIMEOUT_SECONDS: Final[float] = 30.0
 # certutil reads a password from its stdin when it wants one; the seam gives a
@@ -331,17 +337,11 @@ _PASSWORD_EMPTY_FIX: Final[str] = f"Retype the password with {_PASSWORD_RECIPE},
 _PASSWORD_MODE_FIX: Final[str] = (
     f"Run `sudo chown root:root {PASSWORD_FILE} && sudo chmod 0600 {PASSWORD_FILE}`, then retry."
 )
-_PLAYWRIGHT_FIX: Final[str] = (
-    f"Run `.venv/bin/pip install playwright=={PLAYWRIGHT_VERSION}`, then retry."
-)
-_BROWSER_FIX: Final[str] = (
-    f"Run `sudo env PLAYWRIGHT_BROWSERS_PATH={BROWSERS_DIR} .venv/bin/playwright "
-    "install --only-shell chromium`, then install-deps chromium, and retry."
-)
-_CERTUTIL_FIX: Final[str] = "Install libnss3-tools with apt, then retry."
 
 
-_STORE_FIX: Final[str] = f"Repair the NSS store at {TRUST_STORE_PATH}, then retry."
+def browser_fix() -> str:
+    """Give both production callers the build-box provision command."""
+    return f"Run {report.command('host provision --only browser-env')}, then retry."
 
 
 def _certutil(host: Host, argv: list[str]) -> subprocess.CompletedProcess[str] | Problem:
@@ -351,10 +351,12 @@ def _certutil(host: Host, argv: list[str]) -> subprocess.CompletedProcess[str] |
         result = host.run(argv, timeout=CERTUTIL_TIMEOUT_SECONDS)
     except subprocess.TimeoutExpired:
         return Problem(
-            f"certutil did not finish within {CERTUTIL_TIMEOUT_SECONDS:.0f} s", _STORE_FIX
+            f"certutil did not finish within {CERTUTIL_TIMEOUT_SECONDS:.0f} s", browser_fix()
         )
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return Problem("certutil could not run", browser_fix())
     if result.returncode == 127:
-        return Problem("certutil is not installed", _CERTUTIL_FIX)
+        return Problem("certutil is not installed", browser_fix())
     return result
 
 
@@ -366,21 +368,74 @@ def _certutil_problem(result: subprocess.CompletedProcess[str], action: str) -> 
     return Problem(
         f"certutil {action} failed for NSS store {TRUST_STORE_PATH} "
         f"(exit {result.returncode})",
-        _STORE_FIX,
+        browser_fix(),
     )
 
 
+class _UnsafeStore(OSError):
+    """An entry another account could have shaped, which root never adopts."""
+
+
+def _protected(info: os.stat_result) -> bool:
+    return not info.st_uid and not info.st_mode & 0o022
+
+
+def _store_permissions(host: Host) -> None:
+    """Refuse a store another account could have shaped, then keep root's own readable.
+
+    Every entry is checked before root changes its mode or group, so a foreign
+    file or a link is refused and never made root's.
+    """
+    io = cast(LstatHost, host)
+    home = io.lstat(BROWSER_HOME)
+    if not stat.S_ISDIR(home.st_mode) or not _protected(home):
+        raise OSError("unprotected browser home")
+    directory = BROWSER_HOME
+    for part in STORE_RELATIVE.parts:
+        directory /= part
+        try:
+            info = io.lstat(directory)
+        except FileNotFoundError:
+            host.mkdir(directory, mode=0o755)
+            info = io.lstat(directory)
+        if not stat.S_ISDIR(info.st_mode) or not _protected(info):
+            raise _UnsafeStore("unsafe NSS directory")
+        host.chown(directory, 0, 0)
+        host.chmod(directory, 0o755)
+    for name in host.listdir(TRUST_STORE_PATH):
+        path = TRUST_STORE_PATH / name
+        info = io.lstat(path)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not _protected(info):
+            raise _UnsafeStore("unsafe NSS file")
+        host.chown(path, 0, 0)
+        host.chmod(path, 0o644)
+
+
 def trust_ca(host: Host) -> tuple[str, Problem | None]:
+    """Secure both a pre-existing store and the files certutil creates."""
+    try:
+        _store_permissions(host)
+        try:
+            return _trust_ca(host)
+        finally:
+            _store_permissions(host)
+    except _UnsafeStore:
+        return "NSS store refused", Problem(
+            "the browser trust store is unsafe", browserseat.store_fix(BROWSER_HOME, STORE_RELATIVE),
+        )
+    except OSError:
+        return "NSS store permissions failed", Problem("cannot secure the browser trust store", browser_fix())
+
+
+def _trust_ca(host: Host) -> tuple[str, Problem | None]:
     """Trust the office CA in the browser-only NSS store, idempotently.
 
-    The database is created only when absent; the nickname is looked up first
-    (certutil answers 255 for an absent nickname, so any non-zero code short of
-    a missing binary means "add it", and the add's own result is the verdict).
+    The database is created only when absent. Only certutil's missing-nickname
+    status calls for an import.
     """
 
     store = str(TRUST_STORE_PATH)
     if not host.exists(TRUST_STORE_PATH / "cert9.db"):
-        host.mkdir(TRUST_STORE_PATH, mode=0o700, parents=True, exist_ok=True)
         created = _certutil(host, ["certutil", "-d", f"sql:{store}", "-N", "--empty-password"])
         if isinstance(created, Problem):
             return "NSS database was not created", created
@@ -393,6 +448,8 @@ def trust_ca(host: Host) -> tuple[str, Problem | None]:
         return "CA lookup did not run", listing
     if listing.returncode == 0:
         return f"CA already trusted as {TRUST_NICKNAME}", None
+    if listing.returncode != 255:
+        return "CA lookup failed", _certutil_problem(listing, "CA lookup")
 
     added = _certutil(
         host,
@@ -455,17 +512,30 @@ def playwright_problem(
     try:
         installed = reader("playwright")
     except importlib.metadata.PackageNotFoundError:
-        return Problem("Playwright is not installed", _PLAYWRIGHT_FIX)
+        return Problem("Playwright is not installed", browser_fix())
     if installed != PLAYWRIGHT_VERSION:
         return Problem(
             f"Playwright {installed} is installed; {PLAYWRIGHT_VERSION} is required",
-            _PLAYWRIGHT_FIX,
+            browser_fix(),
         )
     return None
 
 
 def browser_problem(host: Host, browsers_dir: Path) -> Problem | None:
-    """Require a downloaded Playwright Chromium headless shell directory."""
+    """Check the shell and, on production, the privilege drop it requires."""
+
+    if browsers_dir == BROWSERS_DIR:
+        try:
+            launcher = cast(LstatHost, host).lstat(LAUNCHER)
+        except OSError:
+            return Problem("browser launcher is unavailable", browser_fix())
+        if (not stat.S_ISREG(launcher.st_mode) or launcher.st_uid != 0 or launcher.st_gid != 0
+                or stat.S_IMODE(launcher.st_mode) != 0o755):
+            return Problem("browser launcher needs root ownership and mode 0755", browser_fix())
+        try:
+            browserseat.identity(host)
+        except browserseat.SeatFailure as exc:
+            return exc.problem
 
     try:
         names = host.listdir(browsers_dir)
@@ -484,7 +554,7 @@ def browser_problem(host: Host, browsers_dir: Path) -> Problem | None:
         return None
     return Problem(
         f"Playwright Chromium headless shell is missing under {browsers_dir}",
-        _BROWSER_FIX,
+        browser_fix(),
     )
 
 
@@ -504,9 +574,31 @@ class PlaywrightPage:
     :class:`PageError`, so the driver's rows never see a foreign exception.
     """
 
-    def __init__(self, page: playwright.sync_api.Page, hostname: str, *, origin: str | None = None) -> None:
-        self._page = page
+    def __init__(self, page: playwright.sync_api.Page | None, hostname: str, *,
+                 origin: str | None = None, context: playwright.sync_api.BrowserContext | None = None) -> None:
+        self._current = page
+        self._context = context
         self._origin = origin or f"https://{hostname}"
+
+    @property
+    def _page(self) -> playwright.sync_api.Page:
+        if self._current is None:
+            assert self._context is not None
+            self._current = self._context.new_page()
+        return self._current
+
+    def set_session_cookie(self, value: str) -> None:
+        """Install a host-only session before opening the first page."""
+
+        try:
+            assert self._context is not None
+            self._context.add_cookies([{
+                "name": grafana.SESSION_COOKIE, "value": value,
+                "domain": urlsplit(self._origin).hostname or "", "path": GRAFANA_SUB_PATH,
+                "secure": True, "httpOnly": True, "sameSite": "Lax",
+            }])
+        except Exception as exc:
+            raise PageError("Grafana session could not be installed") from exc
 
     def goto(self, path: str) -> None:
         target = path if urlsplit(path).scheme else f"{self._origin}{path}"
@@ -594,13 +686,6 @@ class PlaywrightPage:
         except Exception as exc:
             raise _page_error(exc) from exc
 
-    def storage(self, key: str) -> str | None:
-        try:
-            value = self._page.evaluate("key => window.localStorage.getItem(key)", key)
-        except Exception as exc:
-            raise _page_error(exc) from exc
-        return value if isinstance(value, str) else None
-
     def document_height(self) -> int:
         try:
             return self._page.evaluate("() => document.documentElement.scrollHeight")
@@ -609,7 +694,7 @@ class PlaywrightPage:
 
     def screenshot(self, path: Path, *, full_page: bool = True) -> None:
         try:
-            self._page.screenshot(path=str(path), full_page=full_page)
+            path.write_bytes(self._page.screenshot(full_page=full_page))
         except Exception as exc:
             raise _page_error(exc) from exc
 
@@ -755,21 +840,37 @@ def launch(
     request_log: RequestLog,
     page_timeout: float,
     locale: str | None = None,
+    host: Host | None = None,
 ) -> tuple[PlaywrightPage, Callable[[], None]]:
-    """Launch the pinned headless shell with the one-host request boundary."""
+    """Launch the pinned shell with a private copy of the trust store from browser_home."""
 
-    os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(browsers_dir)
-    environment: dict[str, str | float | bool] = dict(os.environ)
-    environment["HOME"] = str(browser_home)
+    environment: dict[str, str | float | bool] = {
+        "PATH": "/usr/bin:/bin",
+        "PLAYWRIGHT_BROWSERS_PATH": str(browsers_dir),
+    }
 
     # Keep the Playwright dependency behind the browser-mode launch boundary;
     # the API mode remains importable with only the repository's stdlib tools.
     from playwright.sync_api import sync_playwright
 
-    playwright_instance: playwright.sync_api.Playwright = sync_playwright().start()
-    browser: playwright.sync_api.Browser | None = None
-    context: playwright.sync_api.BrowserContext | None = None
-    try:
+    with ExitStack() as resources:
+        io = cast(browserseat.SeatHost, host) if host is not None else RealHost()
+        private = resources.enter_context(browserseat.hold(io, browser_home, STORE_RELATIVE))
+        environment["HOME"] = str(private / browserseat.PRIVATE_HOME)
+        environment["TMPDIR"] = str(private)
+        # The binding reads the driver's path and the run directory as it starts the transport.
+        variables = {"PLAYWRIGHT_NODEJS_PATH": str(LAUNCHER), RUN_VARIABLE: str(private)}
+        previous = {key: os.environ.get(key) for key in variables}
+        try:
+            os.environ.update(variables)
+            playwright_instance = sync_playwright().start()
+        finally:
+            for key, value in previous.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+        resources.callback(playwright_instance.stop)
         browser = playwright_instance.chromium.launch(
             headless=True,
             args=[
@@ -778,10 +879,12 @@ def launch(
             ],
             env=environment,
         )
+        resources.callback(browser.close)
         if locale is None:
             context = browser.new_context(service_workers="block")
         else:
             context = browser.new_context(service_workers="block", locale=locale)
+        resources.callback(context.close)
         context.set_default_timeout(page_timeout * 1000)
 
         def route_request(route: playwright.sync_api.Route) -> None:
@@ -803,22 +906,4 @@ def launch(
 
         context.route("**/*", route_request)
         context.route_web_socket("**/*", route_websocket)
-        page = context.new_page()
-    except BaseException:
-        if context is not None:
-            context.close()
-        if browser is not None:
-            browser.close()
-        playwright_instance.stop()
-        raise
-
-    def close() -> None:
-        try:
-            context.close()
-        finally:
-            try:
-                browser.close()
-            finally:
-                playwright_instance.stop()
-
-    return PlaywrightPage(page, hostname), close
+        return PlaywrightPage(None, hostname, context=context), resources.pop_all().close

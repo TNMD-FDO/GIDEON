@@ -1,6 +1,7 @@
 """Backup root behavior and command boundaries over a recording host seam."""
 
 import ast
+import errno
 import hashlib
 import os
 import shutil
@@ -8,7 +9,7 @@ import stat
 import subprocess
 import tempfile
 import unittest
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Generator, Iterator, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -25,7 +26,15 @@ from gideon.host.render.pgbackrest import (
     REPOSITORY_PATH,
 )
 from gideon.host.report import Problem
-from gideon.host.sysio import Command, Host, PathLike, RealHost
+from gideon.host.steps.disk import data_directory_modes
+from gideon.host.sysio import (
+    Command,
+    Host,
+    LchownHost,
+    PathLike,
+    RealHost,
+    StreamingReadBytesHost,
+)
 
 ROOT = "example-root"
 SOURCE = "/example/source"
@@ -128,10 +137,29 @@ class FakeHost:
         files: Mapping[str, str] | None = None,
     ) -> None:
         self.responses = list(responses)
+        self.contents: dict[str, bytes | OSError | ValueError | OverflowError] = {}
+        self.fail_mode: str | None = None
+        self.fail_owner: str | None = None
+        self.fail_chmod_at: int | None = None
         self.stats = dict(stats or {})
         self.existing = set(existing)
         self.files = dict(files or {})
         self.calls: list[tuple[str, object, object]] = []
+
+    def read_bytes(self, path: PathLike) -> bytes:
+        key = os.fspath(path)
+        if key not in self.contents:
+            raise FileNotFoundError(key)
+        data = self.contents[key]
+        if isinstance(data, Exception):
+            raise data
+        return data
+
+    def read_pieces(self, path: PathLike, piece_size: int) -> Generator[bytes, None, None]:
+        self.calls.append(("read_pieces", os.fspath(path), piece_size))
+        data = self.read_bytes(path)
+        for start in range(0, len(data), piece_size):
+            yield data[start : start + piece_size]
 
     def read_text(self, path: PathLike, *, encoding: str = "utf-8") -> str:
         del encoding
@@ -173,66 +201,91 @@ class FakeHost:
             return self.stats[os.fspath(path)]
         raise FileNotFoundError(os.fspath(path))
 
+    def chown(self, path: PathLike, uid: int, gid: int) -> None:
+        self.calls.append(("chown", os.fspath(path), (uid, gid)))
+        if path == self.fail_owner:
+            raise PermissionError(errno.EACCES, f"denied {path}", path)
+
+    def lchown(self, path: PathLike, uid: int, gid: int) -> None:
+        self.calls.append(("lchown", os.fspath(path), (uid, gid)))
+        if path == self.fail_owner:
+            raise PermissionError(errno.EACCES, f"denied {path}", path)
+
+    def chmod(self, path: PathLike, mode: int) -> None:
+        self.calls.append(("chmod", os.fspath(path), mode))
+        if self.fail_chmod_at == sum(call[0] == "chmod" for call in self.calls):
+            raise OSError("mode denied")
+        if path == self.fail_mode:
+            raise PermissionError(errno.EACCES, f"mode denied {path}", path)
+
     def unlink(self, path: PathLike, *, missing_ok: bool = False) -> None:
         self.calls.append(("unlink", os.fspath(path), {"missing_ok": missing_ok}))
 
 
 def bound(host: FakeHost, kind: backupset.RootKind, old: backupset.SetRef | None = None) -> backuproots.TakingRoot:
     row = backupset.InventoryRoot(ROOT, SOURCE, ("cache/",), kind, True)
-    (root,) = backuproots.taking(cast(Host, host), (row,), PARTIAL, old)
+    (root,) = backuproots.taking(cast(StreamingReadBytesHost, host), (row,), PARTIAL, old)
     return root
 
 
 class ClaimGroups(unittest.TestCase):
-    def test_two_sets_and_owners_merge_before_chunks_and_skip_link_mode(self) -> None:
+    def test_merged_claims_sort_owners_then_modes_and_skip_link_mode(self) -> None:
         first = backuproots.Claims()
         second = backuproots.Claims()
-        first_map = backupset.OwnerMap(backupset.AccountIds(1000, 1000), backupset.AccountIds(1001, 1001))
-        second_map = backupset.OwnerMap(backupset.AccountIds(2000, 2000), backupset.AccountIds(2001, 2001))
-        first_paths = tuple(f"/first/file-{index:03}" for index in range(199))
-        second_paths = ("/second/file-000", "/second/file-001")
-        link_path = "/second/link"
-        for path in first_paths:
-            first.claim(path, entry(path), first_map)
-        for path in second_paths:
-            second.claim(path, entry(path), first_map)
-        second.claim(
-            link_path,
-            backupset.Entry("link", "l", 1, 2000, 2000, 0o777, 100.0, None),
-            second_map,
-        )
+        recorded = backupset.AccountIds(1000, 1000)
+        local = backupset.AccountIds(1001, 1002)
+        mapping = backupset.OwnerMap(recorded, local)
+        first.claim("/first/z", replace(entry("z"), mode=0o750), mapping)
+        second.claim("/second/a", entry("a"), mapping)
+        second.claim("/second/link", backupset.Entry("link", "l", 1, 1000, 1000, 0o777, 100.0, None), mapping)
+        second.claim("/second/root", replace(entry("root"), uid=0, gid=0), mapping)
         first.merge(second)
-        first_chunk = (*first_paths, second_paths[0])
-        last_chunk = (second_paths[1],)
-        commands = (
-            ("chown", "1001:1001", "--", *first_chunk),
-            ("chown", "1001:1001", "--", *last_chunk),
-            ("chown", "-h", "2001:2001", "--", link_path),
-            ("chmod", "0644", "--", *first_chunk),
-            ("chmod", "0644", "--", *last_chunk),
-        )
-        host = FakeHost(tuple(completed(argv) for argv in commands))
+        host = FakeHost()
 
-        self.assertEqual((first.entries_claimed, first.gideon_owned, first.owner_paths), (202, 202, 202))
-        self.assertIsNone(first.apply(cast(Host, host), "fetch"))
-        self.assertEqual(host.calls, [("run", argv, {"input": None, "timeout": None}) for argv in commands])
-        self.assertEqual(host.responses, [])
+        self.assertEqual((first.entries_claimed, first.gideon_owned, first.owner_paths), (4, 3, 4))
+        self.assertIsNone(first.apply(cast(LchownHost, host), "fetch"))
+        self.assertEqual(host.calls, [
+            ("chown", "/second/root", (0, 0)),
+            ("chown", "/first/z", (local.uid, local.gid)),
+            ("chown", "/second/a", (local.uid, local.gid)),
+            ("lchown", "/second/link", (local.uid, local.gid)),
+            ("chmod", "/second/a", 0o644),
+            ("chmod", "/second/root", 0o644),
+            ("chmod", "/first/z", 0o750),
+        ])
 
-    def test_grouped_commands_refuse_with_their_phrase_and_empty_fix(self) -> None:
-        for operation in ("chown", "chmod"):
+    def test_failure_reports_only_the_stage_pass_progress_and_error(self) -> None:
+        private = "/example/fictitious client letter.pdf"
+        for operation in ("chown", "lchown", "chmod"):
             with self.subTest(operation=operation):
                 claims = backuproots.Claims()
-                if operation == "chown":
-                    claims.add_owner("/example/file", 1, 2)
-                    argv = ("chown", "1:2", "--", "/example/file")
-                    detail = "re-owned 1 path(s)"
+                claims.add_owner("/example/first", 1, 2)
+                claims.add_owner(private, 1, 2, is_link=operation == "lchown")
+                claims.add_owner("/example/last", 3, 4)
+                claims.add_mode("/example/first", 0o600)
+                if operation != "lchown":
+                    claims.add_mode(private, 0o640)
+                host = FakeHost()
+                if operation == "chmod":
+                    host.fail_mode = private
+                    detail = "mode changes failed after 1 of 2"
                 else:
-                    claims.add_mode("/example/file", 0o640)
-                    argv = ("chmod", "0640", "--", "/example/file")
-                    detail = "applied mode 0640 to 1 path(s)"
-                host = FakeHost((completed(argv, returncode=1, stderr="denied"),))
-                self.assertEqual(claims.apply(cast(Host, host), "fetch"), Problem(f"{detail}: denied", ""))
-                self.assertEqual(host.calls, [("run", argv, {"input": None, "timeout": None})])
+                    host.fail_owner = private
+                    detail = "owner changes failed after 1 of 3"
+                problem = claims.apply(cast(LchownHost, host), "fetch")
+                self.assertEqual(problem, Problem(f"fetch: {detail}: PermissionError (EACCES)", ""))
+                self.assertEqual(host.calls[-1][:2], (operation, private))
+
+    def test_invalid_path_or_id_reports_only_the_error_class(self) -> None:
+        private = "/example/fictitious client letter.pdf"
+        for error in (ValueError(private), OverflowError(private)):
+            with self.subTest(error=error):
+                claims = backuproots.Claims()
+                claims.add_owner(private, 1, 2)
+                host = FakeHost()
+                with mock.patch.object(host, "chown", side_effect=error):
+                    problem = claims.apply(cast(LchownHost, host), "files")
+                self.assertEqual(problem, Problem(f"files: owner changes failed after 0 of 1: {type(error).__name__}", ""))
 
 
 class Take(unittest.TestCase):
@@ -315,7 +368,7 @@ class RepositoryPrune(unittest.TestCase):
         argv = ("rm", "-rf", "--", PLAIN_REPOSITORY_PATH)
         host = FakeHost((completed(argv),), existing=(PLAIN_REPOSITORY_PATH,))
         root = backupset.InventoryRoot(CIPHER_REPOSITORY_ROOT, REPOSITORY_PATH, (), backupset.RootKind.REPOSITORY, False)
-        (taking,) = backuproots.taking(cast(Host, host), (root,), PARTIAL, None)
+        (taking,) = backuproots.taking(cast(StreamingReadBytesHost, host), (root,), PARTIAL, None)
         current = later_ref("fictitious-ciphered", {CIPHER_REPOSITORY_ROOT: ()})
         old = later_ref("fictitious-plaintext", {PLAIN_REPOSITORY_ROOT: ()})
 
@@ -331,7 +384,7 @@ class RepositoryPrune(unittest.TestCase):
     def test_plaintext_repository_waits_for_unreadable_manifest(self) -> None:
         host = FakeHost(existing=(PLAIN_REPOSITORY_PATH,))
         root = backupset.InventoryRoot(CIPHER_REPOSITORY_ROOT, REPOSITORY_PATH, (), backupset.RootKind.REPOSITORY, False)
-        (taking,) = backuproots.taking(cast(Host, host), (root,), PARTIAL, None)
+        (taking,) = backuproots.taking(cast(StreamingReadBytesHost, host), (root,), PARTIAL, None)
         current = later_ref("fictitious-ciphered", {CIPHER_REPOSITORY_ROOT: ()})
         unreadable = replace(later_ref("fictitious-unreadable", {}), complete=False, manifest=None)
         self.assertEqual(taking.prune((current, unreadable)), backuproots.Pruned(0, ""))
@@ -347,7 +400,7 @@ class RepositoryPrune(unittest.TestCase):
     def test_plaintext_repository_stays_for_a_suffixed_label_whose_manifest_names_it(self) -> None:
         host = FakeHost(existing=(PLAIN_REPOSITORY_PATH,))
         root = backupset.InventoryRoot(CIPHER_REPOSITORY_ROOT, REPOSITORY_PATH, (), backupset.RootKind.REPOSITORY, False)
-        (taking,) = backuproots.taking(cast(Host, host), (root,), PARTIAL, None)
+        (taking,) = backuproots.taking(cast(StreamingReadBytesHost, host), (root,), PARTIAL, None)
         current = later_ref("fictitious-ciphered", {CIPHER_REPOSITORY_ROOT: ()})
         for suffix in (backupset.PARTIAL_SUFFIX, backupset.REMOVING_SUFFIX):
             with self.subTest(suffix=suffix):
@@ -360,7 +413,7 @@ class RepositoryPrune(unittest.TestCase):
         source = f"/example/elsewhere/{CIPHER_REPOSITORY_ROOT}"
         host = FakeHost(existing=(PLAIN_REPOSITORY_PATH,))
         root = backupset.InventoryRoot(CIPHER_REPOSITORY_ROOT, source, (), backupset.RootKind.REPOSITORY, False)
-        (taking,) = backuproots.taking(cast(Host, host), (root,), PARTIAL, None)
+        (taking,) = backuproots.taking(cast(StreamingReadBytesHost, host), (root,), PARTIAL, None)
 
         self.assertEqual(taking.prune(()), Problem(
             f"refusing plaintext repository removal outside {PLAIN_REPOSITORY_PATH}: "
@@ -386,7 +439,7 @@ class StoreTaking(unittest.TestCase):
 
     def root(self, host: FakeHost, prior: backupset.SetRef | None = None) -> backuproots.TakingRoot:
         row = backupset.InventoryRoot(ROOT, SOURCE, (".*",), backupset.RootKind.STORE, False)
-        (root,) = backuproots.taking(cast(Host, host), (row,), PARTIAL, prior)
+        (root,) = backuproots.taking(cast(StreamingReadBytesHost, host), (row,), PARTIAL, prior)
         return root
 
     def pass_commands(self, number: int) -> tuple[tuple[str, ...], ...]:
@@ -459,7 +512,7 @@ class StoreTaking(unittest.TestCase):
                     ROOT, SOURCE, ("cache/",), backupset.RootKind.SNAPSHOT, True, True
                 )
                 copied = FakeHost((completed(argv, stdout="Number of regular files transferred: 3\n"),))
-                (snapshot,) = backuproots.taking(cast(Host, copied), (row,), PARTIAL, prior)
+                (snapshot,) = backuproots.taking(cast(StreamingReadBytesHost, copied), (row,), PARTIAL, prior)
                 self.assertEqual(snapshot.complete(), backuproots.Completed(True, 3, f"{ROOT}: 3 file(s)"))
                 self.assertEqual(copied.calls, [("run", argv, {"cwd": None})])
                 self.assertEqual(copied.responses, [])
@@ -467,7 +520,7 @@ class StoreTaking(unittest.TestCase):
                 for response in (completed(argv, returncode=23, stderr="disk full"), OSError("rsync unavailable")):
                     with self.subTest(response=response):
                         failed_snapshot = FakeHost((response,))
-                        (snapshot,) = backuproots.taking(cast(Host, failed_snapshot), (row,), PARTIAL, prior)
+                        (snapshot,) = backuproots.taking(cast(StreamingReadBytesHost, failed_snapshot), (row,), PARTIAL, prior)
                         outcome = snapshot.complete()
                         self.assertIsInstance(outcome, Problem)
                         assert isinstance(outcome, Problem)
@@ -690,8 +743,186 @@ class StorePruning(unittest.TestCase):
         self.assertEqual(host.calls, [self.cleanup[0], *self.cleanup])
 
 
+class ReownRealTree(unittest.TestCase):
+    """The re-own applies modes on a real tree and leaves a link's outside referent alone."""
+
+    def test_file_and_directory_modes(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            file = directory / "example file"
+            file.touch()
+            file.chmod(0o600)
+            directory.chmod(0o700)
+            claims = backuproots.Claims()
+            for path, mode in ((file, 0o640), (directory, 0o750)):
+                claims.add_owner(str(path), os.getuid(), os.getgid())
+                claims.add_mode(str(path), mode)
+            self.assertIsNone(claims.apply(RealHost(), "files"))
+            self.assertEqual(stat.S_IMODE(file.stat().st_mode), 0o640)
+            self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o750)
+
+    def test_link_is_reowned_without_changing_its_outside_referent(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            tree = Path(temporary) / "tree"
+            tree.mkdir()
+            outside = tree.parent / "outside"
+            outside.touch()
+            outside.chmod(0o600)
+            link = tree / "link"
+            link.symlink_to(outside)
+            uid, gid = os.getuid(), os.getgid()
+            before = outside.stat()
+            ids = backupset.AccountIds(uid, gid)
+            claims = backuproots.Claims()
+            item = backupset.Entry(link.name, "l", 1, uid, gid, 0o777, 100.0, None)
+            mapping = backupset.OwnerMap(ids, ids)
+            claims.claim(str(link), item, mapping)
+            # Following a dangling link fails even when chown would preserve the outside file's ids.
+            dangling = tree / "dangling"
+            dangling.symlink_to(tree.parent / "missing")
+            claims.claim(str(dangling), replace(item, path=dangling.name), mapping)
+            self.assertEqual(claims.modes, {})
+            self.assertIsNone(claims.apply(RealHost(), "files"))
+            after = outside.stat()
+            for path in (link, dangling):
+                metadata = path.lstat()
+                self.assertTrue(stat.S_ISLNK(metadata.st_mode))
+                self.assertEqual((metadata.st_uid, metadata.st_gid), (uid, gid))
+            self.assertEqual((after.st_uid, after.st_gid, after.st_mode), (before.st_uid, before.st_gid, before.st_mode))
+
+
+@unittest.skipUnless(shutil.which("sha256sum"), "sha256sum is required for the digest comparison")
+class SnapshotRealHashes(unittest.TestCase):
+    """Snapshot copies keep the SHA-256 digest of each regular file's bytes."""
+
+    @staticmethod
+    def digest(path: Path) -> str:
+        with path.open("rb") as source:
+            checked = subprocess.run(["sha256sum"], stdin=source, capture_output=True, text=True, check=True)
+        return checked.stdout.split()[0]
+
+    def test_names_with_spaces_backslashes_and_newlines_keep_their_digests(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(backupset.files_dir(temporary)) / ROOT
+            directory.mkdir(parents=True)
+            expected: dict[str, str] = {}
+            for name in ("two words", "back\\slash", "two\nlines", "all three\\ in\none"):
+                file = directory / name
+                file.write_bytes(name.encode() + b"\x00\xff")
+                expected[name] = self.digest(file)
+            (directory / "link").symlink_to(directory / "missing")
+            row = backupset.InventoryRoot(ROOT, SOURCE, (), backupset.RootKind.SNAPSHOT, True)
+            (root,) = backuproots.taking(RealHost(), (row,), temporary, None)
+            result = root.inventory()
+            assert isinstance(result, backuproots.Inventoried), result
+            self.assertEqual({item.path: item.sha256 for item in result.entries if item.kind == "f"}, expected)
+            self.assertTrue(all(item.sha256 is None for item in result.entries if item.kind != "f"))
+
+    def test_hard_linked_copies_in_two_sets_have_the_same_digest(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            first, second = base / "first", base / "second"
+            original = Path(backupset.files_dir(first)) / ROOT / "shared"
+            linked = Path(backupset.files_dir(second)) / ROOT / original.name
+            original.parent.mkdir(parents=True)
+            linked.parent.mkdir(parents=True)
+            original.write_bytes(b"fictitious shared file")
+            linked.hardlink_to(original)
+            self.assertTrue(original.samefile(linked))
+            expected = self.digest(original)
+            row = backupset.InventoryRoot(ROOT, SOURCE, (), backupset.RootKind.SNAPSHOT, True)
+            for directory in (first, second):
+                with self.subTest(directory=directory.name):
+                    (root,) = backuproots.taking(RealHost(), (row,), str(directory), None)
+                    result = root.inventory()
+                    assert isinstance(result, backuproots.Inventoried), result
+                    file, = (item for item in result.entries if item.kind == "f")
+                    self.assertEqual((file.path, file.sha256), (original.name, expected))
+
+
 class StoreRealTools(unittest.TestCase):
     """Real tools take and complete snapshot and store roots."""
+
+    @unittest.skipUnless(shutil.which("rsync"), "rsync is required for the snapshot copy")
+    def test_old_set_verifies_its_archive_credential_and_preserves_the_live_box_state(self) -> None:
+        name, credential = backupset.ARCHIVE_CREDENTIAL
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            live = base / "live"
+            live.mkdir()
+            selected = base / "sets" / "older"
+            copy = Path(backupset.files_dir(selected)) / name
+            copy.mkdir(parents=True)
+            (copy / credential).write_bytes(b"fictitious former credential")
+            (copy / "config.yaml").write_bytes(b"fictitious site")
+            row = next(root for root in backupset.inventory_roots(str(base)) if root.name == name)
+            row = replace(row, source=str(live))
+            io = RealHost()
+            ids = backupset.AccountIds(os.getuid(), os.getgid())
+            entries = tuple(
+                entry(file.name, sha256=hashlib.sha256(file.read_bytes()).hexdigest())
+                for file in sorted(copy.iterdir())
+            )
+            ref = replace(previous(), path=str(selected), manifest=manifest_with({name: entries}))
+            (root,) = backuproots.held(io, (row,), ref)
+            self.assertIsNone(root.verify())
+
+            config = live / credential
+            for present in (False, True):
+                with self.subTest(present=present):
+                    if present:
+                        config.write_bytes(b"fictitious current credential on the live box")
+                        config.chmod(0o600)
+                        before = config.stat()
+                    result = root.put_back(ids)
+                    assert isinstance(result, backuproots.PutBack), result
+                    self.assertEqual(result.claims.entries_claimed, 1)
+                    self.assertNotIn(str(config), [path for paths in result.claims.owners.values() for path in paths])
+                    self.assertNotIn(str(config), [path for paths in result.claims.modes.values() for path in paths])
+                    self.assertEqual((live / "config.yaml").read_bytes(), (copy / "config.yaml").read_bytes())
+                    if present:
+                        self.assertEqual(config.stat(), before)
+                        self.assertEqual(config.read_bytes(), b"fictitious current credential on the live box")
+                    else:
+                        self.assertFalse(config.exists())
+
+    @unittest.skipUnless(shutil.which("rsync"), "rsync is required for the snapshot copy")
+    def test_live_mode_holds_before_and_after_claims(self) -> None:
+        for case in ("recorded", "missing", "overlay"):
+            with self.subTest(case=case):
+                self._check_live_mode(case)
+
+    def _check_live_mode(self, case: str) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            live = Path(temporary) / "live"
+            live.mkdir()
+            selected = Path(temporary) / "sets" / "selected"
+            copy = Path(backupset.files_dir(selected)) / ROOT
+            copy.mkdir(parents=True)
+            copy.chmod(0o700 if case == "overlay" else 0o755)
+            ids = backupset.AccountIds(os.getuid(), os.getgid())
+            recorded = backupset.Entry(backupset.ROOT_ENTRY, "d", 4096, ids.uid, ids.gid, 0o755, 100.0, None)
+            entries = () if case == "missing" else (replace(recorded, mode=stat.S_IMODE(copy.stat().st_mode)),)
+            ref = replace(previous(), path=str(selected), manifest=manifest_with({ROOT: entries}))
+            later: tuple[backupset.SetRef, ...] = ()
+            if case == "overlay":
+                newest = selected.parent / "newest"
+                overlay = Path(backupset.files_dir(newest)) / ROOT
+                overlay.mkdir(parents=True)
+                overlay.chmod(0o755)
+                later = (replace(later_ref("newest", {ROOT: (recorded,)}), path=str(newest)),)
+            row = backupset.InventoryRoot(ROOT, str(live), (), backupset.RootKind.SNAPSHOT, True, True)
+            io = RealHost()
+            (root,) = backuproots.held(io, (row,), ref, later)
+            assert isinstance(root, backuproots._HeldSnapshot)
+            live.chmod(0o755 if case == "missing" else 0o700)
+
+            outcome = replace(root, layout_mode=0o700).put_back(ids)
+
+            assert isinstance(outcome, backuproots.PutBack), outcome
+            self.assertEqual(stat.S_IMODE(live.stat().st_mode), 0o700)
+            self.assertIsNone(outcome.claims.apply(io, "files"))
+            self.assertEqual(stat.S_IMODE(live.stat().st_mode), 0o700)
 
     @unittest.skipUnless(shutil.which("rsync"), "rsync is required for the real store-copy case")
     def test_live_staged_upload_passes_the_shape_check_and_is_not_copied(self) -> None:
@@ -1158,15 +1389,13 @@ class Inventory(unittest.TestCase):
     def test_snapshot_lists_then_hashes_sorted_entries_and_counts_files(self) -> None:
         directory = os.path.join(backupset.files_dir(PARTIAL), ROOT)
         find_argv = ("find", directory, "-printf", backupset.FIND_FORMAT)
-        hash_argv = ("find", directory, "-type", "f", "-exec", "sha256sum", "{}", "+")
-        first = entry("z-last", size=11)
-        second = entry("a-first", size=5)
-        host = FakeHost(
-            (
-                completed(find_argv, stdout=listing(first, second)),
-                completed(hash_argv, stdout=f"{'c' * 64}  {directory}/z-last\n{'d' * 64}  {directory}/a-first\n"),
-            )
-        )
+        data = b"\xff" * cas.READ_PIECE_BYTES + b"fictitious final piece"
+        large = entry("z-large", size=len(data))
+        empty = entry("a-empty", size=0)
+        host = FakeHost((completed(find_argv, stdout=listing(large, empty)),))
+        large_path = os.path.join(directory, large.path)
+        empty_path = os.path.join(directory, empty.path)
+        host.contents = {large_path: data, empty_path: b""}
 
         outcome = bound(host, backupset.RootKind.SNAPSHOT).inventory()
 
@@ -1175,13 +1404,17 @@ class Inventory(unittest.TestCase):
             backuproots.Inventoried(
                 (
                     backupset.Entry(".", "d", 4096, 1000, 1000, 0o755, 100.0, None),
-                    replace(second, sha256="d" * 64),
-                    replace(first, sha256="c" * 64),
+                    replace(empty, sha256=hashlib.sha256(b"").hexdigest()),
+                    replace(large, sha256=hashlib.sha256(data).hexdigest()),
                 ),
-                first.size + second.size,
+                len(data),
             ),
         )
-        self.assertEqual(host.calls, [("run", find_argv, {}), ("run", hash_argv, {})])
+        self.assertEqual(host.calls, [
+            ("run", find_argv, {}),
+            ("read_pieces", empty_path, cas.READ_PIECE_BYTES),
+            ("read_pieces", large_path, cas.READ_PIECE_BYTES),
+        ])
         self.assertEqual(host.responses, [])
 
     def test_repository_carries_unchanged_hashes_and_hashes_mutable_files(self) -> None:
@@ -1245,19 +1478,18 @@ class Inventory(unittest.TestCase):
         for kind in (backupset.RootKind.SNAPSHOT, backupset.RootKind.REPOSITORY):
             directory = os.path.join(backupset.files_dir(PARTIAL), ROOT) if kind is backupset.RootKind.SNAPSHOT else SOURCE
             find_argv = ("find", directory, "-printf", backupset.FIND_FORMAT)
-            hash_argv = (
-                ("find", directory, "-type", "f", "-exec", "sha256sum", "{}", "+")
-                if kind is backupset.RootKind.SNAPSHOT
-                else ("sha256sum", "--", os.path.join(directory, "file"))
-            )
             cases: tuple[tuple[str, tuple[subprocess.CompletedProcess[str] | OSError, ...], str, tuple[tuple[str, ...], ...]], ...] = (
                 ("find status", (completed(find_argv, returncode=1, stderr="denied"),), f"find failed for {directory}: denied", (find_argv,)),
                 ("find raised", (OSError("unavailable"),), f"find failed for {directory}: unavailable", (find_argv,)),
                 ("find parse", (completed(find_argv, stdout="bad\0"),), f"find listing was malformed for {directory}: find listing record 1 has the wrong field count", (find_argv,)),
-                ("hash status", (completed(find_argv, stdout=listing(entry("file"))), completed(hash_argv, returncode=1, stderr="denied")), f"hashing failed for {directory}: denied", (find_argv, hash_argv)),
-                ("hash raised", (completed(find_argv, stdout=listing(entry("file"))), OSError("unavailable")), f"hashing failed for {directory}: unavailable", (find_argv, hash_argv)),
-                ("hash parse", (completed(find_argv, stdout=listing(entry("file"))), completed(hash_argv, stdout="bad\n")), f"hash listing was malformed for {directory}: sha256sum line 1 is malformed", (find_argv, hash_argv)),
             )
+            if kind is backupset.RootKind.REPOSITORY:
+                hash_argv = ("sha256sum", "--", os.path.join(directory, "file"))
+                cases += (
+                    ("hash status", (completed(find_argv, stdout=listing(entry("file"))), completed(hash_argv, returncode=1, stderr="denied")), f"hashing failed for {directory}: denied", (find_argv, hash_argv)),
+                    ("hash raised", (completed(find_argv, stdout=listing(entry("file"))), OSError("unavailable")), f"hashing failed for {directory}: unavailable", (find_argv, hash_argv)),
+                    ("hash parse", (completed(find_argv, stdout=listing(entry("file"))), completed(hash_argv, stdout="bad\n")), f"hash listing was malformed for {directory}: sha256sum line 1 is malformed", (find_argv, hash_argv)),
+                )
             for label, responses, detail, expected_argv in cases:
                 with self.subTest(kind=kind, case=label):
                     host = FakeHost(responses)
@@ -1265,13 +1497,37 @@ class Inventory(unittest.TestCase):
                     self.assertEqual(host.calls, [("run", argv, {}) for argv in expected_argv])
                     self.assertEqual(host.responses, [])
 
-    def test_merge_hashes_keeps_its_own_fix(self) -> None:
+    def test_snapshot_read_failure_reports_only_root_progress_and_error(self) -> None:
         directory = os.path.join(backupset.files_dir(PARTIAL), ROOT)
         find_argv = ("find", directory, "-printf", backupset.FIND_FORMAT)
-        hash_argv = ("find", directory, "-type", "f", "-exec", "sha256sum", "{}", "+")
+        first = entry("a-first")
+        private = entry("fictitious client letter.pdf")
+        path = os.path.join(directory, private.path)
+        for error, kind in (
+            (PermissionError(errno.EACCES, f"denied {path}", path), "PermissionError (EACCES)"),
+            (OSError(path), "OSError"),
+            (ValueError(path), "ValueError"),
+            (OverflowError(path), "OverflowError"),
+        ):
+            with self.subTest(kind=kind):
+                host = FakeHost((completed(find_argv, stdout=listing(first, private, entry("last"))),))
+                host.contents = {os.path.join(directory, first.path): b"example", path: error}
+                self.assertEqual(
+                    bound(host, backupset.RootKind.SNAPSHOT).inventory(),
+                    Problem(f"hashing failed for {ROOT} after 1 of 3 file(s): {kind}", ""),
+                )
+                self.assertEqual(host.calls, [
+                    ("run", find_argv, {}),
+                    ("read_pieces", os.path.join(directory, first.path), cas.READ_PIECE_BYTES),
+                    ("read_pieces", path, cas.READ_PIECE_BYTES),
+                ])
+
+    def test_merge_hashes_keeps_its_own_fix(self) -> None:
+        find_argv = ("find", SOURCE, "-printf", backupset.FIND_FORMAT)
+        hash_argv = ("sha256sum", "--", os.path.join(SOURCE, "file"))
         host = FakeHost((completed(find_argv, stdout=listing(entry("file"))), completed(hash_argv)))
 
-        outcome = bound(host, backupset.RootKind.SNAPSHOT).inventory()
+        outcome = bound(host, backupset.RootKind.REPOSITORY).inventory()
         expected = backupset.merge_hashes((entry("file"),), {})
 
         self.assertIsInstance(expected, Problem)
@@ -1443,7 +1699,137 @@ class StoreCheck(unittest.TestCase):
         self.assertEqual(root.check(verify_all=False), Problem(f"store listing sample line 1 is malformed for {ROOT}", ""))
 
 
+def tree_stat(directories: Sequence[str], files: Sequence[str]) -> subprocess.CompletedProcess[str]:
+    argv = ("stat", "-c", "%f", "--", *directories, *files)
+    return completed(argv, stdout="41ed\n" * len(directories) + "81a4\n" * len(files))
+
+
 class Fetch(unittest.TestCase):
+    def test_settle_maps_inventory_then_owns_and_modes_the_staging_skeleton(self) -> None:
+        side = os.path.dirname(os.path.dirname(PREVIOUS))
+        row = backupset.InventoryRoot(ROOT, SOURCE, (), backupset.RootKind.SNAPSHOT, True)
+        directory = backupset.Entry(".", "d", 4096, 1000, 1000, 0o755, 100.0, None)
+        item = entry("file")
+        recorded = backupset.AccountIds(item.uid, item.gid)
+        local = backupset.AccountIds(2000, 2001)
+        ref = later_ref("example", {ROOT: (directory, item)}, ids=recorded)
+        older = later_ref("earlier", {})
+        sets = (ref, older)
+        base = os.path.join(backupset.files_dir(ref.path), ROOT, "")
+        find = ("find", base, "-printf", backupset.FIND_FORMAT)
+        push = os.path.join(side, backupset.PUSH_RECORD_NAME)
+        manifests = [os.path.join(value.path, backupset.MANIFEST_NAME) for value in sets]
+        tarballs = [os.path.join(value.path, backupset.TARBALL_NAME) for value in sets]
+        skeleton = [backupset.sets_dir(side)]
+        for value in sets:
+            skeleton.extend((value.path, backupset.files_dir(value.path)))
+        staging = ("chown", "gideon:gideon", "--", side)
+        records = (push, manifests[0], tarballs[0], manifests[1], tarballs[1])
+        inspection = tree_stat(
+            (side, *skeleton, base.rstrip("/")),
+            (push, manifests[0], tarballs[0], manifests[1], tarballs[1]),
+        )
+        host = FakeHost((inspection, completed(find, stdout=listing(item)), completed(staging)))
+        result = backuproots.settle(cast(LchownHost, host), (row,), side, sets, local, "/example/rendered")
+        self.assertEqual(result, backuproots.Settled(entries_claimed=2, gideon_owned=2, no_record_sets=1))
+        self.assertEqual(host.calls, [
+            ("run", tuple(inspection.args), {}),
+            ("run", find, {}),
+            ("chown", base + ".", (local.uid, local.gid)),
+            ("chown", base + item.path, (local.uid, local.gid)),
+            ("chmod", base + item.path, item.mode),
+            ("chmod", base + ".", directory.mode),
+            *(("chown", path, (0, 0)) for path in (*records, *skeleton)),
+            ("run", staging, {"input": None, "timeout": None}),
+            ("chmod", side, backuproots.staging_mode()),
+            *(("chmod", path, 0o755) for path in skeleton),
+            *(("chmod", path, 0o600) for path in tarballs),
+            *(("chmod", path, 0o644) for path in (push, *manifests)),
+        ])
+        self.assertEqual(host.responses, [])
+
+    def test_settle_stops_at_a_failed_claim_or_staging_owner(self) -> None:
+        side = "/example/side"
+        push = os.path.join(side, backupset.PUSH_RECORD_NAME)
+        staging = ("chown", "gideon:gideon", "--", side)
+        for failure, expected in (
+            (push, Problem("fetch: owner changes failed after 0 of 2: PermissionError (EACCES)", "")),
+            (None, Problem("re-owned the staging root: denied", "")),
+        ):
+            with self.subTest(expected=expected):
+                inspection = tree_stat((side, backupset.sets_dir(side)), (push,))
+                host = FakeHost((inspection,) if failure else (inspection, completed(staging, returncode=1, stderr="denied")))
+                host.fail_owner = failure
+                result = backuproots.settle(
+                    cast(LchownHost, host), (), side, (), backupset.AccountIds(2000, 2001), "/example/rendered",
+                )
+                self.assertEqual(result, expected)
+                self.assertEqual(host.calls[-1][0], "chown" if failure else "run")
+                self.assertEqual(host.responses, [])
+
+    def test_settle_refuses_a_link_at_the_store_copy_whose_root_lists_no_entries(self) -> None:
+        side = os.path.dirname(os.path.dirname(PREVIOUS))
+        store = "example-store"
+        row = backupset.InventoryRoot(store, os.path.join(backupset.STAGING, store), (".*",), backupset.RootKind.STORE, False)
+        pin = backupset.ListingPin("example.listing", 0, hashlib.sha256(b"").hexdigest(), 0, 0)
+        ref = later_ref("example", {}, listings={store: pin})
+        (bound,) = backuproots.fetched(cast(LchownHost, FakeHost(())), (row,), side, (ref,))
+        self.assertEqual(bound.entries, ())
+        base = bound.base.rstrip("/")
+        directories = (side, backupset.sets_dir(side), ref.path, backupset.files_dir(ref.path), base)
+        files = (
+            os.path.join(side, backupset.PUSH_RECORD_NAME), os.path.join(ref.path, backupset.MANIFEST_NAME),
+            os.path.join(ref.path, backupset.TARBALL_NAME), os.path.join(ref.path, pin.file),
+        )
+        response = tree_stat(directories, files)
+        modes = response.stdout.splitlines()
+        modes[directories.index(base)] = "a1ff"
+        response.stdout = "\n".join(modes) + "\n"
+        host = FakeHost((response,))
+        problem = backuproots.settle(
+            cast(LchownHost, host), (row,), side, (ref,), backupset.AccountIds(2000, 2001), "/example/rendered",
+        )
+        self.assertEqual(problem, Problem(f"the fetched tree holds a symbolic link at {base}", ""))
+        self.assertEqual(host.calls, [("run", tuple(response.args), {})])
+
+    def test_settle_refuses_links_and_missing_paths_before_arrival_or_ownership_changes(self) -> None:
+        side = os.path.dirname(os.path.dirname(PREVIOUS))
+        row = backupset.InventoryRoot(ROOT, os.path.join(backupset.STAGING, ROOT), (), backupset.RootKind.REPOSITORY, False)
+        pin = backupset.ListingPin("example.listing", 0, hashlib.sha256(b"").hexdigest(), 0, 0)
+        ref = later_ref("example", {ROOT: (entry("example-file"),)}, listings={"example-store": pin})
+        files_dir = backupset.files_dir(ref.path)
+        base = os.path.join(side, ROOT)
+        tarball = os.path.join(ref.path, backupset.TARBALL_NAME)
+        listing_path = os.path.join(ref.path, pin.file)
+        directories = (side, backupset.sets_dir(side), ref.path, files_dir, base)
+        files = (
+            os.path.join(side, backupset.PUSH_RECORD_NAME),
+            os.path.join(ref.path, backupset.MANIFEST_NAME), tarball, listing_path,
+        )
+        paths = (*directories, *files)
+        for path in (ref.path, files_dir, base, tarball, listing_path):
+            with self.subTest(path=path):
+                response = tree_stat(directories, files)
+                kinds = response.stdout.splitlines()
+                kinds[paths.index(path)] = "a1ff"
+                response.stdout = "\n".join(kinds) + "\n"
+                host = FakeHost((response,))
+                problem = backuproots.settle(
+                    cast(LchownHost, host), (row,), side, (ref,), backupset.AccountIds(2000, 2001), "/example/rendered",
+                )
+                self.assertEqual(problem, Problem(f"the fetched tree holds a symbolic link at {path}", ""))
+                self.assertEqual(host.calls, [("run", tuple(response.args), {})])
+
+        missing = tree_stat(directories, files)
+        missing.returncode = 1
+        missing.stdout = missing.stdout.removesuffix("81a4\n")
+        host = FakeHost((missing,))
+        problem = backuproots.settle(
+            cast(LchownHost, host), (row,), side, (ref,), backupset.AccountIds(2000, 2001), "/example/rendered",
+        )
+        self.assertEqual(problem, Problem("the fetched tree lacks a set's record, manifest, tarball, or directory", ""))
+        self.assertEqual(host.calls, [("run", tuple(missing.args), {})])
+
     def test_arrival_does_nothing_for_snapshot_then_reowns_repository(self) -> None:
         side = f"{backupset.STAGING}.fetch-example"
         rendered = "/example/rendered"
@@ -1541,7 +1927,7 @@ class Fetch(unittest.TestCase):
         base = os.path.join(backupset.files_dir(PREVIOUS), ROOT, "")
         find_argv = ("find", base, "-printf", backupset.FIND_FORMAT)
         host = FakeHost((completed(find_argv, stdout=listing(file_entry)),))
-        (root,) = backuproots.fetched(cast(Host, host), (row,), "/example/side", (ref,))
+        (root,) = backuproots.fetched(cast(LchownHost, host), (row,), "/example/side", (ref,))
 
         outcome = root.reown(backupset.AccountIds(2000, 2000))
 
@@ -1563,10 +1949,8 @@ class Fetch(unittest.TestCase):
         ref = backupset.SetRef("pre-example", PREVIOUS, NOW, True, manifest)
         base = os.path.join(side, os.path.relpath(source, backupset.STAGING))
         find_argv = ("find", base, "-printf", backupset.FIND_FORMAT)
-        mode_file = ("chmod", "0600", "--", os.path.join(base, "file"))
-        mode_root = ("chmod", "0700", "--", os.path.join(base, "."))
-        host = FakeHost((completed(find_argv, stdout=listing(file_entry)), completed(mode_file), completed(mode_root)))
-        (root,) = backuproots.fetched(cast(Host, host), (row,), side, (ref,))
+        host = FakeHost((completed(find_argv, stdout=listing(file_entry)),))
+        (root,) = backuproots.fetched(cast(LchownHost, host), (row,), side, (ref,))
 
         outcome = root.reown(backupset.AccountIds(2000, 2000))
 
@@ -1575,8 +1959,8 @@ class Fetch(unittest.TestCase):
         self.assertEqual((outcome.entries_claimed, outcome.gideon_owned, outcome.owner_paths), (0, 0, 0))
         self.assertEqual(
             host.calls,
-            [("run", find_argv, {}), ("run", mode_file, {"input": None, "timeout": None}),
-             ("run", mode_root, {"input": None, "timeout": None})],
+            [("run", find_argv, {}), ("chmod", os.path.join(base, "file"), file_entry.mode),
+             ("chmod", os.path.join(base, "."), root_entry.mode)],
         )
 
     def test_fetched_repository_mode_refusal_has_empty_fix(self) -> None:
@@ -1587,15 +1971,15 @@ class Fetch(unittest.TestCase):
         ref = backupset.SetRef("pre-example", PREVIOUS, NOW, True, manifest_with({ROOT: (root_entry,)}))
         base = os.path.join(side, os.path.relpath(source, backupset.STAGING))
         find_argv = ("find", base, "-printf", backupset.FIND_FORMAT)
-        mode_argv = ("chmod", "0700", "--", os.path.join(base, "."))
-        host = FakeHost((completed(find_argv, stdout=listing()), completed(mode_argv, returncode=1, stderr="denied")))
-        (root,) = backuproots.fetched(cast(Host, host), (row,), side, (ref,))
+        host = FakeHost((completed(find_argv, stdout=listing()),))
+        host.fail_mode = os.path.join(base, ".")
+        (root,) = backuproots.fetched(cast(LchownHost, host), (row,), side, (ref,))
 
         self.assertEqual(
             root.reown(backupset.AccountIds(2000, 2000)),
-            Problem("applied mode 0700 to 1 path(s): denied", ""),
+            Problem("fetch: mode changes failed after 0 of 1: PermissionError (EACCES)", ""),
         )
-        self.assertEqual(host.calls, [("run", find_argv, {}), ("run", mode_argv, {"input": None, "timeout": None})])
+        self.assertEqual(host.calls, [("run", find_argv, {}), ("chmod", os.path.join(base, "."), root_entry.mode)])
 
     def test_fetched_binds_repository_first_then_each_sets_manifest_order(self) -> None:
         side = f"{backupset.STAGING}.fetch-example"
@@ -1611,7 +1995,7 @@ class Fetch(unittest.TestCase):
         older = backupset.SetRef("pre-older", "/example/staging/sets/older", NOW, True, older_manifest)
         host = FakeHost()
 
-        roots = backuproots.fetched(cast(Host, host), rows, side, (newest, older))
+        roots = backuproots.fetched(cast(LchownHost, host), rows, side, (newest, older))
 
         self.assertEqual(tuple(root.name for root in roots), (ROOT, "first", "second", "second"))
         self.assertEqual(
@@ -1637,7 +2021,7 @@ class Fetch(unittest.TestCase):
         base = os.path.join(side, os.path.relpath(source, backupset.STAGING))
         find_argv = ("find", base, "-printf", backupset.FIND_FORMAT)
         host = FakeHost((completed(find_argv, stdout=listing()),))
-        roots = backuproots.fetched(cast(Host, host), rows, side, (ref,))
+        roots = backuproots.fetched(cast(LchownHost, host), rows, side, (ref,))
 
         self.assertEqual(tuple(root.name for root in roots), (ROOT,))
         outcome = roots[0].reown(backupset.AccountIds(2000, 2000))
@@ -1653,7 +2037,7 @@ class Fetch(unittest.TestCase):
         base = os.path.join(backupset.files_dir(PREVIOUS), ROOT, "")
         find_argv = ("find", base, "-printf", backupset.FIND_FORMAT)
         host = FakeHost((completed(find_argv, stdout=listing()),))
-        (root,) = backuproots.fetched(cast(Host, host), (row,), "/example/side", (ref,))
+        (root,) = backuproots.fetched(cast(LchownHost, host), (row,), "/example/side", (ref,))
 
         outcome = root.reown(backupset.AccountIds(2000, 2000))
 
@@ -1669,6 +2053,117 @@ class Fetch(unittest.TestCase):
 
 
 class HeldRoots(unittest.TestCase):
+    def test_selected_and_overlay_copies_hold_the_mode_even_on_failure(self) -> None:
+        source = backupset.FRONTEND_UPLOADS
+        row = backupset.InventoryRoot(ROOT, source, (), backupset.RootKind.SNAPSHOT, True, True)
+        recorded = backupset.Entry(backupset.ROOT_ENTRY, "d", 4096, 1000, 1000, 0o755, 100.0, None)
+        selected = later_ref("selected", {ROOT: (recorded,)})
+        later = later_ref("later", {ROOT: (replace(recorded, mode=0o750),)})
+        copy = os.path.join(backupset.files_dir(selected.path), ROOT)
+        overlay = os.path.join(backupset.files_dir(later.path), ROOT)
+        put = ("rsync", "-a", "--delete", copy + "/", source + "/")
+        walk = ("find", source, "-printf", backupset.FIND_FORMAT)
+        add = ("rsync", "-a", "--stats", overlay + "/", source + "/")
+        mode = dict(data_directory_modes())[Path(source)]
+        hold = ("chmod", source, mode)
+        detail = f"cannot set {ROOT} to mode {mode:04o}: mode denied"
+        for argv, error in ((put, f"restored {ROOT}: denied"), (add, f"snapshot overlay for {ROOT} failed: denied")):
+            for copy_failed, hold_failed in ((False, False), (True, False), (False, True), (True, True)):
+                if argv == put and not (copy_failed or hold_failed):
+                    continue
+                with self.subTest(copy=argv[2], copy_failed=copy_failed, hold_failed=hold_failed):
+                    responses: list[subprocess.CompletedProcess[str]] = []
+                    expected: list[tuple[str, object]] = []
+                    if argv == add:
+                        responses.extend((completed(put), completed(walk, stdout=listing())))
+                        expected.extend([("run", put), ("chmod", source), ("run", walk)])
+                    responses.append(
+                        completed(argv, returncode=1, stderr="denied") if copy_failed
+                        else completed(argv, stdout="Number of regular files transferred: 0\n")
+                    )
+                    host = FakeHost(responses)
+                    if hold_failed:
+                        host.fail_chmod_at = 2 if argv == add else 1
+                    (root,) = backuproots.held(cast(Host, host), (row,), selected, (later,))
+
+                    outcome = root.put_back(backupset.AccountIds(2000, 2001))
+
+                    expected.extend([("run", argv), ("chmod", source)])
+                    self.assertEqual([(kind, path) for kind, path, _ in host.calls], expected)
+                    self.assertEqual([call for call in host.calls if call[0] == "chmod"], [hold] * (2 if argv == add else 1))
+                    if hold_failed:
+                        self.assertEqual(outcome, Problem(f"{error}; {detail}" if copy_failed else detail, cas.provision_fix()))
+                    elif copy_failed:
+                        self.assertEqual(outcome, Problem(error, ""))
+                    else:
+                        assert isinstance(outcome, backuproots.PutBack), outcome
+                        self.assertEqual(outcome.claims.modes, {mode: [os.path.join(source, backupset.ROOT_ENTRY)]})
+
+    def test_only_in_place_snapshots_at_layout_paths_hold_modes(self) -> None:
+        rows = backupset.inventory_roots("/example/checkout")
+        uploads = next(row for row in rows if row.user_written)
+        other = (
+            replace(uploads, name="invented", source=SOURCE),
+            replace(uploads, name="kept", restore_in_place=False),
+        )
+        inventory = (*rows, *other)
+        selected = later_ref("selected", {row.name: () for row in inventory})
+        host = FakeHost()
+        modes = {str(path): mode for path, mode in data_directory_modes()}
+        bound = backuproots.held(cast(Host, host), inventory, selected)
+        for row, root in zip(inventory, bound, strict=True):
+            with self.subTest(root=root.name):
+                host.calls.clear()
+                self.assertIsNone(root.hold_mode())
+                if row.snapshotted and row.restore_in_place and row.source in modes:
+                    self.assertEqual(host.calls, [("chmod", row.source, modes[row.source])])
+                else:
+                    self.assertEqual(host.calls, [])
+
+    def test_layout_mode_replaces_recorded_root_mode_and_precedes_walk(self) -> None:
+        source = backupset.FRONTEND_UPLOADS
+        recorded = backupset.Entry(backupset.ROOT_ENTRY, "d", 4096, 1000, 1000, 0o755, 100.0, None)
+        ref = later_ref("selected", {ROOT: (recorded,)}, ids=backupset.AccountIds(1000, 1000))
+        row = backupset.InventoryRoot(ROOT, source, (), backupset.RootKind.SNAPSHOT, True)
+        copy = os.path.join(backupset.files_dir(ref.path), ROOT)
+        argv = ("rsync", "-a", "--delete", copy + "/", source + "/")
+        walk = ("find", source, "-printf", backupset.FIND_FORMAT)
+        host = FakeHost((completed(argv), completed(walk, stdout=listing())))
+        (root,) = backuproots.held(cast(Host, host), (row,), ref)
+
+        result = root.put_back(backupset.AccountIds(2000, 2001))
+
+        assert isinstance(result, backuproots.PutBack), result
+        path = os.path.join(source, backupset.ROOT_ENTRY)
+        self.assertEqual(host.calls, [
+            ("run", argv, {"input": None, "timeout": None}),
+            ("chmod", source, 0o700),
+            ("run", walk, {}),
+        ])
+        self.assertEqual(result.claims.modes, {0o700: [path]})
+        self.assertEqual(result.claims.owners, {(2000, 2001, False): [path]})
+        self.assertEqual((result.claims.entries_claimed, result.claims.gideon_owned), (1, 1))
+
+    def test_layout_mode_without_root_entry_keeps_only_a_known_owner(self) -> None:
+        source = backupset.FRONTEND_UPLOADS
+        row = backupset.InventoryRoot(ROOT, source, (), backupset.RootKind.SNAPSHOT, True)
+        ref = later_ref("selected", {ROOT: ()})
+        copy = os.path.join(backupset.files_dir(ref.path), ROOT)
+        argv = ("rsync", "-a", "--delete", copy + "/", source + "/")
+        walk = ("find", source, "-printf", backupset.FIND_FORMAT)
+        details = os.stat_result((stat.S_IFDIR | 0o755, 0, 0, 0, 3000, 3001, 0, 0, 0, 0))
+        for stats in ({source: details}, {}):
+            with self.subTest(readable=bool(stats)):
+                host = FakeHost((completed(argv), completed(walk, stdout=listing())), stats)
+                (root,) = backuproots.held(cast(Host, host), (row,), ref)
+
+                result = root.put_back(backupset.AccountIds(2000, 2001))
+
+                assert isinstance(result, backuproots.PutBack), result
+                self.assertEqual(result.claims.owners, {(3000, 3001, False): [source]} if stats else {})
+                self.assertEqual(result.claims.modes, {0o700: [source]})
+                self.assertIn(("chmod", source, 0o700), host.calls)
+
     def test_older_set_leaves_absent_derived_snapshots_live(self) -> None:
         rows = tuple(
             root for root in backupset.inventory_roots("/example/checkout")
@@ -1683,6 +2178,7 @@ class HeldRoots(unittest.TestCase):
         for root in bound:
             with self.subTest(root=root.name):
                 self.assertFalse(root.present)
+                self.assertIsNone(root.hold_mode())
                 self.assertIsNone(root.verify())
                 self.assertIsNone(root.prove("/example/rendered"))
                 self.assertEqual(
@@ -1720,6 +2216,7 @@ class HeldRoots(unittest.TestCase):
             expected_calls.extend((
                 ("stat", row.source, {}),
                 ("run", argv, {"input": None, "timeout": None}),
+                ("chmod", row.source, dict(data_directory_modes())[Path(row.source)]),
                 ("run", find_argv, {}),
             ))
         host = FakeHost(responses)
@@ -1886,7 +2383,9 @@ class HeldRoots(unittest.TestCase):
         ref = replace(previous(), manifest=manifest_with({ROOT: ()}))
         copy = os.path.join(backupset.files_dir(ref.path), ROOT)
         find_argv = ("find", copy, "-printf", backupset.FIND_FORMAT)
-        host = FakeHost((completed(find_argv, stdout=listing(entry("stray"))),))
+        host = FakeHost((
+            completed(find_argv, stdout=listing(entry("stray"), entry("Client letter.pdf"))),
+        ))
         (root,) = backuproots.held(cast(Host, host), (row,), ref)
 
         problem = root.verify()
@@ -1894,12 +2393,16 @@ class HeldRoots(unittest.TestCase):
         self.assertEqual(
             problem,
             Problem(
-                f"1 path(s) under {copy} are not in the manifest: stray",
+                f"2 path(s) under {copy} are not in the manifest",
                 "The fetched or restored tree does not match its manifest; re-run "
                 "sudo python3 -m gideon backup push --verify-all on the source box, "
                 "then retry restore.",
             ),
         )
+        assert isinstance(problem, Problem)
+        for listed in ("stray", "Client letter"):
+            self.assertNotIn(listed, problem.problem + problem.fix)
+            self.assertNotIn(listed, repr(problem))
         self.assertEqual(host.calls, [("run", find_argv, {})])
 
     def test_snapshot_verify_refuses_find_and_missing_hash(self) -> None:
@@ -1910,7 +2413,15 @@ class HeldRoots(unittest.TestCase):
         find_argv = ("find", copy, "-printf", backupset.FIND_FORMAT)
         for response, detail in (
             (OSError("unavailable"), f"cannot list {copy}: unavailable"),
-            (completed(find_argv, returncode=1, stderr="denied"), f"cannot list {copy}: denied"),
+            (
+                completed(
+                    find_argv,
+                    returncode=1,
+                    stdout=listing(entry("Client letter.pdf")),
+                    stderr=f"find: '{copy}/Client letter.pdf': Permission denied",
+                ),
+                f"cannot list {copy}: find exited with status 1",
+            ),
             (
                 completed(find_argv, stdout="malformed\0"),
                 f"listing of {copy} is malformed: find listing record 1 has the wrong field count",
@@ -2020,6 +2531,35 @@ class HeldRoots(unittest.TestCase):
 
         self.assertEqual(root.verify(), Problem(f"{ROOT} contains a file without an inventory hash", ""))
         self.assertEqual(host.calls, [])
+
+    def test_snapshot_put_back_requires_and_claims_the_same_name_under_a_derived_root(self) -> None:
+        _, credential = backupset.ARCHIVE_CREDENTIAL
+        for row in backupset.inventory_roots("/example/checkout"):
+            if not row.set_may_predate:
+                continue
+            items = (entry(credential), entry("example.snapshot"))
+            ref = replace(previous(), manifest=manifest_with({row.name: items}))
+            copy = os.path.join(backupset.files_dir(ref.path), row.name)
+            argv = (
+                "rsync", "-a", "--delete", *(f"--exclude={pattern}" for pattern in row.exclusions),
+                copy + "/", row.source + "/",
+            )
+            walk = ("find", row.source, "-printf", backupset.FIND_FORMAT)
+            for present in (False, True):
+                with self.subTest(root=row.name, present=present):
+                    live = items if present else items[1:]
+                    host = FakeHost((completed(argv), completed(walk, stdout=listing(*live))))
+                    (root,) = backuproots.held(cast(Host, host), (row,), ref)
+                    result = root.put_back(backupset.AccountIds(2000, 2001))
+                    if not present:
+                        assert isinstance(result, Problem), result
+                        self.assertIn("1 inventoried path(s)", result.problem)
+                    else:
+                        assert isinstance(result, backuproots.PutBack), result
+                        paths = [os.path.join(row.source, item.path) for item in items]
+                        self.assertEqual(result.claims.owners, {(items[0].uid, items[0].gid, False): paths})
+                        self.assertEqual(result.claims.modes[items[0].mode], paths)
+                        self.assertEqual(result.claims.entries_claimed, len(items))
 
     def test_snapshot_put_back_preserves_live_directory_then_claims_entries(self) -> None:
         file = entry("file")
@@ -2302,7 +2842,7 @@ class StoreRestore(unittest.TestCase):
         copy = os.path.join(backupset.files_dir(ref.path), ROOT)
         argv = ("chown", "-R", "-h", "0:0", copy)
         host = FakeHost((completed(argv),))
-        (root,) = backuproots.fetched(cast(Host, host), (row,), "/example/side", (ref,))
+        (root,) = backuproots.fetched(cast(LchownHost, host), (row,), "/example/side", (ref,))
 
         claims = root.reown(backupset.AccountIds(2000, 2000))
 
@@ -2315,7 +2855,7 @@ class StoreRestore(unittest.TestCase):
         for response in (completed(argv, returncode=1, stderr="denied"), OSError("unavailable")):
             with self.subTest(response=response):
                 failed = FakeHost((response,))
-                (bound_root,) = backuproots.fetched(cast(Host, failed), (row,), "/example/side", (ref,))
+                (bound_root,) = backuproots.fetched(cast(LchownHost, failed), (row,), "/example/side", (ref,))
                 problem = bound_root.reown(backupset.AccountIds(2000, 2000))
                 self.assertIsInstance(problem, Problem)
                 assert isinstance(problem, Problem)
@@ -2328,7 +2868,7 @@ class StoreRestore(unittest.TestCase):
         unpinned = replace(previous(), manifest=manifest_with({}))
         unknown = replace(previous(), manifest=replace(manifest_with({}), listings={"unknown": pin}))
         host = FakeHost()
-        self.assertEqual(backuproots.fetched(cast(Host, host), (row,), "/side", (unpinned, unknown)), ())
+        self.assertEqual(backuproots.fetched(cast(LchownHost, host), (row,), "/side", (unpinned, unknown)), ())
         self.assertEqual(host.calls, [])
 
     def test_fetched_binds_the_shared_copy_once_at_the_first_new_form_set(self) -> None:
@@ -2352,7 +2892,7 @@ class StoreRestore(unittest.TestCase):
         commands = tuple(("chown", "-R", "-h", "0:0", base) for base in bases)
         host = FakeHost(tuple(completed(argv) for argv in commands))
         ignored = (replace(refs[1], complete=False), replace(refs[1], manifest=None), later_ref("unpinned", {}))
-        roots = backuproots.fetched(cast(Host, host), (row,), side, (*refs, *ignored))
+        roots = backuproots.fetched(cast(LchownHost, host), (row,), side, (*refs, *ignored))
         self.assertEqual(tuple(root.base for root in roots), bases)
         self.assertEqual(tuple(root.manifest for root in roots), tuple(refs[index].manifest for index in (0, 1, 2)))
         for root, listings in zip(roots, expected_listings, strict=True):
@@ -2366,7 +2906,7 @@ class StoreRestore(unittest.TestCase):
         self.assertEqual(host.responses, [])
 
         old_only = FakeHost()
-        roots = backuproots.fetched(cast(Host, old_only), (row,), side, (refs[0], refs[2]))
+        roots = backuproots.fetched(cast(LchownHost, old_only), (row,), side, (refs[0], refs[2]))
         self.assertEqual(tuple(root.base for root in roots), (bases[0], bases[2]))
         self.assertNotIn(shared, tuple(root.base for root in roots))
         self.assertEqual(old_only.calls, [])

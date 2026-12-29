@@ -9,8 +9,9 @@ from unittest.mock import patch
 
 from test_turn_frozen import frozen_evidence_fixture
 
-from gideon.turn import research
+from gideon.turn import notice, research
 from gideon.turn.admission import (
+    _FILE_IDS_LIMIT,
     _GENERATION_NAME_LIMIT,
     _KB_IDS_LIMIT,
     TurnRequest,
@@ -59,6 +60,7 @@ class Admission(unittest.TestCase):
         invalid_fields: dict[str, tuple[object, ...]] = {
             "message": (None, [], "  "),
             "message_id": ("Fictitious free text", 42, None),
+            "form_request": (None, False, 42, [], {}),
             "parent_message_id": (None, [], {}, True, 42, "", "Fictitious free text", "fixture/id", "x" * 129),
             "history": (
                 None,
@@ -100,6 +102,27 @@ class Admission(unittest.TestCase):
         with self.assert_refused("invalid_request", "kb_ids"):
             _request({**MESSAGE, "kb_ids": [*repeated, "fixture-extra_kb"]})
 
+    def test_files_require_lowercase_uuid4_and_bound_distinct_reads_in_request_order(self) -> None:
+        ids = [f"feedface-0000-4000-8000-{index:012x}" for index in range(_FILE_IDS_LIMIT)]
+        repeated = [ids[-1], *ids, ids[0]]
+        request = _request({**MESSAGE, "file_ids": repeated})
+        self.assertEqual(request.file_ids, (ids[-1], *ids[:-1]))
+        self.assertIsNone(_request({**MESSAGE, "file_ids": []}).file_ids)
+        self.assertIsNone(_request(MESSAGE).file_ids)
+        for value in (
+            None, ids[0], [False], ["search"], [ids[0].upper()], [ids[0].replace("-4", "-3")],
+            [ids[0].replace("-8", "-7")], [*ids, "feedface-0000-4000-8000-ffffffffffff"],
+        ):
+            with self.subTest(), self.assert_refused("invalid_request", "file_ids"):
+                _request({**MESSAGE, "file_ids": value})
+
+    def test_frozen_evidence_refuses_a_named_file(self) -> None:
+        request = _request({
+            **MESSAGE, "file_ids": ["feedface-0000-4000-8000-000000000001"], "evidence": frozen_evidence_fixture(),
+        })
+        with self.assert_refused("invalid_request", "evidence"):
+            read_evidence(request)
+
     def test_claim_refuses_the_first_eval_field_for_a_user(self) -> None:
         body: dict[str, object] = {
             **MESSAGE, "overrides": {"thinking_budget": "off"}, "evidence": None, "stop_after": "",
@@ -116,6 +139,27 @@ class Admission(unittest.TestCase):
         self.assertEqual(claim(_request(body), sources, IDENTITY), "user")
         request = _request({**body, "message_id": "fixture-message_42", "history": [{"role": "user", "text": ""}]})
         self.assertEqual(claim(request, sources, IDENTITY), "user")
+
+    def test_form_request_is_trimmed_and_bounded_in_characters(self) -> None:
+        self.assertIsNone(_request(MESSAGE).form_request)
+        for blank in ("", " \t\n"):
+            self.assertIsNone(_request({**MESSAGE, "form_request": blank}).form_request)
+        words = "界" * notice.FORM_REQUEST_LIMIT
+        parsed = _request({**MESSAGE, "form_request": f"  {words}\n"})
+        self.assertEqual(parsed.form_request, words)
+        self.assertEqual(parsed.message, MESSAGE["message"])
+        self.assertEqual(claim(parsed, ("reader@example.invalid",), IDENTITY), "user")
+        with self.assert_refused("form_request_too_long", "form_request"):
+            _request({**MESSAGE, "form_request": words + "界"})
+
+    def test_form_request_is_independent_of_eval_evidence_and_retrieval(self) -> None:
+        for extra in ({"evidence": frozen_evidence_fixture()}, {"stop_after": "retrieve"}):
+            with self.subTest(extra=tuple(extra)):
+                parsed = _request({**MESSAGE, **extra, "form_request": "Fictitious shorter version."})
+                self.assertEqual(claim(parsed, (IDENTITY,), IDENTITY), "eval")
+                admitted = read_evidence(parsed)
+                self.assertEqual(admitted.form_request, parsed.form_request)
+                self.assertEqual(settle(admitted, reranker=True).retrieval_config, RETRIEVAL_CONFIG)
 
     def test_parent_id_is_bounded_and_admitted_for_a_user(self) -> None:
         for parent_id in ("fixture-parent_42", "x" * 128):
@@ -421,6 +465,7 @@ class Admission(unittest.TestCase):
         token = "fixture.session.token"
         request = _request({
             **MESSAGE, "history": [{"role": "user", "text": "Fictitious earlier question"}], "kb_ids": ["fixture-kb"],
+            "form_request": "Fictitious private revision.",
             "session_token": token, "stop_after": "retrieve", "evidence": {"text": "Fictitious evidence"},
             "overrides": {"pool_cap": 5}, "message_id": "fixture-message_42",
             "generation": "fixture-generation", "parent_message_id": "fixture-parent",

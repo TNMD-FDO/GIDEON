@@ -17,6 +17,8 @@ in vocabulary and differing from the reader's relation.
 A case is unsigned iff its shape takes a sign-off, it carries no
 expected of its own, and no sign-off or label names it — it loads, and a
 selection keeps it out of what a gate counts.
+A follow-up carries earlier user messages and borrows its active judgments
+query's grades through ``judged_as``.
 The shape's zero_tolerance flag marks lookup, edition, treatment,
 section-attribution, and unanswerable research cases whose dropped gold fails
 the gate and whose synthetic cases require a full read. Other synthetic reviews
@@ -63,6 +65,7 @@ from gideon.extraction import (
 )
 
 if TYPE_CHECKING:
+    from gideon.evaluation.discovery_marks import DiscoveryMarks, Transcription
     from gideon.evaluation.judgments import Judgment
     from gideon.evaluation.segmenter_labels import SegmenterLabel
     from gideon.evaluation.signoffs import Dispute, SignOff
@@ -84,6 +87,11 @@ _READ_FIX: Final[str] = "Restore the eval set from the release checkout, then re
 _EXTRACTION_ID: Final[re.Pattern[str]] = re.compile(r"extraction-[0-9]{3}")
 _VARIANT_AXIS: Final[re.Pattern[str]] = re.compile(r"[a-z]+(?:-[a-z]+)*@[1-9][0-9]*")
 JUDGMENT_ID_PATTERN: Final[re.Pattern[str]] = re.compile(r"judgments-[0-9]{3,}")
+FOLLOWUP_CATEGORY: Final[str] = "followup"
+FOLLOWUP_ID_PATTERN: Final[re.Pattern[str]] = re.compile(r"followup-[0-9]{3}")
+# exempt: a shape bound of the set, the planner's six-message window when the
+# cases were written, held here so a shorter planner window refuses no case.
+FOLLOWUP_HISTORY_LIMIT: Final[int] = 6
 SHA256_PATTERN: Final[re.Pattern[str]] = re.compile(r"[0-9a-f]{64}")
 _TRIPLE_ID: Final[re.Pattern[str]] = re.compile(r"judge-[0-9]{3}")
 _HARVEST_ID: Final[re.Pattern[str]] = re.compile(r"HARV-[0-9]{3}")
@@ -102,9 +110,14 @@ SEGMENTER_TEXT_SOURCES: Final[tuple[str, ...]] = (
 )
 DISCOVERY_COLLECTIONS: Final[tuple[str, ...]] = ("ucsf-idl", "fbi-vault", "recap", "nara-jfk", "govinfo")
 DISCOVERY_RIGHTS: Final[tuple[str, ...]] = ("government-work", "public-access")
-DISCOVERY_SHAPES: Final[tuple[str, ...]] = (
+DISCOVERY_PAGE_KINDS: Final[tuple[str, ...]] = (
     "clean-print", "scan-text-layer", "scan-no-text-layer", "fax", "rotated-page", "table", "handwriting",
+)
+DISCOVERY_CORNERS: Final[tuple[str, ...]] = (
     "stamp-bottom-right", "stamp-bottom-left", "stamp-bottom-centre", "stamp-top", "stamp-margin-vertical",
+)
+DISCOVERY_SHAPES: Final[tuple[str, ...]] = (
+    *DISCOVERY_PAGE_KINDS, *DISCOVERY_CORNERS,
     "format-digits", "format-prefix-digits", "format-prefix-separator", "format-spaced",
     "format-release-stamp", "format-several", "unstamped",
 )
@@ -329,6 +342,18 @@ SHAPE_REGISTRY: Final[Mapping[tuple[str, str], ShapeSpec]] = {
         _JUDGMENT_CLUSTER,
         ("by", "on", "accepted_flags"),
         question_origins=("harvest", "chu-written", CANDIDATE_ORIGIN),
+    ),
+    ("judgments", FOLLOWUP_CATEGORY): ShapeSpec(
+        "judgments",
+        FOLLOWUP_CATEGORY,
+        (
+            "id", "suite", "category", "branch", "question", "history",
+            "judged_as", "labels", "cluster_id", "notes", "review",
+        ),
+        {"suite": "judgments", "category": FOLLOWUP_CATEGORY, "branch": "legal"},
+        FOLLOWUP_ID_PATTERN,
+        _JUDGMENT_CLUSTER,
+        ("by", "on"),
     ),
     ("research-qa", "retrieval"): ShapeSpec(
         "research-qa",
@@ -603,6 +628,8 @@ class LoadedSet:
     disputed_ids: frozenset[str] = frozenset()
     unsigned_reference_ids: frozenset[str] = frozenset()
     retired_ids: frozenset[str] = frozenset()
+    discovery_marks: tuple["DiscoveryMarks", ...] = ()
+    discovery_transcriptions: tuple["Transcription", ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -679,17 +706,26 @@ def _file_paths(root: Path, suffix: str, excluded_relatives: frozenset[str]) -> 
 def case_files(root: str | Path) -> tuple[Path, ...]:
     """List case files in path order, excluding auxiliary files.
 
-    The judgments, sign-offs, and segmenter labels files share suite
+    The judgments, sign-offs, segmenter labels, discovery marks and transcriptions share suite
     directories and the suffix with case files, so they are skipped by path:
     a suffix rule would take a later case file with them. A retirement record
     sits beside every case file it serves, so it is skipped by its suffix, and
     no case file may be named ``<name>.retired.jsonl``.
     """
 
-    from gideon.evaluation import judgments, retirements, segmenter_labels, signoffs
+    from gideon.evaluation import (
+        discovery_marks,
+        judgments,
+        retirements,
+        segmenter_labels,
+        signoffs,
+    )
 
     excluded = frozenset(
-        path.as_posix() for path in (judgments.JUDGMENTS_PATH, signoffs.SIGNOFFS_PATH, segmenter_labels.LABELS_PATH)
+        path.as_posix() for path in (
+            judgments.JUDGMENTS_PATH, signoffs.SIGNOFFS_PATH, segmenter_labels.LABELS_PATH,
+            discovery_marks.MARKS_PATH, discovery_marks.TRANSCRIPTIONS_PATH,
+        )
     )
     return tuple(
         path for path in _file_paths(Path(root), ".jsonl", excluded)
@@ -993,6 +1029,30 @@ def _validate_discovery_fields(
             findings.append(Finding(file, case_id, line, "shapes stamp conflict", _CASE_FIX))
 
 
+def _validate_followup_fields(
+    record: Case, file: str, case_id: str | None, line: int, findings: list[Finding]
+) -> None:
+    history = record.get("history")
+    if (
+        not isinstance(history, list)
+        or not 1 <= len(history) <= FOLLOWUP_HISTORY_LIMIT
+        or any(
+            not isinstance(message, str)
+            or not message
+            or message != message.strip()
+            or "\n" in message
+            or "\r" in message
+            for message in history
+        )
+    ):
+        findings.append(Finding(file, case_id, line, "history shape", _CASE_FIX))
+    judged_as = record.get("judged_as")
+    if not isinstance(judged_as, str) or JUDGMENT_ID_PATTERN.fullmatch(judged_as) is None:
+        findings.append(Finding(file, case_id, line, "judged_as id pattern", _CASE_FIX))
+    if record.get("labels") not in (["harvest-verbatim"], ["written"]):
+        findings.append(Finding(file, case_id, line, "followup labels", _CASE_FIX))
+
+
 def _validate_shape(
     root: Path,
     path: Path,
@@ -1011,7 +1071,7 @@ def _validate_shape(
         return
     if Path(relative).parts[0] != spec.suite:
         findings.append(Finding(relative, case_id, line, "suite does not match directory", _CASE_FIX))
-    origin = None if spec.category == "discovery-50" else case_origin(record)
+    origin = None if spec.category in {"discovery-50", FOLLOWUP_CATEGORY} else case_origin(record)
     id_pattern = (
         synthetic.synthetic_id_pattern(spec.category)
         if origin == REWRITE_ORIGIN or (origin == synthetic.SYNTHETIC_ORIGIN and spec.synthetic_keys)
@@ -1030,7 +1090,7 @@ def _validate_shape(
         not isinstance(question, str)
         or not question
         or question != question.strip()
-        or (spec.is_question_case and ("\n" in question or "\r" in question))
+        or ((spec.is_question_case or spec.category == FOLLOWUP_CATEGORY) and ("\n" in question or "\r" in question))
     ):
         findings.append(Finding(relative, case_id, line, "question shape", _CASE_FIX))
 
@@ -1040,6 +1100,8 @@ def _validate_shape(
     labels = record.get("labels")
     if spec.category == "discovery-50":
         _validate_discovery_fields(record, relative, case_id, line, findings)
+    elif spec.category == FOLLOWUP_CATEGORY:
+        _validate_followup_fields(record, relative, case_id, line, findings)
     elif not isinstance(labels, list) or len(labels) < 1:
         findings.append(Finding(relative, case_id, line, "labels", _CASE_FIX))
         return
@@ -1153,8 +1215,10 @@ def _validate_shape(
     cluster_id = record.get("cluster_id")
     if not isinstance(cluster_id, str):
         findings.append(Finding(relative, case_id, line, "cluster_id", _CASE_FIX))
-    elif origin == "harvest":
-        if spec.cluster_pattern.fullmatch(cluster_id) is None:
+    elif origin == "harvest" or spec.category == FOLLOWUP_CATEGORY:
+        if spec.cluster_pattern.fullmatch(cluster_id) is None and (
+            spec.category != FOLLOWUP_CATEGORY or JUDGMENT_ID_PATTERN.fullmatch(cluster_id) is None
+        ):
             findings.append(Finding(relative, case_id, line, "cluster_id", _CASE_FIX))
     elif origin not in {"variant", synthetic.SYNTHETIC_ORIGIN} and cluster_id != case_id:
         findings.append(Finding(relative, case_id, line, "cluster_id", _CASE_FIX))
@@ -1947,12 +2011,26 @@ def _parent_findings(
             findings.append(Finding(relative, case_id, line, rule, _CASE_FIX))
 
 
+def _judgment_query_rule(query_id: str, cases_by_id: Mapping[str, Case], retired: set[str]) -> str | None:
+    case = cases_by_id.get(query_id)
+    if case is None:
+        return "names no case"
+    if query_id in retired:
+        return "names a superseded case"
+    if case.get("suite") != "judgments":
+        return "names a case of another suite"
+    if case.get("category") != "judgments":
+        return "names a case that is not a judgments query"
+    return None
+
+
 def load_set(root: str | Path, court_ids: Iterable[str] | None = None) -> EvalSetLoadResult:
     """Load every suite case and frozen slice below *root*, or every finding."""
 
     # The auxiliary file readers import Finding from this module; keep their
     # imports here so the loader does not create an import cycle.
     from gideon.evaluation import (
+        discovery_marks,
         judgments,
         retirements,
         segmenter_labels,
@@ -1968,6 +2046,8 @@ def load_set(root: str | Path, court_ids: Iterable[str] | None = None) -> EvalSe
     judgments_file = judgments.JUDGMENTS_PATH.as_posix()
     signoffs_file = signoffs.SIGNOFFS_PATH.as_posix()
     labels_file = segmenter_labels.LABELS_PATH.as_posix()
+    marks_file = discovery_marks.MARKS_PATH.as_posix()
+    transcriptions_file = discovery_marks.TRANSCRIPTIONS_PATH.as_posix()
     files: dict[str, bytes] = {}
     try:
         case_paths = case_files(set_root)
@@ -2051,6 +2131,26 @@ def load_set(root: str | Path, court_ids: Iterable[str] | None = None) -> EvalSe
             parsed_labels = segmenter_labels.parse_bytes(data, labels_file)
             findings.extend(parsed_labels.findings)
             located_labels = parsed_labels.records
+    located_marks: tuple[discovery_marks.LocatedMarks, ...] = ()
+    marks_path = discovery_marks.path_for(set_root)
+    if marks_path.is_file():
+        data = _read_bytes(
+            set_root, marks_path, findings, files, _CASE_FIX, check_final_newline=False,
+        )
+        if data is not None:
+            parsed_marks = discovery_marks.parse_bytes(data, marks_file)
+            findings.extend(parsed_marks.findings)
+            located_marks = parsed_marks.records
+    located_transcriptions: tuple[discovery_marks.LocatedTranscription, ...] = ()
+    transcriptions_path = discovery_marks.transcription_path_for(set_root)
+    if transcriptions_path.is_file():
+        data = _read_bytes(
+            set_root, transcriptions_path, findings, files, _CASE_FIX, check_final_newline=False,
+        )
+        if data is not None:
+            parsed_transcriptions = discovery_marks.parse_transcription_bytes(data, transcriptions_file)
+            findings.extend(parsed_transcriptions.findings)
+            located_transcriptions = parsed_transcriptions.records
     slices, slice_lists, slice_locations = _read_slices(
         set_root, slice_directories, findings, files
     )
@@ -2115,25 +2215,37 @@ def load_set(root: str | Path, court_ids: Iterable[str] | None = None) -> EvalSe
     held_out_ids = _held_out_findings(
         held_out_lists, cases_by_file, cases_by_id, retired, findings
     )
+    followup_bases: set[str] = set()
+    for followup_id, case in cases_by_id.items():
+        if case.get("category") != FOLLOWUP_CATEGORY or followup_id in retired:
+            continue
+        judged_as = case.get("judged_as")
+        if not isinstance(judged_as, str):
+            continue  # The shape reports the malformed id.
+        relative, line = first_occurrence[followup_id]
+        problem = _judgment_query_rule(judged_as, cases_by_id, retired)
+        if problem:
+            findings.append(Finding(relative, followup_id, line, f"judged_as {problem}", _CASE_FIX))
+            continue
+        if case.get("cluster_id") != cases_by_id[judged_as].get("cluster_id"):
+            findings.append(Finding(relative, followup_id, line, "cluster_id differs from the base query's", _CASE_FIX))
+        if judged_as in followup_bases:
+            findings.append(Finding(relative, followup_id, line, "second active follow-up names the same base", _CASE_FIX))
+        followup_bases.add(judged_as)
+
     # A grade is a yardstick only where its query is one the set still runs, so
     # the resolution waits for the supersedes pass above.
     for located in located_judgments:
         query_id = located.record.query_id
-        judgment_case = cases_by_id.get(query_id)
-        if judgment_case is None:
-            rule = "query_id names no case"
-        elif query_id in retired:
-            rule = "query_id names a superseded case"
-        elif judgment_case.get("suite") != "judgments":
-            rule = "query_id names a case of another suite"
-        else:
+        problem = _judgment_query_rule(query_id, cases_by_id, retired)
+        if problem is None:
             continue
         findings.append(
             Finding(
                 judgments_file,
                 None,
                 located.line,
-                rule,
+                f"query_id {problem}",
                 judgments.JUDGMENT_LINE_FIX,
             )
         )
@@ -2182,6 +2294,56 @@ def load_set(root: str | Path, court_ids: Iterable[str] | None = None) -> EvalSe
             continue
         findings.append(Finding(labels_file, case_id, located_label.line, rule, segmenter_labels.LABEL_LINE_FIX))
 
+    # Keep marks bound to their original document, including superseded cases.
+    for located_mark in located_marks:
+        marks = located_mark.record
+        marks_case = cases_by_id.get(marks.case_id)
+        rules: list[str] = []
+        if marks_case is None:
+            rules.append("case_id names no case")
+        elif _shape_for(marks_case) is not SHAPE_REGISTRY[("build-gates", "discovery-50")]:
+            rules.append("case_id names a non-discovery-50 case")
+        else:
+            document = marks_case.get("file")
+            if isinstance(document, Mapping):
+                if document.get("sha256") != marks.sha256:
+                    rules.append("file.sha256 differs from case")
+                if document.get("pages") != marks.page_count:
+                    rules.append("file.pages differs from case")
+        findings.extend(
+            Finding(marks_file, marks.case_id, located_mark.line, rule, discovery_marks.MARKS_LINE_FIX)
+            for rule in rules
+        )
+
+    marks_by_id = {located.record.case_id: located.record for located in located_marks}
+    for located_transcription in located_transcriptions:
+        transcription = located_transcription.record
+        transcription_case = cases_by_id.get(transcription.case_id)
+        transcription_rules: list[str] = []
+        if transcription_case is None:
+            transcription_rules.append("case_id names no case")
+        elif _shape_for(transcription_case) is not SHAPE_REGISTRY[("build-gates", "discovery-50")]:
+            transcription_rules.append("case_id names a non-discovery-50 case")
+        else:
+            document = transcription_case.get("file")
+            page_count = document.get("pages") if isinstance(document, Mapping) else None
+            outside_case = isinstance(page_count, int) and not isinstance(page_count, bool) and transcription.page > page_count
+            if outside_case:
+                transcription_rules.append("page exceeds case file.pages")
+            document_marks = marks_by_id.get(transcription.case_id)
+            if document_marks is None:
+                transcription_rules.append("case_id has no marks line")
+            elif not outside_case:
+                if transcription.page > len(document_marks.pages):
+                    transcription_rules.append("page has no mark")
+                elif transcription.kind not in discovery_marks.sample_kinds(document_marks.pages[transcription.page - 1].kinds):
+                    transcription_rules.append("page mark does not admit kind")
+        findings.extend(
+            Finding(transcriptions_file, transcription.case_id, located_transcription.line, rule,
+                    discovery_marks.TRANSCRIPTION_LINE_FIX)
+            for rule in transcription_rules
+        )
+
     ordered_findings = tuple(sorted(findings, key=_finding_sort_key))
     if ordered_findings:
         return EvalSetLoadResult(findings=ordered_findings)
@@ -2229,6 +2391,8 @@ def load_set(root: str | Path, court_ids: Iterable[str] | None = None) -> EvalSe
             disputed_ids=disputed_ids,
             unsigned_reference_ids=unsigned_reference_ids,
             retired_ids=frozenset(retired_ids),
+            discovery_marks=tuple(located.record for located in located_marks),
+            discovery_transcriptions=tuple(located.record for located in located_transcriptions),
         )
     )
 

@@ -246,7 +246,8 @@ def run_status(
                 *glance.record_facts(io, rendered, current),
                 glance.tls_fact(io, config.hostname, current),
                 glance.data_fact(io),
-                glance.unowned_matters_fact(io, rendered, config.office.timezone, current, root=checkout),
+                glance.search_room_fact(io, rendered),
+                glance.unowned_matters_fact(io, rendered, config.office.timezone, current),
             )
 
         report.start_stage(_HEADERS[2])

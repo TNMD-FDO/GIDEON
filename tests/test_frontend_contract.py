@@ -1,4 +1,4 @@
-"""Hold the frontend contract's extraction refusal texts to the hook's replies."""
+"""Hold the frontend contract's displayed texts to the service replies."""
 
 import ast
 import inspect
@@ -7,7 +7,7 @@ import unittest
 from collections.abc import Mapping
 from pathlib import Path
 
-from gideon.api import process
+from gideon.api import contextwindow, process
 
 
 class FrontendContractDocument(unittest.TestCase):
@@ -66,3 +66,10 @@ class FrontendContractDocument(unittest.TestCase):
 
         documented = re.findall(r"`(Error loading document: [45][0-9]{2} [^`]+)`", row)
         self.assertCountEqual(documented, expected, "Update row 33 of docs/frontend-contract.md to match the hook's replies.")
+
+    def test_row_39_quotes_the_window_refusal_and_history_note(self) -> None:
+        document = Path(__file__).resolve().parents[1] / "docs" / "frontend-contract.md"
+        row, = (line for line in document.read_text(encoding="utf-8").splitlines() if line.startswith("| 39 |"))
+        self.assertTrue(row.startswith("| 39 | **General at the context window** |"))
+        documented = re.findall(r"`([^`]+)`", row.split("|")[3])
+        self.assertEqual(documented, [contextwindow.LEFT_OUT_SENTENCE, contextwindow.REFUSAL_TEXT])

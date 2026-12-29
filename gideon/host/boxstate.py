@@ -10,11 +10,13 @@ Nightly rows fold the service's entries since its start into bounded suite
 labels, outcomes and verdict counts. The service's timestamp and state are
 checked before any suite is reported. Container rows project only state,
 repository digests and mounts from the chosen Compose project's containers.
-Service counts request the priority field alone for the mapped production
-container names, with a checked time value. Nightly timer changes hold one
-lock. A stop arms its return before stopping the timer, and a replacement
-arms a bridge before cancelling the old return. A start confirms the timer
-active before clearing either transient unit.
+Log counts request the priority field alone, with a checked time value, for
+the mapped production container names or a counted job's fixed match words.
+A job's row counts journal levels and never streams, since a unit's two
+streams share one level. Nightly timer changes hold one lock. A stop arms its
+return before stopping the timer, and a replacement arms a bridge before
+cancelling the old return. A start confirms the timer active before clearing
+either transient unit.
 Rendered rows report the units directory's state and count, each service in
 name order, the records' agreement and rendered time, then the sibling's source
 mounts. Only absolute working directories and mount sources inside the path
@@ -41,6 +43,7 @@ from typing import Final, TypedDict
 from zoneinfo import ZoneInfo
 
 # The lister's run shapes and interpreter grammar, held by tests/test_proofs.py.
+TURN_WRAPPERS: Final = frozenset({"gideon-dev-turns", "gideon-dev-turns-browser"})
 RUN_SHAPES: Final[dict[str, tuple[str, ...]]] = {
     "turns": ("-m", "tools.turns"),
     "cistack smoke": ("-m", "tools.cistack", "smoke"),
@@ -136,6 +139,7 @@ class Facts(TypedDict, total=False):
     production_project: str
     ci_project: str
     service_containers: dict[str, str]
+    job_matches: dict[str, tuple[str, ...]]
     rendered_root: str
     units_dir: str
     manifest_name: str
@@ -548,9 +552,7 @@ def _priority_counts(text: str) -> dict[str, int]:
     by_digit = {digit: text.count(f"{digit}\n") for digit in "0123456789"}
     if len(text) != 2 * entries or sum(by_digit.values()) != entries:
         raise ValueError
-    counts = {"stdout": by_digit.pop("6"), "stderr": by_digit.pop("3")}
-    counts.update((digit, count) for digit, count in by_digit.items() if count)
-    return counts
+    return {digit: count for digit, count in by_digit.items() if count}
 
 
 def _read_log_counts(
@@ -566,21 +568,28 @@ def _read_log_counts(
     ):
         raise Refusal("arguments are outside the permitted grammar.", fix)
     containers = facts["service_containers"]
-    if any(name not in containers for name in names):
-        raise Refusal("arguments name an unlisted production service.",
-                      f"{fix} Use sudo {WRAPPER_HOME / 'gideon-dev-logs'} for scheduled jobs or the CI sibling.")
+    jobs = facts.get("job_matches", {})
+    if any(name not in containers and name not in jobs for name in names):
+        raise Refusal("a name is neither a production service nor a counted job.",
+                      f"{fix} Use sudo {WRAPPER_HOME / 'gideon-dev-logs'} for listed jobs or the CI sibling.")
     tool_fix = "Restore journald access for root and supply a valid --since time, then retry the wrapper."
     rows: list[dict[str, object]] = []
     for name in dict.fromkeys(names):
+        matches = jobs[name] if name in jobs else (f"CONTAINER_NAME={containers[name]}",)
         text = _read_command(
             (str(journalctl), "--no-pager", "--quiet", "--output=cat", "--output-fields=PRIORITY",
-             "--since", since, f"CONTAINER_NAME={containers[name]}"), run=run, timeout=timeout, fix=tool_fix,
+             "--since", since, *matches), run=run, timeout=timeout, fix=tool_fix,
         )
         try:
             counts = _priority_counts(text)
         except ValueError as exc:
             raise Refusal("The journal returned an unreadable priority.", tool_fix, 1) from exc
-        rows.append({"service": name, "lines": sum(counts.values()), **counts})
+        lines = sum(counts.values())
+        if name in jobs:
+            rows.append({"job": name, "lines": lines, **counts})
+        else:
+            rows.append({"service": name, "lines": lines, "stdout": counts.pop("6", 0),
+                         "stderr": counts.pop("3", 0), **counts})
     return rows
 
 

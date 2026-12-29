@@ -3,25 +3,38 @@
 import asyncio
 import json
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from http import HTTPStatus
-from itertools import islice
+from itertools import islice, zip_longest
 from pathlib import Path
 from typing import Final
 
 import httpx
 
 from gideon.turn import lexical
+from gideon.turn.casenames import CaseNameForm
 from gideon.turn.fusion import LegHit
 from gideon.turn.objects import ObjectSearch, TurnObject, object_leg
 from gideon.turn.provenance import RequestSpan
-from gideon.turn.states import State, TurnFailure, store_failure
+from gideon.turn.states import FailureWord, State, TurnFailure, store_failure
 
 # exempt: a starting bound, corrected by the M1 reading.
 OBJECT_LEG_TIMEOUT_SECONDS: Final = 2.0
 # exempt: a starting bound on the encoded request, since every search carries the whole message.
 OBJECT_REQUEST_MAX_BYTES: Final = 16 * 1024 * 1024
+CASE_NAME_MAX_CANDIDATES: Final = 50  # E95
+CASE_NAME_MAX_GAPS: Final = 12  # E95
+
+type CandidateCases = tuple[tuple[int, str], ...] | None
+
+
+@dataclass(frozen=True, slots=True)
+class CandidateResult:
+    """Each form's case and document ids, or None for a full list, and the request span."""
+
+    by_form: tuple[CandidateCases, ...]
+    span: RequestSpan | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,7 +68,9 @@ class ObjectLegResult:
 
 def _filter(search: ObjectSearch) -> dict[str, object]:
     clauses: list[dict[str, object]]
-    if search.kind == "term":
+    if search.kind == "term" and search.field == "cluster_id":
+        clauses = [{"term": {search.field: int(value)}} for value in search.values]
+    elif search.kind == "term":
         clauses = [
             {"term": {search.field: {"value": value, "case_insensitive": True}}}
             for value in search.values
@@ -65,6 +80,16 @@ def _filter(search: ObjectSearch) -> dict[str, object]:
     if len(clauses) == 1:
         return clauses[0]
     return {"bool": {"should": clauses}}
+
+
+def _encode_searches(bodies: Iterable[dict[str, object]], max_bytes: int, word: FailureWord) -> bytes:
+    encoded = bytearray()
+    for body in bodies:
+        line = b"{}\n" + json.dumps(body, separators=(",", ":")).encode("utf-8") + b"\n"
+        if len(encoded) + len(line) > max_bytes:
+            raise TurnFailure(State.INVALID_REQUEST, word)
+        encoded.extend(line)
+    return bytes(encoded)
 
 
 def query_body(
@@ -77,27 +102,23 @@ def query_body(
     """
 
     court_filters = [] if courts is None else [lexical.court_filter(courts)]
-    encoded = bytearray()
-    for search in searches:
-        body = lexical.query_body(message, reservation, collapse=collapse)
-        body["query"] = {"bool": {"filter": [_filter(search), *court_filters], "should": [body["query"]]}}
-        body["sort"] = [{"_score": "desc"}, {"doc_id": "asc"}, {"ordinal": "asc"}]
-        line = b"{}\n" + json.dumps(body, separators=(",", ":")).encode("utf-8") + b"\n"
-        if len(encoded) + len(line) > max_bytes:
-            raise TurnFailure(State.INVALID_REQUEST, "message")
-        encoded.extend(line)
-    return bytes(encoded)
+    def bodies() -> Iterator[dict[str, object]]:
+        for search in searches:
+            body = lexical.query_body(message, reservation, collapse=collapse)
+            body["query"] = {"bool": {"filter": [_filter(search), *court_filters], "should": [body["query"]]}}
+            body["sort"] = [{"_score": "desc"}, {"doc_id": "asc"}, {"ordinal": "asc"}]
+            yield body
+
+    return _encode_searches(bodies(), max_bytes, "message")
 
 
-def parse_reply(reply: object, searches: Sequence[ObjectSearch]) -> tuple[SearchResult, ...]:
-    """Decode a complete multi-search reply in request order."""
+def _reply_items(reply: object, count: int) -> Iterator[dict[str, object]]:
 
     items = reply.get("responses") if isinstance(reply, dict) else None
-    if not isinstance(items, list) or len(items) != len(searches):
+    if not isinstance(items, list) or len(items) != count:
         raise TurnFailure(State.STORE_REPLY_INVALID, "objects")
 
-    results: list[SearchResult] = []
-    for search, item in zip(searches, items, strict=True):
+    for item in items:
         if not isinstance(item, dict):
             raise TurnFailure(State.STORE_REPLY_INVALID, "objects")
         status = item.get("status")
@@ -107,8 +128,88 @@ def parse_reply(reply: object, searches: Sequence[ObjectSearch]) -> tuple[Search
             raise TurnFailure(State.NO_LIVE_GENERATION, "objects")
         if status != HTTPStatus.OK or "error" in item:
             raise TurnFailure(State.STORE_REPLY_INVALID, "objects")
-        results.append(SearchResult(search, lexical.parse_reply(item, leg="objects")))
-    return tuple(results)
+        yield item
+
+
+def parse_reply(reply: object, searches: Sequence[ObjectSearch]) -> tuple[SearchResult, ...]:
+    """Decode a complete multi-search reply in request order."""
+
+    return tuple(
+        SearchResult(search, lexical.parse_reply(item, leg="objects"))
+        for search, item in zip(searches, _reply_items(reply, len(searches)), strict=True)
+    )
+
+
+def _intervals(form: CaseNameForm) -> dict[str, object]:
+    return {"intervals": {"caption": {"all_of": {
+        "ordered": True,
+        "max_gaps": CASE_NAME_MAX_GAPS,
+        "intervals": [
+            {"match": {"query": form.left, "ordered": True}},
+            {"any_of": {"intervals": [{"match": {"query": "v"}}, {"match": {"query": "vs"}}]}},
+            {"match": {"query": form.right, "ordered": True}},
+        ],
+    }}}}
+
+
+def candidates_body(
+    forms: Sequence[CaseNameForm], *, courts: Sequence[str] | None = None,
+    max_bytes: int = OBJECT_REQUEST_MAX_BYTES,
+) -> bytes:
+    """Encode a collapsed candidate search for each typed form."""
+
+    court_filters = [] if courts is None else [lexical.court_filter(courts)]
+    return _encode_searches(({
+        "query": {"bool": {"filter": [_intervals(form), *court_filters]}},
+        "collapse": {"field": "cluster_id"},
+        "sort": [{"cluster_id": "asc"}],
+        "size": CASE_NAME_MAX_CANDIDATES + 1,
+        "track_total_hits": False,
+        "_source": ["doc_id"],
+    } for form in forms), max_bytes, "message")
+
+
+def _candidate_cases(item: dict[str, object]) -> CandidateCases:
+    shards = item.get("_shards")
+    failed = shards.get("failed") if isinstance(shards, dict) else None
+    hits = item.get("hits")
+    rows = hits.get("hits") if isinstance(hits, dict) else None
+    if (
+        item.get("timed_out") is not False or type(failed) is not int or failed != 0
+        or not isinstance(rows, list) or len(rows) > CASE_NAME_MAX_CANDIDATES + 1
+    ):
+        raise TurnFailure(State.STORE_REPLY_INVALID, "objects")
+    cases: dict[int, str] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            raise TurnFailure(State.STORE_REPLY_INVALID, "objects")
+        source, fields = row.get("_source"), row.get("fields")
+        doc_id = source.get("doc_id") if isinstance(source, dict) else None
+        ids = fields.get("cluster_id") if isinstance(fields, dict) else None
+        if not (
+            isinstance(doc_id, str) and doc_id.strip()
+            and isinstance(ids, list) and len(ids) == 1 and type(ids[0]) is int and ids[0] not in cases
+        ):
+            raise TurnFailure(State.STORE_REPLY_INVALID, "objects")
+        cases[ids[0]] = doc_id
+    if len(cases) == CASE_NAME_MAX_CANDIDATES + 1:
+        return None
+    return tuple(sorted(cases.items()))
+
+
+def parse_candidates(reply: object, forms: Sequence[CaseNameForm]) -> tuple[CandidateCases, ...]:
+    """Read all collapsed candidate lists in request order, marking any full list."""
+
+    return tuple(_candidate_cases(item) for item in _reply_items(reply, len(forms)))
+
+
+def pin_order(obj: TurnObject, results: Sequence[SearchResult]) -> tuple[LegHit, ...]:
+    """Give a matched name's cases alternating pins in ascending case order."""
+
+    if obj.case_ids:
+        ordered = sorted(results, key=lambda result: int(result.search.values[0]))
+        return tuple(hit for rank in zip_longest(*(result.hits for result in ordered)) for hit in rank if hit is not None)
+    return tuple(hit for result in results for hit in result.hits)
 
 
 def _plan_legs(
@@ -121,7 +222,7 @@ def _plan_legs(
     past_cap: list[int] = []
     skipped_legs: set[tuple[ObjectSearch, ...]] = set()
     for obj in objects:
-        leg = object_leg(obj.exact, obj.indexed_spelling, message)
+        leg = object_leg(obj.exact, obj.indexed_spelling, message, case_ids=obj.case_ids)
         if not leg:
             continue
         if leg not in searched_legs and len(searched_legs) == cap:
@@ -132,22 +233,10 @@ def _plan_legs(
     return searched_legs, owners, tuple(past_cap), len(skipped_legs)
 
 
-async def search(
-    client: httpx.AsyncClient, user: str, password_file: Path, index: str, message: str,
-    objects: Sequence[TurnObject], reservation: int, cap: int, *, collapse: bool, courts: Sequence[str] | None = None,
-    clock: Callable[[], float] = time.monotonic, timeout: float = OBJECT_LEG_TIMEOUT_SECONDS,
-) -> ObjectLegResult:
-    """Send the planned distinct legs once and return each searched object's results."""
-
-    legs, owners, past_cap, past_cap_legs = _plan_legs(objects, message, cap)
-    if not legs:
-        return ObjectLegResult(
-            {}, None, reservation, returned=0, searches=0, owners=owners,
-            cap=cap, past_cap=past_cap, past_cap_legs=past_cap_legs,
-        )
-
-    searches = tuple(search for leg in legs for search in leg)
-    body = query_body(searches, message, reservation, collapse=collapse, courts=courts)
+async def _msearch(
+    client: httpx.AsyncClient, user: str, password_file: Path, index: str, body: bytes,
+    clock: Callable[[], float], timeout: float,
+) -> tuple[object, RequestSpan]:
     try:
         password = password_file.read_text(encoding="utf-8").strip()
         if not password:
@@ -171,6 +260,40 @@ async def search(
         reply = response.json()
     except ValueError:
         raise TurnFailure(State.STORE_REPLY_INVALID, "objects") from None
+    return reply, span
+
+
+async def search_candidates(
+    client: httpx.AsyncClient, user: str, password_file: Path, index: str, forms: Sequence[CaseNameForm],
+    *, courts: Sequence[str] | None = None,
+    clock: Callable[[], float] = time.monotonic, timeout: float = OBJECT_LEG_TIMEOUT_SECONDS,
+) -> CandidateResult:
+    """Send the candidate forms in one request under the object leg deadline."""
+
+    if not forms:
+        return CandidateResult((), None)
+    body = candidates_body(forms, courts=courts)
+    reply, span = await _msearch(client, user, password_file, index, body, clock, timeout)
+    return CandidateResult(parse_candidates(reply, forms), span)
+
+
+async def search(
+    client: httpx.AsyncClient, user: str, password_file: Path, index: str, message: str,
+    objects: Sequence[TurnObject], reservation: int, cap: int, *, collapse: bool, courts: Sequence[str] | None = None,
+    clock: Callable[[], float] = time.monotonic, timeout: float = OBJECT_LEG_TIMEOUT_SECONDS,
+) -> ObjectLegResult:
+    """Send the planned distinct legs once and return each searched object's results."""
+
+    legs, owners, past_cap, past_cap_legs = _plan_legs(objects, message, cap)
+    if not legs:
+        return ObjectLegResult(
+            {}, None, reservation, returned=0, searches=0, owners=owners,
+            cap=cap, past_cap=past_cap, past_cap_legs=past_cap_legs,
+        )
+
+    searches = tuple(search for leg in legs for search in leg)
+    body = query_body(searches, message, reservation, collapse=collapse, courts=courts)
+    reply, span = await _msearch(client, user, password_file, index, body, clock, timeout)
 
     results = parse_reply(reply, searches)
     ordered = iter(results)

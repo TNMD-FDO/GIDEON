@@ -8,7 +8,7 @@ from typing import Final, Protocol
 
 from gideon.worker.citations import NewCitation, SectionSpan
 
-PATTERN_SET_ID: Final = "treatment/patterns@6"
+PATTERN_SET_ID: Final = "treatment/patterns@7"
 # On: the shipped rules signal 283 of 284 edge-level predictions correctly
 # (precision 0.996) on the CaseHOLD overruling sentences, measured on 2026-12-06
 # by `python3 -m tools.treatment measure`; the switch needs 0.95. The rules before
@@ -17,6 +17,8 @@ PATTERN_SET_ID: Final = "treatment/patterns@6"
 # Restricting a trailing history, an acting case, and a finding's verb read the same
 # 283 of 284, no id moved, on 2026-12-21. The measure labels a sentence, never which
 # cite a verb treats, so it shows that those three rules lose nothing there.
+# The set's rules are the previous set's, and its standing reads a picked edge's
+# cluster; the shipped rules read the same 283 of 284 on 2026-12-25.
 SIGNAL_PATTERN: Final = True
 TREATMENT_SIGNALS: Final = (
     "overruled", "abrogated", "superseded", "reversed", "vacated", "disapproved",

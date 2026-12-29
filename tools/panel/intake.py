@@ -6,10 +6,10 @@ import sys
 from collections.abc import Mapping, Sequence
 from datetime import date
 from pathlib import Path
-from typing import Final, TextIO
+from typing import BinaryIO, Final, TextIO
 from uuid import uuid4
 
-from gideon.evaluation import panel_record, self_agreement
+from gideon.evaluation import kepthome, panel_record, self_agreement
 from gideon.host.report import Problem
 from gideon.host.sysio import Host, PathLike, RealHost
 from tools import kits
@@ -18,6 +18,7 @@ from tools.panel import (
     DIGEST_PREFIX_LENGTH,
     _intake,
     claims_intake,
+    claims_manifest,
 )
 from tools.panel.manifest import Item, Manifest, ManifestError, load_manifest
 
@@ -25,8 +26,8 @@ _COMMAND: Final = "sudo python3 -B -m tools.panel.intake"
 _GRADES_FIX: Final = "Use this packet's completed grades file with a valid date and one line per item, then retry."
 
 
-def _read_grades(path: Path, manifest: Manifest) -> tuple[date, tuple[panel_record.PanelGrade, ...]]:
-    lines = _intake.read_lines(path, stage="grades", fix=_GRADES_FIX)
+def _read_grades(path: Path, manifest: Manifest, *, stdin: BinaryIO | None) -> tuple[date, tuple[panel_record.PanelGrade, ...]]:
+    lines = _intake.read_lines(path, stage="grades", fix=_GRADES_FIX, stdin=stdin)
 
     findings: list[str] = []
     rows = ((number, line.split()) for number, line in enumerate(lines, 1) if line.strip())
@@ -251,18 +252,17 @@ def _summary(
         print("summary: rehearsal, no reading counts it", file=stdout)
 
 
-def _run(host: Host, production_dir: PathLike, root: Path, options: argparse.Namespace, stdout: TextIO) -> None:
-    try:
-        manifest = load_manifest(root / options.manifest)
-    except ManifestError as error:
-        raise kits.IntakeError("manifest", error.problem, error.fix) from error
+def _run(
+    host: Host, production_dir: PathLike, manifest: Manifest, returned: Path, options: argparse.Namespace, stdout: TextIO,
+    *, stdin: BinaryIO | None,
+) -> None:
     second_reader = manifest.kind == panel_record.SECOND_READER
     rehearsal = manifest.kind == panel_record.REHEARSAL
     if not second_reader and options.rehearsal != rehearsal:
         fix = "Pass --rehearsal for this packet." if rehearsal else "Remove --rehearsal for this packet."
         raise kits.IntakeError("manifest", "--rehearsal does not match the packet kind", fix)
     print(f"manifest: ok → {manifest.kind}, {len(manifest.items)} items", file=stdout)
-    sat_on, grades = _read_grades(root / options.grades, manifest)
+    sat_on, grades = _read_grades(returned, manifest, stdin=stdin)
     print(f"grades: ok → {len(grades)} grades", file=stdout)
     _hold_record(host, production_dir, manifest)
     detail = "run matches, packet is unrecorded"
@@ -296,8 +296,9 @@ def _parser(errors: TextIO) -> argparse.ArgumentParser:
         "panel intake", errors, error_message=f"panel intake: invalid arguments. Fix: Run {_COMMAND} --help.",
         description="Record the grades or claim verdicts from a synthesis panel packet.",
     )
-    parser.add_argument("manifest", type=Path, metavar="MANIFEST")
-    parser.add_argument("grades", type=Path, metavar="GRADES_OR_VERDICTS_FILE")
+    parser.add_argument("--packet", metavar="DIGEST", help="Use the packet's complete digest in the root-only home instead of a manifest path.")
+    parser.add_argument("manifest", type=Path, nargs="?", metavar="MANIFEST")
+    parser.add_argument("grades", type=Path, metavar="GRADES_OR_VERDICTS_FILE", help="Returned file or - for standard input.")
     parser.add_argument("--rehearsal", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     return parser
@@ -313,14 +314,18 @@ def _is_claims_manifest(path: Path) -> bool:
 
 def main(
     argv: Sequence[str] | None = None, *, root: Path | None = None, stdout: TextIO | None = None,
-    stderr: TextIO | None = None, host: Host | None = None, production_dir: PathLike = "/etc/gideon/rendered",
+    stderr: TextIO | None = None, stdin: BinaryIO | None = None, host: Host | None = None,
+    kept_home: kepthome.Home | None = None, production_dir: PathLike = "/etc/gideon/rendered",
 ) -> int:
     """Take in a packet's grades or verdicts and return the command exit code."""
 
     output = sys.stdout if stdout is None else stdout
     errors = sys.stderr if stderr is None else stderr
     try:
-        options = _parser(errors).parse_args(argv)
+        parser = _parser(errors)
+        options = parser.parse_args(argv)
+        if (options.packet is None) == (options.manifest is None):
+            parser.error("supply either a manifest or --packet")
     except SystemExit as error:
         return int(error.code) if isinstance(error.code, int) else 2
     io = RealHost() if host is None else host
@@ -329,10 +334,33 @@ def main(
         return 1
     try:
         checkout = Path() if root is None else root
-        if _is_claims_manifest(checkout / options.manifest):
-            claims_intake.run(io, production_dir, checkout, options, output)
+        if options.packet is None:
+            path = checkout / options.manifest
         else:
-            _run(io, production_dir, checkout, options, output)
+            home = kepthome.Home() if kept_home is None else kept_home
+            path = _intake.home_manifest(home, options.packet)
+        try:
+            manifest = claims_manifest.load_manifest(path) if _is_claims_manifest(path) else load_manifest(path)
+        except ManifestError as error:
+            raise kits.IntakeError("manifest", error.problem, error.fix) from error
+        if options.packet is not None:
+            run = home.run(manifest.run_id)
+            if isinstance(run, Problem):
+                raise kits.IntakeError("manifest", run.problem, run.fix)
+            if path.parent != run.packets / manifest.digest:
+                raise kits.IntakeError(
+                    "manifest", "manifest does not match the selected packet and run",
+                    "Use the digest printed by the packet builder and retry.",
+                )
+        else:
+            run = None
+        returned = options.grades if options.grades == Path("-") else checkout / options.grades
+        if isinstance(manifest, claims_manifest.Manifest):
+            claims_intake.run(io, production_dir, manifest, returned, options, output, stdin=stdin)
+        else:
+            _run(io, production_dir, manifest, returned, options, output, stdin=stdin)
+        if isinstance(run, kepthome.Run) and not options.dry_run:
+            _intake.cleanup(run, path, output)
     except kits.IntakeError as error:
         print(f"{error.stage}: refused — {error.problem.rstrip('.')}. Fix: {error.fix}", file=output)
         return 1

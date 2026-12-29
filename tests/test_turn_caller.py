@@ -25,6 +25,7 @@ TOKEN = "fixture.session.secret"
 BAD_TOKEN = "sk-fictitious-key"
 USER_ID = "fixture-user"
 KB_IDS = ("fixture-kb",)
+FILES = tuple(f"feedface-0000-4000-8000-{i:012x}" for i in range(4))
 
 
 class CallerRule(unittest.IsolatedAsyncioTestCase):
@@ -32,6 +33,8 @@ class CallerRule(unittest.IsolatedAsyncioTestCase):
         self.client = Mock()
         self.session = AsyncMock(return_value=(USER_ID, 200))
         self.knowledge = AsyncMock(return_value=(True, 200))
+        self.file = AsyncMock(return_value=(True, 200, "settled"))
+        self.enterContext(patch.object(frontend, "read_file", self.file))
         self.enterContext(patch.object(frontend, "read_session", self.session))
         self.enterContext(patch.object(frontend, "read_knowledge", self.knowledge))
 
@@ -89,6 +92,84 @@ class CallerRule(unittest.IsolatedAsyncioTestCase):
                     self.knowledge.assert_awaited_once_with(self.client, token, KB_IDS[0])
                 else:
                     self.knowledge.assert_not_called()
+
+    async def test_files_require_a_verified_session_even_for_eval_and_create_no_denial(self) -> None:
+        self.session.return_value = (None, 401)
+        for token, state in (
+            (None, State.CALLER_NOT_ADMITTED), (BAD_TOKEN, State.SESSION_NOT_VERIFIED), (TOKEN, State.SESSION_NOT_VERIFIED),
+        ):
+            with self.assertRaises(CallerRefusal) as raised:
+                await admit_caller("eval", token, (), self.client, file_ids=FILES)
+            self.assertEqual(raised.exception.state, state)
+            self.assertIsNone(raised.exception.denial)
+        self.file.assert_not_called()
+
+    async def test_file_checks_share_the_knowledge_deadline_and_keep_only_timely_confirmations_in_order(self) -> None:
+        started = asyncio.Event()
+        answered = asyncio.Event()
+
+        async def knowledge(*args: object) -> tuple[bool, int]:
+            await started.wait()
+            answered.set()
+            return True, 200
+
+        async def read(_client: object, _token: str, file_id: str) -> tuple[bool, int, frontend.FileStatus | None]:
+            if file_id == FILES[0]:
+                await answered.wait()
+                return True, 200, "pending"
+            if file_id == FILES[1]:
+                return False, 404, None
+            if file_id == FILES[2]:
+                started.set()
+                return True, 200, "failed"
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                return True, 200, "settled"
+            raise AssertionError("The stalled check unexpectedly resumed.")
+
+        self.file.side_effect = read
+        self.knowledge.side_effect = knowledge
+        result = await admit_caller("eval", TOKEN, KB_IDS, self.client, file_ids=FILES, timeout=0.1)
+        self.assertEqual(result.confirmed, ((FILES[0], "pending"), (FILES[2], "failed")))
+        self.assertEqual(result.unconfirmed, 2)
+        self.assertEqual(result.floor.granted, frozenset(KB_IDS))
+        self.assertEqual(result.kind, "eval")
+        self.file.assert_has_awaits([call(self.client, TOKEN, file_id) for file_id in FILES], any_order=True)
+
+    async def test_an_unanswered_file_alone_neither_refuses_nor_grants_matter_access(self) -> None:
+        async def stalled(*args: object) -> None:
+            await asyncio.Future()
+
+        self.file.side_effect = stalled
+        result = await admit_caller("user", TOKEN, (), self.client, file_ids=FILES, timeout=0.05)
+        self.assertEqual((result.confirmed, result.unconfirmed), ((), len(FILES)))
+        self.assertIsNone(result.floor.tenants)
+        self.assertNotIn(MATTERS_COLLECTION, result.floor.collections)
+
+    async def test_file_failures_never_join_a_knowledge_denial(self) -> None:
+        self.file.return_value = (False, 403, None)
+        self.knowledge.return_value = (False, 503)
+        with self.assertRaises(CallerRefusal) as raised:
+            await admit_caller("user", TOKEN, KB_IDS, self.client, file_ids=FILES)
+        self.assertEqual(raised.exception.denial, Denial("frontend_unavailable", USER_ID, None, KB_IDS, ((KB_IDS[0], 503),)))
+
+    async def test_only_the_bound_documents_join_the_floor_and_ids_stay_out_of_reprs(self) -> None:
+        for named in ((), KB_IDS):
+            result = await admit_caller("user", TOKEN, named, self.client, file_ids=FILES)
+            self.assertEqual(result.confirmed, tuple((file_id, "settled") for file_id in FILES))
+            self.assertEqual(result.unconfirmed, 0)
+            self.assertIsNone(result.floor.session)
+            doc_id = "feedface" * 8
+            floor = result.floor.with_session("fixture-chat", (doc_id,))
+            self.assertEqual(floor.granted, frozenset((*named, "session:fixture-chat")))
+            self.assertIn(MATTERS_COLLECTION, floor.collections)
+            tenants = floor.tenants
+            assert tenants is not None
+            self.assertEqual(tenants.restriction, ("session:fixture-chat", (doc_id,)))
+            for value in (result, floor, tenants):
+                for secret in (*FILES, USER_ID, TOKEN, *named, "fixture-chat", doc_id):
+                    self.assertNotIn(secret, repr(value))
 
     async def test_failed_session_reply_is_kept_only_for_a_request_naming_knowledge(self) -> None:
         cases: tuple[tuple[frontend.ReplyWord, DenialReason, State, str], ...] = (

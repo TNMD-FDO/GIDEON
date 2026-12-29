@@ -5,6 +5,7 @@ import sys
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import Final, Literal
 
 from gideon.host import report
 from gideon.host.corpus.record import CutRow, read_lockfiles
@@ -21,6 +22,7 @@ from gideon.host.sysio import Host, PathLike, RealHost
 COMMAND_PATH = "index report"
 HEADERS = ("lockfiles", "generations", "inventory")
 STATUS_ORDER = ("ready", "processing", "failed", "withdrawn")
+FILL_BEGUN_LIMIT: Final = 2  # exempt: two consecutive unfinished passes stop automatic retries
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,28 +102,47 @@ def _print_lockfiles(rows: Sequence[CutRow]) -> None:
     _print_line(f"superseded {superseded}")
 
 
-def fill_clause(row: record.GenerationRow) -> str:
-    """Describe the last recorded candidate pass without consulting the stores."""
+def fill_reason(row: record.GenerationRow) -> Literal[
+    "check unfinished", "busy", "room refused", "fill failed", "deleted points", "jobs outstanding or asked", "whole",
+]:
+    """Give unfinished passes precedence over the last completed pass's figures."""
 
     counts = row.counts
-    if row.corpus_lockfile is not None or row.state not in ("building", "built") or "fill_checked_at" not in counts:
-        return ""
-    asked = counts.get("fill_asked", 0)
-    jobs = counts.get("fill_jobs", 0)
+    if counts.get("fill_begun", 0) >= FILL_BEGUN_LIMIT:
+        return "check unfinished"
     if counts.get("fill_build_busy"):
-        reason = "busy (another build job running)"
-    elif counts.get("fill_room_refused"):
-        reason = "room refused"
-    elif counts.get("fill_dense_deleted") or counts.get("fill_lexical_deleted"):
-        reason = "deleted points"
-    elif jobs or asked:
-        reason = "jobs outstanding or asked"
-    else:
-        reason = "whole"
+        return "busy"
+    if counts.get("fill_room_refused"):
+        return "room refused"
+    if counts.get("fill_failed"):
+        return "fill failed"
+    if counts.get("fill_dense_deleted") or counts.get("fill_lexical_deleted"):
+        return "deleted points"
+    if counts.get("fill_jobs") or counts.get("fill_asked"):
+        return "jobs outstanding or asked"
+    return "whole"
+
+
+def fill_clause(row: record.GenerationRow) -> str:
+    """Describe the candidate's recorded work without consulting the stores."""
+
+    counts = row.counts
+    begun = counts.get("fill_begun", 0)
+    if row.corpus_lockfile is not None or row.state not in ("building", "built"):
+        return ""
+    if not begun and "fill_checked_at" not in counts:
+        return ""
+    reason: str = fill_reason(row)
+    if reason == "busy":
+        reason += " (another build job running)"
+    passes = f"; {begun} {'pass' if begun == 1 else 'passes'} begun" if begun else ""
+    if "fill_checked_at" not in counts:
+        return f"fill: check unfinished{passes}; no completed check; {counts.get('fill_failed', 0)} fills failed"
     checked = datetime.fromtimestamp(counts["fill_checked_at"], UTC).isoformat()
     return (
         f"fill: {reason}; {counts.get('fill_whole', 0)} of {counts.get('fill_indexed', 0)} indexed bindings whole; "
-        f"{asked} fills asked; {jobs} jobs outstanding; checked {checked}"
+        f"{counts.get('fill_asked', 0)} fills asked; {counts.get('fill_failed', 0)} fills failed; "
+        f"{counts.get('fill_jobs', 0)} jobs outstanding{passes}; checked {checked}"
     )
 
 

@@ -236,7 +236,7 @@ The archive is the maintaining office's folder on its Box tenant, with its locat
 
 Its one rclone remote has `type = box`, the folder's `root_folder_id`, and the account's OAuth `token`, held in `/etc/gideon/archive-remote.conf`, root-owned with mode **0600**. Rclone alone reads and refreshes this file on every run.
 
-The file is outside the secrets directory and every backup set. Keep no second token copy in a home directory, checkout, or transcript. Follow the re-authorisation steps below on a rebuilt box, after 60 days without token use, after revocation of the account's grant, or when the `Archive push failed` page names an OAuth refusal:
+The file is outside the secrets directory and every backup set made from this release on. A restore of such a set from an older release's checkout removes the live file on the build box, and the re-authorisation below puts it back. Keep no second token copy in a home directory, checkout, or transcript. Follow the re-authorisation steps below on a rebuilt box, after 60 days without token use, after revocation of the account's grant, or when the `Archive push failed` page names an OAuth refusal:
 
 1. Restore the account's Viewer Uploader grant on the archive folder if it was revoked. On a seat with a browser, run `rclone authorize "box"` and sign in as the archive account.
 2. As root, paste the printed token into the configuration file's `token` line. On a rebuilt box, recreate its single remote with `type = box` and the `root_folder_id` from the CSAs' records. Keep the file root-owned and mode 0600; do not paste the token into a command line or transcript.

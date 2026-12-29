@@ -13,6 +13,8 @@ RESEARCH_NOTES_PATH: Final = "docs/research"
 APP_SETUP_RUNBOOK_PATH: Final = "docs/runbooks/pin-watch-app-setup.md"
 CI_RUNNER_RUNBOOK_PATH: Final = "docs/runbooks/ci-runner.md"
 RELEASE_FILES_RUNBOOK_PATH: Final = "docs/runbooks/release-files.md"
+TOOLCHAIN_PINS_PATH: Final = "tools/hostedtoolchain/pins"
+TOOLCHAIN_CHECK_PATH: Final = "bin/export-toolchain-check"
 
 LockName = Literal[
     "images.lock",

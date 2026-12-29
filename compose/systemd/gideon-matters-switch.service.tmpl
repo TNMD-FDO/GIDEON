@@ -1,0 +1,14 @@
+[Unit]
+Description=Switch the release matters generation when its fill is complete
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=$checkout
+# Disable bytecode writes so the minute run leaves no root-owned __pycache__ directories.
+ExecStart=/usr/bin/python3 -B -m gideon index promote $generation --unattended
+TimeoutStartSec=$timeout_start_seconds
+StandardOutput=journal
+StandardError=journal

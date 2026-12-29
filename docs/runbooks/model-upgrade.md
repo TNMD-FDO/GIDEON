@@ -85,16 +85,18 @@ The judge readings at this stage come from the incoming model and set no separat
 ## 9. The cross-judge
 
 Who: The developer.\
-Command: `gideon eval cross-judge --run "<run id>" --kept "<kept file>" --judge "<repository>"` from the install directory when its release is at or above the kept run's release and it reads the kept file's format. Step 3 gives the form for a separate checkout.\
+Command: For the home form, use the installed cross-judge wrapper in step 3. For the path form, run `gideon eval cross-judge --run "<run id>" --kept "<kept file>" --judge "<repository>"` from the install directory when its release is at or above the kept run's release and it reads the kept file's format. Step 3 gives the form for a separate checkout.\
 Failure: Keep the bump waiting if a step fails. A cross-judge fails when the run does not complete.
 
-After the decision run, use this sequence for the incoming model's first release. The sequence adds two generator recreates and one more verification of the incoming engine within the announced weekend span. The installed command runs the checkout at the outgoing tag, so that tag must carry `eval cross-judge`, read the kept-file format the proposal checkout writes, and be at or above the kept run's release. An older tree cannot tell when the source run's grades are over a different text. A checkout ahead of its last tag reports that tag's version, so for a kept run from such a checkout, at or above its release means a later tag or a checkout that contains the proposal checkout's commits. The proposal checkout writes format 3.
+After the decision run, use this sequence for the incoming model's first release. The sequence adds two generator recreates and one more verification of the incoming engine within the announced weekend span. For the path form, the installed command runs the checkout at the outgoing tag, so that tag must carry `eval cross-judge`, read the kept-file format the proposal checkout writes, and be at or above the kept run's release. An older tree cannot tell when the source run's grades are over a different text. A checkout ahead of its last tag reports that tag's version, so for a kept run from such a checkout, at or above its release means a later tag or a checkout that contains the proposal checkout's commits. The proposal checkout writes format 3.
 
-Before step 1, run `gideon --version` from the install directory. Compare the installed release with the release whose note introduces kept-file format 3 and with the proposal checkout's release. If the installed release predates either, locate the compatible checkout for step 3 before starting the kept run, so the outgoing judge can grade the file when the run finishes.
+On the build box, read the installed session wrapper names with `sudo -l`. In sections 9 and 10 replace `<prefix>` with the common part of the names in `/usr/local/sbin/` up to and including the hyphen before `eval-run`. Use the same prefix for the sibling and panel commands. The cross-judge wrapper uses the installed release's model pins. Check both judge and generator pins before step 1. If grading or regrading requires a separate checkout, choose the path form for the whole sequence.
 
-1. Keep the incoming model's synthesis answers from the proposal checkout with `sudo python3 -B -m gideon eval run --slice research-qa-synthesis --keep "<kept file>"`. Name a new file by its absolute path, in an existing directory outside backup roots, the install directory, and every checkout. The `keep` row gives the file's line count and SHA-256, which the run records. Take the run ID from the `record` row. A failing `keep` row leaves the run recorded without a pin and writes no file. Run the step again with a new path.
+For the path form, before step 1, run `gideon --version` from the install directory. Compare the installed release with the release whose note introduces kept-file format 3 and with the proposal checkout's release. If the installed release predates either, locate the compatible checkout for step 3 before starting the kept run, so the outgoing judge can grade the file when the run finishes.
+
+1. When the installed release pins the incoming model being served, keep its synthesis answers on the build box with `sudo "/usr/local/sbin/<prefix>eval-run" --slice research-qa-synthesis --keep`. For a candidate on the CI sibling, use `sudo "/usr/local/sbin/<prefix>ci-eval-run" --worktree "<path>" --slice research-qa-synthesis --kind candidate --keep`. Bare `--keep` saves the answers and set in the root-only home by run ID. If the incoming model runs from the proposal checkout on the production stack, keep by path with `sudo python3 -B -m gideon eval run --slice research-qa-synthesis --keep "<kept file>"`. Name a new file by its absolute path, in an existing directory outside backup roots, the install directory, and every checkout. The `keep` row gives the file's line count and SHA-256, which the run records. Take the run ID from the `record` row. A failing `keep` row leaves the run recorded without a pin and writes no file. Repeat the run, choosing a fresh path if using the path form.
 2. Return to the outgoing model from the install directory using the three commands in `docs/runbooks/model-upgrade.md` §12. For this intermediate return, apply's `timers` row names the nightly timer as stopped with its resume command; do not resume it. Before engine verification, run `sudo systemctl stop gideon-eval-nightly.timer` if the timer is active, and check that `systemctl is-active gideon-eval-nightly.service` reports `inactive`. If the service is active, wait for it to finish, so no nightly run claims the engine during cross-judging.
-3. When the install directory reads format 3 and is at or above the kept run's release, run `gideon eval cross-judge --run "<run id>" --kept "<kept file>" --judge "<repository>"` from there. Use the incoming synthesis run's ID and kept file, and name the outgoing model's repository. If the outgoing tag predates format 3 or the kept run's release, use a checkout at or above the kept run's release that reads format 3 and whose `models.lock` pins the outgoing judge. The outgoing model usually belongs to the same family as the incoming model, so its grades give a weaker check on self-preference than grades from another family. If you also serve another family's judge, use a comparison checkout at or above the kept run's release that reads format 3 and pins that judge, and keep both recorded runs. For either separate checkout, run `sudo python3 -B -m gideon eval cross-judge --run "<run id>" --kept "<kept file>" --judge "<repository>"` from that checkout and name the repository of its judge. The command checks the checkout's pin against the running judge.
+3. For answers kept in the home, use `sudo "/usr/local/sbin/<prefix>eval-cross-judge" --run "<run id>" --judge "<repository>"` when the installed release pins the running judge and can read the run. Give the repository as owner/name. For answers kept by path, when the install directory reads format 3 and is at or above the kept run's release, run `gideon eval cross-judge --run "<run id>" --kept "<kept file>" --judge "<repository>"` from there. Name the incoming synthesis run and the outgoing judge's repository. If the outgoing tag predates format 3 or the kept run's release, use a checkout at or above the kept run's release that reads format 3 and whose `models.lock` pins the outgoing judge. The outgoing model usually belongs to the same family as the incoming model, so its grades give a weaker check on self-preference than grades from another family. If you also serve another family's judge, use a comparison checkout at or above the kept run's release that reads format 3 and pins that judge, and keep both recorded runs. For either separate checkout, run `sudo python3 -B -m gideon eval cross-judge --run "<run id>" --kept "<kept file>" --judge "<repository>"` from that checkout and name the repository of its judge. The command checks the checkout's pin against the running judge.
 4. Restore the incoming model from the proposal checkout with `sudo python3 -B -m gideon apply`. After it succeeds, its `timers` row again names the nightly timer as stopped; run `sudo systemctl stop gideon-eval-nightly.timer` if the timer is active, and confirm that `systemctl is-active gideon-eval-nightly.service` reports `inactive`. If it is active, wait for its run to finish. From the proposal checkout, verify the restored engine with `sudo python3 -B -m gideon engine verify`. The timer stays stopped until `docs/runbooks/model-upgrade.md` §11 starts it after the closing upgrade.
 
 The incoming model's own grades provide one side of the comparison printed by the cross-judge command. The developer reads both sets of grades and the comparison. They set no release gate.
@@ -102,14 +104,14 @@ The incoming model's own grades provide one side of the comparison printed by th
 ## 10. The synthesis panel
 
 Who: An attorney grades answers or judges claims. A CSA builds each packet and takes in the completed files.\
-Command: Run the packet builder and intake from the checkout on the GPU host.\
+Command: Use the build box's wrappers for a run kept in the home or the checkout commands on the GPU host for a run kept by path.\
 Failure: Stop on a refusal or nonzero exit and follow its fix. Keep the bump waiting for the developer's decision with the panel record in hand.
 
 Hold a sitting for each release that changes Research behavior, the judge, or the evidence Research uses. Repeat the audit periodically between such releases. The developer approves the reader request and its cost before the CSA sends it.
 
-For a counted sitting, use the synthesis run that kept its answers in `docs/runbooks/model-upgrade.md` §9, step 1, which recorded their file pin. Use the run ID, the approved reader's role ID and sample counts, and an integer seed. Keep the answers file and the empty output directory outside the checkout.
+For a counted sitting, use the synthesis run that kept its answers in `docs/runbooks/model-upgrade.md` §9, step 1, which recorded their file pin. Use the run ID, the approved reader's role ID and sample counts, and an integer seed. For the path form, keep the answers file and the empty output directory outside the checkout.
 
-Build from a checkout whose evaluation set is the run's set. While the run's release is installed, that checkout is the install directory. After an upgrade that moved the set, use a checkout of the run's tag. The builder reads each drawn case's gold passage from that set and refuses a counted build whose set differs from the run's. A rehearsal still builds and reports that the set differs.
+The build box's packet builder reads the run's own set from the root-only home. Only the path form needs a checkout with the run's evaluation set. While the run's release is installed, that checkout is the install directory. After an upgrade that moved the set, use a checkout of the run's tag. The builder reads each drawn case's gold passage from that set and refuses a counted build whose set differs from the run's. A rehearsal still builds and reports that the set differs.
 
 ```sh
 sudo python3 -B -m tools.panel.packets "<kept file>" --run "<run id>" \
@@ -117,7 +119,15 @@ sudo python3 -B -m tools.panel.packets "<kept file>" --run "<run id>" \
   --seed "<seed>" --out "<output directory>"
 ```
 
-Keep `manifest.json` and give the attorney `packet.html`.
+For a run kept in the home, use this form on the build box.
+
+```sh
+sudo "/usr/local/sbin/<prefix>panel-packets" --run "<run id>" \
+  --reader "<role id>" --random "<random count>" --enriched "<enriched count>" \
+  --seed "<seed>"
+```
+
+For the path form, keep `manifest.json` and give the attorney `packet.html`. For a run kept in the home, save the full packet digest from the `write` row for each reader. The builder prints the manifest last. Give the run ID and full digest to a person with root. That person sends the attorney only `packet.html` from `kept/<run id>/packets/<digest>/` under the session wrappers' state directory.
 
 When the approved request asks for a second reader, build that attorney's packet from the first packet's manifest and the same kept file before closing the kept file. The builder draws the requested count from the first packet's random part by the second seed, and keeps each item's arm and content. Use a different attorney's role ID. Pass `--rehearsal` only when the first packet is a rehearsal. Send both packets together.
 
@@ -126,13 +136,29 @@ sudo python3 -B -m tools.panel.packets "<kept file>" --first "<first output dire
   --reader "<second role id>" --random "<second count>" --seed "<second seed>" --out "<second output directory>"
 ```
 
-After the packets are built and before the kept file is closed, regrade the kept answers twice with the generator that wrote them, once at the shipped settings and once sampling every grading. Run both from a checkout whose `models.lock` pins that generator while it is served: the proposal checkout during a bump, or the install directory when the kept run's model is the installed one. Use two different nonzero seeds and write both on the approved request.
+For a run kept in the home, use this form on the build box.
+
+```sh
+sudo "/usr/local/sbin/<prefix>panel-packets" --run "<run id>" --first-packet "<first packet digest>" \
+  --reader "<second role id>" --random "<second count>" --seed "<second seed>"
+```
+
+After the packets are built and before the kept file is closed, regrade the kept answers twice with the generator that wrote them, once at the shipped settings and once sampling every grading. For the path form, run both from a checkout whose `models.lock` pins that generator while it is served: the proposal checkout during a bump, or the install directory when the kept run's model is the installed one. Use two different nonzero seeds and write both on the approved request.
 
 ```sh
 sudo python3 -B -m gideon eval cross-judge --self-agreement shipped --seed "<first seed>" \
   --run "<run id>" --kept "<kept file>" --judge "<repository>"
 sudo python3 -B -m gideon eval cross-judge --self-agreement sampled --seed "<second seed>" \
   --run "<run id>" --kept "<kept file>" --judge "<repository>"
+```
+
+For answers in the home, use these wrappers while the installed release pins the running generator.
+
+```sh
+sudo "/usr/local/sbin/<prefix>eval-cross-judge" --self-agreement shipped --seed "<first seed>" \
+  --run "<run id>" --judge "<repository>"
+sudo "/usr/local/sbin/<prefix>eval-cross-judge" --self-agreement sampled --seed "<second seed>" \
+  --run "<run id>" --judge "<repository>"
 ```
 
 Each regrade follows the quiet window and holds the engine lock, as the cross-judge does, and is recorded as its own run. A regrade cut off by the window is recorded as partial, and intake passes it over, so run that decoding again before taking in the grades.
@@ -151,6 +177,12 @@ Take in the completed file with its matching manifest. Intake refuses the frozen
 sudo python3 -B -m tools.panel.intake "<output directory>/manifest.json" "<grades file>"
 ```
 
+On the build box, redirect the reader's completed file using that reader's full digest.
+
+```sh
+sudo "/usr/local/sbin/<prefix>panel-intake" --packet "<packet digest>" < "<grades file>"
+```
+
 Check that intake reads back the recorded grades and reports M18. For each part, intake also lists the references marked wrong or incomplete by case ID, separating gold from evidence checks. It counts disagreements by reference arm and reports each reason code's count. Nothing reads these figures. A later sitting for the same release replaces the earlier sitting's figure on the Evaluation board. To try the kit, add `--rehearsal` to both commands. Rehearsal grades never count toward M18.
 
 After the M18 line, intake prints the judge's self-agreement for each decoding. For the random part, it prints the share of items whose regraded grade falls on the same side of M18's cut as the judge grade in the packet, with its 95 % Wilson interval, the regrade's failures, and the first eight characters of the regrade's run ID. The failure-enriched part's share follows on its own line without an interval, because that part was drawn from the judge's own low grades and estimates no rate. A decoding with no complete regrade prints `not measured`. Read beside M18, a judge that disagrees with itself nearly as often as with the attorney shows that M18 measures the judge's noise as much as its bias. Nothing reads these lines. Intake refuses, before writing, a regrade that lacks one of the packet's items, so regrade over the sitting's own kept file.
@@ -159,7 +191,7 @@ A second reader's intake records the grades as a second-reader sitting paired to
 
 ### Claims audit
 
-A claims packet needs a kept file written by this release or a later one because format 3 carries the claim texts, their grading results, and the passages' attribution headings. Use the recorded synthesis run and its kept file. Give the claims packet its own empty output directory outside the checkout, because it has its own page and manifest.
+A claims packet needs a kept file written by this release or a later one because format 3 carries the claim texts, their grading results, and the passages' attribution headings. Use the recorded synthesis run. For the path form, give the claims packet its own empty output directory outside the checkout.
 
 ```sh
 sudo python3 -B -m tools.panel.packets "<kept file>" --claims --run "<run id>" \
@@ -167,7 +199,15 @@ sudo python3 -B -m tools.panel.packets "<kept file>" --claims --run "<run id>" \
   --seed "<seed>" --out "<claims output directory>"
 ```
 
-The builder draws the random part first. It fills the failure-enriched part from the remaining claims the judge called unsupported, so that part may be smaller than requested. Check the drawn counts before sending the page. Keep `manifest.json` and give the attorney `packet.html`.
+For a run kept in the home, use this form on the build box.
+
+```sh
+sudo "/usr/local/sbin/<prefix>panel-packets" --claims --run "<run id>" \
+  --reader "<role id>" --random "<random count>" --enriched "<enriched count>" \
+  --seed "<seed>"
+```
+
+The builder draws the random part first. It fills the failure-enriched part from the remaining claims the judge called unsupported, so that part may be smaller than requested. Check the drawn counts before sending the page. For the path form, keep `manifest.json` and give the attorney `packet.html`. On the build box, save the claims digest and have a person with root send that packet's page as above.
 
 1. The attorney decides whether the supplied passages support each claim, using the displayed passages alone.
 2. Freezing locks every verdict and downloads `panel-verdicts.txt`.
@@ -179,11 +219,17 @@ Take in the saved verdicts with the claims manifest so intake can match each ver
 sudo python3 -B -m tools.panel.intake "<claims output directory>/manifest.json" "<verdicts file>"
 ```
 
+For the home form, redirect the saved verdicts on standard input.
+
+```sh
+sudo "/usr/local/sbin/<prefix>panel-intake" --packet "<claims packet digest>" < "<verdicts file>"
+```
+
 Check the read-back row and the audit summary. The summary starts with the eligible claims, how many the judge called unsupported, and how many eligible claims the kept file omitted. For each part it lists the item and disagreement counts, then a two-by-two table with the reader's verdict by row and the judge's by column. `claim-disagreement@1` reports the random part's disagreeing share with its 95 % Wilson interval. The failure-enriched share follows without an interval because the draw selects from the judge's own unsupported verdicts. A part with no items reads `not measurable`.
 
 Pass `--rehearsal` to the build and intake together for a trial whose verdicts are excluded from the audit. Add `--dry-run` at intake to check the file and record holds and see the proposed summary before recording a sitting.
 
-Build every requested packet, including the second reader's packet and the claims packet, before closing the kept file, because the builders need its text. Once every judge has graded the answers and both regrades are recorded, remove the kept file with `gideon eval cross-judge --close --run "<run id>" --kept "<kept file>"` from an install directory that reads format 3. If the install directory predates format 3, run `sudo python3 -B -m gideon eval cross-judge --close --run "<run id>" --kept "<kept file>"` from the proposal checkout, because the close parses the file before checking its recorded pin and removing it.
+Build every requested packet, including the second reader's packet and the claims packet, before closing the kept file, because the builders need its text. Once every judge has graded the answers and both regrades are recorded, close the run. For a run kept in the home, run `sudo "/usr/local/sbin/<prefix>eval-cross-judge" --close --run "<run id>"`. Check the counts of removed sets, pages and manifests and the count of manifests left. Close removes the answers and set copy and all pages. It removes the manifests of recorded sittings and keeps the rest for intake. After close, intake removes its manifest once it confirms the write. A dry run leaves it in place. If intake reports a held lock or a recorded manifest remains, repeat the close after the other command finishes. For the path form, remove the kept file with `gideon eval cross-judge --close --run "<run id>" --kept "<kept file>"` from an install directory that reads format 3. If the install directory predates format 3, run `sudo python3 -B -m gideon eval cross-judge --close --run "<run id>" --kept "<kept file>"` from the proposal checkout, because the close parses the file before checking its recorded pin and removing it.
 
 ## 11. Merge and tag
 

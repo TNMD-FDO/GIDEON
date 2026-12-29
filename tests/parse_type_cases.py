@@ -63,13 +63,17 @@ WORKBOOK_TYPE_CASES = (
         "fictitious-other.xlsx", zip_bytes({"[Content_Types].xml": "", "invented/workbook.xml": ""}),
         "ooxml-package", "unlisted",
     ),
+    TypeCase(
+        "invented-word.txt", zip_bytes({"[Content_Types].xml": "", "word/document.xml": "<invented/>"}),
+        "ooxml-word", ACCEPTED_TYPES["word"],
+    ),
     *(
         TypeCase(
             f"invented-{name}.txt", zip_bytes({"[Content_Types].xml": "", part: "<invented/>"}),
             "ooxml-package", "unlisted",
         )
         for name, part in (
-            ("word", "word/document.xml"), ("presentation", "ppt/presentation.xml"),
+            ("presentation", "ppt/presentation.xml"), ("drawing", "visio/document.xml"),
             ("xps", "Documents/1/FixedDoc.fdoc"),
         )
     ),

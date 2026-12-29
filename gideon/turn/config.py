@@ -24,6 +24,7 @@ RetrievalConfig = TypedDict(
         "query_plan": Literal["on", "off"],
         "query_plan.message_legs": Literal["on", "off"],
         "amendment_search": Literal["on", "off"],
+        "case_name_search": Literal["on", "off"],
         "rerank.stage1": Literal["off"],
         "rerank.stage2": Literal["on", "off"],
         "stage2_depth": int,
@@ -67,6 +68,7 @@ RETRIEVAL_CONFIG: Final[Mapping[str, object]] = MappingProxyType({
     # E14: the release keeps this off. An eval override seats the message's legs beside a valid plan's.
     "query_plan.message_legs": "off",
     "amendment_search": "off",  # E76's starting switch. An eval override runs the amendment search.
+    "case_name_search": "on",  # E95's paired reading seated the opinion asked about more often with the search on.
     "rerank.stage1": "off",  # E5 and E22 govern when stage 1 is built.
     "rerank.stage2": "on",  # E22's judgments and the M2 latency reading correct this starting switch.
     "stage2_depth": 40,  # E22 corrects the unpinned depth.
@@ -126,6 +128,7 @@ def _valid_override(key: str, value: object, *, reranker: bool) -> bool:
         case (
             "collapse" | "dense.rescore" | "abstention.out_of_corpus_scope" | "carry.last_answer"
             | "amendment_search" | "query_plan.message_legs"
+            | "case_name_search"
         ):
             return isinstance(value, str) and value in ("on", "off")
         case "rerank.stage2":

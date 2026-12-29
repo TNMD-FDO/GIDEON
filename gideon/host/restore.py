@@ -48,12 +48,19 @@ from gideon.host.report import (
 )
 from gideon.host.site import SiteConfig
 from gideon.host.stages import aware_now, run_stage, site_problem
-from gideon.host.sysio import Host, LockingHost, PathLike, RealHost
+from gideon.host.sysio import (
+    Host,
+    LchownHost,
+    LockingHost,
+    PathLike,
+    RealHost,
+    StreamingReadBytesHost,
+)
 
 _SITE_PATH: Final = "/etc/gideon/site.yaml"
 
 
-class RestoreHost(LockingHost, Protocol):
+class RestoreHost(LockingHost, LchownHost, StreamingReadBytesHost, Protocol):
     """The locking host plus the directory flush the unchecked mark needs."""
 
     def sync_directory(self, path: PathLike) -> None: ...
@@ -74,7 +81,6 @@ _TARGET_FIX: Final = (
 )
 _SELECT_FIX: Final = "Choose an earlier --at, or omit it for the latest state."
 _VERIFY_FIX: Final = "Repair the backup set, then retry restore."
-_REOWN_FIX: Final = "Repair ownership of the backup staging directory, then retry restore."
 _REGISTRY_FIX: Final = "Repair the host registry service, then retry restore."
 _REGISTRY_TARGET_FIX: Final = "Correct registry in /etc/gideon/site.yaml, then retry restore."
 _REGISTRY_SEED_PROBE_INTERVAL_SECONDS: Final = 2.0
@@ -662,7 +668,7 @@ def _incomplete_staging_fix() -> str:
 
 
 def _pre_restore_stage(
-    io: LockingHost,
+    io: RestoreHost,
     *,
     source: str,
     selection: _Selection,
@@ -903,6 +909,10 @@ def _seed_registry(
         f"seeded the host registry from set {selected.label}'s {root.name} copy",
         _REGISTRY_FIX,
     )
+    problem = held_root.hold_mode()
+    if problem is not None:
+        detail = problem.problem if copied.ok else f"{copied.detail}; {problem.problem}"
+        return StageResult("fetch", False, detail, problem.fix)
     if not copied.ok:
         return copied
     restarted = run_stage(
@@ -939,7 +949,7 @@ def _seed_registry(
 
 
 def _fetch_stage(
-    io: Host,
+    io: RestoreHost,
     config: SiteConfig,
     *,
     rendered_dir: PathLike,
@@ -972,6 +982,17 @@ def _fetch_stage(
         f"fetched remote snapshot {snapshot.label} into {side}",
         _stage_fix(),
     )
+    # The side holds a production set until swap installs it as staging, and
+    # rsync gives it the snapshot root's mode. It takes staging's layout mode as
+    # the transfer returns, so a fetch refused at any later step, or a transfer
+    # that failed part way, keeps it closed to other accounts.
+    held = _close_side(io, side)
+    if held is not None:
+        detail = held if rsync.ok else f"{rsync.detail}; {held}"
+        return StageResult(
+            "fetch", False, detail,
+            f"Close {side} to other accounts or remove it, then retry restore.",
+        ), None
     if not rsync.ok:
         return rsync, None
 
@@ -999,78 +1020,17 @@ def _fetch_stage(
             return seeded, None
         registry_clause = seeded + "; "
 
-    for landed_root in backuproots.landed(io, roots, side):
-        problem = landed_root.arrive(rendered_dir)
-        if problem is not None:
-            return StageResult("fetch", False, problem.problem, problem.fix or _REOWN_FIX), None
-
-    claims = backuproots.Claims()
-    for fetched_root in backuproots.fetched(io, roots, side, sets):
-        outcome = fetched_root.reown(gideon_ids)
-        if isinstance(outcome, Problem):
-            return StageResult("fetch", False, outcome.problem, outcome.fix or _REOWN_FIX), None
-        claims.merge(outcome)
-    problem = claims.apply(io, "fetch")
-    if problem is not None:
-        return StageResult("fetch", False, problem.problem, problem.fix or _REOWN_FIX), None
-
-    no_record_sets = 0
-    root_owned: list[str] = [os.path.join(side, backupset.PUSH_RECORD_NAME)]
-    for ref in sets:
-        if not ref.complete or ref.manifest is None:
-            continue
-        owner_map = backupset.OwnerMap(ref.manifest.gideon_ids, gideon_ids)
-        if owner_map.is_identity:
-            no_record_sets += 1
-        root_owned.extend(
-            (
-                os.path.join(ref.path, backupset.MANIFEST_NAME),
-                os.path.join(ref.path, backupset.TARBALL_NAME),
-            )
-        )
-
-    # The skeleton around the sets is nobody's inventory: the staging root is
-    # provision's (gideon), everything from sets/ down to each set's files/
-    # is root's, and each root directory's own owner is its manifest "." entry.
-    skeleton = [backupset.sets_dir(side)]
-    for ref in sets:
-        if ref.complete:
-            skeleton.extend((ref.path, backupset.files_dir(ref.path)))
-    owner_claims = backuproots.Claims()
-    for path in (*root_owned, *skeleton):
-        owner_claims.add_owner(path, 0, 0)
-    problem = owner_claims.apply(io, "fetch")
-    if problem is not None:
-        return StageResult("fetch", False, problem.problem, problem.fix or _REOWN_FIX), None
-    staging_root = run_stage(
-        io,
-        "fetch",
-        ["chown", "gideon:gideon", "--", side],
-        "re-owned the staging root",
-        _REOWN_FIX,
-    )
-    if not staging_root.ok:
-        return staging_root, None
-    directory_claims = backuproots.Claims()
-    for path in (side, *skeleton):
-        directory_claims.add_mode(path, 0o755)
-    problem = directory_claims.apply(io, "fetch")
-    if problem is not None:
-        return StageResult("fetch", False, problem.problem, problem.fix or _REOWN_FIX), None
-    file_claims = backuproots.Claims()
-    for path in root_owned:
-        file_claims.add_mode(path, 0o600 if path.endswith(backupset.TARBALL_NAME) else 0o644)
-    problem = file_claims.apply(io, "fetch")
-    if problem is not None:
-        return StageResult("fetch", False, problem.problem, problem.fix or _REOWN_FIX), None
+    settled = backuproots.settle(io, roots, side, sets, gideon_ids, rendered_dir)
+    if isinstance(settled, Problem):
+        return StageResult("fetch", False, settled.problem, settled.fix or backuproots.REOWN_FIX), None
 
     replaced = f"{_REPLACED_PREFIX}{operation_label}"
     ownership = (
-        f"{claims.gideon_owned} {REOWN_MAPPED_DETAIL} {gideon_ids.uid}:{gideon_ids.gid}"
-        if no_record_sets == 0
+        f"{settled.gideon_owned} {REOWN_MAPPED_DETAIL} {gideon_ids.uid}:{gideon_ids.gid}"
+        if settled.no_record_sets == 0
         else (
             f"re-owned by their recorded ids "
-            f"({no_record_sets} set(s) with {REOWN_NO_RECORD_DETAIL})"
+            f"({settled.no_record_sets} set(s) with {REOWN_NO_RECORD_DETAIL})"
         )
     )
     return (
@@ -1079,10 +1039,10 @@ def _fetch_stage(
             True,
             f"fetched {snapshot.label}; selected set {selected.label}; "
             f"{registry_clause}"
-            f"re-owned {claims.entries_claimed} path(s), {ownership}",
+            f"re-owned {settled.entries_claimed} path(s), {ownership}",
             "",
         ),
-        _Fetched(side, replaced, selected, claims.entries_claimed),
+        _Fetched(side, replaced, selected, settled.entries_claimed),
     )
 
 
@@ -1182,9 +1142,36 @@ def _stop_stage(io: Host, rendered_dir: PathLike, *, build_box: bool) -> StageRe
     )
 
 
+def _close_side(io: Host, side: str) -> str | None:
+    """Set a fetch side to staging's mode; an absent side has nothing to close."""
+
+    mode = backuproots.staging_mode()
+    try:
+        io.chmod(side, mode)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return f"cannot set {side} to mode {mode:04o}: {exc}"
+    return None
+
+
 def _swap_stage(io: Host, side: str, replaced: str) -> StageResult:
     if not replaced.startswith(_REPLACED_PREFIX):
         return StageResult("swap", False, f"unsafe replacement path: {replaced}", _stage_fix())
+    problem = backuproots.hold_directory_mode(io, backupset.STAGING, side, backuproots.staging_mode())
+    if problem is not None:
+        return StageResult("swap", False, problem.problem, problem.fix)
+    # The replaced copy keeps the previous staging whole, and a refused restore
+    # keeps it, so it is closed to other accounts before it moves aside.
+    closed = run_stage(
+        io,
+        "swap",
+        ["chmod", "o-rwx", "--", backupset.STAGING],
+        "closed the live staging to other accounts",
+        _stage_fix(),
+    )
+    if not closed.ok:
+        return closed
     first = run_stage(
         io,
         "swap",
@@ -1229,7 +1216,7 @@ def _swap_stage(io: Host, side: str, replaced: str) -> StageResult:
 
 
 def _restore_files_stage(
-    io: Host,
+    io: RestoreHost,
     *,
     selected: backupset.SetRef,
     gideon_ids: backupset.AccountIds,
@@ -1280,7 +1267,7 @@ def _restore_files_stage(
                 "files",
                 False,
                 problem.problem,
-                problem.fix or _REOWN_FIX,
+                problem.fix or backuproots.REOWN_FIX,
             ),
             tuple(restored),
             0,
@@ -1711,11 +1698,15 @@ def run_restore(
     outcome = backuplock.take(io, command=report.command_name("restore"), now=effective_now)
     if outcome.problem is not None:
         return _refuse(outcome.problem.problem, outcome.problem.fix)
+    matters_lock: backuplock.Outcome | None = None
     checkout = Path(__file__).parents[2] if root is None else Path(root)
     actual_lock = checkout / "host.lock" if lock_path is None else lock_path
     actual_images = checkout / "images.lock" if images_path is None else images_path
     actual_models = checkout / "models.lock" if models_path is None else models_path
     try:
+        matters_lock = apply.take_matters_lock(io, command_path=_command_path(args), now=effective_now, sleep=sleep)
+        if matters_lock.problem is not None:
+            return _refuse(matters_lock.problem.problem, matters_lock.problem.fix)
         return _restore_body(
             args,
             io=io,
@@ -1730,6 +1721,8 @@ def run_restore(
         )
     finally:
         # A nested run is its holder's; the holder releases.
+        if matters_lock is not None and matters_lock.state is backuplock.State.HELD:
+            backuplock.release(io, lock=backuplock.MATTERS_LOCK)
         if outcome.state is backuplock.State.HELD:
             backuplock.release(io)
 

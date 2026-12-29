@@ -63,6 +63,7 @@ from forms_harness import assert_logs_fix, host_without_units
 from test_evaluation_baselines import OVERRIDE_REFUSALS
 from test_evaluation_record import read_psql_set
 from test_evaluation_sampling import REPOSITORY, REVISION
+from test_evaluation_set import _case
 from test_judge import (
     PREMISE_CORRECTION_PROMPT,
     engine_output,
@@ -106,6 +107,7 @@ from gideon.evaluation import (
     judge,
     keeping,
     kept_answers,
+    kepthome,
     lastmile_slice,
     planted_slice,
     pool_coordinates,
@@ -1959,6 +1961,7 @@ def _invoke_engine_command(
     flags: tuple[str, ...] = (),
     research_probe: Mock | None = None,
     reader: treeconfig.Reader | None = None,
+    kept_home: kepthome.Home | None = None,
 ) -> tuple[int, str, str, dict[str, list[Any]]]:
     observed: dict[str, list[Any]] = {
         "contexts": [],
@@ -2001,6 +2004,7 @@ def _invoke_engine_command(
         "--kind", kind, *set_args, *flags,
     ]
     run_kwargs = _run_kwargs(host, checkout=checkout)
+    run_kwargs["kept_home"] = kept_home
     if reader is not None:
         run_kwargs["reader"] = reader
     if run_id_factory is not None:
@@ -2493,6 +2497,60 @@ class KeepRefusals(unittest.TestCase):
                     for retry in (manual, candidate):
                         self.assertEqual((retry.slice, retry.keep), ([name], "<file>"))
 
+    def test_bare_keep_retries_both_kinds_without_a_value(self) -> None:
+        for name in cross_judge.SLICES:
+            for flags, problem in (
+                (("--kind", command.CANDIDATE_KIND), f"--stack {CI_STACK}"),
+                (("--kind", "smoke"), "--keep requires --kind"),
+                (("--set", "fictional"), "--set"),
+                (("--decision", "--against", RUN_ID), "--decision"),
+                (("--challenger",), "--challenger"),
+                (("--slice", RETRIEVAL), "exactly one"),
+            ):
+                with self.subTest(name=name, flags=flags):
+                    host = EvalHost()
+                    code, stdout, stderr = _invoke(
+                        ["eval", "run", "--slice", name, "--keep", *flags], **_run_kwargs(host),
+                    )
+                    self.assertEqual((code, stdout), (1, ""))
+                    self.assertIn(problem, stderr)
+                    self.assertNotIn("<file>", stderr)
+                    self.assertNotIn(keeping.KEEP_HOME, stderr)
+                    fix = stderr.split(" Fix: ", 1)[1]
+                    retries = [build_parser().parse_args(words) for words in report.command_runs(fix)]
+                    self.assertEqual([retry.keep for retry in retries], [keeping.KEEP_HOME, keeping.KEEP_HOME])
+                    self.assertEqual([retry.stack for retry in retries], [PRODUCTION_STACK, CI_STACK])
+                    expected = cross_judge.SLICE if "--slice" in flags else name
+                    self.assertEqual([retry.slice for retry in retries], [[expected], [expected]])
+                    self.assertEqual((host.calls, host.lock_records), ([], []))
+
+    def test_bare_keep_checks_the_home_for_every_kept_slice_before_the_window(self) -> None:
+        home = kepthome.Home(self.directory / "state" / "private-home", os.getuid(), os.getgid())
+        host = KeptRunHost(self.checkout)
+        home.path.mkdir(parents=True)
+        home.path.parent.chmod(0o755)
+        home.path.chmod(0o750)
+        for name in cross_judge.SLICES:
+            loaded = self.loaded if name == SYNTHESIS else _set(
+                _reported_case(1, category=name.removeprefix("research-qa-")), slice_name=name,
+            )
+            with (
+                self.subTest(name=name),
+                patch.object(command, "load_set_with_courts", return_value=evalset.EvalSetLoadResult(loaded=loaded)),
+                patch.object(keeping, "new_kept_path") as path_check,
+                patch.object(window, "window_judgement") as window_check,
+            ):
+                code, stdout, stderr = _invoke(
+                    ["eval", "run", "--slice", name, "--keep"], kept_home=home, **_run_kwargs(host, checkout=self.checkout),
+                )
+                self.assertEqual((code, stderr), (1, ""), stdout)
+                self.assertIn("preconditions: refuse", stdout)
+                self.assertIn("kept home", stdout)
+                self.assertNotIn(str(home.path), stdout)
+                self.assertEqual(list(home.path.iterdir()), [])
+                path_check.assert_not_called()
+                window_check.assert_not_called()
+
     def test_path_refusals_follow_root_and_site_checks_and_precede_the_window(self) -> None:
         self.path.write_bytes(b"Fictitious existing bytes.")
         another_checkout = self.directory / "other-checkout"
@@ -2578,7 +2636,9 @@ class KeptRuns(unittest.TestCase):
             digest=sha256(json.dumps(self.case, sort_keys=True).encode()).hexdigest(),
         )
 
-    def invoke_synthesis(self, host: KeptRunHost, *, keep: bool, kind: str = "manual") -> tuple[int, str, str]:
+    def invoke_synthesis(
+        self, host: KeptRunHost, *, keep: bool, kind: str = "manual", home: kepthome.Home | None = None,
+    ) -> tuple[int, str, str]:
         research = ResearchQAHost()
         generation = research.generation
         _reference_files(
@@ -2600,7 +2660,9 @@ class KeptRuns(unittest.TestCase):
             return SLICE_RUNNERS[SYNTHESIS].runner(self.loaded, SYNTHESIS, replace(context, host=research))
 
         stack_name = CI_STACK if kind == command.CANDIDATE_KIND else PRODUCTION_STACK
-        flags: tuple[str, ...] = ("--force", "--keep", str(self.path)) if keep else ("--force",)
+        flags: tuple[str, ...] = ("--force",)
+        if keep:
+            flags += ("--keep",) if home is not None else ("--keep", str(self.path))
         if stack_name == CI_STACK:
             flags += ("--generation", generation.name)
         with (
@@ -2611,7 +2673,7 @@ class KeptRuns(unittest.TestCase):
         ):
             code, stdout, stderr, _ = _invoke_engine_command(
                 host, slice_name=SYNTHESIS, stack_name=stack_name, kind=kind, checkout=self.checkout,
-                flags=flags, on_run=run_synthesis,
+                flags=flags, on_run=run_synthesis, kept_home=home,
                 generation_reply=json.dumps({
                     "gen_id": generation.name, "corpus_lockfile": generation.corpus_lockfile, "state": generation.state,
                 }) + "\n",
@@ -2629,6 +2691,60 @@ class KeptRuns(unittest.TestCase):
         self.assertNotIn("\\set kept_lines ", sql)
         self.assertNotIn("\\set kept_sha256 ", sql)
         self.assertTrue(insert.endswith(", NULL, NULL);"), insert)
+
+    def test_bare_keep_binds_the_checked_out_set_and_retains_both_files_on_record_failure(self) -> None:
+        source = self.checkout / SET_ROOT
+        fixture = source / "build-gates" / "fixture.jsonl"
+        fixture.parent.mkdir(parents=True)
+        fixture.write_text(_case("extraction-001") + "\n")
+        loaded = load_set(source).loaded
+        assert loaded is not None
+        self.loaded = replace(self.loaded, digest=loaded.digest)
+        for kind, write_rc in ((command.CANDIDATE_KIND, 0), ("manual", 7)):
+            host = KeptRunHost(self.checkout, write_rc=write_rc)
+            home = kepthome.Home(self.path.parent / kind / "private-home", os.getuid(), os.getgid())
+            run = home.run(RUN_ID)
+            assert isinstance(run, kepthome.Run)
+            with (
+                self.subTest(kind=kind),
+                patch.object(command.record, "write_rows", wraps=command.record.write_rows) as writer,
+            ):
+                code, stdout, stderr = self.invoke_synthesis(host, keep=True, kind=kind, home=home)
+                self.assertEqual((code, stderr), (int(write_rc != 0), ""), stdout)
+                self.assertIn("keep: ok", stdout)
+                self.assertNotIn(str(home.path), stdout)
+                self.assert_no_kept_text(stdout, stderr)
+                answers = kept_answers.read(run.answers)
+                assert answers.pin is not None and answers.header is not None
+                row = writer.call_args.args[2]
+                self.assertEqual(row.run_id, answers.header.run_id)
+                self.assertEqual((row.kept_lines, row.kept_sha256), (answers.pin.lines, answers.pin.sha256))
+                version = run.set_root()
+                assert isinstance(version, Path)
+                copied = load_set(version).loaded
+                assert copied is not None
+                self.assertEqual((version.name, copied.digest), (source.name, row.set_digest))
+                if write_rc:
+                    self.assertIn(f"eval cross-judge --close --rehearsal --run {RUN_ID}", stdout)
+                    self.assertNotIn("--kept", stdout)
+
+    def test_changed_set_refuses_keep_and_records_null_pins_with_a_bare_retry(self) -> None:
+        host = KeptRunHost(self.checkout)
+        home = kepthome.Home(self.path.parent / "state" / "private-home", os.getuid(), os.getgid())
+        fixture = self.checkout / SET_ROOT / "build-gates" / "fixture.jsonl"
+        fixture.parent.mkdir(parents=True)
+        fixture.write_text(_case("extraction-001") + "\n")
+        code, stdout, stderr = self.invoke_synthesis(host, keep=True, home=home)
+        self.assertEqual((code, stderr), (1, ""), stdout)
+        self.assertIn("keep: refuse", stdout)
+        self.assertIn("digest changed", stdout)
+        self.assertIn(" --keep", stdout)
+        self.assertNotIn("<file>", stdout)
+        self.assertNotIn(str(home.path), stdout)
+        self.assertEqual(list(home.path.iterdir()), [])
+        sql, = (payload for _, payload in host.calls if payload is not None and "INSERT INTO eval_runs" in payload)
+        self.assert_pin_is_null(sql)
+        self.assert_no_kept_text(stdout, stderr, sql)
 
     def test_candidate_synthesis_publishes_and_records_its_kept_pin(self) -> None:
         host = KeptRunHost(self.checkout)
@@ -4158,7 +4274,7 @@ class SliceRegistry(unittest.TestCase):
             replace(SLICE_RUNNERS[LOOKUP], compares_reference=False)
 
     def test_report_readings_pin_research_definition_ids(self) -> None:
-        self.assertEqual(research_qa_slice.DEFINITION_ID, "research-qa@25")
+        self.assertEqual(research_qa_slice.DEFINITION_ID, "research-qa@26")
         self.assertEqual(answer_gates.DEFINITION_ID, "answer-gates@13")
         names = tuple(SLICE_RUNNERS)
         position = names.index(SECTION_ATTRIBUTION)
@@ -4451,7 +4567,7 @@ def _synopsis_problems(text: str, parser: argparse.ArgumentParser) -> list[str]:
             problems.append(f"Synopsis repeats {flag}")
 
     grouped_flags: list[str] = []
-    for group, repeat in re.findall(r"\[([^\[\]]*)\](\.\.\.|…)?", synopsis):
+    for group, repeat in re.findall(r"\[((?:[^\[\]]|\[<[^<>\n]+>\])*)\](\.\.\.|…)?", synopsis):
         parts = re.split(f"({_LONG_FLAG})", group)
         options = list(zip(parts[1::2], parts[2::2], strict=True))
         for index, (flag, tail) in enumerate(options):
@@ -4471,6 +4587,9 @@ def _synopsis_problems(text: str, parser: argparse.ArgumentParser) -> list[str]:
             elif action.nargs == 0:
                 if value:
                     problems.append(f"Synopsis gives {flag} a value although it takes none")
+            elif action.nargs == "?":
+                if not re.fullmatch(r"\[<[^<>\n]+>\]", value):
+                    problems.append(f"Synopsis needs an optional value placeholder for {flag}")
             elif re.fullmatch(r"<[^<>\n]+>(?:\|[^\s|<>]+)*", value) is None:
                 problems.append(f"Synopsis needs a value placeholder for {flag}")
             if bool(repeat) != isinstance(action, argparse._AppendAction):
@@ -4569,6 +4688,7 @@ class CommandDocstring(unittest.TestCase):
             ("missing choice", synopsis.replace(choices, choices.split("|", 1)[1], 1)),
             ("unknown choice", synopsis.replace(choices, choices + "|fictitious-docstring-choice", 1)),
             ("placeholder on switch", synopsis.replace("--force", "--force <fictitious-value>", 1)),
+            ("required keep file", synopsis.replace("--keep [<file>]", "--keep <file>", 1)),
             ("missing repeat", re.sub(r"\](?:\.\.\.|…)", "]", synopsis, count=1)),
         )
         for fault, changed in faults:
@@ -4940,6 +5060,19 @@ class NightlySuites(unittest.TestCase):
                     f"on the {PRODUCTION_STACK} stack"
                 ))
                 self.assertFalse(any("INSERT INTO " in (sql or "") for _, sql in host.calls))
+
+    def test_planted_instructions_runs_nightly_without_a_live_generation(self) -> None:
+        host = EvalHost()
+        code, stdout, stderr, observed = _invoke_engine_command(
+            host, slice_name=planted_slice.SLICE_NAME, stack_name=PRODUCTION_STACK,
+            kind=command.NIGHTLY_KIND, clock=_nightly_start, generation_reply="",
+        )
+        self.assertEqual((code, stderr), (0, ""), stdout)
+        self.assertNotIn("skip:", stdout)
+        self.assertEqual(len(observed["contexts"]), 1)
+        sql, = (sql for _, sql in host.calls if sql is not None and "INSERT INTO eval_runs" in sql)
+        self.assertIn(f"\\set slice '{planted_slice.SLICE_NAME}'", sql)
+        self.assertIn("\\set kind 'nightly'", sql)
 
     def test_manual_ci_and_named_generation_keep_the_refusal_and_fix(self) -> None:
         for kind, stack_name, name in (

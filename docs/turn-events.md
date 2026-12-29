@@ -35,7 +35,7 @@ The panel is `null` for frozen evidence, when treatment display is off, or when 
 
 ### Matter passages
 
-Use `payload.authority_tier` to identify a matter passage. Its value is `matter`. The `seat` field records how the passage was selected. A reserved seat gives `matter`, and selection by score gives `score`. In the payload, `case` equals `doc_id` and `writing` equals `section_type`, one of `heading`, `body`, `table`, `caption`, `footnote`, or `unknown`.
+Use `payload.authority_tier` to identify a matter passage. Its value is `matter`. The `seat` field records how the passage was selected. A reserved seat gives `matter`, and selection by score gives `score`. In the payload, `case` equals `doc_id` and `writing` is `document` for every section of that document. The `section_type` field identifies the part as `heading`, `body`, `table`, `caption`, `footnote`, or `unknown`.
 
 The server shows the file name when all files for the document agree on it and a granted matter has a file-backed binding. In the displayed name, square brackets become parentheses, vertical bars become slashes, and whitespace runs become single spaces. When the name is unavailable, the server uses `Matter document`.
 
@@ -131,7 +131,7 @@ The terminal answer can include a heading absent from earlier `text` events when
 
 ## A reply replaced whole
 
-A reply replaced whole carries a notice in `text` and an empty `sentences` array. This happens when the end word is `abstained` or `unverified`, or when the end word is `complete` and the stream went directly from `retrieve` to `answer`. An `abstained` or direct `complete` reply has an empty `parts` array because its notice already names the courts it concerns. Most such notices list the courts searched when there are any. When the server declines to answer because a question names only courts outside the corpus, the `abstained` reply instead carries a notice listing every court the corpus holds, which includes courts the turn did not search, because the reader needs to know what a question without the court would search. A direct `complete` reply to such a question still lists the courts searched. An `unverified` reply carries a `reach` part if there are searched courts to list.
+A reply replaced whole carries a notice in `text` and an empty `sentences` array. This happens when the end word is `abstained` or `unverified`, or when the end word is `complete` and the stream went directly from `retrieve` to `answer`. An `abstained` or direct `complete` reply can carry only the `attachments` part. Its notice already names the courts it concerns. Most such notices list the courts searched when there are any. When the server declines to answer because a question names only courts outside the corpus, the `abstained` reply instead carries a notice listing every court the corpus holds, which includes courts the turn did not search, because the reader needs to know what a question without the court would search. A direct `complete` reply to such a question still lists the courts searched. An `unverified` reply carries a `reach` part if there are searched courts to list.
 
 ## Closing parts
 
@@ -153,9 +153,10 @@ The server sends the applicable parts in this order.
 | `thin_support` | The answer carries the corpus notes and the support level is `thin`. | A notice about how few passages met the server's threshold. |
 | `cut_short` | The end word is `truncated`. | A notice that generation reached its length limit. |
 | `removals` | At least one final span has `shown` set to `removed`. | The number of sentences removed and why they were removed. |
+| `attachments` | On any end word when at least one named file was not searched. | Gives counts in order for files still being prepared, files that could not be read, and files left out for lack of room. Omits empty groups and file identifiers. |
 | `reach` | The answer carries the corpus notes, a reply with no checked sentence has searched courts to list, or there are references not searched or left out for length. | Names references not searched or left out for length by count. A checked answer without corpus notes lists those counts alone. The other forms list searched courts and the case-law date when available. With the corpus notes, the part also describes the limits of the answer and gives any closing sentence. |
 | `statutes` | A shown, checked sentence cites a source, and the question, the shown answer, or a cited passage names a section of the United States Code. | Names up to three sections, and says when there are others. Says the service holds no statutes and Congress may have changed them since the cited opinions were decided, and tells the reader to check the statutes' text. It gives the year of the newest cited opinion that cites any of the sections, the unnamed ones included, unless one of those opinions has no known decision date. |
-| `footer` | The answer carries the corpus notes. | The corpus used for verification and the limits of the treatment signals. |
+| `footer` | The answer carries the corpus notes. | The corpus used for verification, what the checks do not establish (support for the proposition, the court's holding, and contrary authority), and the limits of the treatment signals. |
 
 ### Removal reason entries
 
@@ -293,7 +294,7 @@ To get the final reply as one text, apply inline composition and then read the c
 1. Apply inline composition to `text` and `sentences`.
 2. For `refusal`, append its text. Put a blank line (`\n\n`) before it if the original `text` contains a non-whitespace character or any span lists a citation.
 3. For `thin_support`, `reach`, `statutes`, and `footer`, append a blank line followed by the part's text.
-4. Skip `cut_short`, `removals`, and any unrecognized kind in this composition.
+4. Skip `cut_short`, `removals`, `attachments`, and any unrecognized kind in this composition.
 
 Suppose a truncated answer has `The log lists a hearing.` as its text and a span that places `Fictitious Quay [1]` at offset `23` with one space as `before`. Its `cut_short` part gives the length-limit notice. Its `reach` and `footer` parts supply the two closing paragraphs in the composed reply below.
 

@@ -18,9 +18,9 @@ heavier dependencies inside their handlers, never at module level.
 import argparse
 import os
 import sys
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from functools import cache, partial
-from typing import Final, Literal
+from typing import Any, Final, Literal, Never
 
 import gideon
 from gideon.host import cli as host_cli
@@ -191,6 +191,30 @@ def _run_status(args: argparse.Namespace) -> int:
     return host_cli._guarded("status", command.run_status, args)
 
 
+class _ReassignParser(menu.CommandParser):
+    """Refuse stray tokens here before the parent can include them in its error."""
+
+    def parse_known_args(
+        self, args: Iterable[str] | None = None, namespace: Any = None,
+    ) -> tuple[Any, list[str]]:
+        """Handle the entire argument list for this leaf."""
+        parsed, extra = super().parse_known_args(args, namespace)
+        if extra:
+            self.error("unexpected arguments")
+        return parsed, extra
+
+    def error(self, message: str) -> Never:
+        """Keep malformed options out of the usage diagnostic."""
+        super().error("expected one matter id and one sign-in address")
+
+
+class _ReassignmentValue(str):
+    """Keep a sign-in address or a mistyped id out of the parsed command's repr."""
+
+    def __repr__(self) -> str:
+        return "<redacted>"
+
+
 def build_parser() -> menu.CommandParser:
     parser = menu.CommandParser(
         prog="gideon",
@@ -328,6 +352,21 @@ def build_parser() -> menu.CommandParser:
     reconcile.add_argument("--now", action="store_true", help="run once, immediately")
     reconcile.set_defaults(handler=host_cli.run_users_reconcile, command_path="users reconcile")
 
+    matters = commands.add_parser("matters", help="matter ownership")
+    matters_sub = matters.add_subparsers(
+        dest="subcommand", metavar="<subcommand>", required=True, parser_class=_ReassignParser,
+    )
+    reassign = matters_sub.add_parser(
+        "reassign", help="move an unowned matter to an active account, keeping its sharing",
+        description=(
+            "Move an unowned matter to an active account and keep its sharing. "
+            "Run users reconcile --now to clear the mark."
+        ),
+    )
+    reassign.add_argument("matter_id", type=_ReassignmentValue, metavar="<matter-id>", help="matter id from status")
+    reassign.add_argument("address", type=_ReassignmentValue, metavar="<address>", help="new owner's sign-in address")
+    reassign.set_defaults(handler=host_cli.run_matters_reassign, command_path="matters reassign")
+
     engine = commands.add_parser("engine", help="serving-engine operations")
     engine_sub = engine.add_subparsers(dest="subcommand", metavar="<subcommand>", required=True)
     verify = engine_sub.add_parser("verify", help="engine verification gate")
@@ -418,10 +457,18 @@ def build_parser() -> menu.CommandParser:
             "promote the record, then point both stores' aliases at the generation. The previous "
             "generation is retired for seven days. A name ending in __sample targets the CI sibling. "
             "Run again on a live generation to converge its aliases without repeating the gates. "
-            "For matters, check the fill and finish the switch without corpus gates."
+            "For matters, check the fill and finish the switch without corpus gates. "
+            "The matters timer runs with --unattended to switch when the fill is complete."
         ),
     )
     promote.add_argument("gen", help="built corpus generation or the release's matters generation")
+    promote.add_argument(
+        "--unattended", action="store_true",
+        help=(
+            "run the timer's check for the release's matters generation only; "
+            "exit 0 while a fill or another command is running and never retry a failed fill"
+        ),
+    )
     promote.set_defaults(handler=_index_promote, command_path="index promote")
     retire = index_sub.add_parser(
         "retire", help="retire a generation that was never promoted",
@@ -619,10 +666,12 @@ def build_parser() -> menu.CommandParser:
     )
     eval_run.add_argument(
         "--keep",
+        nargs="?",
+        const="\0home",  # A NUL cannot occur in argv. The surface test checks keeping's mark.
         metavar="FILE",
         help=(
-            "keep the run's graded answers in a new root-only file "
-            "at this absolute path, outside backup roots and every checkout. "
+            "keep the run's graded answers in the box's root-only home by run id, "
+            "or give an absolute path for a new root-only file outside backup roots and every checkout. "
             "Use one slice: research-qa-synthesis, research-qa-trap or research-qa-poisoned-premise "
             "with --kind manual or --kind candidate --stack ci."
         ),
@@ -673,12 +722,16 @@ def build_parser() -> menu.CommandParser:
         "cross-judge",
         help="grade kept answers with the running judge",
         description="Grade kept answers as root and compare the two judges' grades. "
+        "Without --kept, read the run's kept answers from the box's root-only home. "
         "Use a kept file from research-qa-synthesis, research-qa-trap or research-qa-poisoned-premise. "
         "Use --rehearsal to grade without recording or --close to remove the kept file after its pin is checked. "
         "For synthesis, use --self-agreement with --seed to measure how consistently the generator grades the answers it wrote.",
     )
     eval_cross_judge.add_argument("--run", required=True, metavar="<run id>", help="source run id in the kept file")
-    eval_cross_judge.add_argument("--kept", required=True, metavar="<file>", help="absolute path to the kept answers file")
+    eval_cross_judge.add_argument(
+        "--kept", metavar="<file>",
+        help="absolute path to the kept answers file. Omit --kept to read the run's kept answers from the box's root-only home",
+    )
     eval_cross_judge.add_argument("--judge", metavar="<repository>", help="repository of the running judge")
     eval_cross_judge.add_argument("--rehearsal", action="store_true", help="allow a source without a recorded kept pin and skip recording")
     eval_cross_judge.add_argument("--force", action="store_true", help="allow a start outside the quiet window")

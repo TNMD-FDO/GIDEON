@@ -2830,8 +2830,12 @@ class Build(unittest.TestCase):
             self.assertEqual({key: entry[key] for key in self.host.caselaw_counts[court]}, self.host.caselaw_counts[court])
             self.assertEqual(entry["anchors"], self.host.caselaw_anchor_counts[court])
             source_figure = json.loads((directory / f"{court}.{AGREEMENT_RECORD_NAME}").read_text())
-            self.assertEqual(entry["agreement"], {key: value for key, value in source_figure.items()
-                                                  if key not in {"schema", "label", "snapshot", "court"}})
+            self.assertEqual(source_figure["schema"], 1)
+            self.assertNotIn("map_picked", source_figure)
+            self.assertEqual(entry["agreement"]["map_picked"], 0)
+            expected = {key: value for key, value in source_figure.items()
+                        if key not in {"schema", "label", "snapshot", "court"}}
+            self.assertEqual(entry["agreement"], {**expected, "map_picked": 0})
         self.assertEqual(payload["gates"]["accounted"]["ca6"], {"staged": 1, "recorded": 3, "ready": 2, "failed": 1, "pass": True})
         self.assertEqual(payload["gates"]["cluster"], {
             "seconds": self.host.cluster_counts["cluster_seconds"], "budget": CLUSTER_BUDGET_SECONDS,

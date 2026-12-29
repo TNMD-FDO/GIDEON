@@ -258,6 +258,19 @@ class LegalPrompt(unittest.TestCase):
             f"The courts named in the question were {', '.join(named)}. No named court is in GIDEON's corpus.",
         )
 
+    def test_form_request_is_the_last_block_of_the_same_user_message(self) -> None:
+        earlier = prior_turn_messages(self.history, {1: fixture_findings(self.history[1].text)})
+        words = "Fictitious shorter version.\nKeep the fictitious headings."
+        messages = legal_messages(
+            self.question, self.hits, self.provenance, version=LEGAL_INSTRUCTION_2, support_level="ok", prior_messages=earlier,
+            form_request=words,
+        )
+        last = self.recorded[-1]
+        self.assertEqual(messages, [*self.recorded[:-1], {**last, "content": last["content"] + "\n\n" + words}])
+        repaired = repair_messages(messages, "Fictitious draft.", (), version=LEGAL_INSTRUCTION_2)
+        self.assertEqual(repaired[:-2], messages)
+        self.assertEqual(sum(message["content"].count(words) for message in repaired), 1)
+
     def test_recorded_repair_messages_keep_name_only_history_and_raw_tags(self) -> None:
         fixture = json.loads(FIXTURE.with_name("repair-prompt.json").read_text(encoding="utf-8"))
         earlier = prior_turn_messages(self.history, {1: fixture_findings(self.history[1].text)})

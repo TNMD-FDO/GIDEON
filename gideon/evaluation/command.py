@@ -8,7 +8,7 @@ Synopsis
         [--stack production|ci] [--kind manual|smoke|nightly|candidate|weekly-off]
         [--decision --against <run id>] [--challenger] [--unsigned | --tuning]
         [--thinking-budget <n>|off] [--sampling <id>] [--instruction <id>]
-        [--keep <file>] [--width <n>] [--force]
+        [--keep [<file>]] [--width <n>] [--force]
 
 Printed lines
 
@@ -156,9 +156,10 @@ Flag refusals before any row include the following.
   Legal's instruction requires a member of ``INSTRUCTION_IDS`` and a whole-turn
   slice with ``accepts_instruction``.
 - ``--keep`` requires exactly one named slice from ``research-qa-synthesis``,
-  ``research-qa-trap`` and ``research-qa-poisoned-premise``, an
-  absolute path and kind manual or candidate (on the sibling). It refuses
-  ``--set``, ``--decision`` and ``--challenger``.
+  ``research-qa-trap`` and ``research-qa-poisoned-premise`` and kind manual or
+  candidate (on the sibling). It refuses ``--set``, ``--decision`` and ``--challenger``.
+  Bare ``--keep`` keeps the answers and a verified set copy in the root-only
+  home by run id. A supplied file must have an absolute path.
 - ``--force`` on a list kind with no engine-reaching suites.
 
 The per-slice flag check also refuses ``--force`` on an engine-free slice
@@ -184,7 +185,7 @@ Stage refusals are reported by row.
   or files that fail their reader's checks against the active ids. An empty
   ranked path is refused too.
 - ``preconditions`` refuses missing root privileges, the no-GPU marker for
-  an engine-reaching slice, a bad site file, an invalid kept-file path, or
+  an engine-reaching slice, a bad site file, an unsafe kept home or file path, or
   a failed service image resolution or presence check. An engine-reaching
   single-slice run outside its window needs ``--force`` unless the any-hour
   allowance applies (manual or smoke). A decision run inside its weekend
@@ -213,7 +214,8 @@ Stage refusals are reported by row.
   a kept pin, and the pass fails.
 - ``record`` refuses a failed write. A kept file linked before that failure
   stays in place, with the fix naming
-  ``eval cross-judge --close --rehearsal --run <run id> --kept <file>``.
+  ``eval cross-judge --close --rehearsal --run <run id>`` for the home,
+  adding the file argument for a named file.
 """
 
 import argparse
@@ -236,6 +238,7 @@ from gideon.evaluation import (
     cross_judge,
     generation,
     keeping,
+    kepthome,
     pairing,
     ranked,
     rankmetrics,
@@ -345,7 +348,6 @@ _KINDS: Final[frozenset[str]] = frozenset({
 """The kind words the mode's rules are written for; a word the parser offers outside them is a test failure."""
 NIGHTLY_LOCK_POLL_SECONDS: Final[int] = 60
 _LOAD_FIX: Final[str] = "Correct every listed eval-set finding, then retry."
-_KEEP_FLAG: Final[str] = " --keep <file>"
 _WEEKLY_KEY: Final[str] = "weekly"
 _NO_GPU_FIX: Final[str] = "Run the evaluation on a GPU host, then retry."
 _UNSIGNED_RESULT_FIX: Final[str] = "The runner must select through the loader, then retry."
@@ -428,7 +430,9 @@ def _challenger_retry(flags: str) -> str:
 
 
 def _keep_flag(path: str | None) -> str:
-    return _KEEP_FLAG if path is not None else ""
+    if path is None:
+        return ""
+    return " --keep" if path == keeping.KEEP_HOME else " --keep <file>"
 
 
 @dataclass(frozen=True, slots=True)
@@ -561,6 +565,7 @@ class _Seams:
     conditions: ConditionsReader
     sleep: Callable[[float], None]
     lock_claim: "_EngineLockClaim"
+    kept_home: kepthome.Home
     reader: treeconfig.Reader = treeconfig.IN_PROCESS
 
 
@@ -647,7 +652,7 @@ class _Prepared:
     expected_config_hash: str | None = None
     override_keys: tuple[str, ...] = ()
     part_facts: Mapping[str, PartRunFacts] = field(default_factory=dict)
-    keep_path: Path | None = None
+    keep_path: Path | kepthome.Home | None = None
     web_search_enabled: bool = True
 
 
@@ -1323,10 +1328,10 @@ def _width_flag_problem(
     else:
         listed = names if mode.owns_list else names or ("guardrails",)
         retry = "eval run" + "".join(f" --slice {name}" for name in listed)
-        for flag, placeholder in (("set", "<dir>"), ("ranked", "<file>"), ("assessed", "<file>"), ("keep", "<file>")):
+        for flag, placeholder in (("set", "<dir>"), ("ranked", "<file>"), ("assessed", "<file>")):
             if getattr(args, flag, None) is not None:
                 retry += f" --{flag} {placeholder}"
-        retry += flags
+        retry += _keep_flag(getattr(args, "keep", None)) + flags
         if wide:
             retry += f" --width {engine.EVAL_WIDTH}"
     return Problem(detail, f"Run {report.command(retry)}, then retry.")
@@ -2142,8 +2147,13 @@ def _prepare_on_box(
         print_stage(StageResult("preconditions", False, config.problem, config.fix))
         return None
     web_search_enabled = stacks.stack_search_enabled(request.paths.name, config)
-    keep_path: Path | None = None
-    if request.keep_path is not None:
+    keep_path: Path | kepthome.Home | None = None
+    if request.keep_path == keeping.KEEP_HOME:
+        if problem := seams.kept_home.prepare(seams.host, seams.checkout):
+            print_stage(StageResult("preconditions", False, problem.problem, problem.fix))
+            return None
+        keep_path = seams.kept_home
+    elif request.keep_path is not None:
         checked = keeping.new_kept_path(seams.host, Path(request.keep_path), seams.checkout)
         if isinstance(checked, Problem):
             print_stage(StageResult("preconditions", False, checked.problem, checked.fix))
@@ -2795,7 +2805,8 @@ def _record(
     if write_problem is not None:
         fix = stack.logs_fix(seams.rendered_dir, record.POSTGRES_SERVICE)
         if kept_pin is not None:
-            close = report.command(f"eval cross-judge --close --rehearsal --run {pass_value.run_id} --kept <file>")
+            file_flag = "" if request.keep_path == keeping.KEEP_HOME else " --kept <file>"
+            close = report.command(f"eval cross-judge --close --rehearsal --run {pass_value.run_id}{file_flag}")
             # The file was linked before the write failed; eval run removes nothing.
             fix += f"; the kept file stays in place until {close} removes it"
         print_stage(
@@ -3127,6 +3138,7 @@ def _run_body(
             generation="" if prepared.generation is None else prepared.generation.name,
             host=seams.host, production_dir=seams.rendered_dir, turns_dir=request.paths.turns_dir,
             checkout=seams.checkout, retry_command=request.retry_command(slice_spec=slice_spec),
+            set_root=request.set_root, set_digest=loaded.digest,
         )
         if isinstance(kept, Problem):
             print_stage(StageResult("keep", False, kept.problem, kept.fix))
@@ -3249,18 +3261,19 @@ def _challenger_flag_problem(args: argparse.Namespace) -> Problem | None:
     return None
 
 
-def _keep_retry(names: tuple[str, ...]) -> str:
+def _keep_retry(names: tuple[str, ...], path: str) -> str:
     if len(names) != 1 or names[0] not in cross_judge.SLICES:
         names = (cross_judge.SLICE,)
-    manual = report.command(_suite_command(names, _KEEP_FLAG))
-    candidate = report.command(_suite_command(names, f" --kind {CANDIDATE_KIND} --stack {CI_STACK}{_KEEP_FLAG}"))
+    flag = _keep_flag(path)
+    manual = report.command(_suite_command(names, flag))
+    candidate = report.command(_suite_command(names, f" --kind {CANDIDATE_KIND} --stack {CI_STACK}{flag}"))
     return f"Run {manual}, or {candidate}."
 
 
 def _keep_flag_problem(args: argparse.Namespace, names: tuple[str, ...], path: str) -> Problem | None:
-    """Require one kept slice and an absolute kept file path."""
+    """Require one kept slice and either the home mark or an absolute file path."""
 
-    retry = _keep_retry(names)
+    retry = _keep_retry(names, path)
     for name in ("challenger", "decision", "set"):
         value = getattr(args, name, None)
         if value is not None and value is not False:
@@ -3274,7 +3287,7 @@ def _keep_flag_problem(args: argparse.Namespace, names: tuple[str, ...], path: s
             f"--keep requires --kind {_MANUAL_KIND} or {CANDIDATE_KIND}",
             f"Remove --keep to use another run kind. {retry}",
         )
-    if not Path(path).is_absolute():
+    if path != keeping.KEEP_HOME and not Path(path).is_absolute():
         return Problem("--keep requires an absolute path", f"Choose an absolute path. {retry}")
     return None
 
@@ -3296,7 +3309,7 @@ def _list_passes(
     retry = report.command(_suite_command(tuple(dict.fromkeys(names)), flags + _keep_flag(keep_path)))
     fix = f"Run {retry}, then retry."
     if candidate and stack_name != CI_STACK:
-        return Problem(f"--kind {mode.kind} requires --stack {CI_STACK}", fix if keep_path is None else _keep_retry(names))
+        return Problem(f"--kind {mode.kind} requires --stack {CI_STACK}", fix if keep_path is None else _keep_retry(names, keep_path))
     if paired_problem is not None:
         return Problem(paired_problem.problem, fix)
     for flag in ("baseline", "override", "set", "ranked", "assessed"):
@@ -3470,6 +3483,7 @@ def run_eval(
     sleep: Callable[[float], None] = time.sleep,
     raise_signal: Callable[[int], None] = signal.raise_signal,
     reader: treeconfig.Reader | None = None,
+    kept_home: kepthome.Home | None = None,
 ) -> int:
     """Run ``eval run``'s ordered stages and return the exit code.
 
@@ -3712,6 +3726,7 @@ def run_eval(
         conditions=read_engine_conditions if conditions is None else conditions,
         sleep=sleep,
         lock_claim=_EngineLockClaim(),
+        kept_home=kepthome.Home() if kept_home is None else kept_home,
         reader=reader,
     )
 

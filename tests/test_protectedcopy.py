@@ -200,6 +200,62 @@ class Listing(unittest.TestCase):
                 protectedcopy._parse_listing(listing() + bad)
 
 
+class SnapshotReading(unittest.TestCase):
+    def _read(
+        self, text: str, *, code: int = 0, path: str | None = PROTECTED_PATH,
+    ) -> tuple[protectedcopy.ProtectedSnapshot, site.SiteConfig]:
+        fake = host(protected_path=path, protected_replies={"listing": (code, text)})
+        config = site.load_site(SITE_PATH, host=fake).config
+        assert config is not None
+        snapshot = protectedcopy.read_protected_snapshot(fake, config, now=NOW)
+        self.assertEqual(scripts(fake), [] if path is None else [protectedcopy._listing_script(path)])
+        for value in (COPY, PROTECTED_PATH, config.backup.target.host):
+            self.assertNotIn(value, repr(snapshot))
+        return snapshot, config
+
+    def test_unset_runs_nothing_and_shares_the_push_sentence(self) -> None:
+        snapshot, _ = self._read("", path=None)
+        self.assertEqual(snapshot, protectedcopy.ProtectedSnapshot("unset"))
+        verdict = protectedcopy.ProtectedVerdict("unset", marker_written=True)
+        self.assertEqual(protectedcopy.protected_unset_sentence(), verdict.describe())
+
+    def test_failed_or_malformed_listing_is_unreadable(self) -> None:
+        for text, code in ((listing(), 1), ("malformed listing\n", 0)):
+            with self.subTest(code=code):
+                snapshot, _ = self._read(text, code=code)
+                self.assertEqual(snapshot, protectedcopy.ProtectedSnapshot("unreadable"))
+
+    def test_no_complete_snapshot_keeps_the_copy_count(self) -> None:
+        for text, count in (("", 0), (f"copy\t{COPY}\t1\nsnapshot\t{COPY}\t{NEWEST}\t0\n", 1)):
+            with self.subTest(count=count):
+                snapshot, _ = self._read(text)
+                self.assertEqual(snapshot, protectedcopy.ProtectedSnapshot("no-copy", count))
+
+    def test_first_holder_by_name_regardless_of_marker_or_listing_order(self) -> None:
+        first = listing(marker=False)
+        second = listing("second")
+        for holders in (first + second, second + first):
+            with self.subTest(holders=holders):
+                snapshot, config = self._read(listing("earlier", label=OLDEST) + holders)
+                self.assertEqual(snapshot, protectedcopy.ProtectedSnapshot("found", 3, NEWEST, 24, COPY))
+                target = config.backup.target
+                self.assertEqual(
+                    protectedcopy.protected_fetch_source(config, snapshot),
+                    f"{target.user}@{target.host}:{PROTECTED_PATH}/{COPY}/{NEWEST}/",
+                )
+
+    def test_stale_only_past_the_bound(self) -> None:
+        bound = protectedcopy.PROTECTED_MAX_AGE_HOURS
+        for age, state in ((bound, "found"), (bound + 1, "stale")):
+            with self.subTest(age=age):
+                label = backupset.nightly_label(NOW - timedelta(hours=age))
+                snapshot, _ = self._read(listing(label=label))
+                self.assertEqual(snapshot.state, state)
+                self.assertEqual(snapshot.newest_label, label)
+                self.assertEqual(snapshot.newest_age_hours, age)
+                self.assertEqual(snapshot.copy_name, COPY)
+
+
 class Reading(unittest.TestCase):
     def _read(
         self,
@@ -230,7 +286,7 @@ class Reading(unittest.TestCase):
         })
         self.assertEqual(len(fake.calls), 3)
         self.assertEqual(
-            [timeout for _, _, timeout in fake.calls], [protectedcopy._REMOTE_TIMEOUT_SECONDS] * 3,
+            [timeout for _, _, timeout in fake.calls], [protectedcopy.REMOTE_TIMEOUT_SECONDS] * 3,
         )
         self.assertEqual(shlex.split(scripts(fake)[2].splitlines()[0]), [f"copy={PROTECTED_PATH}/{COPY}"])
         for rendered in (repr(verdict), verdict.describe(), repr(verdict.audit_detail())):

@@ -74,6 +74,7 @@ from gideon.host.render.owui import (
     LEGAL_PIPE_ID,
     LEGAL_PIPE_NAME,
     LEGAL_PIPE_TEMPLATE,
+    LEGAL_STARTERS_TEMPLATE,
     LEGAL_TEMPLATE,
     MODEL_GRANT_CREATED_AT,
     MODEL_GRANT_ID,
@@ -97,6 +98,7 @@ from gideon.host.render.owui import (
     general_instruction_text,
     general_preset_record,
     general_texts,
+    legal_starters,
     legal_texts,
     model_record_ids,
     owui_environment,
@@ -356,8 +358,9 @@ class Environment(unittest.TestCase):
         for frontend, environment in _frontend_environments().items():
             with self.subTest(frontend=frontend):
                 settings = json.loads(environment["DEFAULT_INTERFACE_SETTINGS"])
-                self.assertEqual(settings, {"richTextInput": False})
+                self.assertEqual(settings, {"richTextInput": False, "insertSuggestionPrompt": True})
                 self.assertIs(settings["richTextInput"], False)
+                self.assertIs(settings["insertSuggestionPrompt"], True)
 
     def test_the_identity_and_policy_env_is_the_spec_verbatim(self) -> None:
         env = owui_environment(inputs())
@@ -898,6 +901,7 @@ class Manifest(unittest.TestCase):
                 document = yaml.safe_load(ApplyManifestArtifact().emit(rendered_inputs))
                 legal = next(model for model in document["models"] if model["id"] == LEGAL_PIPE_ID)
                 source = yaml.safe_load(rendered_inputs.templates[LEGAL_TEMPLATE])
+                starters = yaml.safe_load(rendered_inputs.templates[LEGAL_STARTERS_TEMPLATE])
                 description = Template(source["description"]).substitute(
                     office_name=rendered_inputs.site.office.name
                 )
@@ -921,7 +925,7 @@ class Manifest(unittest.TestCase):
                             "web_search": False,
                             "terminal": False,
                         },
-                        "suggestion_prompts": [],
+                        "suggestion_prompts": starters["suggestion_prompts"],
                         "filterIds": [],
                         "actionIds": [LEGAL_COPY_ID],
                     },
@@ -1055,6 +1059,106 @@ class Manifest(unittest.TestCase):
                     legal_texts(replace(base, templates=templates))
                 self.assertEqual(str(ctx.exception), f"Render template {LEGAL_TEMPLATE} leaf {detail}.")
 
+    def test_legal_starters_template(self) -> None:
+        document = yaml.safe_load(inputs().templates[LEGAL_STARTERS_TEMPLATE])
+        self.assertEqual(set(document), {"suggestion_prompts"})
+        prompts = document["suggestion_prompts"]
+        self.assertEqual(len(prompts), 3)
+        self.assertEqual(prompts, [
+            {
+                "title": ["Search and seizure", "when the good-faith exception applies"],
+                "content": "Under Supreme Court and Sixth Circuit case law, when does the good-faith "
+                           "exception admit evidence seized under a warrant that is later held invalid?",
+            },
+            {
+                "title": ["Ineffective assistance", "prejudice from advice about a plea offer"],
+                "content": "How do the Supreme Court and the Sixth Circuit decide prejudice when "
+                           "counsel's advice about a plea offer was deficient?",
+            },
+            {
+                "title": ["Miranda", "when a suspect is in custody"],
+                "content": "Under Supreme Court and Sixth Circuit case law, when is a suspect in "
+                           "custody for Miranda purposes?",
+            },
+        ])
+        for prompt in prompts:
+            self.assertLess(len(prompt["content"]), 500)
+            for value in (*prompt["title"], prompt["content"]):
+                self.assertNotIn("{{", value)
+                self.assertNotIn("}}", value)
+                self.assertNotIn("$office_name", value)
+
+    def test_legal_starters_substitute_office_name_and_escape_dollars(self) -> None:
+        base = inputs()
+        source = """suggestion_prompts:
+  - title: [Fictitious $$1, at $office_name]
+    content: What does $$2 buy at $office_name?
+"""
+        localized = replace(base, templates={**base.templates, LEGAL_STARTERS_TEMPLATE: source})
+        starter, = legal_starters(localized)
+        self.assertEqual(starter.title, ("Fictitious $1", f"at {base.site.office.name}"))
+        self.assertEqual(starter.content, f"What does $2 buy at {base.site.office.name}?")
+
+    def test_legal_starters_refuse_invalid_templates(self) -> None:
+        base = inputs()
+        templates = dict(base.templates)
+        del templates[LEGAL_STARTERS_TEMPLATE]
+        prefix = f"Render template {LEGAL_STARTERS_TEMPLATE}"
+        with self.assertRaises(ValueError) as ctx:
+            legal_starters(replace(base, templates=templates))
+        self.assertEqual(str(ctx.exception), f"{prefix} is missing.")
+
+        broken = "suggestion_prompts: ["
+        with self.assertRaises(yaml.YAMLError) as parser:
+            yaml.safe_load(broken)
+        templates[LEGAL_STARTERS_TEMPLATE] = broken
+        with self.assertRaises(ValueError) as ctx:
+            legal_starters(replace(base, templates=templates))
+        self.assertEqual(str(ctx.exception), f"{prefix} is invalid: {parser.exception}")
+
+        card = {"title": ["Fictitious", "card"], "content": "Example question?"}
+        placeholder = "may carry only the $office_name placeholder; write a literal dollar sign as $$"
+        cases: list[tuple[object, str]] = [
+            ([], "must be a mapping"),
+            ({}, "leaf suggestion_prompts is missing"),
+            ({"suggestion_prompts": [card], "extra": 1}, "leaf extra is not one of suggestion_prompts"),
+            ({"suggestion_prompts": card}, "leaf suggestion_prompts must be a non-empty list"),
+            ({"suggestion_prompts": []}, "leaf suggestion_prompts must be a non-empty list"),
+            ({"suggestion_prompts": [card] * 4}, "leaf suggestion_prompts must have at most 3 entries"),
+            ({"suggestion_prompts": ["card"]}, "leaf suggestion_prompts[0] must be a mapping"),
+        ]
+        entries = (
+            ({"content": "Example"}, ".title is missing"),
+            ({"title": card["title"]}, ".content is missing"),
+            ({**card, "id": 1}, ".id is not one of title, content"),
+            ({**card, "title": "ab"}, ".title must be a list of two strings"),
+            ({**card, "title": ["one"]}, ".title must be a list of two strings"),
+            ({**card, "title": ["one", "two", "three"]}, ".title must be a list of two strings"),
+            ({**card, "title": ["", "two"]}, ".title[0] must be a non-empty string"),
+            ({**card, "title": ["one", 2]}, ".title[1] must be a non-empty string"),
+            ({**card, "content": ""}, ".content must be a non-empty string"),
+            ({**card, "content": 1}, ".content must be a non-empty string"),
+            ({**card, "title": ["$unknown", "two"]}, f".title[0] {placeholder}"),
+            ({**card, "title": ["one", "$"]}, f".title[1] {placeholder}"),
+            ({**card, "content": "$unknown"}, f".content {placeholder}"),
+        )
+        for entry, detail in entries:
+            cases.append(({"suggestion_prompts": [entry]}, f"leaf suggestion_prompts[0]{detail}"))
+        for document, detail in cases:
+            with self.subTest(document=document):
+                templates[LEGAL_STARTERS_TEMPLATE] = yaml.safe_dump(document)
+                with self.assertRaises(ValueError) as ctx:
+                    legal_starters(replace(base, templates=templates))
+                self.assertEqual(str(ctx.exception), f"{prefix} {detail}.")
+
+    def test_general_suggestion_prompts_stay_empty_when_legal_has_three_starters(self) -> None:
+        for site_path in (EXAMPLE, SECOND, DN_GROUPS):
+            with self.subTest(site=site_path):
+                document = yaml.safe_load(ApplyManifestArtifact().emit(inputs(site_path)))
+                prompts = {model["id"]: model["meta"]["suggestion_prompts"] for model in document["models"]}
+                self.assertEqual(prompts[GENERAL_MODEL_ID], [])
+                self.assertEqual(len(prompts[LEGAL_PIPE_ID]), 3)
+
     def test_gpu_manifest_carries_both_legal_functions_in_the_sync_form(self) -> None:
         self.assertEqual(LEGAL_PIPE_ID, LEGAL_BRANCH)
         self.assertEqual(LEGAL_PIPE_NAME, "Legal")
@@ -1089,7 +1193,14 @@ class Manifest(unittest.TestCase):
                 }])
         self.assertEqual(
             ApplyManifestArtifact().template_paths,
-            (PERMISSIONS_TEMPLATE, GENERAL_TEMPLATE, LEGAL_TEMPLATE, LEGAL_PIPE_TEMPLATE, LEGAL_COPY_TEMPLATE),
+            (
+                PERMISSIONS_TEMPLATE,
+                GENERAL_TEMPLATE,
+                LEGAL_TEMPLATE,
+                LEGAL_STARTERS_TEMPLATE,
+                LEGAL_PIPE_TEMPLATE,
+                LEGAL_COPY_TEMPLATE,
+            ),
         )
 
     def test_no_gpu_manifest_has_no_functions_or_model_records(self) -> None:
@@ -1262,7 +1373,7 @@ class ComposeShape(unittest.TestCase):
         self.assertEqual(environment["CORS_ALLOW_ORIGIN"], f"https://{rendered_inputs.site.hostname}")
         self.assertEqual(
             json.loads(environment["DEFAULT_INTERFACE_SETTINGS"]),
-            {"richTextInput": False},
+            {"richTextInput": False, "insertSuggestionPrompt": True},
         )
         self.assertEqual(frontend["depends_on"], {"postgres": {"condition": "service_healthy"}})
         self.assertEqual(frontend["env_file"], [{"path": "/etc/gideon/rendered/open-webui/env", "format": "raw"}])
@@ -1443,7 +1554,7 @@ class ComposeShape(unittest.TestCase):
         )
         self.assertEqual(
             json.loads(environment["DEFAULT_INTERFACE_SETTINGS"]),
-            {"richTextInput": False},
+            {"richTextInput": False, "insertSuggestionPrompt": True},
         )
         self.assertEqual(frontend["ports"], [f"127.0.0.1:{DRILL_PORT}:8080"])
         self.assertEqual(

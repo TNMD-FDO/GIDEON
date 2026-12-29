@@ -13,9 +13,11 @@ from pathlib import Path
 from typing import Any, cast
 from unittest.mock import patch
 
+from test_discovery_marks import discovery_case, marks_value, transcription_value
 from test_turn_frozen import frozen_evidence_fixture, malformed_evidence_cases
 
 from gideon.evaluation import (
+    discovery_marks,
     judgments,
     retirements,
     segmenter_labels,
@@ -25,6 +27,10 @@ from gideon.evaluation import (
 from gideon.evaluation.evalset import (
     CANDIDATE_CATEGORIES,
     CANDIDATE_ORIGIN,
+    DISCOVERY_SHAPES,
+    FOLLOWUP_CATEGORY,
+    FOLLOWUP_HISTORY_LIMIT,
+    FOLLOWUP_ID_PATTERN,
     GOLD_COORDINATE_KEYS,
     GUARDRAIL_ID_PATTERN,
     REWRITE_ORIGIN,
@@ -59,7 +65,7 @@ from gideon.host.render.worker import (
     TREATMENT_STATES,
 )
 from gideon.worker.opiniontext import TEXT_SOURCES
-from tools.exportboundary import absent_from_export
+from tools.exportboundary import absent_from_export, in_export_tree, is_excluded
 
 ROOT = Path(__file__).resolve().parents[1]
 SENTINEL = "[FICTIONAL TEST QUESTION — never include this text in a finding]"
@@ -1202,6 +1208,7 @@ def assert_committed_set(test: unittest.TestCase, root: Path) -> LoadedSet:
                 for file, cases in loaded.cases_by_file.items()
                 if file.startswith("judgments/")
                 for case in cases
+                if case["category"] == "judgments"
                 if case_origin(case) != CANDIDATE_ORIGIN and isinstance(case["id"], str)
             )
         )
@@ -1210,6 +1217,11 @@ def assert_committed_set(test: unittest.TestCase, root: Path) -> LoadedSet:
             if case_origin(loaded.cases_by_id[query_id]) != CANDIDATE_ORIGIN
         )
         test.assertEqual(listed, query_ids)
+        followup_ids = {
+            case_id for case_id, case in loaded.cases_by_id.items()
+            if case["category"] == FOLLOWUP_CATEGORY
+        }
+        test.assertTrue(followup_ids.isdisjoint(loaded.slices["judgments"]))
     research_absent = absent_from_export(
         SET_ROOT / "research-qa" / "harvest.jsonl", root
     )
@@ -1254,6 +1266,141 @@ def _judgment_case(case_id: str = "judgments-001", question: str = SENTINEL) -> 
         "notes": "",
         "review": {"by": "CSA-1", "on": "2026-09-19", "accepted_flags": []},
     }
+
+
+def _followup_case(base: str = "judgments-001", number: int = 1) -> dict[str, object]:
+    return {
+        "id": f"{FOLLOWUP_CATEGORY}-{number:03d}",
+        "suite": "judgments",
+        "category": FOLLOWUP_CATEGORY,
+        "branch": "legal",
+        "question": SENTINEL,
+        "history": [SENTINEL],
+        "judged_as": base,
+        "labels": ["written"],
+        "cluster_id": base,
+        "notes": SENTINEL,
+        "review": {"by": "CSA-1", "on": "2099-01-02"},
+    }
+
+
+class FollowupCases(unittest.TestCase):
+    """A follow-up borrows one active query's grades."""
+
+    relative = "judgments/followups.jsonl"
+
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())) / "eval-v9"
+        _write(self.root, "judgments/queries.jsonl", json.dumps(_judgment_case()))
+
+    def write_followups(self, *cases: dict[str, object]) -> None:
+        _write(self.root, self.relative, "\n".join(map(json.dumps, cases)))
+
+    def assert_refused(self, rule: str, line: int = 1) -> None:
+        result = load_set(self.root)
+        self.assertFalse(result.ok)
+        self.assertNotIn(SENTINEL, repr(result.findings))
+        for finding in result.findings:
+            self.assertEqual((finding.file, finding.id, finding.line),
+                             (self.relative, _followup_case(number=line)["id"], line))
+            self.assertTrue(finding.rule)
+            self.assertNotIn(SENTINEL, finding.text())
+        self.assertIn(rule, [finding.rule for finding in result.findings])
+
+    def test_active_followup_at_both_history_bounds(self) -> None:
+        for count, origin in ((1, "harvest-verbatim"), (FOLLOWUP_HISTORY_LIMIT, "written")):
+            with self.subTest(count=count):
+                case = _followup_case() | {"labels": [origin], "history": [SENTINEL] * count}
+                self.write_followups(case)
+                result = load_set(self.root)
+                self.assertTrue(result.ok, result.findings)
+                assert result.loaded is not None
+                self.assertIn(case["id"], result.loaded.active_ids)
+
+    def test_superseding_followup_alone_claims_the_harvest_query(self) -> None:
+        query = _research_qa_case("judgments-001") | {
+            "suite": "judgments", "category": "judgments",
+        }
+        _write(self.root, "judgments/queries.jsonl", json.dumps(query))
+        first = _followup_case() | {"cluster_id": query["cluster_id"]}
+        second = _followup_case(number=2) | {"cluster_id": query["cluster_id"], "supersedes": first["id"]}
+        self.write_followups(first, second)
+        result = load_set(self.root)
+        self.assertTrue(result.ok, result.findings)
+        assert result.loaded is not None
+        self.assertNotIn(first["id"], result.loaded.active_ids)
+        self.assertIn(second["id"], result.loaded.active_ids)
+
+    def test_closed_order_and_fields(self) -> None:
+        case = _followup_case()
+        reordered = case.copy()
+        reordered["question"] = reordered.pop("question")
+        self.write_followups(reordered)
+        self.assert_refused("case keys or order")
+        for key in ("seed", "jurisdiction", "reference_date", "authorities"):
+            with self.subTest(key=key):
+                self.write_followups(case | {key: SENTINEL})
+                self.assert_refused("case keys or order")
+        for history in (
+            [], [SENTINEL] * (FOLLOWUP_HISTORY_LIMIT + 1), [f"{SENTINEL}\nnext"],
+            [""], [" "], [f" {SENTINEL}"], [f"{SENTINEL} "], [None], SENTINEL,
+        ):
+            with self.subTest(history=history):
+                self.write_followups(case | {"history": history})
+                self.assert_refused("history shape")
+        for labels in (
+            [], ["harvest"], [SENTINEL], ["written", "written"], ["written", "harvest-verbatim"],
+            ["harvest-verbatim", "rewritten"], "written", [None],
+        ):
+            with self.subTest(labels=labels):
+                self.write_followups(case | {"labels": labels})
+                self.assert_refused("followup labels")
+        for key, value, rule in (
+            ("question", f"{SENTINEL}\nnext", "question shape"),
+            ("judged_as", SENTINEL, "judged_as id pattern"),
+            ("cluster_id", SENTINEL, "cluster_id"),
+            ("review", _judgment_case()["review"], "review keys or order"),
+        ):
+            with self.subTest(key=key):
+                self.write_followups(case | {key: value})
+                self.assert_refused(rule)
+
+    def test_base_must_be_an_active_query_in_the_same_cluster(self) -> None:
+        first = _followup_case()
+        self.write_followups(first | {"judged_as": "judgments-999"})
+        self.assert_refused("judged_as names no case")
+        self.write_followups(first | {"cluster_id": "judgments-999"})
+        self.assert_refused("cluster_id differs from the base query's")
+        second = _followup_case(number=2)
+        self.write_followups(first, second | {"judged_as": first["id"]})
+        self.assert_refused("judged_as names a case that is not a judgments query", 2)
+        self.write_followups(first, second)
+        self.assert_refused("second active follow-up names the same base", 2)
+        successor = _judgment_case("judgments-002") | {"supersedes": first["judged_as"]}
+        _write(self.root, "judgments/queries.jsonl", json.dumps(_judgment_case()) + "\n" + json.dumps(successor))
+        self.write_followups(first)
+        self.assert_refused("judged_as names a superseded case")
+
+    def test_grade_refuses_followup_by_id_and_by_category(self) -> None:
+        # A query-shaped id reaches the category check past the grade parser.
+        for query_id, rule in (
+            (str(_followup_case()["id"]), "query_id pattern"),
+            ("judgments-002", "query_id names a case that is not a judgments query"),
+        ):
+            with self.subTest(query_id=query_id):
+                self.write_followups(_followup_case() | {"id": query_id})
+                _write_judgment(self.root, _judgment(query_id))
+                result = load_set(self.root)
+                self.assertFalse(result.ok)
+                self.assertNotIn(SENTINEL, repr(result.findings))
+                expected: list[tuple[str, str | None, int, str]] = [
+                    (judgments.JUDGMENTS_PATH.as_posix(), None, 1, rule),
+                ]
+                if not FOLLOWUP_ID_PATTERN.fullmatch(query_id):
+                    expected.append((self.relative, query_id, 1, "id pattern"))
+                self.assertCountEqual(
+                    [(f.file, f.id, f.line, f.rule) for f in result.findings], expected,
+                )
 
 
 def _triple_case(case_id: str = "judge-001", question: str = SENTINEL) -> dict[str, object]:
@@ -1451,31 +1598,48 @@ class CountGateCases(unittest.TestCase):
 class DiscoveryCases(unittest.TestCase):
     """Public document cases load from metadata alone."""
 
-    def _case(self) -> dict[str, object]:
-        case_id = "discovery-901"
-        return {
-            "id": case_id,
-            "suite": "build-gates",
-            "category": "discovery-50",
-            "branch": "legal",
-            "source": {
-                "collection": "govinfo",
-                "ref": "fictional-901",
-                "url": "https://example.test/fictional.pdf",
-                "name": "fictional.pdf",
-                "retrieved": "2099-01-03",
-            },
-            "rights": "government-work",
-            "file": {"sha256": "a" * 64, "bytes": 123, "pages": 2},
-            "shapes": ["table", "unstamped"],
-            "labels": ["public"],
-            "cluster_id": case_id,
-            "review": {"by": "CSA-1", "on": "2099-01-04"},
-            "notes": "A fictitious document.",
-        }
+    def test_shape_words_preserve_their_order(self) -> None:
+        self.assertEqual(DISCOVERY_SHAPES, (
+            "clean-print", "scan-text-layer", "scan-no-text-layer", "fax", "rotated-page", "table", "handwriting",
+            "stamp-bottom-right", "stamp-bottom-left", "stamp-bottom-centre", "stamp-top", "stamp-margin-vertical",
+            "format-digits", "format-prefix-digits", "format-prefix-separator", "format-spaced",
+            "format-release-stamp", "format-several", "unstamped",
+        ))
+
+    def test_marks_are_optional_and_their_bytes_move_the_digest(self) -> None:
+        case = discovery_case()
+        other = discovery_case("discovery-902")
+        value = marks_value(case["id"])
+        with tempfile.TemporaryDirectory() as directory:
+            export_root = Path(directory)
+            root = export_root / SET_ROOT
+            _write_cases(root, (case, other))
+            _write(root, "slices/discovery-50/sample.ids", f"{case['id']}\n{other['id']}")
+            before = load_set(root).loaded
+            assert before is not None
+            self.assertEqual(before.discovery_marks, ())
+            self.assertEqual(before.digest, _digest_model(root))
+            path = discovery_marks.path_for(root)
+            path.write_text(json.dumps(value) + "\n", encoding="utf-8")
+            self.assertFalse(is_excluded(path.relative_to(export_root).as_posix()))
+            self.assertTrue(in_export_tree(export_root))
+            loaded = load_set(root).loaded
+            assert loaded is not None
+            self.assertEqual(case_files(root), (root / "build-gates/cases.jsonl",))
+            self.assertEqual(loaded.digest, _digest_model(root))
+            self.assertNotEqual(before.digest, loaded.digest)
+            self.assertEqual(loaded.discovery_marks, discovery_marks.read(root).records)
+            self.assertEqual(select_cases(loaded, "discovery-50"), select_cases(before, "discovery-50"))
+            self.assertEqual(loaded.unsigned_ids, before.unsigned_ids)
+            value["signed"]["by"] = "CSA-2"
+            path.write_text(json.dumps(value) + "\n", encoding="utf-8")
+            changed = load_set(root).loaded
+            assert changed is not None
+            self.assertNotEqual(loaded.digest, changed.digest)
+            self.assertEqual(changed.digest, _digest_model(root))
 
     def test_clean_document_counts_without_a_question_or_signoff(self) -> None:
-        case = self._case()
+        case = discovery_case()
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "eval-v9"
             _write_cases(root, (case,))
@@ -1488,6 +1652,39 @@ class DiscoveryCases(unittest.TestCase):
         self.assertEqual(selection.counted, (case["id"],))
         self.assertEqual(selection.unsigned, ())
         self.assertFalse(selection.takes_signoff)
+
+    def test_transcriptions_are_optional_and_their_bytes_move_the_digest(self) -> None:
+        case = discovery_case()
+        with tempfile.TemporaryDirectory() as directory:
+            export_root = Path(directory)
+            root = export_root / SET_ROOT
+            _write_cases(root, (case,))
+            _write(root, "slices/discovery-50/sample.ids", case["id"])
+            marks_path = discovery_marks.path_for(root)
+            marks_path.write_text(json.dumps(marks_value()) + "\n", encoding="utf-8")
+            exported = load_set(root).loaded
+            assert exported is not None
+            self.assertTrue(in_export_tree(export_root))
+            self.assertEqual(exported.discovery_transcriptions, ())
+            self.assertEqual(exported.digest, _digest_model(root))
+            path = discovery_marks.transcription_path_for(root)
+            value = transcription_value()
+            path.write_text(json.dumps(value, ensure_ascii=False) + "\n", encoding="utf-8")
+            self.assertEqual(case_files(root), (root / "build-gates/cases.jsonl",))
+            loaded = load_set(root).loaded
+            assert loaded is not None
+            self.assertEqual(loaded.discovery_transcriptions, discovery_marks.read_transcriptions(root).records)
+            self.assertEqual(loaded.discovery_marks, exported.discovery_marks)
+            self.assertNotEqual(exported.digest, loaded.digest)
+            self.assertEqual(loaded.digest, _digest_model(root))
+            self.assertEqual(select_cases(loaded, "discovery-50"), select_cases(exported, "discovery-50"))
+            self.assertEqual(loaded.unsigned_ids, exported.unsigned_ids)
+            value["text"] += "\nFictitious extra line."
+            path.write_text(json.dumps(value, ensure_ascii=False) + "\n", encoding="utf-8")
+            changed = load_set(root).loaded
+            assert changed is not None
+            self.assertNotEqual(loaded.digest, changed.digest)
+            self.assertEqual(changed.digest, _digest_model(root))
 
     def test_shape_refusals_name_keys_without_echoing_values(self) -> None:
         changes: tuple[tuple[str, str, object], ...] = (
@@ -1554,7 +1751,7 @@ class DiscoveryCases(unittest.TestCase):
         )
         for rule, key, value in changes:
             with self.subTest(key=key, value=value):
-                case = self._case()
+                case = discovery_case()
                 parent, _, child = key.partition(".")
                 if child:
                     cast(dict[str, object], case[parent])[child] = value
@@ -1572,7 +1769,7 @@ class DiscoveryCases(unittest.TestCase):
     def test_ordered_keys(self) -> None:
         for key in ("case", "source", "file", "review"):
             with self.subTest(key=key), tempfile.TemporaryDirectory() as directory:
-                case = self._case()
+                case = discovery_case()
                 if key == "case":
                     case = dict(reversed(tuple(case.items())))
                 else:
@@ -1586,7 +1783,7 @@ class DiscoveryCases(unittest.TestCase):
     def test_id_pattern(self) -> None:
         for case_id in ("discovery-90", "discovery-abc", "discovery-0901"):
             with self.subTest(case_id=case_id), tempfile.TemporaryDirectory() as directory:
-                case = self._case()
+                case = discovery_case()
                 case.update(id=case_id, cluster_id=case_id)
                 root = Path(directory) / "eval-v9"
                 _write_cases(root, (case,))
@@ -1741,7 +1938,10 @@ class CandidateCases(unittest.TestCase):
     def test_discovery_skips_only_the_auxiliary_jsonl_paths_under_suites(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "eval-v9"
-            for path in (judgments.JUDGMENTS_PATH, signoffs.SIGNOFFS_PATH, segmenter_labels.LABELS_PATH):
+            for path in (
+                judgments.JUDGMENTS_PATH, signoffs.SIGNOFFS_PATH, segmenter_labels.LABELS_PATH,
+                discovery_marks.MARKS_PATH, discovery_marks.TRANSCRIPTIONS_PATH,
+            ):
                 _write(root, path.as_posix(), "fictitious auxiliary data")
             _write(root, "slices/demo/fictitious.jsonl", "fictitious slice data")
             _write(root, "fictitious.jsonl", "fictitious data at the set root")

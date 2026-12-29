@@ -483,7 +483,8 @@ class Frontend:
         if isinstance(named_chat, str):
             history = cast(dict[str, Any], self.chats[named_chat]["chat"])["history"]
             messages = history["messages"]
-            messages[body["parent_id"]]["childrenIds"] = [user_id]
+            if "regeneration_prompt" not in body:
+                messages[body["parent_id"]]["childrenIds"] = [user_id]
             messages[user_id] = user_message
             messages[assistant_id] = assistant
             history["currentId"] = assistant_id
@@ -1076,11 +1077,11 @@ class TurnHarness(TestCase):
         self.assertEqual(
             stdout.getvalue(),
             "usage: python3 -m tools.turns [-h] [--repeat N] [--concurrent N] [--stream]\n"
-            "                              [--browser] [--trust-ca] [--out DIR] [--answers]\n"
-            "                              [--case ID] [--unfiltered] [--service]\n"
-            "                              [--model {general,legal}] [--no-instruction]\n"
-            "                              [--force] [--beside] [--dry-run]\n"
-            "                              [--stack {production,ci}]\n"
+            "                              [--browser] [--images] [--trust-ca] [--out DIR]\n"
+            "                              [--answers] [--case ID] [--unfiltered]\n"
+            "                              [--service] [--model {general,legal}]\n"
+            "                              [--no-instruction] [--force] [--beside]\n"
+            "                              [--dry-run] [--stack {production,ci}]\n"
             "                              cases\n\n"
             "positional arguments:\n"
             "  cases                 a cases or seed file, or - for standard input\n\n"
@@ -1090,6 +1091,7 @@ class TurnHarness(TestCase):
             "  --concurrent N\n"
             "  --stream\n"
             "  --browser\n"
+            "  --images\n"
             "  --trust-ca\n"
             "  --out DIR\n"
             "  --answers             print each turn's answer after its case row\n"
@@ -1547,7 +1549,6 @@ class TurnHarness(TestCase):
 
     def test_production_and_sibling_share_browser_refusals(self) -> None:
         plain = _chain_file("first")
-        search = "cases:\n  - id: sample\n    prompt: fictional\n    expect: answered\n    search: true\n"
         table: tuple[tuple[list[str], str, str], ...] = (
             (["--answers"], plain, "--answers"),
             (["--stream"], plain, "--stream"),
@@ -1556,7 +1557,6 @@ class TurnHarness(TestCase):
             (["--service"], plain, "--service"),
             (["--unfiltered"], plain, "--unfiltered"),
             ([], plain, "--out"),
-            ([], search, "search cases"),
             ([], _chain_file("first", "second"), "carries follows"),
         )
         with (
@@ -5310,11 +5310,64 @@ class TurnHarness(TestCase):
                     frontend,
                     text,
                     host=host,
-                    args=["--browser", "--out", str(Path(directory) / "out")],
+                    args=["--browser", "--dry-run", "--out", str(Path(directory) / "out")],
                 )
-        self.assertEqual(code, 1)
-        self.assertIn("search cases run in the API mode", stdout)
-        self.assertIn("remove its search cases", stdout)
+        self.assertEqual(code, 0, stdout)
+        baseline = run.BROWSER_ENGINE_CALLS_PER_TURN
+        self.assertIn(
+            f"engine calls: {len(case_ids) * baseline + 1} ({baseline} per browser turn, "
+            f"{baseline + 1} per searched browser turn)",
+            stdout,
+        )
+        self.assertEqual(frontend.calls, [])
+
+    def test_browser_search_counts_selected_repeats_and_respects_the_office_allowance(self) -> None:
+        """Each selected search adds a query task on every repeat."""
+
+        baseline = run.BROWSER_ENGINE_CALLS_PER_TURN
+        searched = baseline + run.SEARCH_ADDED_ENGINE_CALLS
+        rates = f"({baseline} per browser turn, {searched} per searched browser turn)"
+        office = datetime(2026, 9, 8, 14, 0, tzinfo=UTC)
+        frontend = Frontend(self.guardrail, {})
+        with (
+            TemporaryDirectory() as directory,
+            patch.object(cli.chromium, "password_file_problem", return_value=None),
+            patch.object(cli.chromium, "read_password", return_value=PASSWORD),
+            patch.object(cli.chromium, "playwright_problem", return_value=None),
+            patch.object(cli.chromium, "browser_problem", return_value=None),
+        ):
+            args = ["--browser", "--dry-run", "--out", str(Path(directory) / "out")]
+            code, stdout, _ = _run_file(
+                frontend, _cases_file("plain", "query", "other", searched="query"),
+                args=[*args, "--case", "query", "--case", "plain", "--repeat", "2"],
+            )
+            self.assertEqual(code, 0, stdout)
+            calls = 2 * (baseline + searched)
+            self.assertIn(f"4 turns; {calls} engine calls {rates}", stdout.splitlines()[0])
+            self.assertIn(f"engine calls: {calls} {rates}", stdout.splitlines())
+
+            for limit in (run.SMOKE_TURNS, run.SMOKE_TURNS + 1):
+                with self.subTest(limit=limit):
+                    queries = next(
+                        n for n in range(1, limit // searched + 1) if (limit - n * searched) % baseline == 0
+                    )
+                    turns = queries + (limit - queries * searched) // baseline
+                    self.assertLessEqual(turns * baseline, run.SMOKE_TURNS)
+                    document = json.dumps({"cases": [
+                        {"id": f"sample-{i}", "prompt": "fictional example", "expect": "answered", "search": i < queries}
+                        for i in range(turns)
+                    ]})
+                    code, stdout, _ = _run_file(frontend, document, args=args, now=lambda: office)
+                    row = stdout.splitlines()[0]
+                    self.assertIn(f"{limit} engine calls {rates}", row)
+                    if limit == run.SMOKE_TURNS:
+                        self.assertEqual(code, 0, stdout)
+                        self.assertIn("preconditions: ok", row)
+                    else:
+                        self.assertEqual(code, 1, stdout)
+                        self.assertIn("preconditions: refuse", row)
+                        self.assertIn("during office hours", row)
+                        self.assertIn("--force", row)
         self.assertEqual(frontend.calls, [])
 
     def test_concurrent_record_write_failure_counts_each_failed_row(self) -> None:
@@ -5338,6 +5391,46 @@ class TurnHarness(TestCase):
 
 
 class FollowUps(TestCase):
+    def test_regeneration_posts_verbatim_and_reads_the_sibling_answer(self) -> None:
+        words = "More Concise"
+        document = _chain_file("first", "second", prompt=words).replace('"follows"', '"regenerates"')
+        frontend = Frontend(guardrail, {})
+        host = FakeHost()
+        with TemporaryDirectory() as directory:
+            output = Path(directory) / "out"
+            code, stdout, stderr = _run_file(frontend, document, host=host, args=["--out", str(output)])
+            self.assertEqual((code, stderr), (0, ""), stdout)
+            records = _records(host, output)
+        first, second = [
+            cast(dict[str, Any], body) for _, path, body in frontend.calls if path == owuiturn.COMPLETIONS_PATH
+        ]
+        self.assertEqual(second["regeneration_prompt"], words)
+        self.assertEqual(_tagged_case_id(second["user_message"]["content"]), "first")
+        self.assertEqual(first["user_message"]["id"], second["user_message"]["id"])
+        self.assertNotEqual(first["id"], second["id"])
+        self.assertEqual(records["first"]["chat_id"], second["chat_id"])
+        self.assertEqual(records["second"]["chat_id"], second["chat_id"])
+        self.assertEqual(records["second"]["assistant_id"], second["id"])
+        self.assertIsNotNone(records["second"]["assistant"])
+        self.assertNotIn(words, stdout)
+        self.assertEqual(len(frontend.deleted_chats), 1)
+        self.assertFalse(run._in_flight._turns)
+
+    def test_malformed_question_leaves_regeneration_unsent_and_cleans_up(self) -> None:
+        frontend = Frontend(guardrail, {})
+
+        def break_children(body: dict[str, object]) -> None:
+            cast(dict[str, object], body["user_message"])["childrenIds"] = None
+
+        frontend.on_completion = break_children
+        document = _chain_file("first", "second").replace('"follows"', '"regenerates"')
+        code, stdout, stderr = _run_file(frontend, document)
+        self.assertEqual((code, stderr), (1, ""), stdout)
+        self.assertIn("second: refuse — turn not sent", stdout)
+        self.assertEqual(sum(path == owuiturn.COMPLETIONS_PATH for _, path, _ in frontend.calls), 1)
+        self.assertEqual(len(frontend.deleted_chats), 1)
+        self.assertFalse(run._in_flight._turns)
+
     def test_chains_reply_into_each_repetitions_chat_and_delete_once(self) -> None:
         names = ("first", "second", "third")
         document = _chain_file(*names)
@@ -5498,8 +5591,8 @@ class FollowUps(TestCase):
             (["--stream", "--stack", "ci"], "--stream"),
             (["--concurrent", "2", "--stack", "ci"], "--concurrent above 1"),
         ):
-            for dry in ([], ["--dry-run"]):
-                with self.subTest(mode=mode, dry=dry), TemporaryDirectory() as directory:
+            for relation, dry in (("follows", []), ("follows", ["--dry-run"]), ("regenerates", []), ("regenerates", ["--dry-run"])):
+                with self.subTest(mode=mode, dry=dry, relation=relation), TemporaryDirectory() as directory:
                     secrets.select_directory(secrets.PRODUCTION_SECRETS_DIR)
                     frontend = Frontend(guardrail, {})
                     host = ServiceHost() if "--service" in mode else EngineHost({}) if "--unfiltered" in mode else FakeHost()
@@ -5510,10 +5603,10 @@ class FollowUps(TestCase):
                         patch("tools.turns.cli.chromium.playwright_problem", return_value=None),
                         patch("tools.turns.cli.chromium.browser_problem", return_value=None),
                     ):
-                        code, stdout, stderr = _run_file(frontend, document, host=host, now=now,
+                        code, stdout, stderr = _run_file(frontend, document.replace("follows", relation), host=host, now=now,
                             args=[*mode, *dry, "--out", str(Path(directory) / "out")])
                     self.assertEqual((code, stderr), (1, ""), stdout)
-                    self.assertIn(f"preconditions: refuse — case 'second' carries follows, which is unavailable with {fragment}", stdout)
+                    self.assertIn(f"preconditions: refuse — case 'second' carries {relation}, which is unavailable with {fragment}", stdout)
                     self.assertNotIn("case 'third'", stdout)
                     now.assert_not_called()
                     self.assertEqual((host.commands, host.lock_log, frontend.calls), ([], [], []))
@@ -7169,6 +7262,31 @@ class HostileCases(TestCase):
             with self.subTest(key=key):
                 body = yaml.safe_dump({"cases": [base | {"stop_after": "retrieve", key: value}]}).encode()
                 self.refuses(body, f"case 'example' has an incompatible {key} with stop_after")
+
+    def test_regenerates_requires_one_retained_selected_predecessor(self) -> None:
+        base = {"prompt": PRIVATE_CASE_TEXT, "expect": "recorded"}
+        first = base | {"id": "first"}
+        second = base | {"id": "second", "regenerates": "first"}
+        for entries, problem in (
+            ([second | {"regenerates": None}], "has an invalid regenerates"),
+            ([second | {"regenerates": "second"}], "cannot name itself in regenerates"),
+            ([second], "regenerates unknown case"),
+            ([second, first], "regenerates later case"),
+            ([first, second, base | {"id": "replacement", "supersedes": "first"}], "regenerates superseded case"),
+            ([first, second, second | {"id": "third"}], "already followed by 'second'"),
+            ([first, second, base | {"id": "third", "follows": "first"}], "already followed by 'second'"),
+        ):
+            self.refuses(json.dumps({"cases": entries}).encode(), problem)
+        for key, value in (("search", False), ("sources", "any"), ("overrides", {"fixture": True}),
+                           ("stop_after", "retrieve"), ("follows", "first")):
+            self.refuses(json.dumps({"cases": [first, second | {key: value}]}).encode(), "cannot carry")
+        loaded = self.read_document(json.dumps({"cases": [first, second]}).encode(), stdin=False)
+        assert isinstance(loaded, cases.CaseSet)
+        self.assertEqual(loaded.cases[1].regenerates, first["id"])
+        refused = cases.select_cases(loaded, ("second",))
+        assert isinstance(refused, Problem)
+        self.assertIn("regenerates unselected case 'first'", refused.problem)
+        self.assertIn("--case first", refused.fix)
 
     def test_follows_validates_its_id_and_refuses_incompatible_inputs(self) -> None:
         base = {"id": "example", "prompt": PRIVATE_CASE_TEXT, "expect": "recorded"}

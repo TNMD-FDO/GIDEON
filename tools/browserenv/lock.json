@@ -1,0 +1,3591 @@
+{
+  "format": 1,
+  "python": "cp314",
+  "playwright": "1.62.0",
+  "archives": [
+    {
+      "url": "https://files.pythonhosted.org/packages/43/6b/b24aebc2b04bffcb342bccf96e287c78b363e1615bed5cea97500cc0393a/playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "size": 47748926,
+      "sha256": "ba33bae6a13b3d9d354c751cb618af357d20fe1d57767cbcce52079bbef17ad3",
+      "kind": "wheel"
+    },
+    {
+      "url": "https://files.pythonhosted.org/packages/45/ac/28fa7a9e50f2859466214c4ac584d776db52c1604ad4dd158960a5af2a1f/greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "size": 670773,
+      "sha256": "9a09d59bef1db94f384b5bcc2d523694d338f3df6b757aeeaf7baca5d0c0be88",
+      "kind": "wheel"
+    },
+    {
+      "url": "https://files.pythonhosted.org/packages/a0/c4/b4d4827c93ef43c01f599ef31453ccc1c132b353284fc6c87d535c233129/pyee-13.0.1-py3-none-any.whl",
+      "size": 15659,
+      "sha256": "af2f8fede4171ef667dfded53f96e2ed0d6e6bd7ee3bb46437f77e3b57689228",
+      "kind": "wheel"
+    },
+    {
+      "url": "https://files.pythonhosted.org/packages/49/d3/b8441a820a491ddfc024b0b0cf0393375b75ea13866d9c66727e54c2fc80/typing_extensions-4.16.0-py3-none-any.whl",
+      "size": 45571,
+      "sha256": "481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8",
+      "kind": "wheel"
+    },
+    {
+      "url": "https://cdn.playwright.dev/builds/cft/151.0.7922.34/linux64/chrome-headless-shell-linux64.zip",
+      "size": 120231126,
+      "sha256": "3cfc2bd00d1bafcf8a68dc74c9c92bb7150ddc8d26ade948a776316e1cec4f14",
+      "kind": "browser"
+    }
+  ],
+  "files": [
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/ABOUT",
+      "mode": 420,
+      "sha256": "34d078ce3003087a8374e7c6156fda374769b8047d6ddaf419d66414aa48edfb"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/LICENSE.headless_shell",
+      "mode": 420,
+      "sha256": "334f3e2d8a58954bc7152a8150bdd3e7f35e0d9bcf30dd323d4edcb7df5f36d5"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/chrome-headless-shell",
+      "mode": 493,
+      "sha256": "e11fc9ce65c96313476f7ee9844b6fb6a9220fb048693cfe9eee00acf4170a9f"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/deb.deps",
+      "mode": 420,
+      "sha256": "58b1812937bc63f4112f3ab59cbec7bf3d4c2930869f3b0ccba91b7aa62367a7"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/headless_command_resources.pak",
+      "mode": 420,
+      "sha256": "69dac576ca71db35e1716eefae2b4d7dac15012d18936d41c90e4222f4772583"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/headless_lib_data.pak",
+      "mode": 420,
+      "sha256": "9b4877b0b7201858f237d7ce3faf73abc89fd4fbc4ce0fd4352526465788208b"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/headless_lib_strings.pak",
+      "mode": 420,
+      "sha256": "0729cac9dc7268a16b1a1c2f122139fa9a10cb1c71f176097420f800c5b2d671"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/hyphen-data/hyph-af.hyb",
+      "mode": 420,
+      "sha256": "5487ee44a4cd706d0086522e90c59c76cdf2ac68ce506fd3eae6054b9220c0cf"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/hyphen-data/hyph-as.hyb",
+      "mode": 420,
+      "sha256": "c2784e33158a807135850f7125a7eaabe472b3cfc7afb82c74f02da69ea250fe"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/hyphen-data/hyph-be.hyb",
+      "mode": 420,
+      "sha256": "25b7cfa039f82ac92990e1789de40988d490db9b613852fb24036b38ff87893c"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/hyphen-data/hyph-bg.hyb",
+      "mode": 420,
+      "sha256": "7593f0395081e3eeb2d8516d10746608afd826cffd4e7e37d53936993d200a13"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/hyphen-data/hyph-bn.hyb",
+      "mode": 420,
+      "sha256": "c2784e33158a807135850f7125a7eaabe472b3cfc7afb82c74f02da69ea250fe"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/hyphen-data/hyph-cs.hyb",
+      "mode": 420,
+      "sha256": "97a4755fe9e653a08969f1933e3db19c712078b227bd5aa6799093abc5a0edc3"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/hyphen-data/hyph-cu.hyb",
+      "mode": 420,
+      "sha256": "2baee19d5024ff87dcf3a1b9d0da1b3ac5a1e506adeead3b96a4de5395d0290e"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/hyphen-data/hyph-cy.hyb",
+      "mode": 420,
+      "sha256": "4d0569fe2f4b41b3164cf610310e1d996fd2c553cc39de6062e50f4e033cc207"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/hyphen-data/hyph-da.hyb",
+      "mode": 420,
+      "sha256": "86fdfc8db62cdaa11f615dad3712da1f4708294e029a4aad0fc285d4ea16c4bd"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/hyphen-data/hyph-de-1901.hyb",
+      "mode": 420,
+      "sha256": "8c5fa4b29519d17593e923bc6a9a284df7a6d07fac42f897110b8fb2e0baeef5"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/hyphen-data/hyph-de-1996.hyb",
+      "mode": 420,
+      "sha256": "d673805547a0228d2f57a5ad551b8760cfcc521f38c49284ed3976e3515bca49"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/hyphen-data/hyph-de-ch-1901.hyb",
+      "mode": 420,
+      "sha256": "8223a912160354e05735522fdb339dc59b353ad5d1e4f4cfa94898dc348e748f"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/hyphen-data/hyph-el.hyb",
+      "mode": 420,
+      "sha256": "76ae3454fb0045adb83094832578aa4749ce4dc694c4edcf85b419c1e2d9bcd3"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/hyphen-data/hyph-en-gb.hyb",
+      "mode": 420,
+      "sha256": "ae4b78009d18e849d87458677151ee3aad1608ad72ec050dfd2421d22e7d031f"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/hyphen-data/hyph-en-us.hyb",
+      "mode": 420,
+      "sha256": "03727cd6f4aa71b203c4c74ca6987ac7d87f13037337ac6f4b6996c2a0dc5f8c"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/hyphen-data/hyph-es.hyb",
+      "mode": 420,
+      "sha256": "137461792537a2e56a6475e81e2b9ad7a2bdabf1f4738fae186dca3022357349"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/hyphen-data/hyph-et.hyb",
+      "mode": 420,
+      "sha256": "10079c66014dd2e6abfef5a018e6553fd5a036afb96bd2a235440a188f88b15e"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/hyphen-data/hyph-eu.hyb",
+      "mode": 420,
+      "sha256": "e2778a4fc7b8f064a32b6a44bc29f10e264d9d6214b8edb8ebd1f5f6d68e2eb2"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/hyphen-data/hyph-fr.hyb",
+      "mode": 420,
+      "sha256": "00bd8b2d398d77575da2bfbbc5ec641aad7f2a87d4a31186ec169e85a27de5b7"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/hyphen-data/hyph-ga.hyb",
+      "mode": 420,
+      "sha256": "1e3043f395bfb2a4c43d0480ba2f168ed622881cc3482359ca6e99821e983be8"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/hyphen-data/hyph-gl.hyb",
+      "mode": 420,
+      "sha256": "89d98eff14e2cf1c2314efdf392339e62d7e786f100202a7377bf7b22095a0c5"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/hyphen-data/hyph-gu.hyb",
+      "mode": 420,
+      "sha256": "af0edb67c2219b803c3eb6c1dee6f2d41a3fe00468a9da8be8ef5056d701abf3"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/hyphen-data/hyph-hi.hyb",
+      "mode": 420,
+      "sha256": "f4df224d459fd111698dd5a13613c5bbf0ed11f04278d60230d028010eac0c42"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/hyphen-data/hyph-hr.hyb",
+      "mode": 420,
+      "sha256": "d5f066a5657f1d7c39d053956df204b7926f40d2fe4f69573af09d909066e26c"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/hyphen-data/hyph-hu.hyb",
+      "mode": 420,
+      "sha256": "8b3a16268cc932b226c17ff405b3cfb6eb38a9511a2043d653dc03729efceac1"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/hyphen-data/hyph-hy.hyb",
+      "mode": 420,
+      "sha256": "9b34dfca85cb27546829f104f137757efb274934c1e9d4991f55ad564962a76a"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/hyphen-data/hyph-it.hyb",
+      "mode": 420,
+      "sha256": "f9c027d7fd44b01cd5e1cdf802e20c63560673098af18bea0930ba9af334e0f7"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/hyphen-data/hyph-ka.hyb",
+      "mode": 420,
+      "sha256": "2472271c7955c67e9fdb86d0cd3c5d88f5e598da4f44b6741284b2bbcb2e4d52"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/hyphen-data/hyph-kn.hyb",
+      "mode": 420,
+      "sha256": "2b999d0a152f804601aa8f38ff0d3a6e5949977bf1daa76fa888acae21526287"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/hyphen-data/hyph-la.hyb",
+      "mode": 420,
+      "sha256": "fd4b6f36135cd3b932e350ec2017dfd89d2e36ac226f54e4c8f2e4bc6db0593d"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/hyphen-data/hyph-lt.hyb",
+      "mode": 420,
+      "sha256": "6fe2da26a96834fb9aecbe586d40f728df0ef676a4f235450054e66841b9e2ca"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/hyphen-data/hyph-lv.hyb",
+      "mode": 420,
+      "sha256": "65962ccb5055e4c693e5ac493d6affdc810ec168eb2942f5705b7f4e464f9993"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/hyphen-data/hyph-ml.hyb",
+      "mode": 420,
+      "sha256": "90572db8f49b01ec6a102732cdf14fc3f07d363cbe0d261103e583043164e888"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/hyphen-data/hyph-mn-cyrl.hyb",
+      "mode": 420,
+      "sha256": "0d2731f16aa2c90faec8e63260358cbccede403faf95e3af8c66bc2db0729ca0"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/hyphen-data/hyph-mr.hyb",
+      "mode": 420,
+      "sha256": "f4df224d459fd111698dd5a13613c5bbf0ed11f04278d60230d028010eac0c42"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/hyphen-data/hyph-mul-ethi.hyb",
+      "mode": 420,
+      "sha256": "f2fac1bd069ffe5cd1112d94cc31137ed38a1b161093ecd74c9c1688428b688b"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/hyphen-data/hyph-nb.hyb",
+      "mode": 420,
+      "sha256": "c2771fbb1bfff7db5e267dc7a4505a9675c6b98cfe7a8f7ae5686d7a5a2b3dd0"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/hyphen-data/hyph-nl.hyb",
+      "mode": 420,
+      "sha256": "5ebde398944b461cf940f0520c5a49c0882b6f36f9ac5cda0538c8c8b44fb7ca"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/hyphen-data/hyph-nn.hyb",
+      "mode": 420,
+      "sha256": "5bcbb58eaf65f13f6d039244d942f37c127344e3a0a2e6c32d08236945132809"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/hyphen-data/hyph-or.hyb",
+      "mode": 420,
+      "sha256": "4e9cd302baffc4ea3e9652327ea24072ebf37b5c4fc0719292bdac10aaad665b"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/hyphen-data/hyph-pa.hyb",
+      "mode": 420,
+      "sha256": "470329d28faa484f945d78ffefb176dcb6f2032c753e25bc014106ad24b2c68a"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/hyphen-data/hyph-pt.hyb",
+      "mode": 420,
+      "sha256": "f6fbf1bcb260cc86256fc494f388f7b27d10865fbf8f61517dee25af4d58d6e8"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/hyphen-data/hyph-ru.hyb",
+      "mode": 420,
+      "sha256": "336ce2048ffd31b7bcaf435e53badfaf0579e405042d49adbc0823f6be5f9614"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/hyphen-data/hyph-sk.hyb",
+      "mode": 420,
+      "sha256": "138c5990961da21993653f54a413ddacb8921d6d70b892b7ca154d6e8ad2028c"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/hyphen-data/hyph-sl.hyb",
+      "mode": 420,
+      "sha256": "ad746c68562603ac3b15e89da03c76e081c08e7d9c8d4c9f64763e53d696c77c"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/hyphen-data/hyph-sq.hyb",
+      "mode": 420,
+      "sha256": "bc29c9401ce952414cbaebc5c8ee1d27c1706c6f77807b5ff713e2124438b3ca"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/hyphen-data/hyph-sv.hyb",
+      "mode": 420,
+      "sha256": "56642aa5a37625ff9d034761d16b034d4ba5be74090cbd825956bbce2775ecd1"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/hyphen-data/hyph-ta.hyb",
+      "mode": 420,
+      "sha256": "40fda94856a86f065de8baa6184ea63dcdb011ee4ca498a7c1fee44c99314c67"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/hyphen-data/hyph-te.hyb",
+      "mode": 420,
+      "sha256": "516fa9654fa3aeaab480d40eaf6ad78fc039086bd8edc144be3d59525edcac29"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/hyphen-data/hyph-tk.hyb",
+      "mode": 420,
+      "sha256": "77fdaed29bd842aaa976ab7ef81b617a15c0a2d1ebd1161c1bf26b79a108b5cd"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/hyphen-data/hyph-uk.hyb",
+      "mode": 420,
+      "sha256": "1c626abe40d43f6d56a01b5b40305d7c7d6481f616eac00a3f3aaaaca8388786"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/hyphen-data/hyph-und-ethi.hyb",
+      "mode": 420,
+      "sha256": "1de83cb787dfaf53fb7e6e8db3aae5008ad24ebdd28be02031306ea9e9f3e285"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/icudtl.dat",
+      "mode": 420,
+      "sha256": "9f48c7f9c7c94d516a14870707e910ab94d75ae640ff6842c4af53276cd26ebe"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/libEGL.so",
+      "mode": 493,
+      "sha256": "288fdc8eb36ac724e48b39d63667fbaafc546e34b45355ea9ce37b00045866ed"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/libGLESv2.so",
+      "mode": 493,
+      "sha256": "c244efa3e368b5b93aff102eeb4ca53b9ab182e3b901cb869eb6a29ded7c2ba7"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/libvk_swiftshader.so",
+      "mode": 493,
+      "sha256": "4d39038dd6d448a3a6b5cf6aefb583d50346fd75ea8879e2563d67844f460dd0"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/libvulkan.so.1",
+      "mode": 493,
+      "sha256": "33742ba1b7f8ae04a4f9e35f66c343e3789d7d431a396cacc66ec79b579eaf51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/af.pak",
+      "mode": 420,
+      "sha256": "86c49c31a45540d0467e70531531e59c61dbb06a0c26a8b458f18a66041c712c"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/af_FEMININE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/af_MASCULINE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/af_NEUTER.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/am.pak",
+      "mode": 420,
+      "sha256": "73e5aaea40f4a9f683b03237d8c9d3fa9a7a0a755fa772a96e0d113e4c0cd2a8"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/am_FEMININE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/am_MASCULINE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/am_NEUTER.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/ar.pak",
+      "mode": 420,
+      "sha256": "fd1e4bcff6a587eba606414fef88b18ad3e72a37467e409d83b67f5a1a3ec5ff"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/ar_FEMININE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/ar_MASCULINE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/ar_NEUTER.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/bg.pak",
+      "mode": 420,
+      "sha256": "a122b4db3d071aceb139a2e5d96331eb22be6ba67a013f6619e1c9eb33fb63d0"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/bg_FEMININE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/bg_MASCULINE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/bg_NEUTER.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/bn.pak",
+      "mode": 420,
+      "sha256": "4503b4186e494263c02b5f9874df8f63dd8b7851d553ea95a603651a1f6fa310"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/bn_FEMININE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/bn_MASCULINE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/bn_NEUTER.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/ca.pak",
+      "mode": 420,
+      "sha256": "3409bdaf8a7b711fd4feb0ff71918f31a5c90b17d5d3bf4d6e9f6e284b924e3c"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/ca_FEMININE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/ca_MASCULINE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/ca_NEUTER.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/cs.pak",
+      "mode": 420,
+      "sha256": "157b9eed74866160df677a10e50594e3413be406709ba66ccf491fc0f1b4d810"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/cs_FEMININE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/cs_MASCULINE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/cs_NEUTER.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/da.pak",
+      "mode": 420,
+      "sha256": "21d5777c14f42930115641248bb50bc824ad72891dfdfc89ccc97d96c801446b"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/da_FEMININE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/da_MASCULINE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/da_NEUTER.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/de.pak",
+      "mode": 420,
+      "sha256": "f1ad62263989ab257efcd822de8230e77ddf74a0b90608b89f920ff7c617c7f0"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/de_FEMININE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/de_MASCULINE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/de_NEUTER.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/el.pak",
+      "mode": 420,
+      "sha256": "a211774c79bde03cd5da94344f177fe167f175d33ed8a208b700fe75cc9bbf30"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/el_FEMININE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/el_MASCULINE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/el_NEUTER.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/en-GB.pak",
+      "mode": 420,
+      "sha256": "6d40a9b8a55b0c26ba715ffe24d145439315a40276b5481aee574bd0f33369f0"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/en-GB_FEMININE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/en-GB_MASCULINE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/en-GB_NEUTER.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/en-US.pak",
+      "mode": 420,
+      "sha256": "760bb7327fe5b6330602fba623258355dcdbd978aa17446af531cccf1b98415d"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/en-US_FEMININE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/en-US_MASCULINE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/en-US_NEUTER.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/es-419.pak",
+      "mode": 420,
+      "sha256": "5845197c94294d94c618412eb93899c2b016c4a2bc528e838cc6d9d9275260ec"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/es-419_FEMININE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/es-419_MASCULINE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/es-419_NEUTER.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/es.pak",
+      "mode": 420,
+      "sha256": "393c541c06b8346388749ccc3193b9090bb299fb7ff8685bd37b6baab28f9eb9"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/es_FEMININE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/es_MASCULINE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/es_NEUTER.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/et.pak",
+      "mode": 420,
+      "sha256": "b17952be85e8e8d560c8f3e1b249e1f1c03abfc00492dda99da5c0a57ba1dc5a"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/et_FEMININE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/et_MASCULINE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/et_NEUTER.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/fa.pak",
+      "mode": 420,
+      "sha256": "8fd8981e0bc7556dca42aab4b058ebf72879ef6ad4f54dbf02f836e699b611da"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/fa_FEMININE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/fa_MASCULINE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/fa_NEUTER.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/fi.pak",
+      "mode": 420,
+      "sha256": "9116e91cf5c885213e67c0a718a2f43e91aa0a2fb24e2272a9211781ca4d5a36"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/fi_FEMININE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/fi_MASCULINE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/fi_NEUTER.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/fil.pak",
+      "mode": 420,
+      "sha256": "39d70d2d5e3190206804478a53d7d77f4f24c35afa0574d3e8cc3b7f42004986"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/fil_FEMININE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/fil_MASCULINE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/fil_NEUTER.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/fr.pak",
+      "mode": 420,
+      "sha256": "d41094d436a27ce93e649dd92d9c805e585980cee5cb8cb41d2379a6a3fa6b35"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/fr_FEMININE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/fr_MASCULINE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/fr_NEUTER.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/gu.pak",
+      "mode": 420,
+      "sha256": "47068555f60ca88a73dd1ee5d56c4dc1b1ad3d94c91137ab35ca585345e5b925"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/gu_FEMININE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/gu_MASCULINE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/gu_NEUTER.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/he.pak",
+      "mode": 420,
+      "sha256": "6ebdbf783b7ded7a72f8d3c02962e0f1a4caec2c1469e1345d951f74ef97afaf"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/he_FEMININE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/he_MASCULINE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/he_NEUTER.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/hi.pak",
+      "mode": 420,
+      "sha256": "75c77e124f178fd80b86f7a0cc95b9a4d6d33fa92a585a75b33e7ea3864b88c3"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/hi_FEMININE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/hi_MASCULINE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/hi_NEUTER.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/hr.pak",
+      "mode": 420,
+      "sha256": "4310cf6f7c6fe458bfc924767c4c6cc0b82898b44005ad3bc8f8af95b282764e"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/hr_FEMININE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/hr_MASCULINE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/hr_NEUTER.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/hu.pak",
+      "mode": 420,
+      "sha256": "eef82a26a1a88acde3f204aaf222dbc9622b900cd3138208986cddf620036f54"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/hu_FEMININE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/hu_MASCULINE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/hu_NEUTER.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/id.pak",
+      "mode": 420,
+      "sha256": "c6d7da67c4002ed45d6d0f96c354ba3b20bc684a47fcad7fb32f0e4bf99175b2"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/id_FEMININE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/id_MASCULINE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/id_NEUTER.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/it.pak",
+      "mode": 420,
+      "sha256": "e7bb7f30832fa5c101e89639e1fb05618b27c992cb3a7b3806076f4f440f183d"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/it_FEMININE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/it_MASCULINE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/it_NEUTER.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/ja.pak",
+      "mode": 420,
+      "sha256": "d7e2624a874a48e5584722ab65355190fe10ba45f02dd7d8f9dd438f3db556b3"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/ja_FEMININE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/ja_MASCULINE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/ja_NEUTER.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/kn.pak",
+      "mode": 420,
+      "sha256": "5c844a5125a75e41bb039001da848d568896fa9fa4bdd7df0bc0750e4bc0ac2e"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/kn_FEMININE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/kn_MASCULINE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/kn_NEUTER.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/ko.pak",
+      "mode": 420,
+      "sha256": "26cdab65c6201b83faa5365d88294b88bdbc11dd083081542b3990b08732e049"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/ko_FEMININE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/ko_MASCULINE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/ko_NEUTER.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/lt.pak",
+      "mode": 420,
+      "sha256": "d23295988610a4c8ed784be39dabd8ccca3a119880ee55f34aade917ca3c2e12"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/lt_FEMININE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/lt_MASCULINE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/lt_NEUTER.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/lv.pak",
+      "mode": 420,
+      "sha256": "898a174e8d77aef8933d8e9fdbe6f4d7dbf669a2e5e75096673d4d4afe936abe"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/lv_FEMININE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/lv_MASCULINE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/lv_NEUTER.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/ml.pak",
+      "mode": 420,
+      "sha256": "25a3cd2de143880e5bdc525baab7c083418eff18911cdd6d41b562dee9c846e5"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/ml_FEMININE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/ml_MASCULINE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/ml_NEUTER.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/mr.pak",
+      "mode": 420,
+      "sha256": "bfccf2bdf26306490f1c83b1270fb275188f0e203658781c9df4dcbacb6258c2"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/mr_FEMININE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/mr_MASCULINE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/mr_NEUTER.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/ms.pak",
+      "mode": 420,
+      "sha256": "0a0db920db1835d3316a9ab8b4a3e10e6fce9ab6f5dd4ae225e0228e60465a5d"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/ms_FEMININE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/ms_MASCULINE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/ms_NEUTER.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/nb.pak",
+      "mode": 420,
+      "sha256": "64013310e89a4f4f7d0356901bdeb797a12b3e8e38ac85918344dc81c6c76c49"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/nb_FEMININE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/nb_MASCULINE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/nb_NEUTER.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/nl.pak",
+      "mode": 420,
+      "sha256": "f21a362e1f5e2f88022d1958a217ff1e57aaf2cbc2b2c7c33ecbea43eaa10ac8"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/nl_FEMININE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/nl_MASCULINE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/nl_NEUTER.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/pl.pak",
+      "mode": 420,
+      "sha256": "ccf34bc84d7e2e27512688d57daadf390e52f0f171301d2ea950c53a4035b7d9"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/pl_FEMININE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/pl_MASCULINE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/pl_NEUTER.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/pt-BR.pak",
+      "mode": 420,
+      "sha256": "5c7c6d2cad41a5cf381f5e336e6a97ad95dea33d31171ea860a1c8397cf9b714"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/pt-BR_FEMININE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/pt-BR_MASCULINE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/pt-BR_NEUTER.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/pt-PT.pak",
+      "mode": 420,
+      "sha256": "48198de615909f27f17d095e939cbfbda044568f6c1f67edf6d6f4fbd06ceec2"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/pt-PT_FEMININE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/pt-PT_MASCULINE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/pt-PT_NEUTER.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/ro.pak",
+      "mode": 420,
+      "sha256": "5000a61ba676c61ba38821ec5e522ed0752fea528068ebf88e93049debcc8587"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/ro_FEMININE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/ro_MASCULINE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/ro_NEUTER.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/ru.pak",
+      "mode": 420,
+      "sha256": "fdeb60888d0e9ff80c09a22ceb561e1091d97bb153d93c6fb6cd2a88c41abaf5"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/ru_FEMININE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/ru_MASCULINE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/ru_NEUTER.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/sk.pak",
+      "mode": 420,
+      "sha256": "3695603300d5d45376cbe792b65f07589bb5471d23fb4286975577763cc29b4a"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/sk_FEMININE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/sk_MASCULINE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/sk_NEUTER.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/sl.pak",
+      "mode": 420,
+      "sha256": "785fccd2f1204726f7dd499ac37c933c316d38a72548111618eeae394ce9fcdf"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/sl_FEMININE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/sl_MASCULINE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/sl_NEUTER.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/sr.pak",
+      "mode": 420,
+      "sha256": "8d5f9d1e25d24a4aedb5b5d99f5c862cd46864ae4d600a134af2048aa973ff16"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/sr_FEMININE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/sr_MASCULINE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/sr_NEUTER.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/sv.pak",
+      "mode": 420,
+      "sha256": "cf1eab952fe2ef704aae889ff64701a82349e72fae146eebe0c36b9c24ec5a94"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/sv_FEMININE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/sv_MASCULINE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/sv_NEUTER.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/sw.pak",
+      "mode": 420,
+      "sha256": "f656e9033bbc1b32a6f6dca4d4149fd81b58e40f5e40b98e542458e8a5cd409d"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/sw_FEMININE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/sw_MASCULINE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/sw_NEUTER.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/ta.pak",
+      "mode": 420,
+      "sha256": "c7c428b2c16cb126df8343d0287d578483f1cb61af19a7236b4276551b9d4fc2"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/ta_FEMININE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/ta_MASCULINE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/ta_NEUTER.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/te.pak",
+      "mode": 420,
+      "sha256": "0b45c5249ca7dda8915f08968ced56edddf9dfeddf5e8883b225d1bc37959021"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/te_FEMININE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/te_MASCULINE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/te_NEUTER.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/th.pak",
+      "mode": 420,
+      "sha256": "718267e5869183b5be36ad32f863add2a78b66783a4642c90d80ac1b3a20210d"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/th_FEMININE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/th_MASCULINE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/th_NEUTER.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/tr.pak",
+      "mode": 420,
+      "sha256": "4bcb8e09463087a62c183514a4e484c2b07aaa66a92c0c841fbed675c1889265"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/tr_FEMININE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/tr_MASCULINE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/tr_NEUTER.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/uk.pak",
+      "mode": 420,
+      "sha256": "7e0247cd93c130bce4fae060882b341139763ec1912d1b819c7deb36dc2a8ad3"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/uk_FEMININE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/uk_MASCULINE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/uk_NEUTER.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/ur.pak",
+      "mode": 420,
+      "sha256": "64b160de06475495fce0d891b3529305a9fb0f9c0aa9b565da56298be6dade12"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/ur_FEMININE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/ur_MASCULINE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/ur_NEUTER.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/vi.pak",
+      "mode": 420,
+      "sha256": "2a484f81ea13444ddc1a6acb4cb4799994301cce7b4520c5139d8e60dd830838"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/vi_FEMININE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/vi_MASCULINE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/vi_NEUTER.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/zh-CN.pak",
+      "mode": 420,
+      "sha256": "e14eba22536c01c2cee471cc071a736220f47dd9d104995c159a07f721d44c92"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/zh-CN_FEMININE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/zh-CN_MASCULINE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/zh-CN_NEUTER.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/zh-TW.pak",
+      "mode": 420,
+      "sha256": "0ea4efea4a225bd2931f5c18c85b30d7bc31271e588d359e49f1aaefb298fcf3"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/zh-TW_FEMININE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/zh-TW_MASCULINE.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/locales/zh-TW_NEUTER.pak",
+      "mode": 420,
+      "sha256": "ca73097bd968b363b7145e86b64f3c595e533808b0763dc8863a27fc363cfa51"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/rpm.deps",
+      "mode": 420,
+      "sha256": "e159e9d987aced7d5af081319967f702ee993b04ad49e1ca893264e9fbead66c"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/v8_context_snapshot.bin",
+      "mode": 420,
+      "sha256": "bdce7e7ff62412315f1069a763606b19d636ebd5fb0a17daf67929ba3e5934f8"
+    },
+    {
+      "archive": "chrome-headless-shell-linux64.zip",
+      "path": "browsers/chromium_headless_shell-1234/chrome-headless-shell-linux64/vk_swiftshader_icd.json",
+      "mode": 420,
+      "sha256": "c9eef28b6b984fec220ef0abfecc40b502d46946706e47bfe97707027cb818bd"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet-3.5.6.data/headers/greenlet.h",
+      "mode": 420,
+      "sha256": "b33e69611490a9e7603add80320c4b65d4e33bea9caff24cbe0884251f48009f"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet-3.5.6.dist-info/METADATA",
+      "mode": 420,
+      "sha256": "b9b4cbbc1f3165e50fbc4696c433fe82b8a151fde65eede28fb6ec5efb3e1fab"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet-3.5.6.dist-info/RECORD",
+      "mode": 420,
+      "sha256": "e312402d4c8f3dc0de200101f313bcb85f6821c65bea73e072ba8fb9c4b6babd"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet-3.5.6.dist-info/WHEEL",
+      "mode": 420,
+      "sha256": "793f79551cab1d3af709f5f2c03ac8aa1f3efd31ccdb063e310192fd85fc2156"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet-3.5.6.dist-info/licenses/LICENSE",
+      "mode": 420,
+      "sha256": "769831d6e5dfaf2c20802faccff1fafb4c2025dd8f6253dfa47fcad59d4d0979"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet-3.5.6.dist-info/licenses/LICENSE.PSF",
+      "mode": 420,
+      "sha256": "e5ff3c23c110e494cd7d736c10fd96d462457bafeca310840db6527298c7d46b"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet-3.5.6.dist-info/top_level.txt",
+      "mode": 420,
+      "sha256": "6129d1b024683bad491a53f9ee8f2228beab74b5835ae8b2283f1e929594b037"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/CObjects.cpp",
+      "mode": 420,
+      "sha256": "770ae1393bbfeb607e03ece2f6cb1df3d1fa019caaf3622b75d7a69f6ab1f6a3"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/PyGreenlet.cpp",
+      "mode": 420,
+      "sha256": "b39958128526967819cccdef275e9bf8607f174902cbc14c480345fd48f0b689"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/PyGreenlet.hpp",
+      "mode": 420,
+      "sha256": "d994253b160da32ed0c03ee6a691683977bf02de7a348b09d1e36c13f8684acc"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/PyGreenletUnswitchable.cpp",
+      "mode": 420,
+      "sha256": "5f1a6a3da40b3976847164d37ca312f11eceb1adf2ce9ec1fd061b173c5cd1c9"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/PyModule.cpp",
+      "mode": 420,
+      "sha256": "64a4fa28d831aa62c2160b9c88dc3208f2fce29410b5321c2d77dbb839d2267d"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/TBrokenGreenlet.cpp",
+      "mode": 420,
+      "sha256": "b26376eae0bb6a101b358892d74aed58f8c27931b88debccf2c880dac8c98978"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/TExceptionState.cpp",
+      "mode": 420,
+      "sha256": "53b0adc3d7c174dada4b4775ef8328416edb37e69edb4f536b426e88aa5ca552"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/TGreenlet.cpp",
+      "mode": 420,
+      "sha256": "3018023703f4c914c56ca84e14025d04eb7e2006f0d15b58e2b5315d4df2a3b3"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/TGreenlet.hpp",
+      "mode": 420,
+      "sha256": "af90fcb5052cbde9e98252c18079d0108dfb956a32ccc92bdd5c228f9e3886f7"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/TGreenletGlobals.cpp",
+      "mode": 420,
+      "sha256": "0268f488e3ff254a9f0df61eaadc3f2b82a535c291d9ca831ae53a03a5bc9c9b"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/TMainGreenlet.cpp",
+      "mode": 420,
+      "sha256": "8211073dd8c09dcd5e31c128f1a834d1f64f47f25e33c6896f2f25fc841ec2d7"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/TPythonState.cpp",
+      "mode": 420,
+      "sha256": "2937f9d3fbd8764df1ee6ad10c9d8dcf3e989035986ddfa78ca6ec6d88384f63"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/TStackState.cpp",
+      "mode": 420,
+      "sha256": "578e3823c263f43850cfef657955bff5db624918da13534c9600c6d365f1abe6"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/TThreadState.hpp",
+      "mode": 420,
+      "sha256": "b46670b15f035afedc674741f1c52e05131762b7471499e26a8f2075fa0c6132"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/TThreadStateCreator.hpp",
+      "mode": 420,
+      "sha256": "588392753d04cba285aa733daa3dc3f79b3dabb91416c4d20601101b76db7c92"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/TThreadStateDestroy.cpp",
+      "mode": 420,
+      "sha256": "b145a3bc9e214fd9db25dea4f492f08c3a8572fd9374568efd7f5de3545b8281"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/TUserGreenlet.cpp",
+      "mode": 420,
+      "sha256": "2447bc77a66eb26d93b1b2161ec46fddb83b0d16d31af5d3d1b5f7757dc3cb2b"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/__init__.py",
+      "mode": 420,
+      "sha256": "0262f8c1fe8973d3c0d6f559826ee915ce5ecf788f3be1fc31e8338ed24a3ad2"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/_greenlet.cpython-314-x86_64-linux-gnu.so",
+      "mode": 493,
+      "sha256": "99ace5937d92d6391fcd563d10d367d3a31ccddb34860fc42bfb2b03731fe0bb"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/greenlet.cpp",
+      "mode": 420,
+      "sha256": "0b2dd6bd8b1073db7a2b78565188f10329a43d6f8a1af132c9b195a2ce0f0282"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/greenlet.h",
+      "mode": 420,
+      "sha256": "b33e69611490a9e7603add80320c4b65d4e33bea9caff24cbe0884251f48009f"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/greenlet_allocator.hpp",
+      "mode": 420,
+      "sha256": "9f6f2bc23efa4554a7ec1e500c0d349cbf0e0637c57a238cd501ab56b1e17ec9"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/greenlet_compiler_compat.hpp",
+      "mode": 420,
+      "sha256": "9d1c692cdf6235b9cb57214379598ec3279e366eac710ace79dd65ec94183023"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/greenlet_cpython_compat.hpp",
+      "mode": 420,
+      "sha256": "328d98a9cbd9b02ed96964135ce2fba327e94a3a3eee7131321bacd0a5f1d935"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/greenlet_exceptions.hpp",
+      "mode": 420,
+      "sha256": "d3a071f350ed55a2536ba46d88c715d78d5bf971efe29a4481522d91b95c2d66"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/greenlet_internal.hpp",
+      "mode": 420,
+      "sha256": "602aa717ab5b8960e5227362679014f511bc882ddd425185afc964fc932d6364"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/greenlet_msvc_compat.hpp",
+      "mode": 420,
+      "sha256": "dc3b2e8817948b84a4648c46242e1e4ae945a9667d661c592e5b3421ed4e4425"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/greenlet_refs.hpp",
+      "mode": 420,
+      "sha256": "3aeb2e4c6c8785c2c4a86a2a570f5502c16f43a301bcefc0806a462a47263d80"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/greenlet_slp_switch.hpp",
+      "mode": 420,
+      "sha256": "4f563ec34d7204196378f8878146960acdd765276d1d2aed2efbe431714350de"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/greenlet_thread_support.hpp",
+      "mode": 420,
+      "sha256": "5d427a9635a37fd398cae3882e2cfc7bfc87bd3ddf6da5221dd8623cd414578b"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/platform/__init__.py",
+      "mode": 420,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/platform/setup_switch_x64_masm.cmd",
+      "mode": 420,
+      "sha256": "6690a5509794d2e8c43d24d63527a93f45b67fd5e2610280f10292a15a2ef045"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/platform/switch_aarch64_gcc.h",
+      "mode": 420,
+      "sha256": "18a0b4c963579db2b65fef97e9a82e442323d9383b8435356649774658c3bc2f"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/platform/switch_alpha_unix.h",
+      "mode": 420,
+      "sha256": "67e4af17c250577a31593f0945b2fd445bb88111713dd27b72f88cf186b2326c"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/platform/switch_amd64_unix.h",
+      "mode": 420,
+      "sha256": "11c485081968744061aa12a3709a98ff90e7fe39fba4aa642653afa7b8055cb2"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/platform/switch_arm32_gcc.h",
+      "mode": 420,
+      "sha256": "6772a41eccdd82aeae53860ddc1c6f28c1b601d0e7a2fc0208daea1966752f2a"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/platform/switch_arm32_ios.h",
+      "mode": 420,
+      "sha256": "9a6e7f47d69707dda1cb1cc547007bd4ceb41fa025bc78eba53adcef63f3de5f"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/platform/switch_arm64_masm.asm",
+      "mode": 420,
+      "sha256": "e24a53b5fcbbadf72bf23d42a492c02b6d44b59a460c025759153af07132e40f"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/platform/switch_arm64_masm.obj",
+      "mode": 420,
+      "sha256": "0e62e7201fe2728107033d676ae7bfa493d366047d12533bf8d9b3b6bfa8f7f5"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/platform/switch_arm64_msvc.h",
+      "mode": 420,
+      "sha256": "46a2b93072e65c8dd0f8543bb66df62969db0cd64a9e425dabc091f3d733eb8d"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/platform/switch_csky_gcc.h",
+      "mode": 420,
+      "sha256": "9038a4ca23e97b03fbd4aa016503bf32e9034d74d70620bbc7e845d3fd832f4c"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/platform/switch_loongarch64_linux.h",
+      "mode": 420,
+      "sha256": "eccf8385ce10f2d45b2422616a50cbc14e92f4cc7c32398dd516d30e022f4133"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/platform/switch_m68k_gcc.h",
+      "mode": 420,
+      "sha256": "5526ba369661bf2caf17e439f024c8592a440e8e052b280ec93cf4d3085cb65c"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/platform/switch_mips_unix.h",
+      "mode": 420,
+      "sha256": "0ec6cd2e1dcd75edd68672b977035a56ef6beb48805a80b211e9b1c0104e1c12"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/platform/switch_ppc64_aix.h",
+      "mode": 420,
+      "sha256": "fc12f48b246bdd903988f96bdee93d489e6c35158660bad7719e73f8213d6a71"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/platform/switch_ppc64_linux.h",
+      "mode": 420,
+      "sha256": "d2bae24f95f2c4f6f41aab124a7fdb3fd890b278ec3db066bb4caaa398284b24"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/platform/switch_ppc_aix.h",
+      "mode": 420,
+      "sha256": "a47038b251235053f72774989b54c094d3e181bd86fcf02d6b1e5c3bc0447b50"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/platform/switch_ppc_linux.h",
+      "mode": 420,
+      "sha256": "630ae5294cf1957ba228c42aafa305015d5b3f35a79af93a5f502a2591293965"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/platform/switch_ppc_macosx.h",
+      "mode": 420,
+      "sha256": "67a28dfee7749fa9c2de5b49acdcf6aadbc447abe7440551347f667480e93316"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/platform/switch_ppc_unix.h",
+      "mode": 420,
+      "sha256": "f991bb31248f100e4de2a3bd3d00a1b72109f859baa889e1c999bf6411d3b4c8"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/platform/switch_riscv_unix.h",
+      "mode": 420,
+      "sha256": "eb4e95e800837fbf45cff58622d9e481b8c8274a4683fb0798fc83c5060a2b9f"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/platform/switch_s390_unix.h",
+      "mode": 420,
+      "sha256": "451946bbde7bc9b9aaf79a8d358e10c3599c6a84f77819d6e4a6d5c2ee3c297f"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/platform/switch_sh_gcc.h",
+      "mode": 420,
+      "sha256": "99c449053bbed9405fe2466d5fad35aa87f0b83bb2f98fa19f126dadc681edda"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/platform/switch_sparc_sun_gcc.h",
+      "mode": 420,
+      "sha256": "c598ac87d1ac3070627a751b50cb17d7e659f9ab3b86cdfab15858204ddec3c6"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/platform/switch_x32_unix.h",
+      "mode": 420,
+      "sha256": "9ccf7c3cab734d673595c33b4d1314649cec915751d42ebd53552a651597d061"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/platform/switch_x64_masm.asm",
+      "mode": 420,
+      "sha256": "9eeea7dac5b25ee5dfa4fc78d1df5898b7c75d4735b0781e4ef5f5914ceebc43"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/platform/switch_x64_masm.obj",
+      "mode": 420,
+      "sha256": "18db5337161da3b89d15462c42ffa6ad75a0c93e4427ddfef6af7494deacbed4"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/platform/switch_x64_msvc.h",
+      "mode": 420,
+      "sha256": "2c879ab322a8fef1f3b2974cccc1dba2c461ac17ca23806440e878a9c4c7c89c"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/platform/switch_x86_msvc.h",
+      "mode": 420,
+      "sha256": "4ed18ec229db15f9e7e9c97130d902cfc8ba3a6801ea4551ad2868179893f6da"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/platform/switch_x86_unix.h",
+      "mode": 420,
+      "sha256": "569956f47d051747191f0d4384974852ce6ae982d2e1cc1bda76308c5f37475b"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/slp_platformselect.h",
+      "mode": 420,
+      "sha256": "8536f718575c3d46094eebb5318f778ececc6446b1d7f7b913e81f9698b44732"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/tests/__init__.py",
+      "mode": 420,
+      "sha256": "12d4ed41fa510dd7b4321b1d00ce429bb2d821f4bf1ca508170aae887e10eda7"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/tests/_test_extension.c",
+      "mode": 420,
+      "sha256": "908bd1862a5c4018e6e038bf887f9b0a08b4e48ccf1bac16d313904d462aaea2"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/tests/_test_extension.cpython-314-x86_64-linux-gnu.so",
+      "mode": 493,
+      "sha256": "8def394453c8eabf8168c3021140003ffdee1a2b4559b2692acd1b339f47e608"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/tests/_test_extension_cpp.cpp",
+      "mode": 420,
+      "sha256": "3f6aad95dcde38b4d575feca4ba8a5df72ac3bd9a0da450ed279986d7bd515a1"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/tests/_test_extension_cpp.cpython-314-x86_64-linux-gnu.so",
+      "mode": 493,
+      "sha256": "bd1f2f7c8d35fa4088d3c5a1de7f66b95b691b4d521a1bc310078d0de2226291"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/tests/fail_c_stack_refs_suspended_gc.py",
+      "mode": 420,
+      "sha256": "f4a32967669325cb09d9dc82434e2c6c2dd4c50d12ef6f8cd59bfdb2d9863ac4"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/tests/fail_clearing_run_switches.py",
+      "mode": 420,
+      "sha256": "a38df7a00fe7502b4e3da30419cf1512164829aef58a65475c5c3b4ec5da3fc3"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/tests/fail_cpp_exception.py",
+      "mode": 420,
+      "sha256": "a3f65b8a95a292893c06373ebe3890bdc6f91478769d55be31c18a30b70cce1d"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/tests/fail_initialstub_already_started.py",
+      "mode": 420,
+      "sha256": "b7110d9f9232cc6c76a7e5d1d5707ba97982f095ffe26283100f246015d440a7"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/tests/fail_issue_515_freethread_gc.py",
+      "mode": 420,
+      "sha256": "e645b1181cd5cf8ec76da1a07df14c456fc4762b96e364a91eeb72c8a0dac053"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/tests/fail_slp_switch.py",
+      "mode": 420,
+      "sha256": "ac90597197d3591dded84450b4f02e77a60a4a1883b0ff383e6c0e25ba787b2d"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/tests/fail_switch_critical_section.py",
+      "mode": 420,
+      "sha256": "7844efee221fd2798d9be63977416aaaa3b75f6107e6b33f51af3496c9230b3b"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/tests/fail_switch_three_greenlets.py",
+      "mode": 420,
+      "sha256": "cd28ad57bae43676a81d857300618b9f1cfec8fb68857249cda13c7a11434343"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/tests/fail_switch_three_greenlets2.py",
+      "mode": 420,
+      "sha256": "14f25e9ec9f6109c68ae8a65d372524d53f79203f7de4d3887a683596a33ace9"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/tests/fail_switch_two_greenlets.py",
+      "mode": 420,
+      "sha256": "d42688f2cdf9d3855b6c5d6f8f5b8162ecbecf10475731cf2007752c873c38d8"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/tests/leakcheck.py",
+      "mode": 420,
+      "sha256": "b73e0fd9120f23a085c0416af164b2c04fd283fe0cd03415618257f01b23e93d"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/tests/test_contextvars.py",
+      "mode": 420,
+      "sha256": "6cc5af745dbabb16b03ccda14afb8fb1c76f4403f0404de000ceaacea12d6606"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/tests/test_cpp.py",
+      "mode": 420,
+      "sha256": "438b08c3866b7a79e9ab440c685a95f22e5b5548e1ebc43aef08c91afe694f90"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/tests/test_extension_interface.py",
+      "mode": 420,
+      "sha256": "53eea92aea10adc24421be31b413f4b8b87e462c700a787e5ebcabc005df0285"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/tests/test_gc.py",
+      "mode": 420,
+      "sha256": "6f9940e2e84fc9f3b863de446fa2caaa222fd97d13a833c6a0258d5d59e1ffe5"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/tests/test_generator.py",
+      "mode": 420,
+      "sha256": "b4e3578937fdf151a6df8ee8d5bfbcd7475a3e2c1d95ae5c6e9160e902354758"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/tests/test_generator_nested.py",
+      "mode": 420,
+      "sha256": "eefe07398adfd5764fdfd764e4850cb9b759f32737ca7c1972a8fd1942723120"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/tests/test_greenlet.py",
+      "mode": 420,
+      "sha256": "d9611fdb0d98af60af5cccb4258cb05644e56861de0b4bdf63a77fb477d44d99"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/tests/test_greenlet_trash.py",
+      "mode": 420,
+      "sha256": "33de3399e981002150d46f657eeaabd9d099319d5801009a815b889f73bf4ee2"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/tests/test_interpreter_shutdown.py",
+      "mode": 420,
+      "sha256": "1542efa9c7a4c237409f7721eb5802ca3dab4ecbf1c3444ee05592321b093739"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/tests/test_leaks.py",
+      "mode": 420,
+      "sha256": "e0bff14e659129addf602f5bc593b245609bb73d6810c863a6acaef8f4f9ac94"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/tests/test_stack_saved.py",
+      "mode": 420,
+      "sha256": "7b2cea358d95086b86971853fc89fa4ef67a3a46f40171595720449cad630f00"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/tests/test_throw.py",
+      "mode": 420,
+      "sha256": "bb64d0fd6bef09de8de89757588c5511c5e42aee5f7a90e5cfd764b58766b678"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/tests/test_tracing.py",
+      "mode": 420,
+      "sha256": "370538678cfb62dd9e92fec607cf9d54cdda27764cc75bada9ba6fffe294e41f"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/tests/test_version.py",
+      "mode": 420,
+      "sha256": "f25938f71d706afd51586a50939300f22fd93fe3343a1a475d47edbaa54def67"
+    },
+    {
+      "archive": "greenlet-3.5.6-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "path": "packages/greenlet/tests/test_weakref.py",
+      "mode": 420,
+      "sha256": "17c336ddbb4417cedb21ba69b4b341391a2c6d0a8d64689878a32a6235abb1a9"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright-1.62.0.dist-info/METADATA",
+      "mode": 420,
+      "sha256": "a1443e21066f73be70ae0f5c21f6c61a830776104052e281ef5559475377071e"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright-1.62.0.dist-info/RECORD",
+      "mode": 420,
+      "sha256": "077b74c2e98d2aed15a79af2f73e92780138e3bf0577675980766f0ca65276fc"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright-1.62.0.dist-info/WHEEL",
+      "mode": 420,
+      "sha256": "69e6228a0d35958183cc1812f07c565ce837b95eb51bd8a33acba9fa4f68d6c9"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright-1.62.0.dist-info/entry_points.txt",
+      "mode": 420,
+      "sha256": "1be952e6d9d0c36d4f1dc5ca6d9146cbcd657338a775720351e8c879f1fc5686"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright-1.62.0.dist-info/licenses/LICENSE",
+      "mode": 420,
+      "sha256": "7fab1461b41970ff376f1c9303a637076bfaaeb71cd12dd3a1c44aaf59a1a2b9"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright-1.62.0.dist-info/top_level.txt",
+      "mode": 420,
+      "sha256": "a188b3e7e65be32db700d668b768b794cb0af81022c17a93950e21cad2c962e1"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/__init__.py",
+      "mode": 420,
+      "sha256": "06c3acdadd13e2813fcb95ad91d53ee3885c2b5f473beccc45a579d9ceead70b"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/__main__.py",
+      "mode": 420,
+      "sha256": "f8d65489384929eb763a34c14e3cec32cacd2f92fcb30059343e0f0b9b56ddc7"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/_impl/__init__.py",
+      "mode": 420,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/_impl/__pyinstaller/__init__.py",
+      "mode": 420,
+      "sha256": "5a8c0cfeb2d84ed4287afdec24ffcec60d1ed827b92afdfbd82b2351ffae1c15"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/_impl/__pyinstaller/hook-playwright.async_api.py",
+      "mode": 420,
+      "sha256": "d4a8c45554b3ba55e8102f03f576bab6ea4abfb70cdc60095471d504e34a1014"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/_impl/__pyinstaller/hook-playwright.sync_api.py",
+      "mode": 420,
+      "sha256": "d4a8c45554b3ba55e8102f03f576bab6ea4abfb70cdc60095471d504e34a1014"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/_impl/_api_structures.py",
+      "mode": 420,
+      "sha256": "7117217bc28b93311e0ded2232935bbb3e71cd36a69ace95faa5b5f019b6186d"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/_impl/_artifact.py",
+      "mode": 420,
+      "sha256": "3596db711366248a193c6a0f1be8547034987b7274c949d2ccbe3c6d3198ac71"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/_impl/_assertions.py",
+      "mode": 420,
+      "sha256": "c8063d4bb88121be4d73359b768b6737a439a4276ecd7cc992d8012a0c85b07e"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/_impl/_async_base.py",
+      "mode": 420,
+      "sha256": "11d3ac217e1c6df2bba4da15e2a58ad4e6845b51ab983e7701c3592d22b941f7"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/_impl/_browser.py",
+      "mode": 420,
+      "sha256": "5d087246d6a98943623a8d0bc848b27afb16cf6fb1e9ed11fb95ffd0296f2014"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/_impl/_browser_context.py",
+      "mode": 420,
+      "sha256": "90fae9b60f8bca3c5b90e20c075119bc43cd3a560f296eee7b1ee847b63c0eba"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/_impl/_browser_type.py",
+      "mode": 420,
+      "sha256": "e298cbc8cdb2f4343d225ef4657dbc7a6aed6053b37522cef31d9b473669dfd7"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/_impl/_cdp_session.py",
+      "mode": 420,
+      "sha256": "bf4e67bd5790e1c59bfbafd0600967c23c762d06ca6d0419f8921bbb7c32f4e9"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/_impl/_clock.py",
+      "mode": 420,
+      "sha256": "49c61ec40edfa7eddc264c6f4610515431fff376f303276a3db37a3a23e2fe40"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/_impl/_connection.py",
+      "mode": 420,
+      "sha256": "1e323ddddbc6fe2c5739760059b6cd5d7cc7b1456547ec8ce44023e4774a9d6e"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/_impl/_console_message.py",
+      "mode": 420,
+      "sha256": "d21d639fe1b7c129ba3a991c2076d1ed35b1d9b9a9142f908a3341245ebd81db"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/_impl/_credentials.py",
+      "mode": 420,
+      "sha256": "df6d9224a19c5cfaf0ba30b31d6a79179e265ef61cdeeacee1071a5d9ce7e514"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/_impl/_debugger.py",
+      "mode": 420,
+      "sha256": "19584aa1e61a689600167922c00f199522845567c6bc707d88559d25ce4ef648"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/_impl/_dialog.py",
+      "mode": 420,
+      "sha256": "1ae8bf9d12b694a4c737d6ee0ffef3ccee139efec47ffb7e22f0ee253fa148aa"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/_impl/_disposable.py",
+      "mode": 420,
+      "sha256": "9796cf3d9fc674fe1f662d5040b51afdf63baf937c2501f14a482910faeae982"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/_impl/_download.py",
+      "mode": 420,
+      "sha256": "064d6807d82b5dcd8094a2f1b910c1d336363bf135200ee194fef1ec3ba75e04"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/_impl/_driver.py",
+      "mode": 420,
+      "sha256": "9a15469de4b0e15773169d32df12a2a694298a8b03ee68655c504532a27d4eaa"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/_impl/_element_handle.py",
+      "mode": 420,
+      "sha256": "c5761618b1f08d9c0d6c3e104f97bef0cc72f72114c2ad90efe0b9c2843f2b00"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/_impl/_errors.py",
+      "mode": 420,
+      "sha256": "49407bd6164ab563f82b2bf37863a265555071544dcabedbf7beba8be1b618cd"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/_impl/_event_context_manager.py",
+      "mode": 420,
+      "sha256": "55ea0fab5a17acbb3f6f797610cf20a77efcbc7b62e8c19bac53a138f39c7127"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/_impl/_fetch.py",
+      "mode": 420,
+      "sha256": "7777165c01533a2c721938f68a0fb4496a7fc7b282777acc7ca75494dd2414e4"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/_impl/_file_chooser.py",
+      "mode": 420,
+      "sha256": "b51fd516285582608c8551812fb490ab8ea269528b2ba2557aeff0dec8c332a0"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/_impl/_form_data.py",
+      "mode": 420,
+      "sha256": "a9f8b8c6ba2509de30b84e9062338e31114de64de35bd204b24f3a7e429a0a0c"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/_impl/_frame.py",
+      "mode": 420,
+      "sha256": "194bfc8b899e53633efe1e1f6b9f1d0be9c33428394e904810edcbfae3c70180"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/_impl/_glob.py",
+      "mode": 420,
+      "sha256": "af927c1cc1a33e12094224ca96158964ce2c7ad9f4b4de3ac60e16e0baf9f887"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/_impl/_greenlets.py",
+      "mode": 420,
+      "sha256": "27456c0ecfc181a04a6a1245e0f72549129e3af0b611e60607cb5d29f4fe2634"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/_impl/_har_router.py",
+      "mode": 420,
+      "sha256": "d970f6118cd53461d44432ef6796521dd902134d2a17329a0f8edf99948e7e7e"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/_impl/_helper.py",
+      "mode": 420,
+      "sha256": "b6a448ddd5f0fbab04872932cdb5d88b35cfa031440fc3a372b29aa1328a7ed9"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/_impl/_impl_to_api_mapping.py",
+      "mode": 420,
+      "sha256": "0fbe7a5abb606bbe519b0be953a43411163bd402f748c99cf5b3f289f1355a91"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/_impl/_input.py",
+      "mode": 420,
+      "sha256": "00462564d19a5b9c46ae6e5fe81bdf0c9557d7de16202dedf20b0751839c2475"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/_impl/_js_handle.py",
+      "mode": 420,
+      "sha256": "2db455b97af07dbf007e114ee3f546139ee09ab2f7a1d6b15293cdfb61792d79"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/_impl/_json_pipe.py",
+      "mode": 420,
+      "sha256": "d6839b40db3ced87646e72c8e55c508226b11350ca4bfb9cbffc4ec1ef826469"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/_impl/_local_utils.py",
+      "mode": 420,
+      "sha256": "684167aa077aaa9f404bb892cbc4a792ae0e220aa7d57a4daf168c0ebbe831c7"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/_impl/_locator.py",
+      "mode": 420,
+      "sha256": "ffac4718e1a33a29d1dad723016f8e8d697e558d1e1621481d697eb805357636"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/_impl/_map.py",
+      "mode": 420,
+      "sha256": "606086b53edc29605a5ff0b22147dfc640e38c65089df790063aed9cb89bfaa7"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/_impl/_network.py",
+      "mode": 420,
+      "sha256": "53cd3d2c33ef24d77dce78c6e3d1b7da93177664378048251c3ca0f7c5b4b842"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/_impl/_object_factory.py",
+      "mode": 420,
+      "sha256": "577db2ad75ed58873b078c3a85bb8c9c6e347137140232e1c2d79b416347e513"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/_impl/_page.py",
+      "mode": 420,
+      "sha256": "feeda28531446eb533b282e321103c0c6098cece59254df56b10260ec646f00c"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/_impl/_path_utils.py",
+      "mode": 420,
+      "sha256": "2c0c34e8c14e04d350044e5ecca4d804b4c5f9191a94c450f58e6a3f9d8bcd1c"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/_impl/_playwright.py",
+      "mode": 420,
+      "sha256": "9656f14fc1d521b1cb54925599646d5aa00721b164b6b263256727712370c825"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/_impl/_screencast.py",
+      "mode": 420,
+      "sha256": "96e3ac3025da420432545284f111d7c5657b50d9643fe56c90f1212a644d3839"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/_impl/_selectors.py",
+      "mode": 420,
+      "sha256": "b57b4cc6cdbf574ee51313f8d997aee1463ac912643a0051f51d5f6e263f05b6"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/_impl/_set_input_files_helpers.py",
+      "mode": 420,
+      "sha256": "a1ce8e5a4103719e6a9cf569a9192e5f48dfdf91199cf572d02a7715d0d471e0"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/_impl/_str_utils.py",
+      "mode": 420,
+      "sha256": "0ff1b72ae6d0dfefc92939fca4cc0c2dcb7efe4fd8e520c72c630a6bd94b0fe3"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/_impl/_stream.py",
+      "mode": 420,
+      "sha256": "8a016483e4d62ff5a64b4454a6e67ec5610b385cb16c5e849819bd30149a9df2"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/_impl/_sync_base.py",
+      "mode": 420,
+      "sha256": "f9924a820f7e74ddd71514598142363f3484c364178935eefbe80f9db8998997"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/_impl/_tracing.py",
+      "mode": 420,
+      "sha256": "56032548925480e061465f739a2c26252ad71aae00b3d54674d18780af48ebb5"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/_impl/_transport.py",
+      "mode": 420,
+      "sha256": "edac83a94c76c0f7cda78b58beaed30432fd43f611bb65480e52e160da54425b"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/_impl/_video.py",
+      "mode": 420,
+      "sha256": "63297dd16e3a143ca5ea93da3d23bcb859123e6e7baba779a838d6e4ccd1f36b"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/_impl/_waiter.py",
+      "mode": 420,
+      "sha256": "a3666070cfb04dce7306eefc6a9aaef9253e3c06087becfb931f16824cce2023"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/_impl/_web_error.py",
+      "mode": 420,
+      "sha256": "55df8219be4192cfa3fd3d9a8d330561a5473da48bd0505a9a515f7c2c1034fa"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/_impl/_web_storage.py",
+      "mode": 420,
+      "sha256": "23ac268226374c4092e3a1079cd110420be3079ba8d1b08c648551ec55f6f6f0"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/_impl/_writable_stream.py",
+      "mode": 420,
+      "sha256": "25fea9a4f7725300fe78d096c59843af97a3a13175359fc61862bdf7d79070bf"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/_repo_version.py",
+      "mode": 420,
+      "sha256": "56a798b989bcda013025a4739a0a473f01febc4da6a458518b47f110492efef3"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/async_api/__init__.py",
+      "mode": 420,
+      "sha256": "941e8f56867f513330ed55fea08979a370f98b22a064ea59394c1cf6b7e52f6e"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/async_api/_context_manager.py",
+      "mode": 420,
+      "sha256": "4d6591f906bd9a19a8391c805559ea8a75fa457e37a31c6bac652577f43a00fa"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/async_api/_generated.py",
+      "mode": 420,
+      "sha256": "ef23a469d7054e5cbd4b72285ec4e49731cd2ef398535945d192a417cea2c5c2"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/LICENSE",
+      "mode": 420,
+      "sha256": "148eacf7863ef4329224a29398623077200a27194aa075569faf4a0a85566ca5"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/README.md",
+      "mode": 420,
+      "sha256": "944105984c9d52512719e08b4ab39e6dd4366df251e287235e2e5b1b35c95535"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/node",
+      "mode": 493,
+      "sha256": "f3432a45b03b2da0d270095fdd8813dc34cbea73f5fc8b18c7a384b7cf9b333a"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/LICENSE",
+      "mode": 420,
+      "sha256": "45873d00a0dd243596deb4aa23b2493b3d1f0671921bf2538ea431d7380220eb"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/NOTICE",
+      "mode": 420,
+      "sha256": "6d602191187b35b9b01d2cffa01c8469c2c8d9de8a96f1bf868e0f264f51c81d"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/README.md",
+      "mode": 420,
+      "sha256": "d16ff7f8e38fa1fc954f695ad551cdc118d9c9bdd5f3d83203901f4c317d7d7e"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/ThirdPartyNotices.txt",
+      "mode": 420,
+      "sha256": "a549d329bad8806fe279f0ecae0fc0270dec7e7c2dc8ec10f90e394f7c32b144"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/bin/install_media_pack.ps1",
+      "mode": 420,
+      "sha256": "bc20f049badf021e3a53bdb4156603caa5ef482c9a9a251f927605e676a44171"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/bin/install_webkit_wsl.ps1",
+      "mode": 420,
+      "sha256": "bc61beda37a808eef27d39ce684baa792f6d17737a25a432b1a84d3b591ab815"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/bin/reinstall_chrome_beta_linux.sh",
+      "mode": 493,
+      "sha256": "dc8c22b9dde76583cece2857575b88094299615f3136a3c598149710c45dee3a"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/bin/reinstall_chrome_beta_mac.sh",
+      "mode": 493,
+      "sha256": "a92eaeb4ebcf5633a4e9c981481e14c80764fc81b6fcbc0565398e50ff319433"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/bin/reinstall_chrome_beta_win.ps1",
+      "mode": 420,
+      "sha256": "b6d9e44742feafb98d5edc56fa20042949973cf30d141a1c5b4fb384096967c5"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/bin/reinstall_chrome_stable_linux.sh",
+      "mode": 493,
+      "sha256": "dc72ab3567a4ce43bd8353d4ecf41f1d9c03e870169367cd3ed9043aabf67dd1"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/bin/reinstall_chrome_stable_mac.sh",
+      "mode": 493,
+      "sha256": "bb43a96c192a6cc81524ade0264686fff7809c019a89f7db0a9849635879c3be"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/bin/reinstall_chrome_stable_win.ps1",
+      "mode": 420,
+      "sha256": "3d96c4e2f4ebbb3fad44cf3ba58d9cf90af1c9fb3073e3b27d45a74cf005515b"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/bin/reinstall_msedge_beta_linux.sh",
+      "mode": 493,
+      "sha256": "10b26f35dbc2000b94edf1172d803a29c5873a4eb8d523afbc687997b642767e"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/bin/reinstall_msedge_beta_mac.sh",
+      "mode": 493,
+      "sha256": "0036d738bc90d686100d81f328ba0003bf07863f5500b792c8da391d149750fa"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/bin/reinstall_msedge_beta_win.ps1",
+      "mode": 420,
+      "sha256": "b173c378a59f0cc38033cee702de1f44f09276c9b2270d1a650ebe66ee312433"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/bin/reinstall_msedge_dev_linux.sh",
+      "mode": 493,
+      "sha256": "00e4947e7a4f8339c6db09c87976d808583c07f9179e4aa7694d88614b82fe95"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/bin/reinstall_msedge_dev_mac.sh",
+      "mode": 493,
+      "sha256": "6f899e3b311f742c24ca37ff9e32298e8290514ffc14bf588cc51556a29da4c0"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/bin/reinstall_msedge_dev_win.ps1",
+      "mode": 420,
+      "sha256": "46f7f98c81cb0abe687d7f4a5afea9b897a38d2a6dd6f6662fbd847f7a22bd51"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/bin/reinstall_msedge_stable_linux.sh",
+      "mode": 493,
+      "sha256": "ec0a31a5f09c565e108473a1850895a4458ab00c713ac1de3aa2001912e4668f"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/bin/reinstall_msedge_stable_mac.sh",
+      "mode": 493,
+      "sha256": "3af1e893527ff2257aa2dbc3b259a053b92f45c3eadb13e38eba46e87902655d"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/bin/reinstall_msedge_stable_win.ps1",
+      "mode": 420,
+      "sha256": "40bb5fcbfcebbbe2ce43c6e736e7c5deefc5be03b6e9c6914423c06ec1f591be"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/browsers.json",
+      "mode": 420,
+      "sha256": "f306eed529599b1eaf2f8a85db9de2b23e1a3fe36c2b66434b7c9434fb627a99"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/cli.js",
+      "mode": 493,
+      "sha256": "f1c4075aef116c766092250d7f37b3249a7cee6465d953207fc38c8f6145becd"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/index.d.ts",
+      "mode": 420,
+      "sha256": "7a8ec10b0834eb7183e4bfcd929838ac77583828e343211bb73676d1e47f6f01"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/index.js",
+      "mode": 420,
+      "sha256": "a58fb2cec4293e7dcf73c58a179898a4f3986666451a19da4e731fa3af63265b"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/index.mjs",
+      "mode": 420,
+      "sha256": "3d36e2132d3c8b62397d23f0bb4177336aaee503203ae2a2c90fbeb5bf3317dd"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/bootstrap.js",
+      "mode": 420,
+      "sha256": "4637f4dbfef9cfc01baeb5f5d2cb63fa0901522c96915ea2227290558d27123e"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/coreBundle.js",
+      "mode": 420,
+      "sha256": "3258d1cf334c6afc95f22aa9c292436cb976b391e0437f1359c83b84f0cb9d66"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/entry/cliDaemon.js",
+      "mode": 420,
+      "sha256": "062f256fb29a7bf91793a014b9c3f1f9cf2dc6b12e40a8a2ebba88a630ae16a0"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/entry/dashboardApp.js",
+      "mode": 420,
+      "sha256": "209962c6eaeef11629f226d6a2ab33ec7a2480754242b6e19590a9e6eb71d126"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/entry/mcp.js",
+      "mode": 420,
+      "sha256": "cc87dc0020cb41caebbf04f50e42bc7835b033a6d80e9c3f0a3d0b3dbdf341c7"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/entry/oopBrowserDownload.js",
+      "mode": 420,
+      "sha256": "87567cdbd67dd2f50bb232d47d3784701ece7c81e39c0287bb7d1b466b68cf06"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/package.js",
+      "mode": 420,
+      "sha256": "9f938e1d44a0dd231b1660ca62f7dae964859b79cbdc370b8542c5d375ca3c05"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/server/chromium/appIcon.png",
+      "mode": 420,
+      "sha256": "6ba994f05c5cf18e22d9b6bef9898fbdec6ad4d4d77f5187d0609cb42d72d01e"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/server/electron/loader.js",
+      "mode": 420,
+      "sha256": "8f4f2c20933e7bef2bbed9a1b455278ad1461aa919b0386f360aee5b2580149d"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/serverRegistry.js",
+      "mode": 420,
+      "sha256": "e9db9d4eaa8c3690f700ea3047af7b0b6e0b16937a969589678c51db92272ae9"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/serverRegistry.js.LICENSE",
+      "mode": 420,
+      "sha256": "5cf540fe55a2ba9bcf0eb76e739b454faa8581e2f1a0f777602ef0855534302e"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/tools/cli-client/channelSessions.js",
+      "mode": 420,
+      "sha256": "6b9c613e87340f48ad7182addd7495a8ff3fbe55feb1bbd0ce04f59f1552e126"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/tools/cli-client/cli.js",
+      "mode": 420,
+      "sha256": "dfde8e9dfde30c4b3914eb25ba1c5a8524ec64651d866171d75cd7b41a827180"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/tools/cli-client/help.json",
+      "mode": 420,
+      "sha256": "d63f1c7e006b1bdfbe656e6bea2b4dca9e1b6c17f8c806fdaca656fef71d234d"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/tools/cli-client/minimist.js",
+      "mode": 420,
+      "sha256": "1d200627373a367e0097f1abeaaa4d67cde2c33f2e5efca5cb55222c7667adc3"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/tools/cli-client/output.js",
+      "mode": 420,
+      "sha256": "2eace914547a487b2aa1dc34af787fe92168f0b7b3dde24f2b127e817cc9b2b4"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/tools/cli-client/program.js",
+      "mode": 420,
+      "sha256": "4a3ece6f75a707e6af71c1dde8650080e7819421594f251b9397e2e45e89cbb8"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/tools/cli-client/registry.js",
+      "mode": 420,
+      "sha256": "c11d278e05542808ba37bdb032018eccf9dc78377f8025bd74fa906ae009ca30"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/tools/cli-client/session.js",
+      "mode": 420,
+      "sha256": "716e87fc77251129adf8c66374cccc6788f76a02b4b33692c7e63a01a659cb5c"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/tools/dashboard/appIcon.png",
+      "mode": 420,
+      "sha256": "38037bcf18c7f9b950da2e1a2d8800d38fb27637ccda293d38368a3704b67f18"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/tools/skills/playwright-cli/SKILL.md",
+      "mode": 420,
+      "sha256": "29c0b669a524d42b51934d7db9144c1c07a566d0549ae6fb6ccd810e5a3cf61b"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/tools/skills/playwright-cli/references/element-attributes.md",
+      "mode": 420,
+      "sha256": "bf19aa4671e0a50a0fefa9c790f39124e803060eefe395042b723c29fcb7faa2"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/tools/skills/playwright-cli/references/playwright-tests.md",
+      "mode": 420,
+      "sha256": "c5b0719fef2cfdff50bd744051b2f9afc119775db4b48e9b2882c1cf3886797c"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/tools/skills/playwright-cli/references/request-mocking.md",
+      "mode": 420,
+      "sha256": "54e801c9663fc2b6d68ceb058cb1c360724c2499f42acc7852a68e83e5b5f37c"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/tools/skills/playwright-cli/references/running-code.md",
+      "mode": 420,
+      "sha256": "d95c539a5990b71d02d8bdf1d9414df16191eb6cff95b0063820518b7a13dcb2"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/tools/skills/playwright-cli/references/session-management.md",
+      "mode": 420,
+      "sha256": "cd3e261b8763bf952f1e371b876cb78d054379afec85482f9250633e1b7e6c44"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/tools/skills/playwright-cli/references/storage-state.md",
+      "mode": 420,
+      "sha256": "9ac47f9ae4a1aedcd2077f8ac9ab1ba6bee1962cb83ff51adcd36fb6d83b5ec6"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/tools/skills/playwright-cli/references/test-generation.md",
+      "mode": 420,
+      "sha256": "12f54cfa718d9e559bad918120a4ca4f11c933167713d1b9c5f99872eddaf749"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/tools/skills/playwright-cli/references/tracing.md",
+      "mode": 420,
+      "sha256": "792e0ac7705e56ac48df84c0f5400221ce86107897c671590a64a4ea6a82508e"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/tools/skills/playwright-cli/references/video-recording.md",
+      "mode": 420,
+      "sha256": "8555ab5400df0d90e66318aacc0a8a4418fbf872e7463824d55d5c41615abd83"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/tools/skills/playwright-component-testing/SKILL.md",
+      "mode": 420,
+      "sha256": "77bc6f8d1de57ac8f8996ae860c1cfc446f18f48e78cc643b43389e5a97d5c66"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/tools/skills/playwright-component-testing/references/gallery-spec.md",
+      "mode": 420,
+      "sha256": "0ca25dde6112eb379f56eb618585b64dc2dfd13c2f7f956ac7eabbd76a68912b"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/tools/skills/playwright-component-testing/references/migration.md",
+      "mode": 420,
+      "sha256": "0afda2e933235ad5c538c914e75c2469c160cd3be7650bd4ec86bef9efae8d63"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/tools/skills/playwright-component-testing/references/react.md",
+      "mode": 420,
+      "sha256": "2a9661c3bff8d12064d50aa71c4e0fe120bcf6e9f243f2506a1ad90b0edf2f90"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/tools/skills/playwright-component-testing/references/vue.md",
+      "mode": 420,
+      "sha256": "5a01334a5521d6728f7d0e87751efb0723d6a7e3f715f994fdf96b88853966c1"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/tools/skills/playwright-trace/SKILL.md",
+      "mode": 420,
+      "sha256": "df85506bfa8a445c961efa1ac244cca733667b717711bcc99c1f93994c29d5dc"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/tools/utils/extension.js",
+      "mode": 420,
+      "sha256": "ed1a56cb9a6b4643a6a1dea604c541a4e3a4be8d8971edcfe53c7dc9cceefe98"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/tools/utils/socketConnection.js",
+      "mode": 420,
+      "sha256": "973c2bea70a1f1445f4673f99e9fa351e50a2ec9fd93d7381b2c41bb4de764dd"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/utilsBundle.js",
+      "mode": 420,
+      "sha256": "580f571bf063e2256b51b3946a035bc452fc0e22808d5547b198baea39923a32"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/utilsBundle.js.LICENSE",
+      "mode": 420,
+      "sha256": "57945338cba4878e373646733528017fbe3db1503ec2b431fd30d2a390c70c33"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/vite/dashboard/assets/codicon-DCmgc-ay.ttf",
+      "mode": 420,
+      "sha256": "0f1d5219934e96e83b8db162d60b4d8c09b5de1e7d38031cbafe4a3c0f2889c9"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/vite/dashboard/assets/firefox-1bWoP6pv.svg",
+      "mode": 420,
+      "sha256": "3f3742d1e78c0db6c2d3531250f70c30675ee5310de32fa89befaf738c54efd0"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/vite/dashboard/assets/firefox-beta-k3eOH_eK.svg",
+      "mode": 420,
+      "sha256": "7eab5ffdc25903ba33a7202f7fffa1999f119c7be45a39e9e703c118904f917a"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/vite/dashboard/assets/firefox-nightly-Cp5nfeDT.svg",
+      "mode": 420,
+      "sha256": "f311c074b0fa999fcd6b73441301fb54ee87a48ff3bf05f318647928110476da"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/vite/dashboard/assets/index-CyWAfh-p.js",
+      "mode": 420,
+      "sha256": "33abc7596e49d241e5b397141073e73bb2fb7eec9880bb1e0e2e6d0f673a150e"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/vite/dashboard/assets/index-DhC616m4.css",
+      "mode": 420,
+      "sha256": "b4adaf3c09a3a3a4d17d0268255113d0bbacd2045cfab47ed69a78e0b9bdbd78"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/vite/dashboard/assets/safari-na3_-uQk.svg",
+      "mode": 420,
+      "sha256": "80fd72ca5eb8545f1981277b31f4f92951d469d4efebd078e4086b676fe517dc"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/vite/dashboard/index.html",
+      "mode": 420,
+      "sha256": "3c127919b93d9a2a621ec5aa5be8565680edc6e961e62d028914549d22bcb218"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/vite/dashboard/playwright-logo.svg",
+      "mode": 420,
+      "sha256": "511524a1c145819303a18fb71870a4307c3e740f9e9722f7686a2b42b0995b6c"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/vite/htmlReport/index.html",
+      "mode": 420,
+      "sha256": "ce7c098020a0eb9ce10edd416245ea6da50dfeaab18dfd0a2176979d22643be6"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/vite/htmlReport/report.css",
+      "mode": 420,
+      "sha256": "afa5c8f204098c79eb093e9354d82488a2ccaa771b45453cd4d1e9a075779cb8"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/vite/htmlReport/report.js",
+      "mode": 420,
+      "sha256": "f0941744b2ef35b91eafb3d6099f5d4acb342ddbb3000ff293b6e3abf80d29ac"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/vite/recorder/assets/codeMirrorModule--QdMvsKi.css",
+      "mode": 420,
+      "sha256": "20be824a82832b62cc04642d31da3c609fd280b23f1cdcb1e622c4f40aac5ab8"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/vite/recorder/assets/codeMirrorModule-CwYYHbcZ.js",
+      "mode": 420,
+      "sha256": "b673acf747a1667bbd90b96d9de583d69905b0bd78a196b2a7979a573f5171fd"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/vite/recorder/assets/codicon-DCmgc-ay.ttf",
+      "mode": 420,
+      "sha256": "0f1d5219934e96e83b8db162d60b4d8c09b5de1e7d38031cbafe4a3c0f2889c9"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/vite/recorder/assets/index-DYjdXIbE.js",
+      "mode": 420,
+      "sha256": "f3c0288840bedb5739649f7fe938a30f57469d46d6ca1e56ee885a0860b98df9"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/vite/recorder/assets/index-l_lX622x.css",
+      "mode": 420,
+      "sha256": "01eecbef954379cb99bf36502849ff6e503887bd8a131a5d02dd5d8c23b6106f"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/vite/recorder/index.html",
+      "mode": 420,
+      "sha256": "d8a974540383c01c031dd7f317d4276675ecc562747986e6d70234751127e891"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/vite/recorder/playwright-logo.svg",
+      "mode": 420,
+      "sha256": "6b0a4367bdeab10995bc239278f04c68c10e48adbec15e799e01909a0d66dcb9"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/vite/traceViewer/assets/codeMirrorModule-By56iMx7.js",
+      "mode": 420,
+      "sha256": "0a71dcf91457731b1889ad193ec3ee43e47e9ab8363af7b3b8c392daae7dcb46"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/vite/traceViewer/assets/defaultSettingsView-B34OrIms.js",
+      "mode": 420,
+      "sha256": "4162c47e14eac722476034eb97408351221663f1cc4fc6b35f3195b98dcd653a"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/vite/traceViewer/assets/urlMatch-L3liM589.js",
+      "mode": 420,
+      "sha256": "1bc6321e32d11c31a452bc75896f0b344e6153321854d9f1658818be7f845c16"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/vite/traceViewer/assets/xtermModule-COQkjINf.js",
+      "mode": 420,
+      "sha256": "acce55e009dc230adb3ae55b21943eaba136a8eb60e923f66eb53125537aeb27"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/vite/traceViewer/codeMirrorModule.-QdMvsKi.css",
+      "mode": 420,
+      "sha256": "20be824a82832b62cc04642d31da3c609fd280b23f1cdcb1e622c4f40aac5ab8"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/vite/traceViewer/codicon.DCmgc-ay.ttf",
+      "mode": 420,
+      "sha256": "0f1d5219934e96e83b8db162d60b4d8c09b5de1e7d38031cbafe4a3c0f2889c9"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/vite/traceViewer/defaultSettingsView.BLFoOugd.css",
+      "mode": 420,
+      "sha256": "72241b3112ab609ca0e06195e85e02cb373799217cd5f24a07d61d9273c4ad3e"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/vite/traceViewer/index.B_TqY17P.css",
+      "mode": 420,
+      "sha256": "08a212fcacae1866f44f065654afcc4c7d03409c68c74b3315c5bda17a0ca003"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/vite/traceViewer/index.Dl36UVQT.js",
+      "mode": 420,
+      "sha256": "b667e10faf567261e3543c46397ac7da6ae8b461eee1477dda7373b18a5c69ad"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/vite/traceViewer/index.html",
+      "mode": 420,
+      "sha256": "ec05aaf7b3d5a2438102625b39acd41348aa592f302ac0e830f79c2483580f75"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/vite/traceViewer/manifest.webmanifest",
+      "mode": 420,
+      "sha256": "d8540500603a32a39fe7e5a0375dc0f9ebafd11118e06a846db7efc608223ab9"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/vite/traceViewer/playwright-logo.svg",
+      "mode": 420,
+      "sha256": "6b0a4367bdeab10995bc239278f04c68c10e48adbec15e799e01909a0d66dcb9"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/vite/traceViewer/snapshot.B_Jk1wbt.js",
+      "mode": 420,
+      "sha256": "d4d09e05451d107d8e1a6bbd041405fe518b9fd2833890e4ebaaad83b7f554f5"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/vite/traceViewer/snapshot.html",
+      "mode": 420,
+      "sha256": "c608c8899c95c5a74d3f556e20146c3d852b9df85ae2854c659a7cc773c9b727"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/vite/traceViewer/sw.bundle.js",
+      "mode": 420,
+      "sha256": "cfd6662a71914516efe90a5a6f3da2bbe5db6e442939b868ca465f765d33723f"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/vite/traceViewer/uiMode.C7UW1sC9.css",
+      "mode": 420,
+      "sha256": "c194e703ad4697e31c5e9b8d1e4f75f201a1fbe9940620fa6319dfa5543707b4"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/vite/traceViewer/uiMode.D962mr9b.js",
+      "mode": 420,
+      "sha256": "2de297d5e137fb4d684b5328900d5f387e896f97df21880d3dff01f967596bbb"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/vite/traceViewer/uiMode.html",
+      "mode": 420,
+      "sha256": "85fed987244372c24a31acf41140c0b19e00f21c5b28495b8cc4c170fa3c068a"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/vite/traceViewer/xtermModule.kHJ-D0s7.css",
+      "mode": 420,
+      "sha256": "0dd60056134e6a2994a86b59a1e9789b9f04e92924da109aef8c923acaf08ce5"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/webp_codec.LICENSE",
+      "mode": 420,
+      "sha256": "995c7ee35aceb7666829b7a501ca89c0864e12b493c1174b155774ab1e03d831"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/webp_codec.wasm",
+      "mode": 493,
+      "sha256": "164cd9583a3e4d081f767d3b41ff0a730443dc7535fcc5caff83561463384b79"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/lib/xdg-open",
+      "mode": 493,
+      "sha256": "7d759d54f0d4ce1beeb34ee62c587985b5042374e8de237b0dcb8cd47aa698cf"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/package.json",
+      "mode": 420,
+      "sha256": "4556ebbf21a31c5e8dabb49c991ec291c5f00ffcad8b18cda45e4070b8a473bd"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/types/protocol.d.ts",
+      "mode": 420,
+      "sha256": "b836eed98b79fabb54f1df73252a0ce178b8df4a89794251ade2fa0c5e52b678"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/types/structs.d.ts",
+      "mode": 420,
+      "sha256": "9c411c65ce8af558d20a6068b751315505c26e5e048012cea30a999b21b54fd5"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/driver/package/types/types.d.ts",
+      "mode": 420,
+      "sha256": "6c688250f2b7061cec3a17ab8797671137b653f8c4e81a6df3190cb112a7579a"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/py.typed",
+      "mode": 420,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/sync_api/__init__.py",
+      "mode": 420,
+      "sha256": "d99c6765ea8213ae219ab4a41c4e336effcd2b9e1acd311458a7dbe38e3ab947"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/sync_api/_context_manager.py",
+      "mode": 420,
+      "sha256": "d40604253e11521d64029b7154e164f81e33e1d11269da6b412015d6bb4b291b"
+    },
+    {
+      "archive": "playwright-1.62.0-py3-none-manylinux1_x86_64.whl",
+      "path": "packages/playwright/sync_api/_generated.py",
+      "mode": 420,
+      "sha256": "16d1d28126d64c7198776efb1e36775d3f071f04f1f0bc96817f2e8eeb59f28f"
+    },
+    {
+      "archive": "pyee-13.0.1-py3-none-any.whl",
+      "path": "packages/pyee-13.0.1.dist-info/METADATA",
+      "mode": 420,
+      "sha256": "7512d063d60cb405124a6c5fdd2c688d78a4c6b6841b8eeb00a59474ef59d43c"
+    },
+    {
+      "archive": "pyee-13.0.1-py3-none-any.whl",
+      "path": "packages/pyee-13.0.1.dist-info/RECORD",
+      "mode": 420,
+      "sha256": "0a31dd7d68f57ef131da6d9db052b27ae5f61e1e62175a99effb796a6e662b88"
+    },
+    {
+      "archive": "pyee-13.0.1-py3-none-any.whl",
+      "path": "packages/pyee-13.0.1.dist-info/WHEEL",
+      "mode": 420,
+      "sha256": "6027f0606398322e49870d9f538c8d83012bc9b6f6217e4f13004a57865b741a"
+    },
+    {
+      "archive": "pyee-13.0.1-py3-none-any.whl",
+      "path": "packages/pyee-13.0.1.dist-info/licenses/LICENSE",
+      "mode": 420,
+      "sha256": "1ff556ca206b107f10e1c562ae454d3292e0296c3510eb90eb7f114caee32a66"
+    },
+    {
+      "archive": "pyee-13.0.1-py3-none-any.whl",
+      "path": "packages/pyee-13.0.1.dist-info/top_level.txt",
+      "mode": 420,
+      "sha256": "868bf9b972abc68a66ac58878534a0980ce2213f179c6935ab67dd71d4af4448"
+    },
+    {
+      "archive": "pyee-13.0.1-py3-none-any.whl",
+      "path": "packages/pyee/__init__.py",
+      "mode": 420,
+      "sha256": "aa4f9a8ede4618ab005b60bf8751769ed424bbdc65ae0a65ed025aebebad9b81"
+    },
+    {
+      "archive": "pyee-13.0.1-py3-none-any.whl",
+      "path": "packages/pyee/asyncio.py",
+      "mode": 420,
+      "sha256": "5b2a46661b00f08876efb9ff4d95c1a2518c5839fad0db3dc410d457fc7474af"
+    },
+    {
+      "archive": "pyee-13.0.1-py3-none-any.whl",
+      "path": "packages/pyee/base.py",
+      "mode": 420,
+      "sha256": "4b39e4d616ba26df139d4c6f43c35e650a7b3b01a91c5cbc65dd1deafb892b6f"
+    },
+    {
+      "archive": "pyee-13.0.1-py3-none-any.whl",
+      "path": "packages/pyee/cls.py",
+      "mode": 420,
+      "sha256": "75821cc1fbb36a79fa29beeb2e0cf49a649c22ee9f17409ea28728257627b8d0"
+    },
+    {
+      "archive": "pyee-13.0.1-py3-none-any.whl",
+      "path": "packages/pyee/executor.py",
+      "mode": 420,
+      "sha256": "566a5bb888db751aa0c328b686510fcb94f06b6b7f1ca5e944d50259cef2c3f5"
+    },
+    {
+      "archive": "pyee-13.0.1-py3-none-any.whl",
+      "path": "packages/pyee/py.typed",
+      "mode": 420,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "archive": "pyee-13.0.1-py3-none-any.whl",
+      "path": "packages/pyee/trio.py",
+      "mode": 420,
+      "sha256": "c338ed0490030ce39af8c7349e17df2f727fc68c1edc53ae8acd5cc2755518bb"
+    },
+    {
+      "archive": "pyee-13.0.1-py3-none-any.whl",
+      "path": "packages/pyee/twisted.py",
+      "mode": 420,
+      "sha256": "8edf2c192330f4ec3bb078354e4f57afd6f70c8241bc837f290439bc6d3e77d3"
+    },
+    {
+      "archive": "pyee-13.0.1-py3-none-any.whl",
+      "path": "packages/pyee/uplift.py",
+      "mode": 420,
+      "sha256": "09835503965e8bcea9562eb8bf4278fa5881eb036a6857ac677f4053aa29e1fc"
+    },
+    {
+      "archive": "typing_extensions-4.16.0-py3-none-any.whl",
+      "path": "packages/typing_extensions-4.16.0.dist-info/METADATA",
+      "mode": 420,
+      "sha256": "b05084ca1d50879865178d9fff9fabeab61bdfb1f361bfbde95421ffc8f9be46"
+    },
+    {
+      "archive": "typing_extensions-4.16.0-py3-none-any.whl",
+      "path": "packages/typing_extensions-4.16.0.dist-info/RECORD",
+      "mode": 420,
+      "sha256": "44dcf97810bea7b84bcd83890b6674bbcc2f4c5ef899a4887f15d524bdf6bb97"
+    },
+    {
+      "archive": "typing_extensions-4.16.0-py3-none-any.whl",
+      "path": "packages/typing_extensions-4.16.0.dist-info/WHEEL",
+      "mode": 420,
+      "sha256": "1b68144734c4b66791f27add5d425f3620775585718a03d0f9b110ba3a4d88db"
+    },
+    {
+      "archive": "typing_extensions-4.16.0-py3-none-any.whl",
+      "path": "packages/typing_extensions-4.16.0.dist-info/licenses/LICENSE",
+      "mode": 420,
+      "sha256": "3b2f81fe21d181c499c59a256c8e1968455d6689d269aa85373bfb6af41da3bf"
+    },
+    {
+      "archive": "typing_extensions-4.16.0-py3-none-any.whl",
+      "path": "packages/typing_extensions.py",
+      "mode": 420,
+      "sha256": "4040ca1a1ecbee00d1385c12a93084d1c5bd46f0b774f07e5ae7e91c4f55e696"
+    }
+  ]
+}

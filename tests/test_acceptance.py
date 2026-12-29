@@ -9,6 +9,7 @@ import json
 import os
 import shlex
 import shutil
+import stat
 import subprocess
 import unittest
 import xml.etree.ElementTree as ET
@@ -18,7 +19,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import cast
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 import yaml  # type: ignore[import-untyped]
 
@@ -29,6 +30,7 @@ from gideon.host import (
     cas,
     derivedstores,
     report,
+    secrets,
     stack,
     stages,
     sysio,
@@ -44,6 +46,11 @@ from gideon.host.corpus.lockfile import read_lockfile_directory
 from gideon.host.index import level
 from gideon.host.lock import load_host_lock
 from gideon.host.render.engine import MODEL_SERVERS
+from gideon.host.render.pgbackrest import (
+    CIPHER_REPOSITORY_ROOT,
+    PLAIN_REPOSITORY_ROOT,
+    REPOSITORY_PASSPHRASE_NAME,
+)
 from gideon.host.report import Problem, StageResult, stage_line
 from gideon.host.steps.services import acceptance_image_path
 from gideon.host.steps.site_dirs import AGE_IDENTITY_PATH
@@ -62,8 +69,12 @@ from tools.acceptance.context import (
     StandInFactory,
 )
 from tools.acceptance.run import (
+    COTENANT_AFTER_IDENTIFIERS,
+    COTENANT_BEFORE_IDENTIFIERS,
     FULL_RESTORE_IDENTIFIERS,
     FULL_RESTORE_STAGES,
+    PAIR_AFTER_IDENTIFIERS,
+    PAIR_BEFORE_IDENTIFIERS,
     STAGE_IDENTIFIERS,
     STAGES,
 )
@@ -220,6 +231,8 @@ class FakeHost:
         self.writes: list[str] = []
         self.reads: list[str] = []
         self.directories: set[str] = set()
+        self.mkdirs: list[tuple[str, int, bool]] = []
+        self.chmods: list[tuple[str, int]] = []
         self.chowns: list[tuple[str, int, int]] = []
         self.domain_xml: str | None = None
         # After a reboot request the next SSH probe finds the VM down.
@@ -254,6 +267,10 @@ class FakeHost:
             return outcome.pop(0) if len(outcome) > 1 else outcome[0]
         if outcome is not None:
             return outcome
+        if command == ("getent", "group", domain.RUN_DIR_GROUP):
+            return completed(command, stdout=f"{domain.RUN_DIR_GROUP}:x:12345:libvirt-qemu\n")
+        if command[0] == "chown":
+            return completed(command)
         if command[:3] == ("du", "-s", "-B1"):
             return completed(command, stdout=f"0\t{command[-1]}\n")
         if command[0] == "openssl" and len(command) > 1 and command[1] in {
@@ -356,8 +373,18 @@ class FakeHost:
         del path
         raise FileNotFoundError
 
+    def lstat(self, path: PathLike) -> os.stat_result:
+        key = os.fspath(path)
+        if key in self.directories:
+            mode = stat.S_IFDIR
+        elif key in self.files:
+            mode = stat.S_IFREG
+        else:
+            raise FileNotFoundError(key)
+        return os.stat_result((mode, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+
     def chmod(self, path: PathLike, mode: int) -> None:
-        del path, mode
+        self.chmods.append((os.fspath(path), mode))
 
     def chown(self, path: PathLike, uid: int, gid: int) -> None:
         self.chowns.append((os.fspath(path), uid, gid))
@@ -370,8 +397,12 @@ class FakeHost:
         parents: bool = False,
         exist_ok: bool = False,
     ) -> None:
-        del mode, parents, exist_ok
-        self.directories.add(os.fspath(path))
+        del parents
+        key = os.fspath(path)
+        self.mkdirs.append((key, mode, exist_ok))
+        if not exist_ok and self.exists(path):
+            raise FileExistsError(key)
+        self.directories.add(key)
 
     def geteuid(self) -> int:
         return self.euid
@@ -966,13 +997,57 @@ class HarnessCli(unittest.TestCase):
         self.assertIn((out_dir, 1001, 1002), owned.chowns)
         # Only the harness's own tree, file by file: never chown -R, so an
         # --out naming someone's directory can never be handed over wholesale.
-        self.assertFalse(any(call[0][0] == "chown" for call in owned.calls))
+        self.assertEqual(
+            [call[0] for call in owned.calls if call[0][0] == "chown"],
+            [("chown", "--no-dereference", f"root:{domain.RUN_DIR_GROUP}", str(HARNESS_ROOT / "gideon-acceptance"))],
+        )
 
         unowned = FakeHost(commands=base_commands(), files=base_files())
         code, _out, _err, _ = invoke(unowned)
         self.assertEqual(code, 1)
         self.assertEqual(unowned.chowns, [])
-        self.assertFalse(any(call[0][0] == "chown" for call in unowned.calls))
+        self.assertEqual(
+            [call[0] for call in unowned.calls if call[0][0] == "chown"],
+            [("chown", "--no-dereference", f"root:{domain.RUN_DIR_GROUP}", str(HARNESS_ROOT / "gideon-acceptance"))],
+        )
+
+    def test_out_at_or_under_the_harness_root_is_refused_before_the_plan_or_run(self) -> None:
+        run_dir = HARNESS_ROOT / DEFAULT_VM_NAME
+        for path in (HARNESS_ROOT, run_dir, run_dir / "transcripts"):
+            for flags in ([], ["--dry-run"]):
+                with self.subTest(path=path, flags=flags):
+                    host = Mock(wraps=FakeHost())
+                    code, out, err, _ = invoke(host, argv=["HEAD", "--out", str(path), *flags])
+                    self.assertEqual(code, 1)
+                    self.assertEqual(out, "")
+                    self.assertIn(f"--out {path}", err)
+                    self.assertIn(f"Fix: name a directory outside {HARNESS_ROOT}", err)
+                    self.assertEqual(host.mock_calls, [])
+
+    def test_default_out_linked_into_the_harness_root_is_refused_before_any_host_call(self) -> None:
+        with TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            root = base / "harness"
+            root.mkdir()
+            caller = base / "caller"
+            caller.mkdir()
+            (caller / "acceptance-out").symlink_to(root, target_is_directory=True)
+            host = Mock(wraps=FakeHost())
+            with contextlib.chdir(caller), patch("tools.acceptance.cli.HARNESS_ROOT", root):
+                code, out, err, _ = invoke(host, argv=["HEAD", "--dry-run"])
+            self.assertEqual(code, 1)
+            self.assertEqual(out, "")
+            self.assertIn(f"--out {root / 'HEAD'}", err)
+            self.assertIn(f"Fix: name a directory outside {root}", err)
+            self.assertEqual(host.mock_calls, [])
+
+    def test_out_outside_the_harness_root_passes(self) -> None:
+        outside = HARNESS_ROOT.with_name(f"{HARNESS_ROOT.name}-transcripts")
+        host = FakeHost(commands=base_commands(), files=base_files())
+        code, out, err, _ = invoke(host, argv=["HEAD", "--out", str(outside), "--until", "preconditions"])
+        self.assertEqual(code, 0, err or out)
+        self.assertIn("preconditions: ok", out)
+        self.assertIn(str(outside), host.directories)
 
     def test_out_is_absolute_whatever_the_caller_typed(self) -> None:
         # libvirt opens the console log by path from its own working directory:
@@ -1007,7 +1082,10 @@ class HarnessCli(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn((str(cache), 1001, 1002), host.chowns)
         self.assertIn((str(cached), 1001, 1002), host.chowns)
-        self.assertFalse(any(call[0][0] == "chown" for call in host.calls))
+        self.assertEqual(
+            [call[0] for call in host.calls if call[0][0] == "chown"],
+            [("chown", "--no-dereference", f"root:{domain.RUN_DIR_GROUP}", str(HARNESS_ROOT / "gideon-acceptance"))],
+        )
 
         direct = FakeHost(
             commands={**base_commands(), find: completed(find, stdout=f"{cache}\n")},
@@ -1065,6 +1143,20 @@ class HarnessCli(unittest.TestCase):
         self.assertIn("VM: 8 vCPUs, 80 GiB RAM, machine pc", out)
         self.assertEqual(host.calls, [])
         self.assertEqual(host.writes, [])
+
+    def test_only_full_restore_places_the_passphrase_between_preflight_and_apply(self) -> None:
+        index = FULL_RESTORE_IDENTIFIERS.index("passphrase")
+        self.assertEqual(FULL_RESTORE_IDENTIFIERS[index - 1], "preflight")
+        self.assertEqual(FULL_RESTORE_IDENTIFIERS[index + 1], "apply")
+        for identifiers in (
+            STAGE_IDENTIFIERS,
+            COTENANT_BEFORE_IDENTIFIERS,
+            COTENANT_AFTER_IDENTIFIERS,
+            PAIR_BEFORE_IDENTIFIERS,
+            PAIR_AFTER_IDENTIFIERS,
+        ):
+            with self.subTest(identifiers=identifiers):
+                self.assertNotIn("passphrase", identifiers)
 
     def test_full_restore_stage_identifiers_are_unique_and_keep_shared_keys(self) -> None:
         self.assertEqual(len(FULL_RESTORE_IDENTIFIERS), len(set(FULL_RESTORE_IDENTIFIERS)))
@@ -1189,6 +1281,30 @@ class FullRestoreContracts(unittest.TestCase):
         self.assertFalse(result.ok)
         self.assertIn("No complete backup set", result.detail)
         self.assertIn("backup run", result.fix)
+
+    def test_set_refuses_only_the_plaintext_only_inventory(self) -> None:
+        for roots in (
+            (PLAIN_REPOSITORY_ROOT,),
+            (CIPHER_REPOSITORY_ROOT,),
+            (PLAIN_REPOSITORY_ROOT, CIPHER_REPOSITORY_ROOT),
+        ):
+            with self.subTest(roots=roots):
+                host, manifest = restore_host(free_space=100)
+                inventory = dict.fromkeys(roots, manifest.inventory["data"])
+                path = backupset.set_dir(manifest.label) + "/manifest.json"
+                host.files[path] = replace(manifest, inventory=inventory).to_json()
+
+                result = fullrestore.select_set(harness_context(host))
+
+                if CIPHER_REPOSITORY_ROOT in roots:
+                    self.assertTrue(result.ok, result.detail)
+                else:
+                    self.assertFalse(result.ok)
+                    self.assertIn(manifest.label, result.detail)
+                    self.assertIn(manifest.release, result.detail)
+                    self.assertIn("backup run --full", result.fix)
+                    commands = {call[0][0] for call in host.calls}
+                    self.assertFalse(commands & {"age-keygen", "df", "virsh", "ssh", "qemu-img"})
 
     def test_set_refuses_when_the_box_identity_is_missing(self) -> None:
         host, manifest = restore_host(identity=False)
@@ -1369,6 +1485,90 @@ class FullRestoreContracts(unittest.TestCase):
 
         self.assertTrue(fullrestore.compare_counts(expected, observed))
 
+    def test_passphrase_extracts_only_the_member_and_keeps_both_streams_private(self) -> None:
+        planted = "fictitious-passphrase-in-decoder-output"
+        for code in (0, 7):
+            with self.subTest(code=code):
+                host, ctx, manifest = restore_context()
+                path = secrets.secret_path(REPOSITORY_PASSPHRASE_NAME)
+                member = f"secrets/{REPOSITORY_PASSPHRASE_NAME}"
+                owner = f"root:{secrets.SERVICE_GROUP}"
+                inner = (
+                    f'tar -x -C {path.parent.parent} "$1" && chown {owner} "$2" && '
+                    'chmod 0440 "$2" && test -s "$2"'
+                )
+                script = shlex.join(["sudo", "sh", "-c", inner, "sh", member, str(path)])
+                tarball = f"{backupset.set_dir(manifest.label)}/{backupset.TARBALL_NAME}"
+                age = shlex.join(["age", "-d", "-i", str(AGE_IDENTITY_PATH), tarball])
+                pipeline = age + " | " + shlex.join(vm.ssh_argv(ctx, script))
+                command = ("bash", "-o", "pipefail", "-c", pipeline)
+                host.commands[command] = completed(command, code, stdout=planted, stderr=planted)
+
+                result = fullrestore.place_passphrase(ctx)
+
+                self.assertEqual([call[0] for call in host.calls], [command])
+                self.assertIsNone(host.calls[0][2])
+                self.assertEqual(host.writes, [])
+                self.assertNotIn(planted, repr((result, host.calls, host.writes, host.files)))
+                if code:
+                    self.assertFalse(result.ok)
+                    self.assertIn(f"exited {code}", result.detail)
+                    self.assertIn(manifest.label, result.fix)
+                    self.assertIn(tarball, result.fix)
+                    self.assertIn(member, result.fix)
+                else:
+                    self.assertTrue(result.ok, result.detail)
+                    self.assertIn(manifest.label, result.detail)
+                    self.assertIn(str(path), result.detail)
+                    self.assertIn(f"{owner} 0440", result.detail)
+
+    def test_passphrase_reports_the_exception_type_and_set_without_diagnostics(self) -> None:
+        host, ctx, manifest = restore_context()
+        with patch.object(host, "run", side_effect=OSError("fictitious decoder input")):
+            result = fullrestore.place_passphrase(ctx)
+
+        self.assertFalse(result.ok)
+        self.assertIn("OSError", result.detail)
+        self.assertNotIn("fictitious decoder input", repr(result))
+        self.assertIn(manifest.label, result.fix)
+
+    def test_passphrase_requires_a_selected_set_and_vm_address_before_running(self) -> None:
+        for missing in ("set", "address"):
+            with self.subTest(missing=missing):
+                host, ctx, _manifest = restore_context()
+                if missing == "set":
+                    ctx.restore_set = None
+                else:
+                    ctx.address = None
+
+                result = fullrestore.place_passphrase(ctx)
+
+                self.assertFalse(result.ok)
+                self.assertEqual(host.calls, [])
+
+    def test_first_apply_requires_a_secrets_row_that_kept_the_passphrase(self) -> None:
+        for detail, ok in (
+            (f"created generated secrets: other, {REPOSITORY_PASSPHRASE_NAME}, third", False),
+            (f"created generated secrets: other, {REPOSITORY_PASSPHRASE_NAME}_extra", True),
+            ("no generated secret was missing", True),
+            (None, False),
+        ):
+            with self.subTest(detail=detail):
+                host, ctx, _manifest = restore_context()
+                command = vm_product_argv(ctx, ["python3", "-m", "gideon", "apply"], "apply.txt")
+                text = "apply: ok — applied\n"
+                if detail is not None:
+                    text = f"secrets: ok — {detail}\n" + text
+                host.commands[command] = completed(command, stdout=text)
+
+                result = fullrestore.apply_fresh(ctx)
+
+                self.assertEqual(result.ok, ok, result.detail)
+                if not ok:
+                    self.assertIn("secrets" if detail is None else REPOSITORY_PASSPHRASE_NAME, result.detail)
+                    self.assertIn("apply.txt", result.detail)
+                    self.assertEqual(result.fix, fullrestore.FULL_RESTORE_FIX)
+
     def test_snapshot_copies_the_set_records_push_and_finalizes_last(self) -> None:
         host, ctx, manifest = restore_context()
         fixed = datetime(2026, 9, 17, 2, tzinfo=UTC)
@@ -1393,7 +1593,7 @@ class FullRestoreContracts(unittest.TestCase):
             "--rsync-path",
             "sudo rsync",
             f"{backupset.STAGING}/./sets/{manifest.label}",
-            f"{backupset.STAGING}/./pgbackrest",
+            f"{backupset.STAGING}/./{CIPHER_REPOSITORY_ROOT}",
             f"{vm.CSA_ACCOUNT}@{ctx.address}:{partial}/",
         )
         host.commands[create] = completed(create)
@@ -1413,7 +1613,9 @@ class FullRestoreContracts(unittest.TestCase):
         self.assertIn("--no-group", rsync)
         self.assertIn("--relative", rsync)
         self.assertIn(f"{backupset.STAGING}/./sets/{manifest.label}", rsync)
-        self.assertIn(f"{backupset.STAGING}/./pgbackrest", rsync)
+        self.assertIn(f"{backupset.STAGING}/./{CIPHER_REPOSITORY_ROOT}", rsync)
+        copied = next(call[0] for call in host.calls if call[0][0] == "rsync")
+        self.assertNotIn(PLAIN_REPOSITORY_ROOT, [Path(word).name for word in copied])
         self.assertIn(vm.CSA_ACCOUNT, rsync[-1])
         self.assertTrue(rsync[-1].endswith(f"{services.ACCEPTANCE_TARGET_PATH}/{label}.partial/"))
         expected_record = backupset.PushRecord(
@@ -1446,7 +1648,7 @@ class FullRestoreContracts(unittest.TestCase):
             "rsync", "-aH", "--no-owner", "--no-group", "--relative", "--stats",
             "-e", vm.ssh_option_string(ctx), "--rsync-path", "sudo rsync",
             f"{backupset.STAGING}/./sets/{staged.label}",
-            f"{backupset.STAGING}/./pgbackrest",
+            f"{backupset.STAGING}/./{CIPHER_REPOSITORY_ROOT}",
             f"{backupset.STAGING}/./{STORE_ROW.name}",
             f"{vm.CSA_ACCOUNT}@{ctx.address}:{partial}/",
         )
@@ -1468,7 +1670,7 @@ class FullRestoreContracts(unittest.TestCase):
             "rsync", "-aH", "--no-owner", "--no-group", "--relative", "--stats",
             "-e", vm.ssh_option_string(ctx), "--rsync-path", "sudo rsync",
             f"{backupset.STAGING}/./sets/{manifest.label}",
-            f"{backupset.STAGING}/./pgbackrest",
+            f"{backupset.STAGING}/./{CIPHER_REPOSITORY_ROOT}",
             f"{vm.CSA_ACCOUNT}@{ctx.address}:{partial}/",
         )
         host.commands[create] = completed(create)
@@ -2775,6 +2977,183 @@ class ServicesContracts(unittest.TestCase):
         )
 
 
+class RunDirectory(unittest.TestCase):
+    def test_qemu_traverses_through_kvm_and_others_get_nothing(self) -> None:
+        self.assertEqual(domain.RUN_DIR_MODE, 0o710)
+        self.assertEqual(domain.RUN_DIR_GROUP, "kvm")
+
+    def test_image_closes_new_and_leftover_directories_before_writing_and_boot_keeps_them_closed(self) -> None:
+        for leftover in (False, True):
+            with self.subTest(leftover=leftover):
+                host = FakeHost(commands=phase_b_commands(), files=base_files())
+                if leftover:
+                    host.mkdir(RUN_DIR, mode=0o755)
+                ctx = harness_context(host)
+                recorded = Mock(wraps=host)
+                ctx.host = recorded
+
+                result = image.build(ctx)
+
+                self.assertTrue(result.ok, result.detail)
+                self.assertTrue(ctx.run_dir_created)
+                lookup = call.run(["getent", "group", domain.RUN_DIR_GROUP])
+                make = call.mkdir(RUN_DIR, mode=0o700, parents=True, exist_ok=False)
+                close = call.chmod(RUN_DIR, domain.RUN_DIR_MODE)
+                own = call.run(["chown", "--no-dereference", f"root:{domain.RUN_DIR_GROUP}", str(RUN_DIR)])
+                existing = [lookup, make, call.lstat(RUN_DIR), close, own]
+                expected = existing if leftover else [lookup, make, close, own]
+                self.assertEqual(recorded.method_calls[: len(expected)], expected)
+                self.assertEqual(host.chmods, [(str(RUN_DIR), domain.RUN_DIR_MODE)])
+                self.assertEqual(host.calls[2][0][:2], ("qemu-img", "create"))
+
+                recorded.reset_mock()
+                result = vm.boot(ctx)
+
+                self.assertTrue(result.ok, result.detail)
+                self.assertEqual(recorded.method_calls[: len(existing)], existing)
+                self.assertEqual(host.chmods, [(str(RUN_DIR), domain.RUN_DIR_MODE)] * 2)
+                self.assertIn(str(RUN_DIR / "domain.xml"), host.writes)
+
+    def test_real_directory_mode_is_independent_of_umask(self) -> None:
+        host = sysio.RealHost()
+        with TemporaryDirectory() as directory, patch.object(host, "run", side_effect=FakeHost().run):
+            root = Path(directory)
+            for mask in (0o000, 0o077):
+                with self.subTest(mask=mask):
+                    path = root / f"run-{mask:o}"
+                    previous = os.umask(mask)
+                    try:
+                        result = domain.make_run_dir(host, path, root, "image")
+                    finally:
+                        os.umask(previous)
+                    self.assertIsNone(result.failure)
+                    self.assertTrue(result.stands)
+                    self.assertEqual(stat.S_IMODE(path.stat().st_mode), domain.RUN_DIR_MODE)
+
+    def test_image_refuses_a_link_or_file_without_touching_it_or_creating_disks(self) -> None:
+        with TemporaryDirectory() as directory, patch.object(image, "HARNESS_ROOT", Path(directory)):
+            root = Path(directory)
+            target = root / "target"
+            target.mkdir()
+            link = root / "link"
+            link.symlink_to(target)
+            regular = root / "file"
+            regular.write_text("keep me")
+            for path in (link, regular):
+                with self.subTest(path=path):
+                    host = FakeHost()
+                    ctx = harness_context(host)
+                    ctx.spec = replace(ctx.spec, run_dir=path)
+                    before = path.lstat(), target.stat()
+                    with (
+                        patch.object(host, "mkdir", side_effect=sysio.RealHost().mkdir),
+                        patch.object(host, "lstat", side_effect=os.lstat),
+                    ):
+                        result = image.build(ctx)
+                    self.assertFalse(result.ok)
+                    self.assertEqual(result.name, "image")
+                    self.assertIn(f"{path} is not a directory", result.detail)
+                    self.assertIn(f"Remove the entry at {path}", result.fix)
+                    self.assertFalse(ctx.run_dir_created)
+                    self.assertEqual(host.chmods, [])
+                    self.assertEqual([row[0] for row in host.calls], [("getent", "group", domain.RUN_DIR_GROUP)])
+                    self.assertEqual((path.lstat(), target.stat()), before)
+                    self.assertEqual(list(target.iterdir()), [])
+            self.assertEqual(link.readlink(), target)
+            self.assertEqual(regular.read_text(), "keep me")
+
+    def test_group_lookup_fails_before_mkdir_with_the_matching_repair(self) -> None:
+        lookup = ("getent", "group", domain.RUN_DIR_GROUP)
+        for status in (2, 1, 127, None):
+            with self.subTest(status=status):
+                host = FakeHost()
+                ctx = harness_context(host)
+                if status is None:
+                    with patch.object(host, "run", side_effect=OSError("lookup unavailable")):
+                        result = image.build(ctx)
+                else:
+                    host.commands[lookup] = completed(lookup, status)
+                    result = image.build(ctx)
+                    self.assertEqual([row[0] for row in host.calls], [lookup])
+                self.assertFalse(result.ok)
+                self.assertEqual(result.name, "image")
+                self.assertIn(domain.RUN_DIR_GROUP, result.detail)
+                self.assertNotIn("provision", result.fix)
+                self.assertIn("retry acceptance", result.fix)
+                if status == 2:
+                    self.assertIn("missing", result.detail)
+                    self.assertIn(f"sudo groupadd --system {domain.RUN_DIR_GROUP}", result.fix)
+                    self.assertIn(f"sudo usermod -aG {domain.RUN_DIR_GROUP} libvirt-qemu", result.fix)
+                else:
+                    self.assertIn("could not read", result.detail)
+                    self.assertIn("lookup unavailable" if status is None else f"exited {status}", result.detail)
+                    self.assertIn("group lookup", result.fix)
+                    self.assertNotIn("groupadd", result.fix)
+                self.assertEqual(host.mkdirs, [])
+                self.assertEqual(host.chmods, [])
+                self.assertFalse(ctx.run_dir_created)
+
+    def test_directory_failures_name_the_operation_and_the_path_repair(self) -> None:
+        for operation in ("mkdir", "chmod", "chown"):
+            with self.subTest(operation=operation):
+                host = FakeHost()
+                ctx = harness_context(host)
+                if operation == "chown":
+                    command = ("chown", "--no-dereference", f"root:{domain.RUN_DIR_GROUP}", str(RUN_DIR))
+                    host.commands[command] = completed(command, 1, stderr="ownership denied")
+                    result = image.build(ctx)
+                else:
+                    with patch.object(host, operation, side_effect=OSError("disk unavailable")):
+                        result = image.build(ctx)
+                self.assertFalse(result.ok)
+                self.assertEqual(result.name, "image")
+                self.assertIn(f"{operation} {RUN_DIR}", result.detail)
+                self.assertIn("ownership denied" if operation == "chown" else "disk unavailable", result.detail)
+                self.assertIn(str(HARNESS_ROOT), result.fix)
+                self.assertIn("mounted, writable", result.fix)
+                self.assertIn("space", result.fix)
+                self.assertNotIn("group", result.fix)
+                self.assertEqual(ctx.run_dir_created, operation != "mkdir")
+                self.assertFalse(any(argv[0] == "qemu-img" for argv, *_ in host.calls))
+
+    def test_teardown_removes_the_directory_even_when_ownership_failed(self) -> None:
+        path = HARNESS_ROOT / DEFAULT_VM_NAME
+        owner = ("chown", "--no-dereference", f"root:{domain.RUN_DIR_GROUP}", str(path))
+        remove = ("rm", "-rf", str(path))
+        for status in (0, 1):
+            with self.subTest(status=status):
+                commands = phase_b_commands(DEFAULT_VM_NAME)
+                commands[owner] = completed(owner, status, stderr="ownership denied" if status else "")
+                host = FakeHost(commands=commands, files=base_files())
+                code, out, err, _ = invoke(host, argv=["HEAD", "--until", "image"])
+                self.assertEqual(code, status, err or out)
+                self.assertIn("image: refuse — chown" if status else "image: ok", out)
+                self.assertIn("teardown: ok — removed acceptance run directory", out)
+                calls = [row[0] for row in host.calls]
+                self.assertLess(calls.index(owner), calls.index(remove))
+
+    def test_runner_leaves_a_regular_file_at_the_run_path_in_place(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory) / "harness"
+            root.mkdir()
+            path = root / DEFAULT_VM_NAME
+            path.write_text("keep me")
+            host = FakeHost(commands=base_commands(), files=base_files())
+            with (
+                patch("tools.acceptance.cli.HARNESS_ROOT", root),
+                patch("tools.acceptance.run.HARNESS_ROOT", root),
+                patch.object(image, "HARNESS_ROOT", root),
+                patch.object(host, "mkdir", side_effect=sysio.RealHost().mkdir),
+                patch.object(host, "lstat", side_effect=os.lstat),
+            ):
+                code, out, err, _ = invoke(host, argv=["HEAD", "--out", str(root.parent / "out")])
+            self.assertEqual(code, 1, err or out)
+            self.assertIn(f"image: refuse — {path} is not a directory", out)
+            self.assertIn("teardown: ok — nothing to tear down", out)
+            self.assertFalse(any(argv[0] == "rm" or argv[:2] == ("qemu-img", "create") for argv, *_ in host.calls))
+            self.assertEqual(path.read_text(), "keep me")
+
+
 class PhaseBBuild(unittest.TestCase):
     def test_os_disk_fits_its_volumes_and_the_root_lv_holds_the_loopback_target(self) -> None:
         # The loopback target lives on the root LV; the v0.1.77 run's 36 GB set
@@ -2800,8 +3179,10 @@ class PhaseBBuild(unittest.TestCase):
         self.assertTrue(result.ok, result.detail)
         commands = [call[0] for call in host.calls]
         self.assertEqual(
-            commands[:2],
+            commands[:4],
             [
+                ("getent", "group", domain.RUN_DIR_GROUP),
+                ("chown", "--no-dereference", f"root:{domain.RUN_DIR_GROUP}", str(RUN_DIR)),
                 ("qemu-img", "create", "-f", "qcow2", str(RUN_DIR / "os.qcow2"), image.OS_DISK_SIZE),
                 ("qemu-img", "create", "-f", "qcow2", str(RUN_DIR / "data.qcow2"), "2T"),
             ],

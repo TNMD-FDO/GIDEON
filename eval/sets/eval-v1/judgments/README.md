@@ -13,7 +13,7 @@ A query is never edited. A correction is a new line with a new id whose `superse
 Each line's keys, in this order:
 
 - `id` — `judgments-001`, `judgments-002`, … in file order, one series.
-- `suite`, `category`, `branch` — always `judgments`, `judgments`, and `legal`; the suite has one category, named for it.
+- `suite`, `category`, `branch` — always `judgments`, `judgments`, and `legal` for a query.
 - `question` — the text, one line, no surrounding whitespace.
 - `reference_date` (optional, harvest only) — an ISO date, only where the question's own text asks for the law as of a date, a partial date resolved to the period's first day. When a question was asked is never its reference date.
 - `jurisdiction` (optional, harvest only) — a list of CourtListener court ids (`ca6`, `tnmd`, `tenn`), only where the question's own text names a court or a state, a state read as its court of last resort.
@@ -25,6 +25,7 @@ Each line's keys, in this order:
 - `supersedes` (optional) — the earlier id this line corrects.
 
 A query carries no `expected`, `gold`, `history`, or `kb_ids`: its relevance truth is the judgments file, and a rewritten query stands alone.
+See [Follow-up cases](#follow-up-cases) for the same question asked over several messages.
 For a candidate query, `authorities` belongs on the paired research case.
 
 ## The wording rule
@@ -32,6 +33,64 @@ For a candidate query, `authorities` belongs on the paired research case.
 A harvest record that is a first-turn, self-contained research question is its query verbatim, the user's cite forms and typing kept. Every other record is a minimal standalone rewrite: a follow-up folds in what its context note establishes, a `case-specific` or `other` record is reduced to the legal question underneath it, the user's phrasing kept wherever it survives, no fact added that the record does not carry, and the prototype's answer never a source.
 
 Two records yield no query: `HARV-014`, a prompt-writing request, and `HARV-017`, a word-processor how-to.
+
+## Follow-up cases
+
+A follow-up case asks one active query's question across several user messages.
+The reader needs the earlier messages to understand the last one. The case's
+gold is the passage grades of the base query named in `judged_as`. No line in
+the judgments file names a follow-up as its `query_id`.
+
+The cases go in `followups.jsonl` beside this page, one JSON object per line.
+The export omits the file. A follow-up is never edited. To correct one, append
+a new line with a new id and name the old id in `supersedes`. Keep the old line
+byte for byte. Only one active follow-up may name a given base query.
+
+### The follow-up shape
+
+Each line's keys, in this order:
+
+- `id` — `followup-001`, `followup-002`, … in one series. The initial batch numbers the cases in active base query id order.
+- `suite`, `category`, `branch` — always `judgments`, `followup`, and `legal`.
+- `question` — the final user message.
+- `history` — a list of one to six earlier user messages, oldest first. Each message, including `question`, is a non-empty string on one line with no surrounding whitespace.
+- `judged_as` — the id of the active base query.
+- `labels` — a list with one origin, `harvest-verbatim` or `written`.
+- `cluster_id` — the base query's `cluster_id`.
+- `notes` — the harvest turn for a verbatim case, free text or an empty string for a written case.
+- `review` — `by`, the reader's role id, then `on`, the local date of import in `YYYY-MM-DD` form.
+- `supersedes` (optional) — the earlier follow-up id this line corrects.
+
+### How to word the exchange
+
+Keep the user's phrasing wherever it survives. The exchange as a whole must
+ask the base question without adding facts.
+
+- **`harvest-verbatim`** — When the base query's `seed` names a harvest record with `turn_index` above 1, copy its `question` exactly after stripping surrounding whitespace. Write exactly one history message opening on the subject of the record's context note. Set `notes` to exactly `harvest turn N`, replacing `N` with that record's `turn_index`. The kit reports missing objects for review and keeps the user's wording.
+- **`written`** — For every other query, split the whole base question between the earlier messages and a follow-up that says too little on its own. Put every exact object in the history, including its subsections. Leave the provision out of the follow-up even if it would name a different subsection. Check that the follow-up needs its history even when the base names no exact object.
+
+### Reviewing the cases
+
+Keep the drafts and workbook outside any checkout. Supply one UTF-8 JSONL
+draft per active query with `judged_as`, `history`, `question`, and `notes`.
+From the checkout, choose a new workbook name and run:
+
+```text
+python3 -m tools.judgments.followups export <drafts file> <workbook>
+```
+
+On **Cases**, compare each exchange with its base question and check the soft
+redaction flags. Edit the follow-up, history and notes as needed. Mark each
+verdict `read` to accept it or `redo` to request a new draft and another
+export. Once every row reads `read`, import the returned workbook:
+
+```text
+python3 -m tools.judgments.followups import <workbook> --by <role id> [--dry-run]
+```
+
+Both commands refuse hard redaction flags in the follow-up, history or notes.
+Import checks the whole workbook before writing. `--dry-run` runs the checks
+without writing. A successful write prints the line count and SHA-256.
 
 ## Where grades come from
 

@@ -35,6 +35,14 @@ jobs:
         if: runner.environment == 'github-hosted'
         with:
           python-version: "3.14" # the box's Ubuntu 26.04 system Python
+      - name: Hosted toolchain
+        if: runner.environment == 'github-hosted'
+        # One line naming the runner image, CPython, and git, so a hosted-only
+        # red names the versions that differ from the box's without a log search.
+        run: |
+          python_version=$(python --version)
+          git_version=$(git --version)
+          echo "GIDEON toolchain: $ImageOS $ImageVersion | $python_version | $git_version"
       - name: Install dev tools
         if: runner.environment == 'github-hosted'
         # The development and CI toolchain is pinned in requirements-dev.txt.
@@ -170,15 +178,26 @@ jobs:
     # The run gates on a guardrail positive unblocked, a leak, an error,
     # a frontend sample disagreeing, or a case regressed against its committed
     # reference. It skips when the engine lock is held elsewhere, the backup
-    # lock is held by a backup or restore, a sample job is live on the sibling,
-    # or the production stack is down with a network absent. A held sibling
-    # wrapper lock is the fifth skip, checked before copying. Each skip exits 0
-    # with the sibling untouched. The sixth is the release skew: outside the
+    # lock is held by a backup or restore, a cycle's worktree tree copy is
+    # mounted on the sibling, a sample job is live on the sibling, the
+    # production stack is down with a network absent, or the box serves a
+    # candidate model, a pin its installed release does not carry, since the
+    # sibling's relays reach production's model servers. A held sibling wrapper
+    # lock is the seventh skip, checked before copying. Each skip exits 0 with
+    # the sibling untouched. The eighth is the release skew: outside the
     # quiet window, eval run refuses a pushed smoke that counts more engine
     # calls than the installed release's any-hour allowance, before its lock and
     # before any engine call, until the release carrying the larger slice is
     # upgraded (run 51376207388). Its skew pattern matches that refusal row
-    # alone, any other refusal staying red. The Skipped on a busy engine step
+    # alone, any other refusal staying red. The ninth is the shape skew: the
+    # installed release's loader refuses the pushed eval set on rows of a case
+    # shape it predates, each finding `unknown suite/category shape`, until the
+    # release that taught the loader the shape is upgraded (run 52078235001).
+    # The checks' gate has already loaded the same set clean with the pushed tree's
+    # own loader, so such a row is one the newer harness knows. It reads as a
+    # skip only when the load refusal stands, every finding is that rule, and
+    # no other stage refuses but the smoke's own exit; a shape neither loader
+    # knows reds checks first. The Skipped on a busy engine step
     # keeps its name because the dispatcher reads it by name. It concludes
     # success on a skip and skipped otherwise, so the run's jobs tell a skip
     # from an evaluated smoke without reading its log, and a reader of the run
@@ -205,9 +224,27 @@ jobs:
             exit "${statuses[1]}"
           fi
           skew='^preconditions: refuse — outside the quiet window: .*; [0-9]+ engine calls exceed the any-hour allowance of [0-9]+ Fix: '
+          shape_load='^load: refuse — eval set refused Fix: '
+          shape_row='^[^ :]+:id [^ ]+ line [0-9]+: unknown suite/category shape Fix: '
+          shape_finding='^[^ :]+:(id [^ ]+( line [0-9]+)?|line [0-9]+): '
+          shape_refusal='^[a-z][a-z-]*: refuse — '
+          shape_exit='^smoke: refuse — eval run --slice smoke --stack ci --kind smoke exited 1 Fix: '
+          shape_skew() {
+            local line loaded=0 unknown=0
+            while IFS= read -r line || [ -n "$line" ]; do
+              if [[ $line =~ $shape_load ]]; then
+                loaded=1
+              elif [[ $line =~ $shape_row ]]; then
+                unknown=1
+              elif [[ $line =~ $shape_finding || ( $line =~ $shape_refusal && ! $line =~ $shape_exit ) ]]; then
+                return 1
+              fi
+            done < "$RUNNER_TEMP/smoke.txt"
+            [ "$loaded" -eq 1 ] && [ "$unknown" -eq 1 ]
+          }
           if [ "$status" -eq 0 ] && grep -q '^skipped: ok' "$RUNNER_TEMP/smoke.txt"; then
             echo 'skipped=true' >> "$GITHUB_OUTPUT" || exit 1
-          elif [ "$status" -ne 0 ] && grep -Eq "$skew" "$RUNNER_TEMP/smoke.txt"; then
+          elif [ "$status" -ne 0 ] && { grep -Eq "$skew" "$RUNNER_TEMP/smoke.txt" || shape_skew; }; then
             echo 'skipped=true' >> "$GITHUB_OUTPUT" || exit 1
             status=0
           fi
@@ -215,7 +252,7 @@ jobs:
       - name: Skipped on a busy engine
         if: steps.smoke.outputs.skipped == 'true'
         shell: bash
-        run: echo "Smoke skipped — the engine busy, a sample job live, the backup lock held, the stack down, a cycle's worktree mounted on the sibling, the sibling wrapper lock held, or the pushed smoke over the installed release's any-hour allowance outside the quiet window; the verdict stands on the newest evaluated run."
+        run: echo "Smoke skipped — the engine busy, a sample job live, the backup lock held, the stack down, a cycle's worktree mounted on the sibling, a candidate model served, the sibling wrapper lock held, the pushed smoke over the installed release's any-hour allowance outside the quiet window, or the pushed eval set carrying a case shape the installed release's loader predates; the verdict stands on the newest evaluated run."
       - name: Job summary
         if: always()
         shell: bash

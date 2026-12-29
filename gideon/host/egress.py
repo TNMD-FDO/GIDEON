@@ -104,7 +104,9 @@ ALLOWLIST_FIX: Final = (
     "a change to it is a pull request; consult docs/runbooks/release-files.md §5."
 )
 _ROOT_KEYS: Final = ("version", "groups")
-_GROUP_NAMES: Final = ("host-provisioning", "install-upgrade", "corpus", "image-build", "archive")
+_GROUP_NAMES: Final = (
+    "host-provisioning", "install-upgrade", "corpus", "image-build", "archive", "browser-tools",
+)
 _HOST_KEYS: Final = ("host", "probe_url", "expect")
 
 

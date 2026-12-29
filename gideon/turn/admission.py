@@ -7,7 +7,7 @@ from typing import Final, Self, cast
 
 from gideon.api.judged import source_for_header
 from gideon.guardrail.writer import EVAL_SOURCE, bounded_id
-from gideon.turn import frozen
+from gideon.turn import frontend, frozen, notice
 from gideon.turn.config import OverrideRefusal, RetrievalConfig, effective_config
 from gideon.turn.history import HISTORY_ROLES, HistoryEntry
 from gideon.turn.research import (
@@ -30,13 +30,15 @@ from gideon.turn.states import RequestWord, State, TurnFailure
 
 _EVAL_FIELDS: Final = ("stop_after", "evidence", "overrides", "generation")
 _REQUEST_FIELDS: Final = frozenset((
-    "message", "message_id", "parent_message_id", "history", "kb_ids", "session_token", *_EVAL_FIELDS,
+    "message", "form_request", "message_id", "parent_message_id", "history", "kb_ids", "file_ids", "session_token", *_EVAL_FIELDS,
 ))
 _MISSING_EVIDENCE: Final = object()
 # exempt: a starting bound, corrected by the M1 reading.
 _HISTORY_LIMIT: Final = 12
 # exempt: a starting bound, corrected by the M1 reading.
 _KB_IDS_LIMIT: Final = 16
+# exempt: a starting bound, corrected by the M1 reading.
+_FILE_IDS_LIMIT: Final = 16
 # The record's ASCII generation names fit in fewer than 255 bytes.
 _GENERATION_NAME_LIMIT: Final = 254
 
@@ -55,6 +57,8 @@ class TurnRequest:
     message_id: str | None = None
     generation: str | None = None
     parent_message_id: str | None = None
+    file_ids: tuple[str, ...] | None = None
+    form_request: str | None = None
 
     def without_token(self) -> Self:
         """Return a copy with the session token removed."""
@@ -106,6 +110,16 @@ def _kb_ids(fields: dict[str, object]) -> tuple[str, ...] | None:
     return ids
 
 
+def _file_ids(fields: dict[str, object]) -> tuple[str, ...] | None:
+    values = _strings(fields, "file_ids")
+    if not values:
+        return None
+    ids = tuple(dict.fromkeys(values))
+    if len(ids) > _FILE_IDS_LIMIT or not all(frontend.file_id_shaped(value) for value in ids):
+        raise TurnFailure(State.INVALID_REQUEST, "file_ids")
+    return ids
+
+
 def _invalid_constant(_: str) -> None:
     raise TurnFailure(State.INVALID_REQUEST)
 
@@ -122,6 +136,9 @@ def parse(body: bytes | bytearray) -> TurnRequest:
     message = _string(fields, "message")
     if message is None or not message.strip():
         raise TurnFailure(State.INVALID_REQUEST, "message")
+    form_request = (_string(fields, "form_request") or "").strip()
+    if len(form_request) > notice.FORM_REQUEST_LIMIT:
+        raise TurnFailure(State.FORM_REQUEST_TOO_LONG, "form_request")
     message_id = _string(fields, "message_id")
     if message_id is not None and bounded_id(message_id) is None:
         raise TurnFailure(State.INVALID_REQUEST, "message_id")
@@ -138,7 +155,8 @@ def parse(body: bytes | bytearray) -> TurnRequest:
     return TurnRequest(
         message, history, _kb_ids(fields), _string(fields, "session_token"),
         _string(fields, "stop_after"), fields.get("evidence", _MISSING_EVIDENCE), overrides,
-        message_id=message_id, generation=generation, parent_message_id=parent_message_id,
+        message_id=message_id, generation=generation, parent_message_id=parent_message_id, file_ids=_file_ids(fields),
+        form_request=form_request or None,
     )
 
 
@@ -158,7 +176,7 @@ def read_evidence(request: TurnRequest) -> TurnRequest:
     if request.evidence is _MISSING_EVIDENCE:
         return request
     if (
-        request.kb_ids or request.stop_after is not None or request.generation is not None
+        request.kb_ids or request.file_ids or request.stop_after is not None or request.generation is not None
         or request.parent_message_id is not None
     ):
         raise TurnFailure(State.INVALID_REQUEST, "evidence")

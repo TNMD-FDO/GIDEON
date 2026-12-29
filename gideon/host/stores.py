@@ -18,9 +18,9 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Final
+from typing import Final, overload
 
-from gideon.host import owuitables, pgbackrest, report, stack
+from gideon.host import owuiowner, owuitables, pgbackrest, report, stack
 from gideon.host.secrets import read_secret
 from gideon.host.sysio import CompletedText, Host, PathLike
 
@@ -83,10 +83,12 @@ ROLE_SPECS: Final[tuple[RoleSpec, ...]] = (
     RoleSpec("gideon_ro_sibling", "postgres_gideon_ro_sibling_password"),
     RoleSpec("gideon_retention"),
     RoleSpec("gideon_owners"),
+    RoleSpec(owuiowner.CALLER, no_login=True),
+    RoleSpec(owuiowner.DEFINER, no_login=True),
     RoleSpec(OWUI_READER_ROLE, "postgres_gideon_ro_owui_password", no_login=True),
 )
 DATABASE_SPECS: Final[tuple[DatabaseSpec, ...]] = (
-    DatabaseSpec(_OWUI_DATABASE, "openwebui", connect_roles=(OWUI_READER_ROLE,)),
+    DatabaseSpec(_OWUI_DATABASE, "openwebui", connect_roles=(OWUI_READER_ROLE, owuiowner.CALLER)),
     # Removing a role from either tuple requires an explicit revoke in that
     # change, since converge reasserts named grants and revokes only from PUBLIC.
     DatabaseSpec(
@@ -488,6 +490,21 @@ def converge(io: Host, rendered_dir: PathLike, root: PathLike | None = None) -> 
             return replace(report, problem=error, fix=_logs_fix(rendered_dir))
         report = replace(report, created_databases=report.created_databases + (database.name,))
 
+    # A restored database can arrive with the caller already open. Its grants
+    # go first, so a session that will not end leaves no way to the write, and
+    # every close is attempted whatever an earlier one answered.
+    revoked = _owui_psql(io, rendered_dir, _owner_revoke_sql(), "revoke frontend owner change grants")
+    failures = [] if isinstance(revoked, tuple) else [revoked]
+    for spec in ROLE_SPECS:
+        if spec.secret_name is None and spec.no_login:
+            closed = _close_owui_role(io, rendered_dir, spec.name)
+            if closed is not None:
+                failures.append(closed)
+    if failures:
+        return replace(
+            report, problem="; ".join(failure.problem for failure in failures), fix=_logs_fix(rendered_dir),
+        )
+
     # Function privileges are per database. The frontend's owner keeps its
     # existing reach, and the reader cannot connect before this fence exists.
     constructors = ", ".join(_LARGE_OBJECT_CONSTRUCTORS)
@@ -672,6 +689,60 @@ def _owui_psql(
     return tuple(line.strip() for line in result.stdout.splitlines() if line.strip())
 
 
+@overload
+def _close_owui_role(
+    io: Host, rendered_dir: PathLike, role: str, problem: report.Problem,
+) -> report.Problem: ...
+
+
+@overload
+def _close_owui_role(io: Host, rendered_dir: PathLike, role: str) -> report.Problem | None: ...
+
+
+def _close_owui_role(
+    io: Host, rendered_dir: PathLike, role: str, problem: report.Problem | None = None,
+) -> report.Problem | None:
+    """Close login and existing sessions, preserving any original refusal."""
+    label = "reader" if role == OWUI_READER_ROLE else role
+    # NOLOGIN refuses the next connection alone; a session already open
+    # keeps whatever reach the refused read-back found, so it is ended.
+    notes: list[str] = []
+    disabled = _owui_psql(
+        io, rendered_dir, f"ALTER ROLE {role} NOLOGIN;\n", f"disable frontend {label} login",
+    )
+    if isinstance(disabled, report.Problem):
+        notes.append(disabled.problem)
+    ended = _owui_psql(
+        io,
+        rendered_dir,
+        # The planner may evaluate a WHERE clause's terms in any order,
+        # so the role's sessions are chosen first behind a fence and
+        # no other session is ever passed to the terminate call. The call
+        # also answers false for a session that left on its own, so the
+        # survivors are counted afresh by a second statement.
+        "WITH readers AS MATERIALIZED (SELECT pid FROM pg_catalog.pg_stat_activity "
+        f"WHERE usename = '{role}' AND pid <> pg_catalog.pg_backend_pid())\n"
+        f"SELECT count(pg_catalog.pg_terminate_backend(pid, {_READER_END_WAIT_MILLISECONDS})) FROM readers;\n"
+        "SELECT count(*) FROM pg_catalog.pg_stat_activity "
+        f"WHERE usename = '{role}' AND pid <> pg_catalog.pg_backend_pid();\n",
+        f"end frontend {label} sessions",
+        query=True,
+    )
+    if isinstance(ended, report.Problem):
+        notes.append(ended.problem)
+    elif ended[-1:] != ("0",):
+        notes.append(f"a frontend {label} session did not end")
+    if not notes:
+        return problem
+    if problem is None:
+        return report.Problem("; ".join(notes), _logs_fix(rendered_dir))
+    # The follow-up's failure is the database server's, so its logs join
+    # the original fix when that names another service's.
+    postgres = _logs_fix(rendered_dir)
+    fix = problem.fix if problem.fix == postgres else f"{problem.fix}; {postgres}"
+    return report.Problem("; ".join((problem.problem, *notes)), fix)
+
+
 def converge_owui_reader(io: Host, rendered_dir: PathLike) -> str | report.Problem:
     """Verify the frontend's catalog and converge its reader's column grants.
 
@@ -684,52 +755,16 @@ def converge_owui_reader(io: Host, rendered_dir: PathLike) -> str | report.Probl
     """
     fix = stack.logs_fix(rendered_dir, "open-webui")
 
-    def refuse(problem: report.Problem) -> report.Problem:
-        # NOLOGIN refuses the next connection alone; a session already open
-        # keeps whatever reach the refused read-back found, so it is ended.
-        notes: list[str] = []
-        disabled = _owui_psql(
-            io, rendered_dir, f"ALTER ROLE {OWUI_READER_ROLE} NOLOGIN;\n", "disable frontend reader login",
-        )
-        if isinstance(disabled, report.Problem):
-            notes.append(disabled.problem)
-        ended = _owui_psql(
-            io,
-            rendered_dir,
-            # The planner may evaluate a WHERE clause's terms in any order,
-            # so the reader's sessions are chosen first behind a fence and
-            # no other session is ever passed to the terminate call. The call
-            # also answers false for a session that left on its own, so the
-            # survivors are counted afresh by a second statement.
-            "WITH readers AS MATERIALIZED (SELECT pid FROM pg_catalog.pg_stat_activity "
-            f"WHERE usename = '{OWUI_READER_ROLE}' AND pid <> pg_catalog.pg_backend_pid())\n"
-            f"SELECT count(pg_catalog.pg_terminate_backend(pid, {_READER_END_WAIT_MILLISECONDS})) FROM readers;\n"
-            "SELECT count(*) FROM pg_catalog.pg_stat_activity "
-            f"WHERE usename = '{OWUI_READER_ROLE}' AND pid <> pg_catalog.pg_backend_pid();\n",
-            "end frontend reader sessions",
-            query=True,
-        )
-        if isinstance(ended, report.Problem):
-            notes.append(ended.problem)
-        elif ended[-1:] != ("0",):
-            notes.append("a frontend reader session did not end")
-        if not notes:
-            return problem
-        # The follow-up's failure is the database server's, so its logs join
-        # the original fix when that names another service's.
-        postgres = _logs_fix(rendered_dir)
-        fix = problem.fix if problem.fix == postgres else f"{problem.fix}; {postgres}"
-        return report.Problem("; ".join((problem.problem, *notes)), fix)
-
     expected = ",\n".join(
         f"    ('{table}', '{column.name}', '{column.data_type}')"
         for table, columns in owuitables.TABLE_COLUMNS.items() for column in columns
     )
     catalog = _owui_psql(io, rendered_dir, _owui_catalog_sql(expected), "frontend catalog query", query=True)
     if isinstance(catalog, report.Problem):
-        return refuse(catalog)
+        return _close_owui_role(io, rendered_dir, OWUI_READER_ROLE, catalog)
     if catalog:
-        return refuse(report.Problem(f"Frontend catalog differs at {', '.join(catalog)}", fix))
+        problem = report.Problem(f"Frontend catalog differs at {', '.join(catalog)}", fix)
+        return _close_owui_role(io, rendered_dir, OWUI_READER_ROLE, problem)
 
     for sql, action in (
         (_owui_grant_sql(), "converge frontend reader grants"),
@@ -745,19 +780,281 @@ def converge_owui_reader(io: Host, rendered_dir: PathLike) -> str | report.Probl
     ):
         result = _owui_psql(io, rendered_dir, sql, action)
         if isinstance(result, report.Problem):
-            return refuse(result)
+            return _close_owui_role(io, rendered_dir, OWUI_READER_ROLE, result)
 
     privileges = _owui_psql(
         io, rendered_dir, _owui_privileges_sql(expected), "frontend privilege query", query=True,
     )
     if isinstance(privileges, report.Problem):
-        return refuse(privileges)
+        return _close_owui_role(io, rendered_dir, OWUI_READER_ROLE, privileges)
     if privileges:
-        return refuse(report.Problem(f"Frontend reader privileges differ at {', '.join(privileges)}", fix))
+        problem = report.Problem(f"Frontend reader privileges differ at {', '.join(privileges)}", fix)
+        return _close_owui_role(io, rendered_dir, OWUI_READER_ROLE, problem)
 
     enabled = _owui_psql(
         io, rendered_dir, f"ALTER ROLE {OWUI_READER_ROLE} LOGIN;\n", "enable frontend reader login",
     )
     if isinstance(enabled, report.Problem):
-        return refuse(enabled)
+        return _close_owui_role(io, rendered_dir, OWUI_READER_ROLE, enabled)
     return "frontend reader grants are current"
+
+
+def _owner_revoke_sql() -> str:
+    # Closing login alone leaves a path through a member of either role or a
+    # hand-made EXECUTE grant, so every grant but the owner's goes, and every
+    # membership in the two roles, each by its own grantor.
+    roles = f"'{owuiowner.CALLER}', '{owuiowner.DEFINER}'"
+    return f"""DO $revoke$
+DECLARE
+    function_oid regprocedure := pg_catalog.to_regprocedure('{owuiowner.SIGNATURE}');
+    item record;
+BEGIN
+    IF function_oid IS NOT NULL THEN
+        -- A superuser's revoke acts as the owner, the grantor of every grant
+        -- an owner's role can hold on its own function.
+        FOR item IN
+            SELECT DISTINCT a.grantee FROM pg_catalog.pg_proc p
+            CROSS JOIN LATERAL pg_catalog.aclexplode(coalesce(p.proacl, pg_catalog.acldefault('f', p.proowner))) a
+            WHERE p.oid = function_oid AND a.grantee <> p.proowner
+        LOOP
+            EXECUTE pg_catalog.format(
+                'REVOKE ALL ON FUNCTION %s FROM %s CASCADE', function_oid,
+                CASE WHEN item.grantee = 0 THEN 'PUBLIC' ELSE pg_catalog.quote_ident(pg_catalog.pg_get_userbyid(item.grantee)) END
+            );
+        END LOOP;
+    END IF;
+    FOR item IN
+        SELECT pg_catalog.pg_get_userbyid(m.roleid) AS granted, pg_catalog.pg_get_userbyid(m.member) AS member,
+               pg_catalog.pg_get_userbyid(m.grantor) AS grantor
+        FROM pg_catalog.pg_auth_members m
+        WHERE pg_catalog.pg_get_userbyid(m.roleid) IN ({roles})
+    LOOP
+        EXECUTE pg_catalog.format('REVOKE %I FROM %I GRANTED BY %I CASCADE', item.granted, item.member, item.grantor);
+    END LOOP;
+END;
+$revoke$;
+"""
+
+
+@overload
+def _close_owner_change(io: Host, rendered_dir: PathLike, problem: report.Problem) -> report.Problem: ...
+
+
+@overload
+def _close_owner_change(io: Host, rendered_dir: PathLike) -> report.Problem | None: ...
+
+
+def _close_owner_change(
+    io: Host, rendered_dir: PathLike, problem: report.Problem | None = None,
+) -> report.Problem | None:
+    """Take every way to the owner change away, then the caller's login and sessions."""
+    revoked = _owui_psql(io, rendered_dir, _owner_revoke_sql(), "revoke frontend owner change grants")
+    closed = (
+        _close_owui_role(io, rendered_dir, owuiowner.CALLER) if problem is None
+        else _close_owui_role(io, rendered_dir, owuiowner.CALLER, problem)
+    )
+    if not isinstance(revoked, report.Problem):
+        return closed
+    base = closed or report.Problem("", _logs_fix(rendered_dir))
+    postgres = _logs_fix(rendered_dir)
+    fix = base.fix if postgres in base.fix else f"{base.fix}; {postgres}"
+    return report.Problem("; ".join(part for part in (base.problem, revoked.problem) if part), fix)
+
+
+def close_owui_owner_change(io: Host, rendered_dir: PathLike) -> str | report.Problem:
+    """Close the owner change even when an interrupted apply never made its caller."""
+    exists = _query(
+        io, rendered_dir, sql=f"SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{owuiowner.CALLER}');\n",
+        action="frontend owner change role query",
+    )
+    if isinstance(exists, str):
+        return report.Problem(exists, _logs_fix(rendered_dir))
+    if exists == ("t",):
+        problem = _close_owner_change(io, rendered_dir)
+        if problem is not None:
+            return problem
+    elif exists != ("f",):
+        return report.Problem("Frontend owner change role query returned an invalid reply", _logs_fix(rendered_dir))
+    return "frontend owner change is closed"
+
+
+def _owner_catalog_sql() -> str:
+    expected = ",\n".join(
+        f"    ('{table}', '{column}', '{kind}')" for table, column, kind in owuiowner.BASE_TABLE_COLUMNS
+    )
+    tables = ", ".join(f"'{table}'" for table in sorted(owuiowner.NO_USER_TRIGGERS))
+    return f"""WITH expected(table_name, column_name, data_type) AS (VALUES
+{expected}
+)
+SELECT e.table_name || '.' || e.column_name FROM expected e
+WHERE NOT EXISTS (
+    SELECT 1 FROM information_schema.columns c
+    JOIN information_schema.tables t USING (table_catalog, table_schema, table_name)
+    WHERE t.table_type = 'BASE TABLE' AND c.table_schema || '.' || c.table_name = e.table_name
+      AND c.column_name = e.column_name AND c.data_type = e.data_type
+)
+UNION SELECT name || ' trigger'
+FROM unnest(ARRAY[{tables}]) AS names(name)
+JOIN pg_catalog.pg_trigger t ON t.tgrelid = pg_catalog.to_regclass(name)
+WHERE NOT t.tgisinternal
+ORDER BY 1;
+"""
+
+
+def _owner_grants_sql() -> str:
+    roles = f"{owuiowner.CALLER}, {owuiowner.DEFINER}"
+    return f"""BEGIN;
+{_owner_revoke_sql()}CREATE SCHEMA IF NOT EXISTS {owuiowner.SCHEMA} AUTHORIZATION {_SUPERUSER};
+REVOKE ALL ON SCHEMA {owuiowner.SCHEMA} FROM PUBLIC, {roles};
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM {roles};
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM {roles};
+REVOKE CREATE ON SCHEMA public FROM {roles};
+REVOKE CREATE, TEMPORARY ON DATABASE {_OWUI_DATABASE} FROM {roles};
+{owuiowner.GRANT_SQL}
+{owuiowner.DEFINITION}COMMIT;
+"""
+
+
+def _owner_defaults_sql() -> str:
+    return f"""BEGIN;
+ALTER ROLE {owuiowner.CALLER} SET statement_timeout = '{OWUI_READER_STATEMENT_TIMEOUT_SECONDS}s';
+ALTER ROLE {owuiowner.CALLER} SET lock_timeout = '{OWUI_READER_STATEMENT_TIMEOUT_SECONDS}s';
+ALTER ROLE {owuiowner.CALLER} SET idle_in_transaction_session_timeout = '{OWUI_READER_IDLE_TRANSACTION_TIMEOUT_SECONDS}s';
+ALTER ROLE {owuiowner.CALLER} SET transaction_timeout = '{OWUI_READER_TRANSACTION_TIMEOUT_SECONDS}s';
+COMMIT;
+"""
+
+
+def _owner_reach_sql(role: str, reach: owuiowner.RoleReach) -> str:
+    # Compare effective reach in both directions. The definer owns the function
+    # but cannot call it by name without USAGE on the private schema.
+    expected = [] if reach.login is None else [f"('login', '{str(reach.login).lower()}')"]
+    for kind, names in (
+        ("connect", reach.connect), ("usage", reach.schema_usage), ("function", reach.functions),
+        ("attribute", reach.attributes), ("membership", reach.memberships), ("table", reach.tables),
+        ("sequence", reach.sequences), ("create", reach.create), ("temporary", reach.temporary),
+        ("default", reach.default_privileges),
+    ):
+        expected.extend(f"('{kind}', '{name}')" for name in sorted(names))
+    for grant in reach.columns:
+        expected.extend(f"('{grant.privilege}', '{grant.table}.{column}')" for column in grant.columns)
+    rows = ",\n    ".join(expected)
+    constructors = ", ".join(f"('{name}')" for name in _LARGE_OBJECT_CONSTRUCTORS)
+    return f"""WITH expected(kind, item) AS (VALUES
+    {rows}
+), target AS (
+    SELECT * FROM pg_catalog.pg_roles WHERE rolname = '{role}'
+), schemas AS (
+    SELECT oid, nspname FROM pg_catalog.pg_namespace
+    WHERE nspname !~ '^pg_' AND nspname <> 'information_schema'
+), relations AS (
+    SELECT c.oid, pg_catalog.format('%I.%I', n.nspname, c.relname) AS relation
+    FROM pg_catalog.pg_class c JOIN schemas n ON n.oid = c.relnamespace
+    WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f')
+), sequences AS MATERIALIZED (
+    SELECT c.oid, n.nspname || '.' || c.relname AS sequence_name
+    FROM pg_catalog.pg_class c JOIN schemas n ON n.oid = c.relnamespace WHERE c.relkind = 'S'
+), constructors(signature) AS (VALUES {constructors}),
+actual(kind, item) AS (
+    SELECT 'login', rolcanlogin::text FROM target WHERE {reach.login is not None}
+    UNION ALL SELECT 'attribute', flag FROM target CROSS JOIN LATERAL (VALUES
+        ('superuser', rolsuper), ('createdb', rolcreatedb), ('createrole', rolcreaterole),
+        ('replication', rolreplication), ('bypassrls', rolbypassrls)
+    ) AS flags(flag, enabled) WHERE enabled
+    UNION ALL SELECT 'membership', pg_catalog.pg_get_userbyid(m.roleid)
+    FROM pg_catalog.pg_auth_members m JOIN target t ON m.member = t.oid
+    UNION ALL SELECT 'member', pg_catalog.pg_get_userbyid(m.member)
+    FROM pg_catalog.pg_auth_members m JOIN target t ON m.roleid = t.oid
+    UNION ALL SELECT 'default', d.oid::text FROM pg_catalog.pg_default_acl d JOIN target t ON d.defaclrole = t.oid
+    UNION ALL SELECT 'connect', datname FROM pg_catalog.pg_database
+    WHERE pg_catalog.has_database_privilege('{role}', oid, 'CONNECT')
+    UNION ALL SELECT 'temporary', datname FROM pg_catalog.pg_database
+    WHERE pg_catalog.has_database_privilege('{role}', oid, 'TEMPORARY')
+    UNION ALL SELECT 'create', 'database ' || datname FROM pg_catalog.pg_database
+    WHERE pg_catalog.has_database_privilege('{role}', oid, 'CREATE')
+    UNION ALL SELECT 'create', 'schema ' || nspname FROM pg_catalog.pg_namespace
+    WHERE pg_catalog.has_schema_privilege('{role}', oid, 'CREATE')
+    UNION ALL SELECT 'usage', nspname FROM schemas
+    WHERE pg_catalog.has_schema_privilege('{role}', oid, 'USAGE')
+    UNION ALL SELECT 'function', pg_catalog.format('%I.%I(%s)', n.nspname, p.proname, pg_catalog.oidvectortypes(p.proargtypes))
+    FROM pg_catalog.pg_proc p JOIN schemas n ON n.oid = p.pronamespace
+    WHERE pg_catalog.has_schema_privilege('{role}', n.oid, 'USAGE')
+      AND pg_catalog.has_function_privilege('{role}', p.oid, 'EXECUTE')
+    UNION ALL SELECT 'constructor', signature FROM constructors
+    WHERE pg_catalog.to_regprocedure(signature) IS NULL
+       OR pg_catalog.has_function_privilege('{role}', pg_catalog.to_regprocedure(signature), 'EXECUTE')
+    UNION ALL SELECT 'table', relation FROM relations
+    WHERE pg_catalog.has_table_privilege('{role}', oid,
+        'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER, MAINTAIN')
+    UNION ALL SELECT 'sequence', sequence_name FROM sequences
+    WHERE pg_catalog.has_sequence_privilege('{role}', oid, 'USAGE, SELECT, UPDATE')
+    UNION ALL SELECT privilege, r.relation || '.' || a.attname
+    FROM relations r JOIN pg_catalog.pg_attribute a ON a.attrelid = r.oid
+    CROSS JOIN (VALUES ('SELECT'), ('INSERT'), ('UPDATE'), ('REFERENCES'),
+        ('SELECT WITH GRANT OPTION'), ('UPDATE WITH GRANT OPTION')) AS rights(privilege)
+    WHERE a.attnum > 0 AND NOT a.attisdropped
+      AND pg_catalog.has_column_privilege('{role}', r.oid, a.attnum, privilege)
+)
+(SELECT * FROM expected EXCEPT SELECT * FROM actual)
+UNION (SELECT * FROM actual EXCEPT SELECT * FROM expected)
+ORDER BY 1, 2;
+"""
+
+
+def _owner_function_sql() -> str:
+    properties = owuiowner.FUNCTION_PROPERTIES
+    settings = ", ".join(f"'{setting}'" for setting in properties.settings)
+    execute = ", ".join(f"'{role}'" for role in sorted(properties.execute))
+    grantable = ", ".join(f"'{role}'" for role in sorted(properties.grantable))
+    return f"""WITH function_row AS (
+    SELECT p.* FROM pg_catalog.pg_proc p
+    WHERE p.oid = pg_catalog.to_regprocedure('{owuiowner.SIGNATURE}')
+), access_list AS (
+    SELECT CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_catalog.pg_get_userbyid(a.grantee)::text END AS grantee,
+           a.is_grantable
+    FROM function_row f CROSS JOIN LATERAL pg_catalog.aclexplode(
+        coalesce(f.proacl, pg_catalog.acldefault('f', f.proowner))
+    ) a
+)
+SELECT 'function properties' WHERE NOT EXISTS (
+    SELECT 1 FROM function_row f JOIN pg_catalog.pg_language l ON l.oid = f.prolang
+    JOIN pg_catalog.pg_namespace n ON n.oid = f.pronamespace
+    WHERE pg_catalog.pg_get_userbyid(f.proowner) = '{properties.owner}'
+      AND pg_catalog.pg_get_userbyid(n.nspowner) = '{_SUPERUSER}'
+      AND l.lanname = '{properties.language}' AND f.prosecdef = {properties.security_definer}
+      AND f.proconfig = ARRAY[{settings}]::text[]
+)
+UNION SELECT 'function execute' WHERE
+    ARRAY(SELECT grantee FROM access_list ORDER BY grantee) <> ARRAY[{execute}]::text[]
+UNION SELECT 'function grant option' WHERE
+    ARRAY(SELECT grantee FROM access_list WHERE is_grantable ORDER BY grantee) <> ARRAY[{grantable}]::text[];
+"""
+
+
+def converge_owui_owner_change(io: Host, rendered_dir: PathLike) -> str | report.Problem:
+    """Open the owner change only after both roles and the function match their contracts."""
+    caller = owuiowner.CALLER
+    catalog = _owui_psql(io, rendered_dir, _owner_catalog_sql(), "frontend owner catalog query", query=True)
+    if isinstance(catalog, report.Problem):
+        return _close_owner_change(io, rendered_dir, catalog)
+    if catalog:
+        problem = report.Problem(
+            f"Frontend owner catalog differs at {', '.join(catalog)}", stack.logs_fix(rendered_dir, "open-webui"),
+        )
+        return _close_owner_change(io, rendered_dir, problem)
+
+    for sql, action, query in (
+        (_owner_grants_sql(), "converge frontend owner grants", False),
+        (_owner_defaults_sql(), "set frontend owner defaults", False),
+        (_owner_reach_sql(caller, owuiowner.CALLER_REACH), "frontend caller privileges", True),
+        (_owner_reach_sql(owuiowner.DEFINER, owuiowner.DEFINER_REACH), "frontend definer privileges", True),
+        (_owner_function_sql(), "frontend owner function query", True),
+        (f"ALTER ROLE {caller} LOGIN;\n", "enable frontend owner change login", False),
+    ):
+        result = _owui_psql(io, rendered_dir, sql, action, query=query)
+        if isinstance(result, report.Problem):
+            return _close_owner_change(io, rendered_dir, result)
+        if query and result:
+            problem = report.Problem(f"{action} differs at {', '.join(result)}", _logs_fix(rendered_dir))
+            return _close_owner_change(io, rendered_dir, problem)
+    return "frontend owner change is current"

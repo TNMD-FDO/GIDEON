@@ -26,7 +26,7 @@ class Config(unittest.TestCase):
             "leg_limit", "pool_cap", "reservations.exact_object", "reservations.controlling", "reservations.matter",
             "exact_object_cap",
             "rrf.k", "collapse", "dense.rescore", "dense.oversampling",
-            "boilerplate_weight", "query_plan", "query_plan.message_legs", "amendment_search", "rerank.stage1", "rerank.stage2", "stage2_depth",
+            "boilerplate_weight", "query_plan", "query_plan.message_legs", "amendment_search", "case_name_search", "rerank.stage1", "rerank.stage2", "stage2_depth",
             "rerank.semaphore", "rerank.timeout_s", "final_k",
             "hierarchy.mode", "hierarchy.weights", "final_reserved_controlling", "final_reserved_matter", "final_reserved_exact_object",
             "per_document_cap", "per_hit_chunks",
@@ -64,6 +64,23 @@ class Config(unittest.TestCase):
                 with self.subTest(reranker=reranker, value=invalid):
                     self.assertEqual(effective_config({"amendment_search": invalid}, reranker=reranker),
                                      OverrideRefusal("amendment_search", "override_invalid"))
+
+    def test_case_name_search_is_on_in_the_release_and_independent_of_reranking(self) -> None:
+        self.assertEqual(RETRIEVAL_CONFIG["case_name_search"], "on")
+        invalid_values: tuple[object, ...] = (None, True, False, 1, 0, "ON", "", "fixture-invalid", [])
+        for reranker in (True, False):
+            release = effective_config(reranker=reranker)
+            assert not isinstance(release, OverrideRefusal)
+            for value in ("on", "off"):
+                with self.subTest(reranker=reranker, value=value):
+                    config = effective_config({"case_name_search": value}, reranker=reranker)
+                    assert not isinstance(config, OverrideRefusal)
+                    self.assertEqual(config, {**release, "case_name_search": value})
+                    self.assertEqual(config_hash(config) == config_hash(release), value == "on")
+            for invalid in invalid_values:
+                with self.subTest(reranker=reranker, value=invalid):
+                    self.assertEqual(effective_config({"case_name_search": invalid}, reranker=reranker),
+                                     OverrideRefusal("case_name_search", "override_invalid"))
 
     def test_query_plan_is_off_in_the_release_and_the_on_override_changes_the_hash(self) -> None:
         self.assertEqual(RETRIEVAL_CONFIG["query_plan"], "off")

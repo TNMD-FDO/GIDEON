@@ -51,7 +51,10 @@ rendered forms without comparing them with the record's signal. A hit whose
 marker is absent has no tail and contributes no risk form. The row sets
 ``through_another_cluster`` when any matching hit has a different own cluster.
 The report lists the reached eval ids and the sorted ids with that flag,
-including failures, or ``none``. The gated count is the flagged cases shown.
+including failures, or ``none``. After cited-case reach, it lists the eval
+ids whose final set seated the opinion asked about by source id, over all
+measured cases, with problem cases named as unread. Seating gates nothing.
+The gated count is the flagged cases shown.
 A full production run is unproven below the flagged-case floor, a production
 tuning run has no floor, and a sample run is unproven with no cited case
 reached, including when tuning.
@@ -268,6 +271,7 @@ class TreatmentCase:
     codes: tuple[str, ...]
     good_law_count: int | None
     good_law_negated_count: int | None
+    citing_seated: bool | None
     through_another_cluster: bool = False
     flagged_shown: int = 0
     flagged_passed: int = 0
@@ -545,12 +549,14 @@ def treatment_lines(
     cases: Iterable[TreatmentCase],
     *, bound_text: Callable[[int, bool], str], floor: int | None, sample: bool,
 ) -> tuple[str, ...]:
-    """Summarize shown and recorded states, cited reach, and phrase counts."""
+    """Summarize shown and recorded states, cited reach, opinion seating, and phrase counts."""
 
     counted = record_read = record_equal = phrase_counted = 0
     flagged_shown = flagged_passed = unflagged_shown = unflagged_passed = 0
     failures: dict[str, list[str]] = {}
     reached: list[str] = []
+    seated: list[str] = []
+    seating_unread: list[str] = []
     cases_through_another_cluster: list[str] = []
     unquoted: list[tuple[str, int]] = []
     negated: list[tuple[str, int]] = []
@@ -566,6 +572,10 @@ def treatment_lines(
             unread.append((case_id, case.shown_unread))
         if case.reached:
             reached.append(case_id)
+        if case.citing_seated is None:
+            seating_unread.append(case_id)
+        elif case.citing_seated:
+            seated.append(case_id)
         if case.record_equal is not None:
             record_read += 1
             record_equal += case.record_equal
@@ -595,6 +605,7 @@ def treatment_lines(
         floor_detail = f", unproven, {flagged_shown} shown below floor {floor}" if below_floor else f", floor {floor}"
     record_detail = " (reported, never gated)" if sample else ""
     reach_detail = ", unproven, no cited case reached" if sample and not reached else ""
+    seating_detail = f", unread {' '.join(sorted(seating_unread))}" if seating_unread else ""
     return (
         f"treatment flagged: {flagged_passed}/{flagged_shown} passed, "
         f"{bound_text(flagged_shown, flagged_passed == flagged_shown and not below_floor)}"
@@ -605,6 +616,8 @@ def treatment_lines(
         *(f"treatment {code}: {' '.join(sorted(ids))}" for code, ids in sorted(failures.items())),
         f"treatment shown-unread: {unread_ids or 'none'}",
         f"treatment cited cases: {len(reached)}/{counted} reached, ids {' '.join(sorted(reached)) or 'none'}{reach_detail}",
+        f"treatment opinion asked about: {len(seated)}/{counted - len(seating_unread)} seated, "
+        f"ids {' '.join(sorted(seated)) or 'none'}{seating_detail}",
         f"treatment through another cluster of the case: {through_another_cluster_ids or 'none'}",
         f"treatment (c): {clean}/{phrase_counted} clean, {bound_text(phrase_counted, not unquoted)}",
         f"treatment good-law-unquoted: {phrase_ids or 'none'}",

@@ -27,7 +27,8 @@ class TurnEvents(unittest.TestCase):
 
     def test_closing_part_vocabulary(self) -> None:
         self.assertEqual(
-            get_args(events.ClosingPartKind), ("refusal", "thin_support", "cut_short", "removals", "reach", "statutes", "footer"),
+            get_args(events.ClosingPartKind),
+            ("refusal", "thin_support", "cut_short", "removals", "attachments", "reach", "statutes", "footer"),
         )
 
     def test_passage_carries_its_number_id_rank_and_source_chip(self) -> None:
@@ -107,12 +108,14 @@ class TurnEvents(unittest.TestCase):
             events.answer("Fictitious answer.", "complete", {}, parts=(
                 {"kind": "thin_support", "text": "Fictitious support."},
                 {"kind": "removals", "text": "Fictitious removals.", "reasons": [{"reason": "fictitious", "count": 2}]},
+                {"kind": "attachments", "text": "Fictitious attachment notice."},
                 {"kind": "reach", "text": "Fictitious scope."},
                 {"kind": "footer", "text": "Fictitious footer."},
             )),
             b'event: answer\ndata: {"text":"Fictitious answer.","end":"complete","timings_ms":{},"sentences":[],'
             b'"parts":[{"kind":"thin_support","text":"Fictitious support."},'
             b'{"kind":"removals","text":"Fictitious removals.","reasons":[{"reason":"fictitious","count":2}]},'
+            b'{"kind":"attachments","text":"Fictitious attachment notice."},'
             b'{"kind":"reach","text":"Fictitious scope."},{"kind":"footer","text":"Fictitious footer."}]}\n\n',
         )
 
@@ -216,6 +219,7 @@ class TurnEvents(unittest.TestCase):
             {"kind": "thin_support", "text": "Fictitious support."},
             {"kind": "cut_short", "text": "Fictitious truncation."},
             {"kind": "removals", "text": "Fictitious removal.", "reasons": [{"reason": "fictitious", "count": 1}]},
+            {"kind": "attachments", "text": "Fictitious attachment notice."},
             {"kind": "reach", "text": "Fictitious reach."},
             {"kind": "fictitious_new_part", "text": "Fictitious extra."},
             {"kind": "statutes", "text": "Fictitious statute notice."},
@@ -305,6 +309,7 @@ class TurnEventsDocument(unittest.TestCase):
             {"kind": "thin_support", "text": "Fictitious support notice."},
             {"kind": "cut_short", "text": "Fictitious length notice."},
             {"kind": "removals", "text": "Fictitious removal notice.", "reasons": [{"reason": reason, "count": 1}]},
+            {"kind": "attachments", "text": "Fictitious attachment notice."},
             {"kind": "reach", "text": "Fictitious search limits."},
             {"kind": "statutes", "text": "Fictitious statute notice."},
             {"kind": "footer", "text": "Fictitious footer."},

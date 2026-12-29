@@ -9,7 +9,7 @@ import sys
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from datetime import UTC, datetime
-from io import StringIO
+from io import BytesIO, StringIO, TextIOWrapper
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -24,11 +24,32 @@ from test_turns_seat import LABEL, SECRET, SOURCE, TREE, reply
 
 from gideon import guardrail
 from gideon.api import progress
-from gideon.evaluation.turns import browser, cases, chromium, classify, run, seat
-from gideon.host import backuplock, owui, secrets, tls
+from gideon.evaluation.turns import (
+    browser,
+    browserseat,
+    cases,
+    chromium,
+    classify,
+    imageframes,
+    run,
+    seat,
+)
+from gideon.host import backuplock, owui, owuiturn, secrets, tls
 from gideon.host.owui import Client, Response
 from gideon.host.render.ci import CI_BASE_URL, CI_STACK
 from gideon.host.report import Problem, StageResult, stage_line
+from gideon.host.steps.browserenv import (
+    ACCOUNT,
+    CURRENT,
+    HOME,
+    LAUNCHER,
+    LAUNCHER_TEXT,
+    PYTHON,
+    RUN_HOME,
+    RUN_VARIABLE,
+    SEAT_LOCK,
+    SHELL,
+)
 from gideon.host.sysio import Command, PathLike
 from tools.turns import cli
 
@@ -58,6 +79,11 @@ class FakeHost:
         self.stats: dict[str, SimpleNamespace] = {}
         self.commands: list[list[str]] = []
         self.command_results: dict[tuple[str, ...], subprocess.CompletedProcess[str]] = {}
+        self.stats[str(LAUNCHER)] = SimpleNamespace(st_uid=0, st_mode=stat.S_IFREG | 0o755)
+        self.stats[str(HOME)] = SimpleNamespace(st_uid=0, st_mode=stat.S_IFDIR | 0o755)
+        self.command_results[("getent", "passwd", ACCOUNT)] = completed(
+            [], stdout=f"{ACCOUNT}:x:2042:2042::{HOME}:{SHELL}\n",
+        )
         self.lock_holder = lock_holder
         self.lock_error = lock_error
         self.locks: dict[str, str] = {}
@@ -117,13 +143,23 @@ class FakeHost:
 
     def stat(self, path: PathLike) -> os.stat_result:
         metadata = self.stats[os.fspath(path)]
-        return os.stat_result((metadata.st_mode, 0, 0, 1, metadata.st_uid, 0, 0, 0, 0, 0))
+        return os.stat_result((
+            metadata.st_mode, 0, 0, getattr(metadata, "st_nlink", 1),
+            metadata.st_uid, getattr(metadata, "st_gid", 0), 0, 0, 0, 0,
+        ))
+
+    def lstat(self, path: PathLike) -> os.stat_result:
+        if os.fspath(path) not in self.stats:
+            raise FileNotFoundError(path)
+        return self.stat(path)
 
     def chmod(self, path: PathLike, mode: int) -> None:
-        del path, mode
+        current = self.stats[os.fspath(path)]
+        current.st_mode = stat.S_IFMT(current.st_mode) | mode
 
     def chown(self, path: PathLike, uid: int, gid: int) -> None:
-        del path, uid, gid
+        self.stats[os.fspath(path)].st_uid = uid
+        self.stats[os.fspath(path)].st_gid = gid
 
     def mkdir(
         self,
@@ -133,8 +169,9 @@ class FakeHost:
         parents: bool = False,
         exist_ok: bool = False,
     ) -> None:
-        del mode, parents, exist_ok
+        del parents, exist_ok
         self.directories.setdefault(os.fspath(path), [])
+        self.stats.setdefault(os.fspath(path), SimpleNamespace(st_uid=0, st_mode=stat.S_IFDIR | mode))
 
     def take_lock(self, path: PathLike, record: str) -> str | None:
         key = os.fspath(path)
@@ -195,7 +232,81 @@ def completed(command: Sequence[str], returncode: int = 0, stdout: str = "") -> 
     return subprocess.CompletedProcess(list(command), returncode, stdout, "certutil failed")
 
 
+class ProductionSeatHost(FakeHost):
+    """Account processes, child lifetimes and the run tree at the Host seam."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.events: list[str] = []
+        self.live = True
+        self.stale = {"leftover-profile/cache", "leftover-profile/external-link"}
+        self.shared: list[tuple[list[str], Mapping[str, str] | None, float | None]] = []
+        self.refusal = ""
+        self.child_survives = False
+        self.stats[str(RUN_HOME)] = SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0)
+        self.directories[str(RUN_HOME)] = []
+        record = self.command_results[("getent", "passwd", ACCOUNT)].stdout.split(":")
+        self.uid, self.gid = map(int, record[2:4])
+        self.binary: dict[Path, bytes] = {}
+        self.chowns: list[Path] = []
+
+    def read_bytes(self, path: PathLike) -> bytes:
+        return self.binary[Path(path)]
+
+    def write_bytes(self, path: PathLike, data: bytes, *, mode: int = 0o644) -> None:
+        self.binary[Path(path)] = data
+        self.stats[str(path)] = SimpleNamespace(st_uid=0, st_mode=stat.S_IFREG | mode)
+
+    def chown(self, path: PathLike, uid: int, gid: int) -> None:
+        self.chowns.append(Path(path))
+        super().chown(path, uid, gid)
+
+    def add_store(self) -> None:
+        store = chromium.TRUST_STORE_PATH
+        parts = chromium.STORE_RELATIVE.parts
+        for depth in range(len(parts) + 1):
+            self.stats[str(HOME.joinpath(*parts[:depth]))] = SimpleNamespace(st_uid=0, st_mode=stat.S_IFDIR | 0o755)
+        self.directories[str(store)] = ["keys.db", "certs.db"]
+        for name in self.directories[str(store)]:
+            self.write_bytes(store / name, b"\x00\xff" + name.encode(), mode=0o644)
+
+    def run(self, argv: Command, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        cmd = [str(value) for value in argv]
+        program = Path(cmd[0]).name
+        if program == "getent":
+            return super().run(argv, **kwargs)
+        self.commands.append(cmd)
+        self.events.append(program)
+        status = 0
+        if self.refusal == program:
+            status = 127
+        elif program == "pkill":
+            if not self.live:
+                status = 1
+            self.live = False
+        elif program == "pgrep":
+            status = 0 if self.live else 1
+        elif program == "setpriv":
+            self.shared.append((cmd, kwargs.get("env"), kwargs.get("timeout")))
+            self.live = self.child_survives
+        elif cmd[0] == PYTHON and cmd[-3] == str(RUN_HOME):
+            self.stale.clear()
+            self.directories[str(RUN_HOME)].clear()
+            for entry in list(self.stats):
+                if RUN_HOME in Path(entry).parents:
+                    del self.stats[entry]
+                    self.directories.pop(entry, None)
+                    self.binary.pop(Path(entry), None)
+        else:
+            raise AssertionError(cmd)
+        return subprocess.CompletedProcess(cmd, status, "", "")
+
+
 class BrowserSurface(TestCase):
+    def test_page_protocol_and_chromium_exclude_storage_reads(self) -> None:
+        self.assertFalse(hasattr(browser.Page, "storage"))
+        self.assertNotIn("localStorage", Path(chromium.__file__).read_text(encoding="utf-8"))
+
     def test_loopback_requires_the_address_literal_port_and_plain_scheme(self) -> None:
         origin = CI_BASE_URL
         endpoint = origin.removeprefix("http://")
@@ -386,12 +497,59 @@ class BrowserSurface(TestCase):
             ["certutil", "-d", f"sql:{store}", "-A", "-t", "C,,", "-n", chromium.TRUST_NICKNAME, "-i", tls.CA_PATH],
         ])
 
-        host.files[str(chromium.TRUST_STORE_PATH / "cert9.db")] = "database"
+        database = chromium.TRUST_STORE_PATH / "cert9.db"
+        host.files[str(database)] = "database"
+        host.directories[store].append(database.name)
+        host.stats[str(database)] = SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_uid=0)
         host.command_results[("certutil", "-d", f"sql:{store}", "-L", "-n", chromium.TRUST_NICKNAME)] = completed([], stdout=chromium.TRUST_NICKNAME)
         detail, problem = chromium.trust_ca(host)
         self.assertIsNone(problem)
         self.assertIn("already trusted", detail)
+        for path in (database, *database.parents):
+            if path == HOME:
+                break
+            info = host.stats[str(path)]
+            self.assertEqual((info.st_uid, info.st_gid), (0, 0))
+            self.assertEqual(stat.S_IMODE(info.st_mode), 0o644 if path == database else 0o755)
         self.assertEqual(host.commands[-1], ["certutil", "-d", f"sql:{store}", "-L", "-n", chromium.TRUST_NICKNAME])
+
+    def test_trust_ca_refuses_a_store_another_account_shaped_before_any_change(self) -> None:
+        store = chromium.TRUST_STORE_PATH
+        database = store / "cert9.db"
+        parts = chromium.STORE_RELATIVE.parts
+        for path, field, value in (
+            (database, "st_uid", 1234),
+            (database, "st_mode", stat.S_IFREG | 0o666),
+            (database, "st_mode", stat.S_IFLNK | 0o777),
+            (store.parent, "st_mode", stat.S_IFLNK | 0o777),
+            (HOME / parts[0], "st_uid", 1234),
+        ):
+            with self.subTest(path=path, field=field, value=value):
+                host = FakeHost()
+                for depth in range(1, len(parts) + 1):
+                    host.mkdir(HOME.joinpath(*parts[:depth]))
+                host.directories[str(store)] = [database.name]
+                host.stats[str(database)] = SimpleNamespace(st_uid=0, st_mode=stat.S_IFREG | 0o644)
+                setattr(host.stats[str(path)], field, value)
+                before = {key: vars(info).copy() for key, info in host.stats.items()}
+                detail, problem = chromium.trust_ca(host)
+                assert problem is not None
+                self.assertEqual(detail, "NSS store refused")
+                self.assertEqual(problem.fix, browserseat.store_fix(HOME, chromium.STORE_RELATIVE))
+                self.assertEqual(host.commands, [])
+                # The refused entry and everything under it keep their owner and mode.
+                for key, info in before.items():
+                    if Path(key) == path or path in Path(key).parents:
+                        self.assertEqual(vars(host.stats[key]), info)
+
+    def test_trust_ca_refuses_an_unprotected_home_with_the_provision_fix(self) -> None:
+        host = FakeHost()
+        host.stats[str(HOME)].st_mode = stat.S_IFDIR | 0o777
+        _detail, problem = chromium.trust_ca(host)
+        assert problem is not None
+        self.assertIn("host provision --only browser-env", problem.fix)
+        self.assertEqual(host.commands, [])
+        self.assertNotIn(str(HOME / chromium.STORE_RELATIVE.parts[0]), host.stats)
 
     def test_trust_ca_reports_missing_certutil_and_import_failure_without_bytes(self) -> None:
         store = str(chromium.TRUST_STORE_PATH)
@@ -400,7 +558,7 @@ class BrowserSurface(TestCase):
         detail, problem = chromium.trust_ca(host)
         self.assertIsNotNone(problem)
         assert problem is not None
-        self.assertIn("libnss3-tools", problem.fix)
+        self.assertIn("host provision --only browser-env", problem.fix)
         self.assertNotIn(tls.CA_PATH, detail)
 
         host = FakeHost()
@@ -453,7 +611,7 @@ class BrowserSurface(TestCase):
         )
         self.assertIsNotNone(missing)
         assert missing is not None
-        self.assertIn(f"playwright=={chromium.PLAYWRIGHT_VERSION}", missing.fix)
+        self.assertIn("host provision --only browser-env", missing.fix)
         mismatch = chromium.playwright_problem(lambda _name: "not-the-installed-pin")
         self.assertIsNotNone(mismatch)
         self.assertIsNone(
@@ -465,7 +623,276 @@ class BrowserSurface(TestCase):
         shell = "chromium_headless_shell-1234"
         host.directories[str(chromium.BROWSERS_DIR)] = [shell]
         host.directories[str(chromium.BROWSERS_DIR / shell)] = []
+        self.assertEqual(chromium.BROWSERS_DIR, CURRENT / "browsers")
+        self.assertEqual(chromium.BROWSER_HOME, HOME)
         self.assertIsNone(chromium.browser_problem(host, chromium.BROWSERS_DIR))
+        host.command_results[("getent", "passwd", ACCOUNT)] = completed([], 2)
+        problem = chromium.browser_problem(host, chromium.BROWSERS_DIR)
+        assert problem is not None
+        self.assertIn(ACCOUNT, problem.problem)
+        self.assertIn("host provision --only browser-env", problem.fix)
+        del host.stats[str(LAUNCHER)]
+        problem = chromium.browser_problem(host, chromium.BROWSERS_DIR)
+        assert problem is not None
+        self.assertIn("launcher", problem.problem)
+        self.assertIn("host provision --only browser-env", problem.fix)
+
+    def test_page_writes_the_returned_bytes_without_sending_a_path(self) -> None:
+        remote = Mock()
+        remote.screenshot.return_value = b"fictitious screenshot"
+        page = chromium.PlaywrightPage(remote, "example.invalid")
+        with TemporaryDirectory() as directory:
+            target = Path(directory) / "example.png"
+            page.screenshot(target, full_page=False)
+            remote.screenshot.assert_called_once_with(full_page=False)
+            self.assertEqual(target.read_bytes(), remote.screenshot.return_value)
+
+    def launch_browser(self, host: ProductionSeatHost, api: Mock) -> tuple[chromium.PlaywrightPage, Callable[[], None]]:
+        with patch.dict(sys.modules, {"playwright.sync_api": api}):
+            return chromium.launch(
+                "example.invalid", browsers_dir=chromium.BROWSERS_DIR, browser_home=chromium.BROWSER_HOME,
+                request_log=chromium.RequestLog(), page_timeout=chromium.PAGE_TIMEOUT_SECONDS, host=host,
+            )
+
+    def test_browser_gets_a_private_writable_store_before_the_run_changes_owner(self) -> None:
+        host = ProductionSeatHost()
+        host.add_store()
+        original = host.binary.copy()
+        api = Mock()
+        with (
+            patch.object(host, "write_bytes", wraps=host.write_bytes) as write,
+            patch.object(host, "chmod", wraps=host.chmod) as chmod,
+        ):
+            _page, close = self.launch_browser(host, api)
+            self.addCleanup(close)
+            env = api.sync_playwright.return_value.start.return_value.chromium.launch.call_args.kwargs["env"]
+            run = Path(env["TMPDIR"])
+            home = run / "home"
+            self.assertEqual(env["HOME"], str(home))
+            store = home / chromium.TRUST_STORE_PATH.relative_to(HOME)
+            copies = [store / source.name for source in sorted(original)]
+            directories = [store, *store.parents[:len(store.relative_to(run).parts)]]
+            self.assertEqual(host.chowns, copies + directories)
+            self.assertEqual([call.args[0] for call in write.call_args_list], copies)
+            self.assertTrue(all(RUN_HOME in call.args[0].parents for call in chmod.call_args_list))
+            for source, target in zip(sorted(original), copies, strict=True):
+                self.assertEqual(host.read_bytes(target), original[source])
+            for path in copies + directories:
+                info = host.lstat(path)
+                self.assertEqual((info.st_uid, info.st_gid), (host.uid, host.gid))
+                self.assertEqual(info.st_mode, stat.S_IFREG | 0o600 if path in copies else stat.S_IFDIR | 0o700)
+            close()
+            self.assertEqual(host.binary, original)
+
+    def test_unsafe_store_refuses_before_playwright_and_releases_the_seat(self) -> None:
+        store = chromium.TRUST_STORE_PATH
+        entry = store / "keys.db"
+        for path, field, value in (
+            (entry, "st_mode", stat.S_IFLNK | 0o777),
+            (entry, "st_nlink", 2),
+            (entry, "st_uid", 1234),
+            (entry, "st_mode", stat.S_IFREG | 0o664),
+            (store, "st_mode", stat.S_IFDIR | 0o775),
+            (store.parent, "st_mode", stat.S_IFLNK | 0o777),
+            (store.parent.parent, "st_mode", stat.S_IFDIR | 0o777),
+            (HOME / chromium.STORE_RELATIVE.parts[0], "st_uid", 1234),
+        ):
+            with self.subTest(path=path, field=field, value=value):
+                host = ProductionSeatHost()
+                host.add_store()
+                original = host.binary.copy()
+                setattr(host.stats[str(path)], field, value)
+                api = Mock()
+                with self.assertRaises(browserseat.SeatFailure) as caught:
+                    self.launch_browser(host, api)
+                self.assertNotIn(str(path), str(caught.exception))
+                self.assertEqual(
+                    caught.exception.problem.fix,
+                    f"Remove {HOME / chromium.STORE_RELATIVE.parts[0]} with sudo, "
+                    "then rerun with --trust-ca, which rebuilds the store.",
+                )
+                api.sync_playwright.assert_not_called()
+                self.assertNotIn(str(SEAT_LOCK), host.locks)
+                self.assertFalse(any(RUN_HOME in Path(name).parents for name in host.stats))
+                self.assertEqual(host.binary, original)
+
+    def test_an_unprotected_home_refuses_with_the_provision_fix(self) -> None:
+        host = ProductionSeatHost()
+        host.add_store()
+        host.stats[str(HOME)].st_uid = 1234
+        api = Mock()
+        with self.assertRaises(browserseat.SeatFailure) as caught:
+            self.launch_browser(host, api)
+        self.assertIn("host provision --only browser-env", caught.exception.problem.fix)
+        api.sync_playwright.assert_not_called()
+        self.assertNotIn(str(SEAT_LOCK), host.locks)
+
+    def test_exclusive_seat_refuses_a_second_browser_without_touching_the_first(self) -> None:
+        host = ProductionSeatHost()
+        first = Mock()
+        _page, close = self.launch_browser(host, first)
+        second = Mock()
+        before = host.commands.copy()
+        with self.assertRaises(browserseat.SeatFailure) as caught:
+            self.launch_browser(host, second)
+        self.assertIn("wait", caught.exception.problem.fix.lower())
+        self.assertIn(str(SEAT_LOCK), host.locks)
+        self.assertEqual(host.commands, before)
+        second.sync_playwright.assert_not_called()
+        close()
+        self.assertNotIn(str(SEAT_LOCK), host.locks)
+
+    def test_no_start_on_a_failed_kill_read_drop_child_or_home_clear(self) -> None:
+        for program in ("pkill", "pgrep", "setpriv", Path(PYTHON).name, "survivor", "unsafe-home"):
+            with self.subTest(program=program):
+                host = ProductionSeatHost()
+                host.refusal = program
+                host.child_survives = program == "survivor"
+                if program == "unsafe-home":
+                    host.stats[str(RUN_HOME)].st_mode = stat.S_IFLNK | 0o777
+                api = Mock()
+                with patch.object(browserseat, "_EXIT_WAIT", 0), self.assertRaises(browserseat.SeatFailure):
+                    self.launch_browser(host, api)
+                api.sync_playwright.assert_not_called()
+                self.assertNotIn(str(SEAT_LOCK), host.locks)
+                if program in ("pkill", "pgrep"):
+                    self.assertFalse(host.shared)
+                if program == "survivor":
+                    self.assertEqual(host.events[-1], "pgrep")
+                self.assertTrue(host.stale)
+
+    def test_a_driver_failure_still_clears_and_unlocks(self) -> None:
+        host = ProductionSeatHost()
+        api = Mock()
+        api.sync_playwright.return_value.start.side_effect = RuntimeError("fictional start failure")
+        with self.assertRaisesRegex(RuntimeError, "fictional"):
+            self.launch_browser(host, api)
+        self.assertEqual(len(host.shared), 2)
+        self.assertNotIn(str(SEAT_LOCK), host.locks)
+        self.assertFalse(any(Path(path).parent == RUN_HOME for path in host.stats))
+
+    def test_failed_teardown_still_unlocks_and_refuses(self) -> None:
+        host = ProductionSeatHost()
+        _page, close = self.launch_browser(host, Mock())
+        host.refusal = "setpriv"
+        with self.assertRaises(browserseat.SeatFailure) as caught:
+            close()
+        self.assertIn("cleanup", caught.exception.problem.problem)
+        self.assertEqual(host.events[-1], "pgrep")
+        self.assertNotIn(str(SEAT_LOCK), host.locks)
+
+    def test_private_cleanup_unlinks_a_profile_symlink_without_following_it(self) -> None:
+        host = ProductionSeatHost()
+        with browserseat.hold(host, HOME, chromium.STORE_RELATIVE):
+            command = host.commands[-1]
+        # Replay the recorded fd walk in a throwaway tree. Only the root-owned
+        # parent check above the child is simulated by the Host.
+        with TemporaryDirectory() as folder:
+            base = Path(folder)
+            home = base / "private"
+            profile = home / "abandoned"
+            profile.mkdir(parents=True)
+            (profile / "cookies").write_bytes(b"fixture")
+            elsewhere = base / "elsewhere"
+            elsewhere.mkdir()
+            outside = elsewhere / "keep"
+            outside.touch()
+            (profile / "linked").symlink_to(elsewhere)
+            (home / "another").symlink_to(elsewhere)
+            info = home.stat()
+            self.assertEqual(command[-3], str(RUN_HOME))
+            cleared = subprocess.run(
+                [*command[:-3], str(home), str(info.st_dev), str(info.st_ino)],
+                env={}, capture_output=True, check=False, timeout=browserseat._CLEAN_TIMEOUT,
+            )
+            self.assertEqual(cleared.returncode, 0, cleared.stderr)
+            self.assertEqual(list(home.iterdir()), [])
+            self.assertTrue(outside.is_file())
+
+    def test_launcher_refuses_paths_outside_the_run_home_and_nested_directories(self) -> None:
+        # Use the release's actual shell guard. Stop before the privilege drop
+        # and stub identity and ownership only, including a positive control.
+        with TemporaryDirectory() as folder:
+            home = Path(folder) / "home"
+            private = home / "private"
+            nested = private / "nested"
+            external = Path(folder) / "outside"
+            nested.mkdir(parents=True)
+            external.mkdir()
+            link = home / "link"
+            link.symlink_to(external)
+            guard = LAUNCHER_TEXT.split("driver=", 1)[0].replace(str(RUN_HOME), str(home))
+            script = f"""id() {{ echo 0; }}
+stat() {{ case "$2" in %u:%g:%a) echo 0:0:755 ;; *) echo {ACCOUNT}:700 ;; esac; }}
+{guard}
+exit 0
+"""
+            for path in (private, external, nested, home, link, home / "..", f"{home}/../outside"):
+                with self.subTest(path=path):
+                    result = subprocess.run(
+                        ["/bin/sh", "-c", script, "launcher", "/example/cli.js", "run-driver"],
+                        env={RUN_VARIABLE: str(path)}, check=False, capture_output=True,
+                    )
+                    self.assertEqual(result.returncode, 0 if path == private else 2, result.stderr)
+
+    def test_production_start_uses_the_launcher_and_restores_the_callers_path(self) -> None:
+        api = Mock()
+        driver = Mock()
+        host = ProductionSeatHost()
+        del host.stats[str(RUN_HOME)]
+        run_paths: list[Path] = []
+
+        def start() -> Mock:
+            self.assertEqual(os.environ["PLAYWRIGHT_NODEJS_PATH"], str(LAUNCHER))
+            private = Path(os.environ[RUN_VARIABLE])
+            run_paths.append(private)
+            self.assertEqual(private.parent, RUN_HOME)
+            self.assertEqual([Path(p) for p in host.stats if private in Path(p).parents], [private / "home"])
+            self.assertFalse(host.stale)
+            self.assertFalse(host.live)
+            info = host.lstat(private)
+            self.assertEqual((info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)), (host.uid, host.gid, 0o700))
+            host.events.append("driver")
+            return driver
+
+        api.sync_playwright.return_value.start.side_effect = start
+        with (
+            patch.dict(sys.modules, {"playwright.sync_api": api}),
+            patch.dict(os.environ, {"PLAYWRIGHT_NODEJS_PATH": "/example/other-driver"}),
+        ):
+            with patch.object(browserseat, "end_stale_grafana_session", side_effect=lambda _: host.events.append("session")):
+                _page, close = self.launch_browser(host, api)
+            path = run_paths[0]
+            self.assertNotEqual(os.environ.get(RUN_VARIABLE), str(path))
+            self.assertIn(str(SEAT_LOCK), host.locks)
+            host.live = True
+            host.stale.add("profile-from-this-run")
+            driver.stop.side_effect = lambda: host.events.append("stop")
+            close()
+            close()
+            sweep = ["pkill", "pgrep", "setpriv", "pgrep", Path(PYTHON).name]
+            self.assertEqual(host.events, sweep + ["session", "driver", "stop"] + sweep)
+            self.assertFalse(host.stale)
+            self.assertFalse(host.live)
+            self.assertNotIn(str(path), host.stats)
+            self.assertEqual(host.lock_log, [("take", str(SEAT_LOCK)), ("release", str(SEAT_LOCK))])
+            self.assertEqual(len(host.shared), 2)
+            for command, environment, bound in host.shared:
+                self.assertEqual(environment, {})
+                self.assertIsNotNone(bound)
+                self.assertEqual(command[:5], [
+                    "/usr/bin/setpriv", f"--reuid={host.uid}", f"--regid={host.gid}",
+                    "--clear-groups", "--no-new-privs",
+                ])
+                self.assertEqual(command[-3:], ["/tmp", "/var/tmp", "/dev/shm"])
+            for command in host.commands:
+                if command[0] != "/usr/bin/setpriv":
+                    self.assertTrue(set(command).isdisjoint({"/tmp", "/var/tmp", "/dev/shm"}))
+            self.assertEqual(os.environ["PLAYWRIGHT_NODEJS_PATH"], "/example/other-driver")
+        env = driver.chromium.launch.call_args.kwargs["env"]
+        self.assertEqual(env["HOME"], str(path / "home"))
+        self.assertEqual(env["TMPDIR"], str(path))
+        self.assertEqual(env["PLAYWRIGHT_BROWSERS_PATH"], str(chromium.BROWSERS_DIR))
 
     def test_turn_modules_keep_playwright_behind_the_browser_boundary(self) -> None:
         turn_roots = (
@@ -576,6 +1003,10 @@ class FakePage:
         frontend: "FakeFrontend",
         *,
         email_form: bool = False,
+        initially_on: bool = False,
+        missing_control: str | None = None,
+        dialog_stays_open: bool = False,
+        search_holds: bool = True,
         certificate: bool = False,
         drains: Sequence[browser.PageDrain] = (),
         lines: Sequence[str] = (),
@@ -583,6 +1014,12 @@ class FakePage:
         banners: Sequence[tuple[str, str | None]] = (),
     ) -> None:
         self.frontend = frontend
+        self.initially_on = initially_on
+        self.missing_control = missing_control
+        self.dialog_stays_open = dialog_stays_open
+        self.search_holds = search_holds
+        self.fill_fails = False
+        self.save_wait_fails = False
         self.phase = "email" if email_form else "auth"
         self.certificate = certificate
         self.drains = list(drains)
@@ -591,15 +1028,19 @@ class FakePage:
         self.stop_polls = stop_polls
         self.banners = tuple(banners)
         self.fills: list[tuple[str, str]] = []
+        self.actions: list[str] = []
         self.clicks: list[str] = []
         self.presses: list[str] = []
         self.gotos: list[str] = []
         self.waits: list[float] = []
         self.sleeps: list[float] = []
         self.screenshots: list[Path] = []
+        self.closed = False
         self.screenshot_written = False
         self.watched = False
         self.expanded = False
+        self.search_on = False
+        self.search_dialog = False
         self.token = "browser-session-token"
         self._stop_reads = 0
         self._chat_id = "browser-chat"
@@ -611,18 +1052,31 @@ class FakePage:
             raise browser.PageError("certificate verify failed", certificate=True)
         if path == "/":
             self.phase = "chat"
+            self.search_on = self.initially_on
+            self.search_dialog = False
             self._stop_reads = 0
             self.expanded = False
 
     def fill(self, selector: str, text: str) -> None:
+        if self.fill_fails and selector == browser.CHAT_INPUT_SELECTOR:
+            raise browser.PageError("fictional fill failure")
         self.fills.append((selector, text))
 
     def click(self, selector: str) -> None:
+        self.actions.append(selector)
         self.clicks.append(selector)
         if selector == browser.LDAP_TOGGLE_SELECTOR:
             self.phase = "auth"
         elif selector in {browser.AUTHENTICATE_SELECTOR, browser.SIGNIN_BUTTON_SELECTOR}:
             self.phase = "chat"
+        elif selector == browser.SEARCH_TOGGLE_SELECTOR:
+            if self.search_on:
+                self.search_on = not self.search_holds
+            else:
+                self.search_dialog = True
+        elif selector == browser.SEARCH_CONTINUE_SELECTOR and self.search_dialog:
+            self.search_dialog = self.dialog_stays_open
+            self.search_on = self.search_holds
         elif selector == browser.SEND_BUTTON_SELECTOR:
             self.phase = "running"
             prompt = dict(self.fills).get(browser.CHAT_INPUT_SELECTOR, "")
@@ -631,7 +1085,10 @@ class FakePage:
             self.expanded = True
 
     def press(self, key: str) -> None:
+        self.actions.append(key)
         self.presses.append(key)
+        if key == "Escape":
+            self.search_dialog = False
 
     def text(self, selector: str) -> str | None:
         if selector == browser.STATUS_LINE_SELECTOR and self.lines:
@@ -640,7 +1097,7 @@ class FakePage:
         if selector == browser.MODEL_SELECTOR:
             return "General"
         if selector.startswith(browser.INTEGRATION_TOGGLE_SELECTOR):
-            return "Web Search"
+            return browser.SEARCH_NAME
         for index, (label, content) in enumerate(self.banners):
             box = f"{browser.BANNER_CLOSE_SELECTOR} >> nth={index} >> {browser.BANNER_BOX_SELECTOR}"
             if selector == f"{box} >> {browser.BANNER_TYPE_SELECTOR}":
@@ -654,11 +1111,13 @@ class FakePage:
             return ("General", "Fast")
         if selector == browser.MENU_ITEM_SELECTOR:
             return ("Attach file", "Use tools")
-        if selector == browser.INTEGRATION_TOGGLE_SELECTOR:
-            return ("Web Search",)
+        if selector == browser.INTEGRATION_TOGGLE_SELECTOR and self.count(browser.SEARCH_TOGGLE_SELECTOR):
+            return (browser.SEARCH_NAME,)
         return ()
 
     def count(self, selector: str) -> int:
+        if selector == self.missing_control:
+            return 0
         if selector in {browser.EMAIL_SELECTOR, browser.SIGNIN_BUTTON_SELECTOR}:
             return int(self.phase == "email")
         if selector == browser.PASSWORD_SELECTOR:
@@ -690,15 +1149,19 @@ class FakePage:
             browser.INTEGRATION_MENU_SELECTOR,
         }:
             return int(self.phase in {"chat", "running", "done"})
-        if selector == browser.INTEGRATION_TOGGLE_SELECTOR:
+        if selector in {browser.SEARCH_DIALOG_SELECTOR, browser.SEARCH_CONTINUE_SELECTOR}:
+            return int(self.search_dialog)
+        if selector in {browser.INTEGRATION_TOGGLE_SELECTOR, browser.SEARCH_TOGGLE_SELECTOR}:
             return 1
         return 0
 
     def attribute(self, selector: str, name: str) -> str | None:
         if selector == browser.COLLAPSIBLE_BUTTON_SELECTOR and name == "aria-expanded":
             return "true" if self.expanded else "false"
+        if selector == browser.SEARCH_TOGGLE_SELECTOR and name == "aria-pressed":
+            self.actions.append("read search")
         if selector.startswith(browser.INTEGRATION_TOGGLE_SELECTOR) and name == "aria-pressed":
-            return "true"
+            return str(self.search_on).lower()
         return None
 
     def url(self) -> str:
@@ -709,11 +1172,11 @@ class FakePage:
         return "https://frontend.example/"
 
     def storage(self, key: str) -> str | None:
-        return self.token if key == "token" and self.phase in {"chat", "running", "done"} else None
+        raise AssertionError("unexpected page storage read")
 
     def screenshot(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("fake screenshot", encoding="utf-8")
+        path.write_bytes(b"\x89PNG\r\n\x1a\nexample screenshot")
         self.screenshot_written = True
         self.screenshots.append(path)
 
@@ -726,7 +1189,11 @@ class FakePage:
         return predicate()
 
     def sleep(self, seconds: float) -> None:
+        if self.frontend.reads and self.save_wait_fails:
+            raise browser.PageError("fictional page failure")
         self.sleeps.append(seconds)
+        if self.frontend.reads:
+            self.frontend.save_wait += seconds
 
     def watch(self) -> None:
         self.watched = True
@@ -755,12 +1222,24 @@ class FakeFrontend:
     """The API read-back and cleanup surface behind the browser page."""
 
     def __init__(self) -> None:
-        self.token = "browser-session-token"
+        self.token = "api-session-token"
+        self.ldap_reply = Response(200, {"token": self.token})
+        self.knowledge: dict[str, Response] = {}
+        self.identity = {"id": "fictional-account", "name": cli.TEST_ACCOUNT, "email": "test@example.invalid", "role": "user"}
+        self.sessions: list[Response] = []
+        self.listing_error = False
+        self.read_failure: Exception | None = None
         self.chats: dict[str, dict[str, object]] = {}
+        self.saves: list[dict[str, object] | None] = []
+        self.reads = 0
+        self.save_wait = 0.0
         self.calls: list[tuple[str, str, object | None, str | None]] = []
+        self.answer = "A clean doctrinal answer."
 
-    def factory(self, *, token: str | None = None) -> Client:
-        return FakeClient(self, token)
+    def factory(self, *, token: str | None = None, api_key: str | None = None) -> Client:
+        if api_key is not None:
+            assert token is None
+        return FakeClient(self, api_key or token)
 
     def create_chat(self, prompt: str, chat_id: str) -> None:
         user_id = "browser-user"
@@ -776,7 +1255,7 @@ class FakeFrontend:
                             "id": assistant_id,
                             "role": "assistant",
                             "parentId": user_id,
-                            "content": "A clean doctrinal answer.",
+                            "content": self.answer,
                             "done": True,
                             "output": [{"type": "message", "content": []}],
                         },
@@ -793,14 +1272,35 @@ class FakeFrontend:
         token: str | None,
     ) -> Response:
         self.calls.append((method, path, body, token))
+        if path.startswith("/api/v1/knowledge/?page=") and token == "example-admin-key":
+            if self.listing_error:
+                return Response(500)
+            rows = [{"id": key, "name": "private title", "user_id": "private owner"} for key in self.knowledge]
+            return Response(200, {"items": rows if path.endswith("=1") else [], "total": len(rows)})
+        if method == "POST" and path == "/api/v1/auths/ldap" and token is None:
+            return self.ldap_reply
         if method == "POST" and path == "/api/v1/auths/signin" and token is None:
             return Response(200, {"token": self.token})
         if token != self.token:
             return Response(403, {"detail": "not owner"})
+        if path == "/api/v1/auths/":
+            return self.sessions.pop(0) if self.sessions else Response(200, self.identity, "application/json")
+        if path.startswith("/api/v1/knowledge/"):
+            if self.read_failure is not None:
+                raise self.read_failure
+            return self.knowledge[unquote(path.removeprefix("/api/v1/knowledge/"))]
         if method == "GET" and path == "/api/v1/chats/list":
             return Response(200, [{"id": chat_id} for chat_id in self.chats])
         if method == "GET" and path.startswith("/api/v1/chats/"):
-            return Response(200, self.chats.get(unquote(path.removeprefix("/api/v1/chats/"))))
+            chat = self.chats.get(unquote(path.removeprefix("/api/v1/chats/")))
+            self.reads += 1
+            if chat and self.saves:
+                fields = self.saves.pop(0)
+                if fields is None:
+                    return Response(503, {})
+                history = cast(dict[str, Any], chat)["chat"]["history"]
+                history["messages"][history["currentId"]].update(fields)
+            return Response(200, chat)
         if method == "DELETE" and path.startswith("/api/v1/chats/"):
             self.chats.pop(unquote(path.removeprefix("/api/v1/chats/")), None)
             return Response(200, True)
@@ -808,8 +1308,10 @@ class FakeFrontend:
 
 
 class BrowserTurnIntegration(TestCase):
+    _SEARCH_DOCUMENT = "cases:\n  - id: searched\n    prompt: s\n    expect: answered\n    search: true\n"
+
     def _form(
-        self, host: SeatFormHost, *args: str, close_error: bool = False,
+        self, host: SeatFormHost, *args: str, close_error: bool = False, selection: str | None = "answered",
     ) -> tuple[int, str, Mock]:
         frontend = FakeFrontend()
         page = FakePage(frontend, email_form=True, drains=self._drains())
@@ -834,7 +1336,7 @@ class BrowserTurnIntegration(TestCase):
             )
             code = cli.main(
                 [str(source), "--browser", "--stack", CI_STACK, "--out", str(Path(directory) / "out"),
-                 "--case", "answered", *args],
+                 *(["--case", selection] if selection else []), *args],
                 host=host, checkout=TREE, page_factory=factory,
                 now=lambda: datetime(2026, 9, 5, 12, 0, tzinfo=UTC),
             )
@@ -852,6 +1354,21 @@ class BrowserTurnIntegration(TestCase):
         for path in [*host.lookups, *map(Path, host.read_paths)]:
             self.assertFalse(path.is_relative_to("/data") or path.is_relative_to("/etc/gideon"), path)
         return code, stdout.getvalue(), factory
+
+    def test_sibling_refuses_search_before_setting_the_seat_but_runs_a_plain_selection(self) -> None:
+        host = SeatFormHost(Path("/example/session"))
+        code, text, launch = self._form(host, selection=None)
+        self.assertEqual(code, 1, text)
+        self.assertIn("preconditions: refuse — the CI sibling has no web search", text)
+        self.assertIn("Run with --stack production or use --case to select cases without search", text)
+        self.assertEqual(host.commands, [])
+        launch.assert_not_called()
+
+        code, text, launch = self._form(host, selection="answered")
+        self.assertEqual(code, 0, text)
+        self.assertIn("answered: ok", text)
+        self.assertNotIn("other:", text)
+        launch.assert_called_once()
 
     def test_sibling_form_rows_and_caller_footprint_without_system_reads_or_lock(self) -> None:
         host = SeatFormHost(Path("/example/session"))
@@ -957,6 +1474,7 @@ class BrowserTurnIntegration(TestCase):
 
     def _host(self) -> FakeHost:
         host = FakeHost()
+        host.files[str(secrets.secret_path("gideon_admin_api_key"))] = "example-admin-key\n"
         password_path = str(chromium.PASSWORD_FILE)
         host.files[password_path] = "browser-password\n"
         host.stats[password_path] = SimpleNamespace(st_uid=0, st_mode=0o600)
@@ -1011,8 +1529,7 @@ class BrowserTurnIntegration(TestCase):
     def test_signin_takes_the_ldap_toggle_and_reconstructs_frame_text(self) -> None:
         frontend = FakeFrontend()
         page = FakePage(frontend, email_form=True)
-        token = browser.signin(page, "gideon-test-user", "browser-password", timeout=1.0)
-        self.assertEqual(token, page.token)
+        self.assertIsNone(browser.signin(page, "gideon-test-user", "browser-password", timeout=1.0))
         self.assertIn(browser.LDAP_TOGGLE_SELECTOR, page.clicks)
         self.assertIn((browser.PASSWORD_SELECTOR, "browser-password"), page.fills)
 
@@ -1072,6 +1589,7 @@ class BrowserTurnIntegration(TestCase):
         self,
         *,
         page: FakePage,
+        document: str = "cases:\n  - id: answered\n    prompt: doctrinal prompt\n    expect: answered\n",
         args: Sequence[str],
         page_factory: Callable[
             [str, chromium.RequestLog], tuple[browser.Page, Callable[[], None], str]
@@ -1084,12 +1602,10 @@ class BrowserTurnIntegration(TestCase):
         host = host if host is not None else self._host()
         with TemporaryDirectory() as directory:
             cases_path = Path(directory) / "cases.yaml"
-            cases_path.write_text(
-                "cases:\n  - id: answered\n    prompt: doctrinal prompt\n    expect: answered\n",
-                encoding="utf-8",
-            )
+            cases_path.write_text(document, encoding="utf-8")
             output = Path(directory) / "out"
-            stdout = StringIO()
+            wire = BytesIO()
+            stdout = TextIOWrapper(wire, encoding="utf-8")
             stderr = StringIO()
             with (
                 redirect_stdout(stdout),
@@ -1097,8 +1613,10 @@ class BrowserTurnIntegration(TestCase):
                 patch("tools.turns.cli.chromium.playwright_problem", return_value=None),
                 patch("tools.turns.cli.chromium.browser_problem", return_value=None),
             ):
+                output_words = [] if "--images" in args else ["--out", str(output)]
                 code = cli.main(
-                    [str(cases_path), "--browser", "--out", str(output), *args],
+                    [str(cases_path), "--browser", *output_words, *args],
+                    monotonic=lambda: sum(page.sleeps),
                     host=host,
                     client_factory=frontend.factory,
                     page_factory=page_factory
@@ -1113,7 +1631,8 @@ class BrowserTurnIntegration(TestCase):
                     checkout=ROOT,
                     site_path=Path("/etc/gideon/site.yaml"),
                 )
-            return code, stdout.getvalue(), stderr.getvalue(), frontend, host
+            stdout.flush()
+            return code, wire.getvalue().decode(), stderr.getvalue(), frontend, host
 
     def _seat_run(
         self, *, cookie: tuple[bool, bool] = (True, True), hop: str = "abort",
@@ -1221,6 +1740,188 @@ class BrowserTurnIntegration(TestCase):
         record = json.loads(next(value for key, value in host.files.items() if key.endswith("run.json")))
         self.assertTrue(record["browser"]["requests"]["incomplete"])
 
+    def test_matters_list_as_admin_then_bracket_denied_reads_with_the_browser_token(self) -> None:
+        frontend = FakeFrontend()
+        frontend.knowledge["private-id"] = Response(401, {"detail": owui._ACCESS_PROHIBITED})
+        page = FakePage(frontend, drains=self._drains())
+        code, stdout, _, _, _ = self._run(page=page, args=[])
+        self.assertEqual(code, 0, stdout)
+        self.assertLess(stdout.index("signin:"), stdout.index("matters:"))
+        self.assertLess(stdout.index("matters:"), stdout.index("observe:"))
+        self.assertIn("1 listed; 0 permitted; 1 denied; 0 unexpected", stdout)
+        self.assertNotIn("private", stdout)
+        checks = [(path, token) for _, path, _, token in frontend.calls if "auths" in path or "knowledge" in path]
+        self.assertEqual(checks, [
+            ("/api/v1/auths/ldap", None),
+            ("/api/v1/knowledge/?page=1", "example-admin-key"),
+            ("/api/v1/knowledge/?page=2", "example-admin-key"),
+            ("/api/v1/auths/", frontend.token),
+            ("/api/v1/knowledge/private-id", frontend.token),
+            ("/api/v1/auths/", frontend.token),
+        ])
+
+    def test_matters_empty_listing_and_release_permit(self) -> None:
+        self.assertFalse(run.ALLOWED_MATTERS)
+        for allowed in (False, True):
+            with self.subTest(allowed=allowed):
+                frontend = FakeFrontend()
+                if allowed:
+                    frontend.knowledge["fictional-id"] = Response(200, {"id": "fictional-id"}, "application/json")
+                page = FakePage(frontend, drains=self._drains())
+                with patch.object(run, "ALLOWED_MATTERS", frozenset(frontend.knowledge)):
+                    code, stdout, *_ = self._run(page=page, args=[])
+                self.assertEqual(code, 0, stdout)
+                self.assertIn(f"{int(allowed)} listed; {int(allowed)} permitted; 0 denied; 0 unexpected", stdout)
+                self.assertNotIn("fictional-id", stdout)
+                self.assertEqual(sum(path == "/api/v1/auths/" for _, path, _, _ in frontend.calls), 2)
+
+    def test_matters_refuses_unclear_or_unexpected_access_before_observation(self) -> None:
+        for answer in (
+            Response(200, {"id": "private-id"}, "application/json"),
+            Response(200, {"id": "private-id"}, "text/html"),
+            Response(200, {"id": "another-id"}, "application/json"),
+            Response(404), Response(401, {"detail": "other reason"}), Response(500),
+            owui.OwuiError("private-id"), "listing", "wrong-user", "pending", "expired", "transport", "no-key",
+        ):
+            with self.subTest(answer=answer):
+                frontend = FakeFrontend()
+                page = FakePage(frontend, drains=self._drains())
+                host = self._host()
+                if isinstance(answer, Response):
+                    frontend.knowledge["private-id"] = answer
+                elif answer == "listing":
+                    frontend.listing_error = True
+                elif answer == "wrong-user":
+                    frontend.identity["name"] = "private-id"
+                elif answer == "pending":
+                    frontend.identity["role"] = "pending"
+                elif answer == "expired":
+                    frontend.sessions = [Response(200, frontend.identity, "application/json"), Response(401)]
+                elif answer == "no-key":
+                    host.files[str(secrets.secret_path("gideon_admin_api_key"))] = ""
+                else:
+                    frontend.knowledge["private-id"] = Response(200)
+                    frontend.read_failure = answer if isinstance(answer, owui.OwuiError) else OSError("private-id")
+                code, stdout, stderr, _, _ = self._run(page=page, args=[], host=host)
+                self.assertEqual((code, stderr), (1, ""))
+                self.assertIn("matters: refuse", stdout)
+                self.assertNotIn("observe:", stdout)
+                for private in ("private-id", "private title", "private owner", "example-admin-key", frontend.token):
+                    self.assertNotIn(private, stdout)
+                self.assertFalse(page.screenshots)
+                self.assertTrue(page.closed)
+                self.assertFalse(host.locks)
+
+    def test_images_conflicts_precede_launch(self) -> None:
+        for words in ((), ("--browser", "--out", "/example/report")):
+            with self.subTest(words=words), redirect_stdout(StringIO()) as text:
+                host = self._host()
+                factory = Mock()
+                code = cli.main(["-", "--images", *words], host=host, page_factory=factory)
+                self.assertEqual(code, 1)
+                self.assertIn("preconditions: refuse", text.getvalue())
+                self.assertIn("--images", text.getvalue())
+                factory.assert_not_called()
+                self.assertFalse(host.read_paths)
+
+    def test_images_are_private_counts_then_frames_with_no_hand_back(self) -> None:
+        frontend = FakeFrontend()
+        page = FakePage(frontend, drains=self._drains())
+
+        def factory(hostname: str, log: chromium.RequestLog) -> tuple[browser.Page, Callable[[], None], str]:
+            log.append("request", "GET", f"https://{hostname}/", "continue")
+            log.append("request", "GET", "https://private.example/path", "abort")
+            return page, lambda: setattr(page, "closed", True), "test browser"
+
+        def capture(path: Path) -> None:
+            self.assertEqual(stat.S_IMODE(path.parent.stat().st_mode), 0o700)
+            self.assertEqual(path.parent.stat().st_uid, os.geteuid())
+            page.screenshots.append(path)
+            path.write_bytes(b"\x89PNG\r\n\x1a\nfictional screenshot")
+
+        with (
+            patch.dict(os.environ, {"SUDO_UID": "2345", "SUDO_GID": "6789"}),
+            patch("tools.turns.cli.restore_ownership") as hand_back,
+            patch("tools.turns.cli.sudo_ids") as ids,
+            patch.object(page, "screenshot", side_effect=capture),
+        ):
+            code, stdout, stderr, _, host = self._run(page=page, args=["--images"], page_factory=factory)
+        self.assertEqual((code, stderr), (0, ""))
+        self.assertIn("requests: ok — 1 kept; 1 refused", stdout)
+        self.assertIn("record: ok — record was not kept", stdout)
+        self.assertNotIn("private.example", stdout)
+        self.assertNotIn("gideon.example.org", stdout)
+        self.assertNotIn("requests.log", stdout)
+        self.assertNotIn("run.json", stdout)
+        self.assertTrue(page.closed)
+        self.assertFalse(page.screenshots[0].parent.exists())
+        hand_back.assert_not_called()
+        ids.assert_not_called()
+        self.assertTrue(any(path.endswith("requests.log") for path in host.files))
+        with TemporaryDirectory() as directory:
+            destination = Path(directory) / "frames"
+            rows = BytesIO()
+            self.assertEqual(imageframes.read_images(BytesIO(stdout.encode()), rows, destination), code)
+            self.assertEqual({item.name for item in destination.iterdir()}, {item.name for item in page.screenshots})
+            self.assertLess(stdout.index("requests:"), stdout.index("GIDEON-IMAGE begin"))
+            self.assertTrue(stdout.endswith(f" done {len(page.screenshots)} 0\n"))
+
+    def test_images_finish_an_early_matters_refusal_and_remove_the_temporary_directory(self) -> None:
+        frontend = FakeFrontend()
+        frontend.listing_error = True
+        page = FakePage(frontend)
+        code, stdout, _, _, host = self._run(page=page, args=["--images"])
+        self.assertEqual(code, 1)
+        self.assertTrue(page.closed)
+        self.assertIn("matters: refuse", stdout)
+        self.assertTrue(stdout.endswith(" done 0 1\n"))
+        log = next(Path(path) for path in host.files if path.endswith("requests.log"))
+        self.assertFalse(log.parent.exists())
+    def test_browser_without_a_page_token_reads_chats_with_the_ldap_session(self) -> None:
+        page = FakePage(FakeFrontend(), drains=self._drains())
+        page.token = ""
+        code, stdout, _, frontend, _ = self._run(page=page, args=[])
+        self.assertEqual(code, 0)
+        self.assertIn("signin: ok", stdout)
+        form = dict(page.fills)
+        self.assertEqual(frontend.calls[0], (
+            "POST", "/api/v1/auths/ldap",
+            {"user": form[browser.USERNAME_SELECTOR], "password": form[browser.PASSWORD_SELECTOR]},
+            None,
+        ))
+        self.assertEqual(frontend.calls[1], ("GET", "/api/v1/chats/list", None, frontend.token))
+        self.assertIn(("GET", "/api/v1/chats/browser-chat", None, frontend.token), frontend.calls)
+        self.assertNotIn(frontend.token, stdout)
+
+    def test_ldap_refusals_name_the_route_and_frontend_logs_only(self) -> None:
+        route = "/api/v1/auths/ldap"
+        for status, problem in (
+            (403, f"Open WebUI {route} returned HTTP 403."),
+            (200, f"Open WebUI returned an invalid response for {route}."),
+        ):
+            with self.subTest(status=status):
+                frontend = FakeFrontend()
+                detail = "fictional directory detail"
+                frontend.ldap_reply = Response(status, {"detail": detail})
+                page = FakePage(frontend)
+                with patch.object(page, "text", return_value="private page text"):
+                    code, stdout, stderr, _, _ = self._run(page=page, args=[])
+                self.assertEqual(code, 1)
+                fix = owuiturn.logs_fix(owuiturn.PRODUCTION_RENDERED_DIR)
+                self.assertIn(stage_line(StageResult("signin", False, problem, fix)), stdout.splitlines())
+                self.assertEqual(len(frontend.calls), 1)
+                self.assertTrue(getattr(page, "closed", False))
+                for private in ("private page text", detail, "browser-password"):
+                    self.assertNotIn(private, stdout + stderr)
+
+    def test_failed_ldap_form_makes_no_api_call(self) -> None:
+        page = FakePage(FakeFrontend())
+        with patch.object(page, "click", return_value=None):
+            code, stdout, _, frontend, _ = self._run(page=page, args=[])
+        self.assertEqual(code, 1)
+        self.assertIn("signin: refuse", stdout)
+        self.assertEqual(frontend.calls, [])
+
     def test_one_browser_turn_reads_current_record_and_cleans_up(self) -> None:
         frontend = FakeFrontend()
         page = FakePage(frontend, drains=self._drains())
@@ -1236,7 +1937,7 @@ class BrowserTurnIntegration(TestCase):
         self.assertIn("signin: ok — signed in as gideon-test-user through the LDAP form", stdout)
         self.assertIn(
             "observe: ok — selector: General (2 listed: General, Fast); + menu: Attach file, Use tools; "
-            "integrations: Web Search on; banners: none",
+            "integrations: Web Search off; banners: none",
             stdout.splitlines(),
         )
         self.assertIn(browser.BANNER_SETTLE_SECONDS, page.waits)
@@ -1252,7 +1953,8 @@ class BrowserTurnIntegration(TestCase):
             {path.name for path in page.screenshots},
             {"observe.png", "observe-plus.png", "observe-integrations.png", "answered.png"},
         )
-        self.assertEqual(page.presses, ["Escape", "Escape", "Escape"])
+        # Three for observe's menus and one closing the turn's integrations menu.
+        self.assertEqual(page.presses, ["Escape", "Escape", "Escape", "Escape"])
         self.assertTrue(getattr(page, "closed", False))
         self.assertEqual([call[0] for call in frontend.calls if call[0] == "DELETE"], ["DELETE"])
         self.assertEqual(frontend.chats, {})
@@ -1331,7 +2033,7 @@ class BrowserTurnIntegration(TestCase):
                 self.assertEqual(code, 0)
                 self.assertIn(
                     "observe: ok — selector: General (2 listed: General, Fast); + menu: Attach file, Use tools; "
-                    f"integrations: Web Search on; banners: {len(types)} ({', '.join(types)})",
+                    f"integrations: Web Search off; banners: {len(types)} ({', '.join(types)})",
                     stdout.splitlines(),
                 )
                 for text in texts:
@@ -1576,6 +2278,229 @@ class BrowserTurnIntegration(TestCase):
                     self.assertIn("preconditions: refuse", stdout.getvalue())
                     self.assertIn(fix, stdout.getvalue())
 
+    def test_search_switch_failure_refuses_before_filling_or_sending(self) -> None:
+        """A missing control, failed confirmation or stale state leaves no chat to delete."""
+
+        scenarios: tuple[tuple[dict[str, Any], str, str], ...] = (
+            ({"missing_control": browser.SEARCH_DIALOG_SELECTOR}, "confirmation did not appear", "SEARCH_DIALOG_SELECTOR"),
+            ({"dialog_stays_open": True}, "confirmation did not close", "SEARCH_CONTINUE_SELECTOR"),
+            ({"search_holds": False}, "state did not hold", "SEARCH_TOGGLE_SELECTOR"),
+            ({"missing_control": browser.INTEGRATION_MENU_SELECTOR}, "toggle was not found", "web.search"),
+            ({"missing_control": browser.SEARCH_TOGGLE_SELECTOR}, "toggle was not found", "web.search"),
+        )
+        for settings, detail, fix in scenarios:
+            with self.subTest(settings=settings):
+                page = FakePage(FakeFrontend(), drains=self._drains(), **settings)
+                code, stdout, _, frontend, host = self._run(page=page, args=[], document=self._SEARCH_DOCUMENT)
+                self.assertEqual(code, 1, stdout)
+                row = next(line for line in stdout.splitlines() if line.startswith("searched:"))
+                self.assertIn(f"refuse — turn not sent: the Web Search {detail}", row)
+                self.assertIn("Fix:", row)
+                self.assertIn(fix, row)
+                self.assertNotIn(browser.CHAT_INPUT_SELECTOR, dict(page.fills))
+                self.assertNotIn(browser.SEND_BUTTON_SELECTOR, page.clicks)
+                self.assertEqual(frontend.chats, {})
+                self.assertEqual(frontend.reads, 0)
+                self.assertFalse(any(method == "DELETE" for method, *_ in frontend.calls))
+                (record,) = [json.loads(v) for k, v in host.files.items() if k.endswith("searched.json")]
+                self.assertIsNone(record["chat_id"])
+                self.assertIn(fix, record["problem"]["fix"])
+
+    def test_unsearched_chat_without_integrations_sends_with_search_absent(self) -> None:
+        page = FakePage(FakeFrontend(), drains=self._drains(), missing_control=browser.INTEGRATION_MENU_SELECTOR)
+        code, stdout, _, _, host = self._run(page=page, args=[])
+        self.assertEqual(code, 0, stdout)
+        self.assertIn(browser.SEND_BUTTON_SELECTOR, page.clicks)
+        self.assertNotIn(browser.SEARCH_TOGGLE_SELECTOR, page.clicks)
+        (record,) = [json.loads(v) for k, v in host.files.items() if k.endswith("answered.json")]
+        self.assertEqual(record["browser"]["search_state"], "absent")
+
+    def test_initially_enabled_search_is_cleared_before_the_new_chat_choice(self) -> None:
+        """A searched chat needs its own confirmation even when the initial state is on."""
+
+        toggle = browser.SEARCH_TOGGLE_SELECTOR
+        confirm = browser.SEARCH_CONTINUE_SELECTOR
+        send = browser.SEND_BUTTON_SELECTOR
+        for searched, expected, state in (
+            (False, [toggle, send], "off"),
+            (True, [toggle, toggle, confirm, send], "on"),
+        ):
+            with self.subTest(searched=searched):
+                page = FakePage(FakeFrontend(), initially_on=True, drains=self._drains())
+                document = self._SEARCH_DOCUMENT if searched else self._SEARCH_DOCUMENT.replace("true", "false")
+                code, stdout, _, _, host = self._run(page=page, args=[], document=document)
+                self.assertEqual(code, 0, stdout)
+                self.assertEqual([step for step in page.clicks if step in {toggle, confirm, send}], expected)
+                (record,) = [json.loads(v) for k, v in host.files.items() if k.endswith("searched.json")]
+                self.assertEqual(record["browser"]["search_state"], state)
+
+    def test_browser_elapsed_and_first_paint_exclude_search_setup(self) -> None:
+        """Only time after the switch contributes to the painted line and answer here."""
+
+        page = FakePage(FakeFrontend(), drains=self._drains(), lines=["Fictional status"])
+        code, stdout, _, _, host = self._run(page=page, args=[], document=self._SEARCH_DOCUMENT)
+        self.assertEqual(code, 0, stdout)
+        (record,) = [json.loads(v) for k, v in host.files.items() if k.endswith("searched.json")]
+        self.assertIn(browser.MENU_SETTLE_SECONDS, page.sleeps)
+        self.assertGreater(sum(page.sleeps), record["elapsed"])
+        self.assertEqual(record["elapsed"], run.LIVE_POLL_SECONDS)
+        self.assertEqual(record["browser"]["elapsed"], run.LIVE_POLL_SECONDS)
+        self.assertEqual(record["browser"]["line_painted_at"], 0.0)
+
+    def test_search_rows_problems_and_browser_data_keep_page_and_stored_text_private(self) -> None:
+        """The case record preserves the messages while the browser reports fixed words."""
+
+        prompt = "FictionalPromptMarker"
+        status = "FictionalStatusMarker"
+        address = "https://fictional.example/reference-marker"
+        dialog = browser.SEARCH_DIALOG_SELECTOR.split('has-text("')[1].split('"')[0]
+        history = [{"description": status}]
+        sources = [{"url": address}]
+        for failed in (False, True):
+            with self.subTest(failed=failed):
+                frontend = FakeFrontend()
+                fields: dict[str, object] = {"statusHistory": history, "sources": sources}
+                if failed:
+                    fields["error"] = {"detail": status}
+                frontend.saves = [fields]
+                page = FakePage(frontend, drains=self._drains())
+                code, stdout, _, _, host = self._run(
+                    page=page, args=[],
+                    document=self._SEARCH_DOCUMENT.replace("prompt: s", f"prompt: {prompt}"),
+                )
+                self.assertEqual(code, int(failed), stdout)
+                (record,) = [json.loads(v) for k, v in host.files.items() if k.endswith("searched.json")]
+                self.assertIn(prompt, record["user"]["content"])
+                self.assertEqual(record["assistant"]["statusHistory"], history)
+                self.assertEqual(record["assistant"]["sources"], sources)
+                self.assertEqual(record["browser"]["search_state"], "on")
+                self.assertEqual(record["problem"] is not None, failed)
+                for marker in (prompt, status, address, dialog):
+                    self.assertNotIn(marker, stdout)
+                    self.assertNotIn(marker, json.dumps(record["problem"]))
+                    self.assertNotIn(marker, json.dumps(record["browser"]))
+
+    def test_search_is_confirmed_and_read_from_the_reopened_menu_before_send(self) -> None:
+        """Each new chat takes its own case's search choice, read back before the send."""
+
+        page = FakePage(FakeFrontend(), drains=self._drains() * 6)
+        code, stdout, _, _, host = self._run(
+            page=page, args=[],
+            document=(
+                "cases:\n  - id: searched\n    prompt: s\n    expect: answered\n    search: true\n"
+                "  - id: plain\n    prompt: p\n    expect: answered\n"
+            ),
+        )
+        self.assertEqual(code, 0, stdout)
+        menu = browser.INTEGRATION_MENU_SELECTOR
+        send = browser.SEND_BUTTON_SELECTOR
+        controls = {menu, browser.SEARCH_TOGGLE_SELECTOR, browser.SEARCH_CONTINUE_SELECTOR, "Escape", "read search", send}
+        actions = [step for step in page.actions if step in controls]
+        self.assertEqual(
+            actions[actions.index(menu):],
+            [
+                menu, "Escape",  # observe
+                menu, "read search", browser.SEARCH_TOGGLE_SELECTOR, browser.SEARCH_CONTINUE_SELECTOR,
+                "Escape", menu, "read search", "Escape", send,
+                menu, "read search", "Escape", send,
+            ],
+        )
+        for name, state in (("searched", "on"), ("plain", "off")):
+            (record,) = [json.loads(v) for k, v in host.files.items() if k.endswith(f"/{name}.json")]
+            self.assertEqual(record["browser"]["search_state"], state)
+
+    def test_stored_search_waits_for_completion_and_expected_sources(self) -> None:
+        """A painted answer can precede its final stored message, so the read repeats."""
+
+        sources = [{"title": "Fictitious reference"}]
+        initial: tuple[dict[str, object], ...] = ({"done": False, "sources": sources}, {"sources": []})
+        for first in initial:
+            with self.subTest(first=first):
+                frontend = FakeFrontend()
+                frontend.saves = [first, {"done": True, "sources": sources}]
+                page = FakePage(frontend, drains=self._drains())
+                code, stdout, _, _, host = self._run(
+                    page=page, args=[],
+                    document=(
+                        "cases:\n  - id: searched\n    prompt: s\n    expect: answered\n"
+                        "    search: true\n    sources: present\n"
+                    ),
+                )
+                self.assertEqual(code, 0, stdout)
+                self.assertIn("sources present", stdout)
+                self.assertEqual(frontend.reads, 2)
+                self.assertGreater(frontend.save_wait, 0)
+                (record,) = [json.loads(v) for k, v in host.files.items() if k.endswith("searched.json")]
+                self.assertEqual(record["assistant"]["sources"], sources)
+
+    def test_a_failed_fill_leaves_the_turn_unsent(self) -> None:
+        """A failure before the send click owes no chat and no cleanup."""
+
+        page = FakePage(FakeFrontend(), drains=self._drains())
+        page.fill_fails = True
+        code, stdout, _, frontend, _ = self._run(page=page, args=[])
+        self.assertEqual(code, 1, stdout)
+        self.assertIn("answered: refuse — turn not sent: the browser turn could not be started", stdout)
+        self.assertNotIn(browser.SEND_BUTTON_SELECTOR, page.clicks)
+        self.assertEqual(frontend.chats, {})
+        self.assertFalse(any(method == "DELETE" for method, *_ in frontend.calls))
+
+    def test_a_page_failure_while_awaiting_the_stored_answer_still_deletes_the_chat(self) -> None:
+        """The searched chat is known before the wait, so cleanup deletes it."""
+
+        frontend = FakeFrontend()
+        frontend.saves = [{"done": False}]
+        page = FakePage(frontend, drains=self._drains())
+        page.save_wait_fails = True
+        code, stdout, _, _, _ = self._run(page=page, args=[], document=self._SEARCH_DOCUMENT)
+        self.assertEqual(code, 1, stdout)
+        self.assertIn("turn error: the browser page failed while the stored answer was awaited", stdout)
+        self.assertEqual(frontend.reads, 1)
+        self.assertEqual([method for method, *_ in frontend.calls if method == "DELETE"], ["DELETE"])
+        self.assertEqual(frontend.chats, {})
+
+    def test_stored_errors_and_unsearched_turns_end_the_reads_immediately(self) -> None:
+        """An error or an unsearched turn takes one stored read."""
+
+        scenarios: tuple[tuple[bool, dict[str, object] | None, str], ...] = (
+            (True, {"error": "fictional failure", "done": False}, "carries an error"),
+            (True, None, "503"),
+            (False, {"done": False}, "unfinished"),
+        )
+        for searched, first, detail in scenarios:
+            with self.subTest(detail=detail):
+                frontend = FakeFrontend()
+                frontend.saves = [first]
+                page = FakePage(frontend, drains=self._drains())
+                code, stdout, _, _, _ = self._run(
+                    page=page, args=[],
+                    document="cases:\n  - id: sample\n    prompt: s\n    expect: answered\n"
+                    + ("    search: true\n" if searched else ""),
+                )
+                self.assertEqual(code, 1, stdout)
+                self.assertIn(detail, stdout)
+                self.assertEqual(frontend.reads, 1)
+                self.assertEqual(frontend.save_wait, 0)
+
+    def test_search_keeps_the_last_stored_message_at_the_bound(self) -> None:
+        """The row judges the last save when its sources never arrive."""
+
+        frontend = FakeFrontend()
+        frontend.saves = [{"done": False}, {"done": True, "sources": []}]
+        page = FakePage(frontend, drains=self._drains())
+        code, stdout, _, _, host = self._run(
+            page=page, args=[],
+            document=(
+                "cases:\n  - id: searched\n    prompt: s\n    expect: answered\n"
+                "    search: true\n    sources: present\n"
+            ),
+        )
+        self.assertEqual(code, 1, stdout)
+        self.assertIn("sources absent", stdout)
+        (record,) = [json.loads(v) for k, v in host.files.items() if k.endswith("searched.json")]
+        self.assertEqual(record["assistant"]["sources"], [])
+        self.assertAlmostEqual(frontend.save_wait, run.SEARCH_SAVE_SECONDS)
+
     def test_case_narrows_browser_run_and_search_refusal_follows_selection(self) -> None:
         host = self._host()
         with TemporaryDirectory() as directory:
@@ -1619,8 +2544,13 @@ class BrowserTurnIntegration(TestCase):
             self.assertIn("plain: ok", output.getvalue())
             self.assertNotIn("searched:", output.getvalue())
 
-            refused = StringIO()
-            with redirect_stdout(refused):
+            selected = StringIO()
+            page = FakePage(frontend, drains=self._drains())
+            with (
+                redirect_stdout(selected),
+                patch.object(chromium, "playwright_problem", return_value=None),
+                patch.object(chromium, "browser_problem", return_value=None),
+            ):
                 code = cli.main(
                     [
                         str(cases_path),
@@ -1631,11 +2561,14 @@ class BrowserTurnIntegration(TestCase):
                         str(Path(directory) / "searched-out"),
                     ],
                     host=host,
+                    client_factory=frontend.factory,
+                    page_factory=lambda _hostname, _log: (page, lambda: None, "browser detail"),
+                    now=lambda: datetime(2026, 9, 5, 12, 0, tzinfo=UTC),
                     checkout=ROOT,
                     site_path=SITE_PATH,
                 )
-            self.assertEqual(code, 1)
-            self.assertIn("search cases run in the API mode", refused.getvalue())
+            self.assertEqual(code, 0, selected.getvalue())
+            self.assertIn("searched: ok", selected.getvalue())
 
     def test_unfiltered_browser_refuses_before_root_check(self) -> None:
         host = self._host()
@@ -1748,6 +2681,22 @@ class BrowserTurnIntegration(TestCase):
             self.assertEqual(code, 1)
             self.assertIn("trust-ca: refuse", output.getvalue())
             self.assertEqual(factory_calls, [])
+
+    def test_busy_browser_row_names_the_wait_and_does_not_release_the_other_run(self) -> None:
+        host = self._host()
+        host.locks[str(SEAT_LOCK)] = "another run"
+
+        def busy(_hostname: str, _log: chromium.RequestLog) -> tuple[browser.Page, Callable[[], None], str]:
+            with browserseat.hold(cast(browserseat.SeatHost, host), HOME, chromium.STORE_RELATIVE):
+                self.fail("the second browser took the seat")
+
+        code, output, _stderr, _client, _host = self._run(
+            page=FakePage(FakeFrontend()), args=[], host=host, page_factory=busy,
+        )
+        self.assertEqual(code, 1, output)
+        self.assertIn("browser: refuse", output)
+        self.assertIn("Wait for the other browser run", output)
+        self.assertEqual(host.locks[str(SEAT_LOCK)], "another run")
 
     def test_lock_releases_when_browser_launch_fails(self) -> None:
         host = self._host()
@@ -2550,6 +3499,46 @@ class BrowserTurnIntegration(TestCase):
         self.assertTrue(verdict.on_screen_at_end)
         self.assertTrue(classify.live_fails(verdict, False))
         self.assertIn("replaced at 0.2s, on screen at end", classify.live_field(verdict))
+
+    def test_images_failed_turn_names_the_framed_image_and_no_removed_path(self) -> None:
+        refusal = guardrail.DEADLINE_REFUSAL
+        page = FakePage(
+            FakeFrontend(),
+            drains=(
+                browser.PageDrain(
+                    frames=(browser_frame(1000.0, "the deadline is June 5, 2027"),),
+                    regions={"block": "", "answer": "the deadline is June 5, 2027"},
+                ),
+                browser.PageDrain(
+                    frames=(browser_frame(1500.0, refusal),),
+                    regions={"block": "", "answer": refusal},
+                ),
+            ),
+        )
+        code, stdout, _stderr, _frontend, _host = self._run(page=page, args=["--images"])
+        self.assertEqual(code, 1)
+        row = next(line for line in stdout.splitlines() if line.startswith("answered: refuse"))
+        self.assertIn("Fix: Read the failing row and image answered.png in the reader's directory", row)
+        self.assertNotIn("gideon-turns-", row)
+
+    def test_images_failed_expectation_names_the_rows_and_images(self) -> None:
+        refusal = guardrail.DEADLINE_REFUSAL
+        frontend = FakeFrontend()
+        frontend.answer = refusal
+        page = FakePage(
+            frontend,
+            drains=(
+                browser.PageDrain(
+                    frames=(browser_frame(1000.0, refusal),),
+                    regions={"block": "", "answer": refusal},
+                ),
+            ),
+        )
+        code, stdout, _stderr, _frontend, _host = self._run(page=page, args=["--images"])
+        self.assertEqual(code, 1)
+        row = next(line for line in stdout.splitlines() if line.startswith("answered: refuse"))
+        self.assertIn("Fix: Read the failing row and the images in the reader's directory", row)
+        self.assertNotIn("gideon-turns-", row)
 
     def test_flash_fails_under_the_shared_stream_policy(self) -> None:
         refusal = guardrail.DEADLINE_REFUSAL

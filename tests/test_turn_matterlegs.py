@@ -6,6 +6,7 @@ import json
 import tempfile
 import unittest
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import AsyncMock, Mock
@@ -192,6 +193,35 @@ class MatterLegs(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((raised.exception.state, raised.exception.word), ("embedder_outside_space", reason))
         self.assertFalse(self.requests)
 
+    async def test_each_search_leg_refuses_an_unconfirmed_document_under_the_right_tenant(self) -> None:
+        allowed = "cafefeed" * 8
+        tenants = Tenants.of((A,), restriction=(A, (allowed,)))
+        dense = [row["payload"] for row in self.replies["matter_dense"]["result"]["points"]]
+        lexical = [row["_source"] for row in self.replies["matter_lexical"]["hits"]["hits"]]
+        for source in (*dense, *lexical):
+            source["doc_id"] = allowed
+        result = await self.search(tenants=tenants)
+        self.assertTrue(result.seats)
+        for leg, rows in (("matter_dense", dense), ("matter_lexical", lexical)):
+            rows[-1]["doc_id"] = "badc0ffe" * 8
+            with self.subTest(leg=leg), self.assertRaises(TurnFailure) as raised:
+                await self.search(tenants=tenants)
+            self.assertEqual((raised.exception.state, raised.exception.word), (State.STORE_REPLY_INVALID, leg))
+            rows[-1]["doc_id"] = allowed
+
+    async def test_fetch_checks_the_document_only_under_its_restricted_grant_at_both_stages(self) -> None:
+        allowed = "cafefeed" * 8
+        tenants = Tenants.of((A, B), restriction=(A, (allowed,)))
+        first, second = self.replies["passages"]["hits"]["hits"]
+        first["_source"]["doc_id"] = allowed
+        second["_source"]["doc_id"] = "badc0ffe" * 8
+        self.assertEqual(set(await self.fetch(tenants=tenants)), {entry.chunk_id for entry in ENTRIES})
+        first["_source"]["doc_id"] = second["_source"]["doc_id"]
+        for word in ("passages", "rerank"):
+            with self.subTest(word=word), self.assertRaises(TurnFailure) as raised:
+                await self.fetch(tenants=tenants, word=word)
+            self.assertEqual((raised.exception.state, raised.exception.word), (State.STORE_REPLY_INVALID, word))
+
     async def test_leg_replies_require_complete_fields_unique_chunks_and_the_single_grant(self) -> None:
         for leg in ("matter_dense", "matter_lexical"):
             reply = self.replies[leg]
@@ -281,6 +311,8 @@ class MatterLegs(unittest.IsolatedAsyncioTestCase):
                 await self.search(tenants=cast(Tenants, value))
             with self.assertRaises(matterquery.TenantsRefused):
                 await self.fetch(tenants=cast(Tenants, value))
+            with self.assertRaises(matterquery.TenantsRefused):
+                await matterlegs.fetch_by_id(self.client, USER, self.secret, INDEX, [], tenants=cast(Tenants, value))
         self.connect.assert_not_called()
         self.assertFalse(self.requests)
 
@@ -322,14 +354,56 @@ class MatterLegs(unittest.IsolatedAsyncioTestCase):
                     await self.fetch(word=word)
                 self.assertEqual((raised.exception.state, raised.exception.word), ("store_reply_invalid", word))
 
+    async def test_carry_search_accepts_missing_chunks_and_keeps_metadata_private(self) -> None:
+        rows = self.replies["passages"]["hits"]["hits"]
+        source = rows[0]["_source"]
+        source.update(dupe_cluster="fixture-private-hash", boilerplate=True)
+        ids = [entry.chunk_id for entry in ENTRIES]
+        self.replies["passages"]["hits"]["hits"] = rows[:1]
+        read = partial(matterlegs.fetch_by_id, self.client, USER, self.secret, INDEX, tenants=BOTH)
+        self.assertEqual(await read([]), {})
+        self.assertFalse(self.requests)
+        found = await read(ids)
+        request, = self.requests
+        self.assertEqual((request.method, request.url.path), ("POST", f"/{INDEX}/_search"))
+        self.assertEqual(json.loads(request.content), matterquery.carry_body(ids, tenants=BOTH))
+        chunk = source["chunk_id"]
+        self.assertEqual(set(found), {chunk})
+        value = found[chunk]
+        self.assertEqual(value.passage, MatterPassage(
+            chunk, 0, source["section_type"], source["text"], source["doc_id"], source["token_count"],
+        ))
+        self.assertEqual(value.dupe_cluster, source["dupe_cluster"])
+        self.assertIs(value.boilerplate, source["boilerplate"])
+        for private in (source["text"], source["dupe_cluster"], source["kb_id"]):
+            self.assertNotIn(private, repr(found))
+        self.replies["passages"]["hits"]["hits"] = []
+        self.assertEqual(await read(ids), {})
+
+    async def test_carry_refuses_foreign_duplicate_and_malformed_chunks(self) -> None:
+        reply = self.replies["passages"]
+        source = dict(reply["hits"]["hits"][0]["_source"], dupe_cluster="fixture-cluster", boilerplate=False)
+        invalid = [{k: v for k, v in source.items() if k != name} for name in source]
+        invalid.extend({**source, key: value} for key, value in (
+            ("kb_id", "fixture-foreign"), ("chunk_id", "unasked"), ("section_type", "opinion"),
+            ("token_count", True), ("token_count", 0), ("text", ""), ("doc_id", None),
+            ("dupe_cluster", ""), ("dupe_cluster", 1), ("boilerplate", 0),
+        ))
+        row = {"_source": source}
+        for rows in ([row, row], [{}], *([{"_source": bad}] for bad in invalid)):
+            reply["hits"]["hits"] = rows
+            with self.subTest(rows=rows), self.assertRaises(TurnFailure) as caught:
+                await matterlegs.fetch_by_id(self.client, USER, self.secret, INDEX, [source["chunk_id"]], tenants=BOTH)
+            self.assertEqual((caught.exception.state, caught.exception.word), (State.STORE_REPLY_INVALID, "carry"))
+
     def test_section_vocabulary_matches_both_upload_builders(self) -> None:
-        _, sections, _, _ = upload._text_output(self.secret, None, Mock(), Mock())
+        _, sections, _, _, _ = upload._text_output(self.secret, None, Mock(), Mock())
         self.assertEqual(matterlegs.UPLOAD_SECTION_TYPES, {
             *sheets.UPLOAD_SECTION_TYPES, *(s.section_type for s in sections), *pdflayout.PDF_SECTION_TYPES,
         })
 
-    def test_both_entries_require_a_keyword_only_tenant_set(self) -> None:
-        for entry in (matterlegs.search, matterlegs.fetch):
+    def test_entries_require_a_keyword_only_tenant_set(self) -> None:
+        for entry in (matterlegs.search, matterlegs.fetch, matterlegs.fetch_by_id):
             parameter = inspect.signature(entry).parameters["tenants"]
             self.assertIs(parameter.kind, inspect.Parameter.KEYWORD_ONLY)
             self.assertIs(parameter.default, inspect.Parameter.empty)

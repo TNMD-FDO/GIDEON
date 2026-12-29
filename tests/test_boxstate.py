@@ -65,7 +65,8 @@ def journal_cases() -> Iterator[tuple[str, str, list[dict[str, str | bool]]]]:
     for verb, expected_shape in (("ci-smoke", "cistack smoke"), ("ci-turns", "cistack turns"), ("ci-eval-run", "cistack eval-run"),
                         ("ci-sample-build", "cistack sample-build"), ("ci-program", None),
                         ("engine-verify", "engine verify"), ("eval-run", "eval run"),
-                        ("eval-pair", None), ("eval-reference", None), ("turns", "turns")):
+                        ("eval-pair", None), ("eval-reference", None), ("turns", "turns"),
+                        ("turns-browser", "turns"), ("boards", None)):
         spec, = (item for item in devwrappers.WRAPPERS if item.grammar == verb)
         command = str(devwrappers.WRAPPER_HOME / spec.name)
         yield command, sudo_start(command), [] if expected_shape is None else [{"name": expected_shape, "minute": MINUTE, "closed": False}]
@@ -450,7 +451,7 @@ class LogCounts(TestCase):
     def setUp(self) -> None:
         self.spec, = (spec for spec in devwrappers.WRAPPERS if spec.grammar == "log-counts")
         self.facts = devwrappers._boxstate_facts(self.spec.grammar)
-        self.services, self.units = logs.source_names()
+        self.services, _ = logs.source_names()
         self.service = self.services[0]
 
     def test_invalid_words_and_flags_refuse_before_any_child(self) -> None:
@@ -476,8 +477,7 @@ class LogCounts(TestCase):
 
     def test_unlisted_names_refuse_and_name_the_text_wrapper(self) -> None:
         child = Mock(side_effect=AssertionError("unexpected tool"))
-        scheduled = next(name for name, units in self.units.items()
-                         if name not in self.services and any(unit.endswith(".timer") for unit in units))
+        scheduled = next(iter(devwrappers._LISTED_JOBS))
         sibling = next(name for name in logs.source_names(CI_STACK)[0] if name not in self.services)
         logs_wrapper, = (spec for spec in devwrappers.WRAPPERS if spec.grammar == "logs")
         for name in (scheduled, sibling, container_name(self.service, project=CI_PROJECT), "fixture-cotenant",
@@ -486,6 +486,8 @@ class LogCounts(TestCase):
                 code, stdout, stderr = run_boxstate(self.spec.grammar, (self.service, name, "--since", COUNT_SINCE), self.facts, run=child)
                 self.assertEqual((code, stdout), (2, ""))
                 self.assertIn(f"sudo {devwrappers.WRAPPER_HOME / logs_wrapper.name}", stderr)
+                self.assertIn("neither a production service nor a counted job", stderr)
+                self.assertNotIn(name, stderr)
                 self.assertEqual(len(stderr.splitlines()), 1)
                 child.assert_not_called()
         code, stdout, stderr = run_boxstate(self.spec.grammar, (self.service, "--since", COUNT_SINCE), self.facts, run=child, uid=12345)
@@ -510,19 +512,41 @@ class LogCounts(TestCase):
             for name in names
         ])
 
+    def test_jobs_use_fixed_priority_matches_and_keep_levels_beside_service_streams(self) -> None:
+        jobs = devwrappers._COUNTED_JOBS
+        names = (jobs[0], self.service, *jobs[1:], jobs[0])
+        child = Mock(return_value=subprocess.CompletedProcess((), 0, stdout=priority_journal("6", "5", "6", "3"), stderr=""))
+        code, stdout, stderr = run_boxstate(self.spec.grammar, (*names, "--since", COUNT_SINCE), self.facts, run=child)
+        self.assertEqual((code, stderr), (0, ""))
+        rows = [json.loads(line) for line in stdout.splitlines()]
+        self.assertEqual(len(rows), len(names) - 1)
+        self.assertEqual(child.call_count, len(rows))
+        for name, row, invocation in zip(names[:-1], rows, child.call_args_list, strict=True):
+            with self.subTest(name=name):
+                if name == self.service:
+                    self.assertEqual(row, {"service": name, "lines": 4, "stdout": 2, "stderr": 1, "5": 1})
+                    continue
+                self.assertEqual(row, {"job": name, "lines": 4, "6": 2, "5": 1, "3": 1})
+                self.assertEqual(invocation.args[0], (
+                    "/usr/bin/journalctl", "--no-pager", "--quiet", "--output=cat", "--output-fields=PRIORITY",
+                    "--since", COUNT_SINCE, *self.facts["job_matches"][name],
+                ))
+
     def test_failed_or_malformed_second_read_prints_no_partial_counts(self) -> None:
         first = subprocess.CompletedProcess((), 0, stdout=priority_journal("6"), stderr="")
         for failure in (subprocess.CompletedProcess((), 1, stdout=priority_journal("3"), stderr="fixture-private-error"),
                         subprocess.CompletedProcess((), 0, stdout="fixture-private-entry", stderr=""),
                         subprocess.CompletedProcess((), 0, stdout=priority_journal("fixture-private-priority"), stderr=""),
                         subprocess.CompletedProcess((), 0, stdout="6\nfixture-private-message\n", stderr="")):
-            with self.subTest(failure=failure):
-                child = Mock(side_effect=[first, failure])
-                code, stdout, stderr = run_boxstate(self.spec.grammar, (*self.services[:2], "--since", COUNT_SINCE), self.facts, run=child)
-                self.assertEqual((code, stdout), (1, ""))
-                self.assertIn(" Fix: ", stderr)
-                self.assertNotIn("fixture-private-", stderr)
-                self.assertEqual(child.call_count, 2)
+            for second in (self.services[1], *devwrappers._COUNTED_JOBS):
+                with self.subTest(failure=failure, second=second):
+                    child = Mock(side_effect=[first, failure])
+                    words = (self.service, second, "--since", COUNT_SINCE)
+                    code, stdout, stderr = run_boxstate(self.spec.grammar, words, self.facts, run=child)
+                    self.assertEqual((code, stdout), (1, ""))
+                    self.assertIn(" Fix: ", stderr)
+                    self.assertNotIn("fixture-private-", stderr)
+                    self.assertEqual(child.call_count, 2)
 
 
 @dataclass(slots=True)

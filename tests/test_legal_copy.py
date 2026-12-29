@@ -109,6 +109,23 @@ class PasteVersions(unittest.TestCase):
             with self.subTest(piece=name):
                 self._assert_versions(piece["stored"], html=piece["html"], plain=piece["plain"])
 
+    def test_copy_keeps_the_closed_card_subject_and_restores_the_body_and_citation_cell(self) -> None:
+        for name, pair in turn_fixture("link-escapes.json").items():
+            with self.subTest(site=name):
+                subject, text = pair["escaped"], pair["text"]
+                opener = f':::source{{subject="{subject}"}}'
+                stored = (
+                    f"{opener}\n{subject}\n:::\n\n"
+                    "| Source | Citation | Notes |\n| --- | --- | --- |\n"
+                    f"| [1] | {subject} [matter] | Matter document |"
+                )
+                blocks = ACTION._read_blocks(stored)
+                self.assertEqual(ACTION._write_plain(blocks), f"{subject}. {text}\n\nSources\n[1] {text} [matter]. Matter document.")
+                html = ACTION._write_html(blocks)
+                self.assertIn(f"<b>{escape(subject)}.</b> {escape(text)}", html)
+                self.assertIn(f"<td>{escape(text)} [matter]</td>", html)
+                self.assertEqual(ACTION._write_plain(ACTION._read_blocks(opener)), text)
+
     def test_link_escape_pairs_read_back_as_typed(self) -> None:
         pairs = turn_fixture("link-escapes.json")
         for name, pair in pairs.items():

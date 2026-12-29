@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import builtins
 from collections import Counter, deque
-from collections.abc import Iterator, Mapping, Sequence, Set
+from collections.abc import Collection, Iterator, Mapping, Sequence, Set
 from dataclasses import asdict, dataclass, field, replace
 from typing import TYPE_CHECKING, Final, Literal, Protocol, cast, get_args
 
@@ -146,6 +146,7 @@ def _seat_amendments(
 def _deal_pins(
     candidates: Sequence[PoolEntry], held_chunk_ids: Mapping[int, Set[str]], found_chunk_ids: Mapping[int, Set[str]],
     seats: int, *, stage_scored: bool,
+    case_groups: Mapping[int, Sequence[Collection[str]]] | None = None,
 ) -> tuple[set[str], dict[int, str]]:
     """Deal unique pin seats in object order and return each object's protected pin."""
 
@@ -159,6 +160,7 @@ def _deal_pins(
         # A stable sort keeps pool rank and chunk id as the tie-breakers.
         pins.sort(key=_raw_score, reverse=True)
 
+    groups = case_groups or {}
     turns: deque[Iterator[str]] = deque()
     for index in sorted(found_chunk_ids):
         found = [pin.chunk_id for pin in pins if pin.chunk_id in found_chunk_ids[index]]
@@ -168,7 +170,14 @@ def _deal_pins(
         best = next((chunk_id for chunk_id in found if chunk_id in held), found[0])
         protected[index] = best
         found.remove(best)
-        turns.append(iter([best, *found]))
+        first_pins = [best]
+        for group in groups.get(index, ()):
+            if best in group:
+                continue
+            first = next((chunk_id for chunk_id in found if chunk_id in group), None)
+            if first is not None and first not in first_pins:
+                first_pins.append(first)
+        turns.append(iter([*first_pins, *(chunk_id for chunk_id in found if chunk_id not in first_pins)]))
 
     while turns and len(seated) < seats:
         pins_for_object = turns.popleft()
@@ -185,6 +194,7 @@ def choose(
     stage_scored: bool, route: PlanIntent | None = None,
     amendment_entries: Sequence[PoolEntry] | None = None,
     amendment_passages: Mapping[str, _PassageMetadata] | None = None, amendment_seats: int = 0,
+    case_groups: Mapping[int, Sequence[Collection[str]]] | None = None,
 ) -> FinalSet:
     """Select from read passages, with held and found chunk ids grouped by object.
 
@@ -215,6 +225,7 @@ def choose(
 
     pin_seats, protected = _deal_pins(
         candidates, held_chunk_ids, found_chunk_ids, config["final_reserved_exact_object"], stage_scored=stage_scored,
+        case_groups=case_groups,
     )
     protected_order: dict[str, int] = {}
     for chunk_id in protected.values():

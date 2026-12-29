@@ -1,0 +1,10 @@
+[Unit]
+Description=Check the release matters generation every minute so a completed fill can switch
+
+[Timer]
+OnCalendar=*-*-* *:*:00 America/Denver
+AccuracySec=1s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

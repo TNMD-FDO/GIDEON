@@ -310,6 +310,8 @@ class BackupDrillProgress(unittest.TestCase):
         self.assertEqual(screen.partial, "")
         rows = [line for line in screen.lines if line.startswith("  √ ")]
         self.assertEqual(tuple(line.split()[1] for line in rows), drill.STAGES)
+        self.assertEqual(len(rows), 14)
+        self.assertEqual(drill.STAGES[-3:], ("teardown", "protected", "audit"))
         self.assertEqual(tuple(frame.split()[1] for frame in screen.frames), drill.STAGES)
         for row in rows:
             self.assertTrue(row.endswith("  0s"), row)
@@ -326,18 +328,19 @@ class BackupDrillProgress(unittest.TestCase):
         rows = [read_row(line) for line in out.getvalue().splitlines()]
         self.assertTrue(all(row.kind == "stage" for row in rows), rows)
         self.assertEqual(tuple(row.name for row in rows), drill.STAGES)
+        self.assertIn("protected: ok", out.getvalue())
         self.assertEqual(starts, [(row.name, index) for index, row in enumerate(rows)])
 
-    def test_counts_refusal_holds_five_of_thirteen_through_teardown_and_audit(self) -> None:
+    def test_counts_refusal_holds_five_of_fourteen_through_teardown_and_audit(self) -> None:
         self.assertEqual(self.run_drill(test_drill.FakeHost(fail_counts=True)), 1)
         self.assertEqual(self.stderr.getvalue(), "")
         screen = Screen(self.stdout.getvalue())
         self.assertEqual(screen.partial, "")
-        names = (*drill.STAGES[:drill.STAGES.index("counts") + 1], "teardown", "audit")
+        names = (*drill.STAGES[:drill.STAGES.index("counts") + 1], "teardown", "protected", "audit")
         self.assertEqual(tuple(frame.split()[1] for frame in screen.frames), names)
-        for frame in screen.frames[-3:]:
-            self.assertIn("5/13", frame)
-        for name in ("teardown", "audit"):
+        for frame in screen.frames[-4:]:
+            self.assertIn("5/14", frame)
+        for name in ("teardown", "protected", "audit"):
             row, = [line for line in screen.lines if line.startswith(f"  √ {name} ")]
             self.assertTrue(row.endswith("  0s"), row)
         title, = [line for line in screen.lines if line.startswith("┌")]
@@ -354,7 +357,7 @@ class BackupDrillProgress(unittest.TestCase):
             screen = Screen(self.stdout.getvalue())
             self.assertIn(message, screen.lines)
             self.assertIn(" put-back ", screen.partial)
-            self.assertIn("9/13", screen.partial)
+            self.assertIn("9/14", screen.partial)
             self.now += seconds
 
         with patch.object(drill, "DRILL_ENGINE_WAIT_SECONDS", 45):
@@ -398,15 +401,16 @@ class BackupDrillProgress(unittest.TestCase):
                 self.assertEqual(readable.count(text), 1)
         self.assertLess(body.index(refused[0].detail), body.index(refused[1].detail))
 
-    def test_no_gpu_drill_keeps_thirteen_stages_and_skips_the_served_turn(self) -> None:
+    def test_no_gpu_drill_keeps_fourteen_stages_and_skips_the_served_turn(self) -> None:
         self.assertEqual(self.run_drill(test_drill.FakeHost(no_gpu=True)), 0, self.stderr.getvalue())
         screen = Screen(self.stdout.getvalue())
         expected = tuple(name for name in drill.STAGES if name != "served-turn")
         self.assertEqual(tuple(frame.split()[1] for frame in screen.frames), expected)
         rows = [line for line in screen.lines if line.startswith("  √ ")]
         self.assertEqual(tuple(line.split()[1] for line in rows), expected)
-        self.assertIn("11/13", screen.frames[-2])
-        self.assertIn("12/13", screen.frames[-1])
+        self.assertIn("11/14", screen.frames[-3])
+        self.assertIn("12/14", screen.frames[-2])
+        self.assertIn("13/14", screen.frames[-1])
         put_back, = [row for row in rows if row.startswith("  √ put-back ")]
         self.assertIn("skipped: a no-GPU host", put_back)
         self.assertIn("√ drill passed in", screen.lines[-2])

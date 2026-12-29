@@ -160,7 +160,6 @@ def _source_cells(line: str) -> tuple[str, str, str]:
 
 
 def _read_blocks(text: str) -> list[_Block]:
-    text = _undo_link_escapes(text)
     lines = [line.rstrip("\r\n") for line in text.splitlines(keepends=True)]
     table_header = "| " + " | ".join(_TABLE_HEADER) + " |"
     blocks: list[_Block] = []
@@ -174,21 +173,23 @@ def _read_blocks(text: str) -> list[_Block]:
         if opener := _CARD_SUBJECT.fullmatch(line):
             closer = _card_end(lines, end)
             if closer is None:
-                block = _Text((opener[1],))
+                block = _Text((_undo_link_escapes(opener[1]),))
             else:
-                block = _read_card(opener[1], lines[end:closer])
+                # The card subject is stored verbatim. Only its body was escaped.
+                body = [_undo_link_escapes(part) for part in lines[end:closer]]
+                block = _read_card(opener[1], body)
                 end = closer + 1
         elif line in _ALERT_MARKERS and not in_quote:
             end = _quote_end(lines, end)
-            block = _read_alert(line, lines[index + 1:end])
+            block = _read_alert(line, [_undo_link_escapes(part) for part in lines[index + 1:end]])
         elif line == table_header and end < len(lines) and lines[end] == _TABLE_DIVIDER:
             end += 1
             first_row = end
             while end < len(lines) and _SOURCE_ROW.fullmatch(lines[end]):
                 end += 1
-            block = _Table(tuple(_source_cells(row) for row in lines[first_row:end]))
+            block = _Table(tuple(_source_cells(_undo_link_escapes(row)) for row in lines[first_row:end]))
         elif line.strip():
-            pending.append(line)
+            pending.append(_undo_link_escapes(line))
             in_quote = in_quote or line.lstrip(" \t").startswith(">")
 
         if block is not None or not line.strip():

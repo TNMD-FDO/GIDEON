@@ -10,7 +10,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import cast
 
-from gideon.host.sysio import Host, PathLike, RealHost
+from gideon.host.sysio import LstatHost, PathLike, RealHost
 from tools.acceptance import ldapstandin, pair, smtpsink
 from tools.acceptance.context import (
     DEFAULT_COTENANT_VM_NAMES,
@@ -157,7 +157,7 @@ def _plan(spec: RunSpec, source: Path | None = None) -> None:
 def main(
     argv: Sequence[str] | None = None,
     *,
-    host: Host | None = None,
+    host: LstatHost | None = None,
     fetcher: Fetcher | None = None,
     root: Path | None = None,
     site_path: PathLike = DEFAULT_SITE_PATH,
@@ -257,11 +257,18 @@ def main(
     # Absolute whatever the caller typed: libvirt opens the console log by path
     # from its own working directory, and the workflow names --out relative to
     # the runner's workspace (the v0.1.0 tag run refused at boot on it).
+    # Resolved whichever way it was chosen, so a link in the default's path
+    # cannot carry the transcripts into the harness root unseen.
     output = (
-        Path(options.out).resolve()
-        if options.out is not None
-        else default_out(options.ref, vm_name)
-    )
+        Path(options.out) if options.out is not None else default_out(options.ref, vm_name)
+    ).resolve()
+    if output.is_relative_to(HARNESS_ROOT.resolve()):
+        print(
+            f"tools.acceptance: --out {output} is inside the acceptance harness root. "
+            f"Fix: name a directory outside {HARNESS_ROOT} for the run's transcripts and retry acceptance.",
+            file=sys.stderr,
+        )
+        return 1
     # --out is the harness's own directory: its ownership is handed to the sudo
     # caller at the end, so it must be new or empty, never a directory that
     # already holds someone's files.

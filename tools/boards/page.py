@@ -14,28 +14,13 @@ from typing import Final, Literal, Protocol
 from urllib.parse import quote, urlsplit
 
 from gideon.evaluation.turns.browser import PageError
-from gideon.host import grafana, secrets, stack
+from gideon.host import stack
 from gideon.host.render.grafana import GRAFANA_SUB_PATH
 from gideon.host.report import Problem, one_line
 from tools.boards import inventory
 from tools.boards.inventory import Board, CollapsedRow, ExpectedPanel
 
-# Research note section 1, Sign-in: the local form.
 LOGIN_PATH: Final = f"{GRAFANA_SUB_PATH}login"
-USERNAME_SELECTOR: Final = '[data-testid="data-testid Username input field"]'
-PASSWORD_SELECTOR: Final = '[data-testid="data-testid Password input field"]'
-LOGIN_SELECTOR: Final = '[data-testid="data-testid Login button"]'
-LOGIN_ERROR_SELECTOR: Final = '[data-testid="data-testid Alert error"]'
-# Research note section 1, Failed sign-in: the alert's messages at Grafana 13.0.2,
-# matched by containment since the alert box carries its title before them.
-LOGIN_INVALID_TEXT: Final = "Invalid username or password"
-LOGIN_BLOCKED_TEXT: Final = (
-    "You have exceeded the number of login attempts for this user. Please try again later."
-)
-SIGNIN_ATTEMPTS: Final = 2
-# The pause before the second submit, for a Grafana still starting: a
-# starting value, corrected by use.
-SIGNIN_RETRY_WAIT_SECONDS: Final = 15
 
 # Research note section 2, Opening a board: route and refresh.
 BOARD_QUERY: Final = "kiosk&refresh=1d"
@@ -91,7 +76,7 @@ class BoardPage(Protocol):
 
     def goto(self, path: str) -> None: ...
 
-    def fill(self, selector: str, text: str) -> None: ...
+    def set_session_cookie(self, value: str) -> None: ...
 
     def click(self, selector: str) -> None: ...
 
@@ -135,115 +120,12 @@ class BoardReadings:
     capture_height: int | None
 
 
-@dataclass(frozen=True, slots=True)
-class SignInOutcome:
-    """The sign-in problem and attempt count named by its row."""
-
-    problem: Problem | None
-    attempts: int
+class SignInProblem(Problem):
+    """The board route refused the browser's session."""
 
 
 def _page_fix() -> str:
     return f"Run {stack.logs_fix(inventory.RENDERED_ROOT, 'caddy', 'grafana')}, then retry."
-
-
-def _signin_fix() -> str:
-    return (
-        f"Rewrite {secrets.secret_path('grafana_admin_password')} in place from the office "
-        "password manager if the file is wrong. If Grafana's stored password is what "
-        "differs, or is one nobody knows: "
-        f"{grafana.administrator_rotation_route()} After repeated failures "
-        "wait five minutes for Grafana's login lockout, then retry."
-    )
-
-
-_LOCKOUT_FIX: Final = (
-    "Wait five minutes for Grafana's login lockout, then rerun the board check."
-)
-
-
-def _transient_fix() -> str:
-    return (
-        "Grafana may still be starting: wait about a minute after its container's start, "
-        "then rerun the board check. If it refuses again, read Grafana's container log with "
-        f"{stack.logs_fix(inventory.RENDERED_ROOT, 'grafana')}. Look for the POST /login line."
-    )
-
-
-def _login_page(page: BoardPage) -> bool:
-    return urlsplit(page.url()).path.rstrip("/") == LOGIN_PATH.rstrip("/")
-
-
-def _login_error_text(page: BoardPage) -> str | None:
-    if page.count(LOGIN_ERROR_SELECTOR) > 0:
-        return one_line(page.text(LOGIN_ERROR_SELECTOR) or "")[:MESSAGE_LENGTH]
-    return None
-
-
-def sign_in(
-    page: BoardPage, username: str, password: str, *, timeout: float
-) -> SignInOutcome:
-    """Submit at most twice, with the alert's text deciding the refusal's fix."""
-
-    attempts = 0
-    text = None
-    try:
-        page.goto(LOGIN_PATH)
-        for _ in range(SIGNIN_ATTEMPTS):
-            if attempts:
-                page.sleep(SIGNIN_RETRY_WAIT_SECONDS)
-                page.goto(LOGIN_PATH)
-                if not _login_page(page):
-                    return SignInOutcome(None, attempts + 1)
-            if not page.wait_until(
-                lambda: all(
-                    page.count(selector) > 0
-                    for selector in (USERNAME_SELECTOR, PASSWORD_SELECTOR, LOGIN_SELECTOR)
-                ),
-                timeout,
-            ):
-                return SignInOutcome(
-                    Problem("Grafana sign-in form did not appear", _page_fix()), attempts
-                )
-            attempts += 1
-            page.fill(USERNAME_SELECTOR, username)
-            page.fill(PASSWORD_SELECTOR, password)
-            page.click(LOGIN_SELECTOR)
-            page.wait_until(
-                lambda: not _login_page(page) or page.count(LOGIN_ERROR_SELECTOR) > 0,
-                timeout,
-            )
-            if not _login_page(page):
-                return SignInOutcome(None, attempts)
-            text = _login_error_text(page)
-            if text is not None and LOGIN_INVALID_TEXT in text:
-                return SignInOutcome(
-                    Problem("Grafana refused the break-glass sign-in", _signin_fix()),
-                    attempts,
-                )
-            if text is not None and LOGIN_BLOCKED_TEXT in text:
-                return SignInOutcome(
-                    Problem("Grafana locked the break-glass sign-in", _LOCKOUT_FIX),
-                    attempts,
-                )
-        detail = (
-            f"Grafana did not accept the break-glass sign-in twice: {text}"
-            if text is not None
-            else "Grafana sign-in did not finish twice"
-        )
-        return SignInOutcome(Problem(detail, _transient_fix()), attempts)
-    except PageError as exc:
-        if exc.certificate:
-            return SignInOutcome(
-                Problem(
-                    "the browser does not trust the site's certificate",
-                    "Run with --trust-ca once, then retry.",
-                ),
-                attempts,
-            )
-        return SignInOutcome(
-            Problem("Grafana sign-in page could not be read", _page_fix()), attempts
-        )
 
 
 def _css_attribute_value(value: str) -> str:
@@ -437,6 +319,8 @@ def check_board(
 
     try:
         viewport_height = open_board(page, board, width=width)
+        if urlsplit(page.url()).path.rstrip("/") == LOGIN_PATH:
+            return SignInProblem("Grafana redirected the browser to login", _page_fix())
         unopened = {
             title: row.title
             for row in _expand_rows(page, board, timeout=timeout)
@@ -446,6 +330,8 @@ def check_board(
         reachable = tuple(panel for panel in board.panels if panel.title not in unopened)
         reachable_board = replace(board, panels=reachable)
         settle(page, reachable_board)
+        if urlsplit(page.url()).path.rstrip("/") == LOGIN_PATH:
+            return SignInProblem("Grafana redirected the browser to login", _page_fix())
         capture_height = None
         if width < STACK_BREAKPOINT_WIDTH:
             document_height = page.document_height()
@@ -462,5 +348,10 @@ def check_board(
             for panel in board.panels
         )
         return BoardReadings(panels, capture_height)
-    except PageError:
+    except PageError as exc:
+        if exc.certificate:
+            return SignInProblem(
+                "the browser does not trust the site's certificate",
+                "Run with --trust-ca once, then retry.",
+            )
         return Problem("Grafana board could not be read", _page_fix())

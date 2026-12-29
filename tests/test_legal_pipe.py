@@ -8,7 +8,7 @@ import os
 import re
 import sys
 import unittest
-from collections.abc import AsyncIterator, Iterable, Iterator
+from collections.abc import AsyncIterator, Iterable, Iterator, Mapping
 from dataclasses import replace
 from itertools import product
 from pathlib import Path
@@ -28,6 +28,7 @@ from test_turn_notice import assert_no_green_state
 from test_turn_states import sample_failure
 
 from gideon import guardrail
+from gideon.api import contextwindow
 from gideon.api.upstream import (
     UPSTREAM_COMPLETION_READ_TIMEOUT_SECONDS,
     UPSTREAM_CONNECT_TIMEOUT_SECONDS,
@@ -38,12 +39,22 @@ from gideon.host.render.api import (
     API_USER_ID_HEADER,
     api_base_url,
 )
-from gideon.turn import admission, chip, endpoint, events, hold, notice, research
+from gideon.turn import (
+    admission,
+    chip,
+    endpoint,
+    events,
+    hold,
+    notice,
+    prompt,
+    research,
+)
 from gideon.turn.answer import AnswerMechanics, _sentence_payloads, stream_state
 from gideon.turn.citation import (
     LABELLED_SECTIONS,
     NAMED_SECTIONS,
     SECTION_LABELS,
+    UPLOAD_SECTION_TYPES,
     CanonicalSpan,
     PageFacts,
     PageRow,
@@ -193,6 +204,22 @@ class FileRules(unittest.TestCase):
 
 
 class Request(unittest.TestCase):
+    def test_history_keeps_link_site_backslashes_only_on_a_closed_cards_opener(self) -> None:
+        for name, pair in turn_fixture("link-escapes.json").items():
+            with self.subTest(site=name):
+                subject, body = pair["escaped"], pair["text"]
+                opener = f':::source{{subject="{subject}"}}'
+                stored = f"{opener}\r\n{subject}\r\n:::\r\n{subject}"
+                self.assertEqual(PIPE._strip_history(stored), f"{subject}. {body}\r\n{body}")
+                self.assertEqual(PIPE._strip_history(opener), f':::source{{subject="{body}"}}')
+
+    def test_left_out_note_matches_the_legal_note_alert(self) -> None:
+        self.assertEqual(contextwindow.NOTE_OPEN, PIPE._ALERT_OPEN % PIPE._NOTE)
+        self.assertEqual(
+            contextwindow.left_out_note(),
+            PIPE._alert(PIPE._NOTE, contextwindow.LEFT_OUT_SENTENCE),
+        )
+
     def test_inline_history_changes_only_exact_underline_tags(self) -> None:
         text = (
             f" \t{notice.ANALYSIS_LABEL} Fictitious <u>bell</u> [2]. <U>Fictitious casing.</U>\r\n\r\n"
@@ -264,6 +291,126 @@ class Request(unittest.TestCase):
                     self.assertEqual(payload["session_token"], token)
                 self.assertEqual(admission.parse(content).session_token, token)
 
+    def assert_turn(
+        self, messages: list[object], metadata: Mapping[str, object], question: str,
+        history: list[dict[str, str]], parent: str | None, form_request: str | None = None,
+    ) -> None:
+        encoded, _ = PIPE._request(
+            {"messages": messages}, signed_request(TOKEN), {**METADATA, "assistant_message_id": None, **metadata}, USER, KEY,
+        )
+        expected: dict[str, object] = {
+            "message": question, "history": history, "session_token": TOKEN, "message_id": MESSAGE_ID,
+        }
+        if parent is not None:
+            expected["parent_message_id"] = parent
+        if form_request is not None:
+            expected["form_request"] = form_request
+        self.assertEqual(json.loads(encoded), expected)
+        parsed = admission.parse(encoded)
+        self.assertEqual(parsed.message, question)
+        self.assertEqual([{"role": item.role, "text": item.text} for item in parsed.history or ()], history)
+        self.assertEqual(parsed.parent_message_id, parent)
+        self.assertEqual(parsed.form_request, form_request.strip() if form_request else None)
+
+    def test_regeneration_reuses_the_questions_history_and_parent_in_both_chats(self) -> None:
+        earlier = [
+            {"role": "user", "content": "Fictitious first question."},
+            {"role": "assistant", "content": "Fictitious first answer."},
+        ]
+        history = [{"role": row["role"], "text": row["content"]} for row in earlier]
+        question = " Fictitious next question.\nSecond part. "
+        parts = [{"type": "text", "text": part} for part in question.split("\n")]
+        parent = "fixture-first-answer"
+        # A temporary chat sends the answer being redone at every pin; a saved chat sends it from v0.12.5.
+        for temporary, redone, words in product(
+            (False, True), (False, True), ("More Concise", "Add Details", "  Use fictitious examples.\n"),
+        ):
+            if temporary and not redone:
+                continue
+            with self.subTest(temporary=temporary, redone=redone, words=words):
+                metadata = {
+                    "chat_id": "local:fixture" if temporary else "fixture-chat",
+                    "user_message": {"content": parts if temporary else question, "parentId": parent},
+                }
+                messages: list[object] = [*earlier, {"role": "user", "content": question if temporary else parts}]
+                if redone:
+                    messages.append({"role": "assistant", "content": "Fictitious answer being revised."})
+                messages.append({"role": "user", "content": words})
+                self.assert_turn(messages, metadata, question, history, parent, words)
+
+    def test_typed_follow_ups_and_retries_in_both_chats_send_the_last_question(self) -> None:
+        answer = "Fictitious first answer."
+        parent = "fixture-first-answer"
+        for temporary, words in product((False, True), ("More Concise", "Fictitious typed question?")):
+            with self.subTest(temporary=temporary, words=words):
+                metadata = {
+                    "chat_id": "local:fixture" if temporary else "fixture-chat",
+                    "user_message": {"content": words, "parentId": parent},
+                }
+                messages: list[object] = [
+                    *BODY["messages"], {"role": "assistant", "content": answer}, {"role": "user", "content": words},
+                ]
+                history = [{"role": "user", "text": QUESTION}, {"role": "assistant", "text": answer}]
+                self.assert_turn(messages, metadata, words, history, parent)
+                # Try Again ends at the stored question, even when the prior user text is identical.
+                repeated = {"role": "user", "content": words}
+                retry_history = [{"role": "user", "text": words}, {"role": "assistant", "text": answer}]
+                self.assert_turn([repeated, messages[1], repeated], metadata, words, retry_history, parent)
+
+
+    def test_only_the_nearest_user_can_match_and_continue_response_keeps_the_last_user(self) -> None:
+        change = {"role": "user", "content": "More Concise"}
+        question = {"role": "user", "content": QUESTION}
+        history = [{"role": "user", "text": QUESTION}]
+        metadata = {"user_message": {"content": QUESTION, "parentId": None}}
+        self.assert_turn([question], metadata, QUESTION, [], None)
+        self.assert_turn([question, change], {**metadata, "assistant_message_id": ""}, QUESTION, [], None, change["content"])
+        self.assert_turn([question, change], {**metadata, "assistant_message_id": "fixture-answer"},
+                         change["content"], history, None)
+        self.assert_turn([question, change, {"role": "assistant", "content": "Fictitious placeholder."}],
+                         metadata, change["content"], history, None)
+        edited = {"role": "user", "content": QUESTION + " "}
+        self.assert_turn([question, edited], {"user_message": edited}, edited["content"], history, None)
+        self.assert_turn([question, edited, change], metadata, change["content"],
+                         [*history, {"role": "user", "text": edited["content"]}], None)
+        invalid_metadata: tuple[dict[str, object], ...] = (
+            {}, {"user_message": None}, {"user_message": "fixture"}, {"user_message": {}},
+            {"user_message": {"content": 1}}, {"user_message": {"content": QUESTION + " "}},
+        )
+        for invalid in invalid_metadata:
+            with self.subTest(metadata=invalid):
+                self.assert_turn([question, change], invalid, change["content"], history, None)
+
+    def test_regeneration_requires_text_in_the_trailing_user_message(self) -> None:
+        metadata = {"user_message": {"content": QUESTION}, "assistant_message_id": None}
+        missing_text: tuple[object, ...] = (None, [], {}, [{"type": "image_url"}])
+        for missing in missing_text:
+            messages = [*BODY["messages"], {"role": "user", "content": missing}]
+            with self.subTest(missing=missing), self.assertRaises(PIPE._PipeError) as raised:
+                PIPE._request({"messages": messages}, None, metadata, USER, KEY)
+            self.assertEqual(str(raised.exception), PIPE._MESSAGE_ERROR)
+
+    def test_regeneration_refuses_a_blank_stored_question(self) -> None:
+        for blank in ("", " \t"):
+            messages = [{"role": "user", "content": blank}, {"role": "user", "content": "More Concise"}]
+            with self.subTest(blank=blank), self.assertRaises(PIPE._PipeError) as raised:
+                PIPE._request({"messages": messages}, None, {"user_message": {"content": blank}}, USER, KEY)
+            self.assertEqual(str(raised.exception), PIPE._MESSAGE_ERROR)
+
+    def test_form_request_counts_toward_the_body_limit_and_admission_owns_the_character_limit(self) -> None:
+        metadata = {"user_message": {"content": QUESTION}}
+        words = "界" * (notice.FORM_REQUEST_LIMIT + 1)
+        body = {"messages": [*BODY["messages"], {"role": "user", "content": words}]}
+        encoded, _ = PIPE._request(body, None, metadata, USER, KEY)
+        self.assertEqual(json.loads(encoded)["form_request"], words)
+        with self.assertRaises(TurnFailure) as refused:
+            admission.parse(encoded)
+        self.assertEqual(refused.exception.state, State.FORM_REQUEST_TOO_LONG)
+        self.assertEqual(PIPE._service_message(refused.exception.to_body()), notice.FORM_REQUEST_TOO_LONG)
+        with patch.object(PIPE, "_BODY_LIMIT_BYTES", len(encoded) - 1), self.assertRaises(PIPE._PipeError) as raised:
+            PIPE._request(body, None, metadata, USER, KEY)
+        self.assertEqual(str(raised.exception), PIPE._SIZE_ERROR)
+
     def test_parent_message_id_comes_only_from_the_user_message_parent(self) -> None:
         parent = "fixture-parent-answer"
         content, _ = PIPE._request(BODY, signed_request(TOKEN), {**METADATA, "user_message": {"parentId": parent}}, USER, KEY)
@@ -279,6 +426,19 @@ class Request(unittest.TestCase):
             with self.subTest(metadata=metadata):
                 content, _ = PIPE._request(BODY, None, {**METADATA, **metadata}, USER, KEY)
                 self.assertNotIn("parent_message_id", json.loads(content))
+
+    def test_files_without_collections_omit_kb_ids(self) -> None:
+        for files in (None, [], {"type": "collection", "id": "fictitious"}, [None, {"type": "file", "id": "fictitious"}]):
+            with self.subTest(files=files):
+                content, _ = PIPE._request(BODY, None, {"files": files}, USER, KEY)
+                self.assertNotIn("kb_ids", json.loads(content))
+
+    def test_collection_ids_keep_first_seen_order_and_leave_validation_to_admission(self) -> None:
+        ids = ["outside grammar", *(f"fictitious-{i}" for i in range(admission._KB_IDS_LIMIT))]
+        collections = [{"type": "collection", "id": value} for value in ids]
+        files = [collections[0], {"type": "file", "id": "ignored"}, *collections, collections[1]]
+        content, _ = PIPE._request(BODY, None, {"files": files}, USER, KEY)
+        self.assertEqual(json.loads(content)["kb_ids"], ids)
 
     def test_request_uses_the_last_user_and_only_earlier_nonempty_chat_messages(self) -> None:
         assistant = f' {notice.ANALYSIS_LABEL} <u>A fictitious detail</u>. <U>Keep</U> <u class="fictitious"> '
@@ -325,7 +485,8 @@ class Request(unittest.TestCase):
         recent = {"role": "assistant", "content": ' <u>Fictitious café</u> "detail".\n '}
         request = signed_request(TOKEN)
         parent_id = "fixture-parent-answer"
-        metadata = {**METADATA, "user_message": {"parentId": parent_id}}
+        kb_id = "fictitious-base"
+        metadata = {**METADATA, "user_message": {"parentId": parent_id}, "files": [{"type": "collection", "id": kb_id}]}
         sample_body = {"messages": [{**recent, "content": plain}, *BODY["messages"]]}
         sample, _ = PIPE._request(sample_body, request, metadata, USER, KEY)
         question = QUESTION + "x" * (limit - len(sample))
@@ -337,6 +498,7 @@ class Request(unittest.TestCase):
         self.assertEqual(json.loads(content)["history"], [{"role": "assistant", "text": plain}])
         self.assertEqual(admission.parse(content).message, question)
         self.assertEqual(admission.parse(content).parent_message_id, parent_id)
+        self.assertEqual(admission.parse(content).kb_ids, (kb_id,))
         shorter_body = {"messages": [recent, {"role": "user", "content": question + "x"}]}
         content, _ = PIPE._request(shorter_body, request, metadata, USER, KEY)
         self.assertLessEqual(len(content), limit)
@@ -375,6 +537,46 @@ class Request(unittest.TestCase):
 
 
 class Marking(unittest.TestCase):
+    def test_matter_notes_match_the_turns_document_kind_and_upload_sections(self) -> None:
+        self.assertEqual(PIPE._MATTER_DOCUMENT, notice.MATTER_DOCUMENT)
+        self.assertEqual(PIPE._MATTER_PARTS, {
+            section: label.lower() for section, label in prompt.UPLOAD_SECTION_LABELS.items() if label
+        })
+        self.assertEqual(PIPE._UPLOAD_SECTION_TYPES, UPLOAD_SECTION_TYPES)
+
+    def test_matter_notes_in_both_looks_and_the_sources_table(self) -> None:
+        bare = "Fictitious archive [matter]"
+        entry = PIPE._CheckedCitation(0, 1, "", "", pincite="unavailable")
+        span = PIPE._CheckedSpan(0, 1, "source_claim", "sentence", (), (entry,), ())
+        for section in UPLOAD_SECTION_TYPES:
+            part = prompt.UPLOAD_SECTION_LABELS[section].lower()
+            notes = notice.MATTER_DOCUMENT + (f", {part}" if part else "")
+            metadata = {
+                "authority_tier": "matter", "case": "fictitious-upload", "writing": "document", "section_type": section,
+            }
+            for look in LOOKS:
+                with self.subTest(section=section, look=look):
+                    source, passage = PIPE._read_passage(CARDS_PASSAGE | {
+                        "payload": metadata, "bare_citation": bare, "badges": [],
+                    }, keep=look == "cards")
+                    self.assertEqual(source["document"][0], f"**Citation**\n\n{bare}\n\n*{notes}*")
+                    if look == "cards":
+                        rows = PIPE._sources_table([span], {1: passage}, {})
+                        self.assertEqual(rows.splitlines()[-1], f"| [1] | {bare} | {notes} |")
+
+    def test_case_keeps_treatment_in_the_citation_and_pincite_status_in_the_row(self) -> None:
+        case = CARDS_PASSAGE | {
+            "bare_citation": "Fictitious Quay", "risk_state": "negative", "risk_parenthetical": "(fictitious treatment)",
+        }
+        source, passage = PIPE._read_passage(case, keep=True)
+        self.assertEqual(source["document"][0], (
+            "**Citation**\n\nFictitious Quay\n\n*Published, persuasive. Treatment signal (fictitious treatment).*"
+        ))
+        entry = PIPE._CheckedCitation(0, 1, "", "", pincite="unavailable")
+        span = PIPE._CheckedSpan(0, 1, "source_claim", "sentence", (), (entry,), ())
+        rows = PIPE._sources_table([span], {1: passage}, {})
+        self.assertEqual(rows.splitlines()[-1], "| [1] | Fictitious Quay | Published, persuasive, no pincite |")
+
     def test_hyphenated_caption_keeps_its_original_card_name(self) -> None:
         name = next(name for form, _, name in recorded_names() if form == "federal caption with consolidated dockets")
         entry, = turn_fixture("answer-looks.json")["hyphenated-caption"]["passages"]
@@ -421,11 +623,29 @@ class Marking(unittest.TestCase):
                             continue
                         sites.append((fixture, name))
                         citation, passage = baseline["document"]
+                        if name == "matter-address":
+                            # Its document's name holds the sites, so its Citation block alone changes.
+                            escaped = PIPE._escape_links(citation)
+                            self.assertNotEqual(escaped, citation)
+                            self.assertEqual(source, baseline | {"document": [escaped, passage]})
+                            continue
                         self.assertEqual(passage, f"**Passage**\n\n{entry['document']}")
                         escaped = entry["document"].replace("https://", "https\\://")
                         self.assertNotEqual(escaped, entry["document"])
                         self.assertEqual(source, baseline | {"document": [citation, f"**Passage**\n\n{escaped}"]})
-        self.assertEqual(sites, [("answer-looks.json", "addresses")])
+        self.assertEqual(sites, [("answer-looks.json", "addresses"), ("answer-looks.json", "matter-address")])
+
+    def test_sources_table_escapes_link_sites_in_each_citation_form(self) -> None:
+        _, passage = PIPE._read_passage(CARDS_PASSAGE, keep=True)
+        key = PIPE._source_key(passage)
+        for name, pair in turn_fixture("link-escapes.json").items():
+            text = pair["text"]
+            for full, bare, fallback in ((text, "Other", "Other"), ("", text, "Other"), ("", "", text)):
+                with self.subTest(site=name, full=full, bare=bare):
+                    entry = PIPE._CheckedCitation(0, 1, "", "", full_bare_text=full)
+                    span = PIPE._CheckedSpan(0, 1, "source_claim", "sentence", (), (entry,), ())
+                    rows = PIPE._sources_table([span], {1: passage._replace(bare_citation=bare)}, {key: fallback})
+                    self.assertEqual(rows.splitlines()[-1], f"| [1] | {pair['escaped']} | Published, persuasive |")
 
     def test_link_escape_pairs_go_forward_and_back(self) -> None:
         for name, pair in turn_fixture("link-escapes.json").items():
@@ -595,6 +815,7 @@ class Calls(unittest.IsolatedAsyncioTestCase):
         self, *chunks: bytes | BaseException, status_code: int = 200, streamed: bool = True,
         task: str | None = None, user: dict[str, str] | None = USER, body: dict[str, Any] = BODY,
         look: Literal["cards", "inline"] = "inline",
+        metadata: dict[str, Any] = METADATA,
     ) -> Any:
         self.stream = FakeStream(chunks)
 
@@ -611,7 +832,7 @@ class Calls(unittest.IsolatedAsyncioTestCase):
         pipe.valves = pipe.Valves(look=look)
         with patch.object(httpx, "AsyncClient", side_effect=connect):
             result = await pipe.pipe(
-                {**body, "stream": streamed}, __request__=signed_request(TOKEN), __metadata__=METADATA,
+                {**body, "stream": streamed}, __request__=signed_request(TOKEN), __metadata__=metadata,
                 __user__=user, __event_emitter__=self.emit, __task__=task,
             )
             if inspect.isasyncgen(result):
@@ -674,6 +895,18 @@ class Calls(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(PIPE._CONNECT_SECONDS, UPSTREAM_CONNECT_TIMEOUT_SECONDS)
         self.assertEqual(timeout["read"], PIPE._SILENCE_SECONDS)
         self.assertGreater(timeout["read"], UPSTREAM_COMPLETION_READ_TIMEOUT_SECONDS)
+
+    async def test_matter_requires_an_upload_section_in_both_looks(self) -> None:
+        invalid: tuple[dict[str, object], ...] = ({}, {"section_type": "majority"}, {"section_type": []})
+        for look in LOOKS:
+            for fields in invalid:
+                with self.subTest(look=look, fields=fields):
+                    metadata = {"authority_tier": "matter", "case": "fictitious-upload", "writing": "document", **fields}
+                    frame = events.encode("passage", CARDS_PASSAGE | {"payload": metadata})
+                    self.assertEqual(await self.invoke(
+                        frame, AssertionError("Malformed section must stop the read."), look=look,
+                    ), [error(PIPE._STREAM_ERROR)])
+                    self.assertEqual(self.emitted, [])
 
     async def test_absent_or_null_panel_gives_two_documents_with_treatment_in_the_notes(self) -> None:
         parenthetical = "(fictitious treatment)"
@@ -1447,7 +1680,7 @@ class Calls(unittest.IsolatedAsyncioTestCase):
     async def test_existing_answer_fixtures_hold_no_site_in_the_text_the_pipe_escapes(self) -> None:
         for fixture in ("answer-looks.json", "answer-drawings.json"):
             for name, case in turn_fixture(fixture).items():
-                if name in ("addresses", "address-split"):
+                if name in ("addresses", "address-split", "matter-address"):
                     continue
                 for look in LOOKS:
                     with self.subTest(fixture=fixture, case=name, look=look):
@@ -1877,6 +2110,15 @@ class Calls(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ, {}, clear=True):
             for streamed in (True, False):
                 self.assertEqual(await self.invoke(task="fictitious-task", streamed=streamed, user=None, body={}), "")
+        self.assertEqual(self.requests, [])
+        self.assertEqual(self.emitted, [])
+
+    async def test_unidentified_collection_refuses_before_http(self) -> None:
+        for fields in ({}, {"collection_names": ["fictitious"]}, {"id": None}, {"id": ""}, {"id": 1}):
+            with self.subTest(fields=fields):
+                files = [{"type": "collection", "id": "fictitious-base"}, {"type": "collection", **fields}]
+                result = await self.invoke(metadata={**METADATA, "files": files})
+                self.assertEqual(result, error("An attached knowledge base could not be identified."))
         self.assertEqual(self.requests, [])
         self.assertEqual(self.emitted, [])
 

@@ -63,6 +63,7 @@ from gideon.host import (
     rotate,
     secrets,
     servedpins,
+    stores,
     tls,
     weights,
 )
@@ -94,6 +95,7 @@ from gideon.host.render.qdrant import QDRANT_SERVICE_NAME
 from gideon.host.render.services import all_service_names, store_services
 from gideon.host.render.services.prometheus import PrometheusService
 from gideon.host.render.stackroots import PRODUCTION_STACK
+from gideon.host.render.systemd import MATTERS_LOCK_WAIT_SECONDS
 from gideon.host.render.worker import WORKER_SERVICE_NAME
 from gideon.host.secrets import SECRET_REGISTRY, SECRETS_DIR
 from gideon.host.site import SiteConfig, load_site, load_site_text
@@ -286,6 +288,13 @@ SYSTEMCTL_ENABLE_ATTENTION_COUNT = (
     "systemctl", "enable", "--now", f"{RENDERED}/systemd/gideon-attention-count.timer",
 )
 SYSTEMCTL_ACTIVE_ATTENTION_COUNT = ("systemctl", "is-active", "gideon-attention-count.timer")
+SYSTEMCTL_LINK_MATTERS_SWITCH = (
+    "systemctl", "link", f"{RENDERED}/systemd/gideon-matters-switch.service",
+)
+SYSTEMCTL_ENABLE_MATTERS_SWITCH = (
+    "systemctl", "enable", "--now", f"{RENDERED}/systemd/gideon-matters-switch.timer",
+)
+SYSTEMCTL_ACTIVE_MATTERS_SWITCH = ("systemctl", "is-active", "gideon-matters-switch.timer")
 CERT = CERT_PATH
 HANDSHAKE = (
     "openssl",
@@ -460,6 +469,10 @@ class FakeFrontend:
             assert isinstance(value, list)
             self.models = [dict(item) for item in value if isinstance(item, Mapping)]
             return Response(200, [])
+        if (method, route) == ("POST", "/api/v1/models/model/access/update"):
+            record = next(row for row in self.models if row["id"] == payload["id"])
+            record["access_grants"] = payload["access_grants"]
+            return Response(200, record)
         if route == BANNERS_ROUTE and method == "GET":
             return Response(200, self.banners)
         if route == BANNERS_ROUTE and method == "POST":
@@ -589,6 +602,10 @@ class ApplyHost:
         )
         if generation_reply is not None:
             return generation_reply
+        if command == PSQL_SUPERUSER_OWUI_QUERY and "pg_terminate_backend" in (input or ""):
+            return done(command, stdout="0\n0\n")
+        if command == PSQL_SUPERUSER_OWUI_STATEMENT and input == stores._owner_revoke_sql():
+            return done(command)
         outcome = self.commands.get(command)
         if isinstance(outcome, (OSError, subprocess.SubprocessError)):
             raise outcome
@@ -802,6 +819,9 @@ def healthy_commands(
         SYSTEMCTL_LINK_ATTENTION_COUNT: done(SYSTEMCTL_LINK_ATTENTION_COUNT),
         SYSTEMCTL_ENABLE_ATTENTION_COUNT: done(SYSTEMCTL_ENABLE_ATTENTION_COUNT),
         SYSTEMCTL_ACTIVE_ATTENTION_COUNT: done(SYSTEMCTL_ACTIVE_ATTENTION_COUNT, stdout="active\n"),
+        SYSTEMCTL_LINK_MATTERS_SWITCH: done(SYSTEMCTL_LINK_MATTERS_SWITCH),
+        SYSTEMCTL_ENABLE_MATTERS_SWITCH: done(SYSTEMCTL_ENABLE_MATTERS_SWITCH),
+        SYSTEMCTL_ACTIVE_MATTERS_SWITCH: done(SYSTEMCTL_ACTIVE_MATTERS_SWITCH, stdout="active\n"),
         PS: done(PS, stdout=running_rows(render_inputs=render_inputs)),
         **healthy_ingress(),
     }
@@ -894,7 +914,7 @@ def run_apply_once(host: ApplyHost) -> tuple[int, str, str]:
 
 
 def run_rotate(
-    host: ApplyHost, name: str, *, now: datetime | None = None
+    host: ApplyHost, name: str, *, now: datetime | None = None, sleep: Callable[[float], None] = lambda _: None,
 ) -> tuple[int, str, str]:
     out = io.StringIO()
     err = io.StringIO()
@@ -904,7 +924,7 @@ def run_rotate(
             host=host,
             root=ROOT,
             pull_models=fake_pull,
-            sleep=lambda _seconds: None,
+            sleep=sleep,
             clock=lambda: 0.0,
             client_factory=client_factory(host),
             grafana_client_factory=grafana_client_factory(host),
@@ -1037,6 +1057,40 @@ class EngineRotation(RealStack):
         )
         assert_no_secret_text(self, out + err, (new_value,))
 
+    def test_rotation_waits_in_stores_until_the_check_ends_or_the_bound_expires(self) -> None:
+        for finishes in (True, False):
+            with self.subTest(finishes=finishes):
+                self.assert_rotation_wait(finishes)
+
+    def assert_rotation_wait(self, finishes: bool) -> None:
+        path = backuplock.MATTERS_LOCK.path
+        host = self.applied_host()
+        host.matters_stores.events.clear()
+        host.lock_log.clear()
+        holder = backuplock.Record("fixture check", os.getpid() + 1, datetime(2099, 1, 1, tzinfo=UTC)).to_json()
+        host.locks[path] = holder
+        pauses: list[float] = []
+
+        def finish(seconds: float) -> None:
+            self.assertIn(backuplock.ENGINE_LOCK.path, host.locks)
+            self.assertFalse(host.matters_stores.events)
+            self.assertEqual(host.locks.pop(path), holder)
+            pauses.append(seconds)
+
+        code, out, err = run_rotate(host, "engine_api_key", sleep=finish if finishes else pauses.append)
+        self.assertEqual((code, err), (0 if finishes else 1, ""), out)
+        if finishes:
+            self.assertEqual(len(pauses), 1)
+            self.assertIn("record read", host.matters_stores.events)
+            self.assertIn(("release", path), host.lock_log)
+            self.assertEqual(host.locks, {})
+        else:
+            self.assertIn("stores: refuse", out)
+            self.assertIn("Wait for fixture check to finish", out)
+            self.assertEqual(sum(pauses), MATTERS_LOCK_WAIT_SECONDS)
+            self.assertEqual(host.locks, {path: holder})
+            self.assertFalse(host.matters_stores.events)
+
     def test_engine_rotates_mount_and_carried_consumers_then_converges(self) -> None:
         host = self.applied_host()
         host.lock_log.clear()
@@ -1133,6 +1187,8 @@ class EngineRotation(RealStack):
             host.lock_log,
             [
                 ("take", backuplock.ENGINE_LOCK.path),
+                ("take", backuplock.MATTERS_LOCK.path),
+                ("release", backuplock.MATTERS_LOCK.path),
                 ("take", backuplock.MODEL_RECORDS_LOCK.path),
                 ("release", backuplock.MODEL_RECORDS_LOCK.path),
                 ("take", backuplock.ANNOUNCEMENTS_SYNC_LOCK.path),
@@ -1181,6 +1237,8 @@ class EngineRotation(RealStack):
         self.assertIn("engine lock held by this process", out)
         self.assertEqual(host.lock_log, [
             ("take", backuplock.ENGINE_LOCK.path),
+            ("take", backuplock.MATTERS_LOCK.path),
+            ("release", backuplock.MATTERS_LOCK.path),
             ("take", backuplock.MODEL_RECORDS_LOCK.path),
             ("release", backuplock.MODEL_RECORDS_LOCK.path),
             ("take", backuplock.ANNOUNCEMENTS_SYNC_LOCK.path),

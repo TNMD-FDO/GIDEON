@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bz2
 import csv
 import fcntl
 import hashlib
@@ -16,6 +17,7 @@ import unittest
 from collections.abc import Callable
 from dataclasses import astuple, dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
+from itertools import pairwise
 from pathlib import Path
 from unittest.mock import call, patch
 
@@ -448,6 +450,7 @@ class _Record:
         self, doc_id: str, pipeline: str, sha256: str, canonical_sha256: str, at: datetime,
         sections: tuple[caselaw.NewSection, ...], anchor_rows: tuple[caselaw.NewAnchor, ...],
         citation_rows: tuple[citations.NewCitation, ...],
+        pick_rows: tuple[citations.NewPick, ...],
         signal_rows: tuple[treatment.NewSignal, ...],
         chunk_rows: tuple[chunker.NewChunk, ...],
     ) -> None:
@@ -474,6 +477,7 @@ class _Record:
         self, doc_id: str, pipeline: str,
         sections: tuple[caselaw.NewSection, ...], anchors: tuple[caselaw.NewAnchor, ...],
         citation_rows: tuple[citations.NewCitation, ...],
+        pick_rows: tuple[citations.NewPick, ...],
         signal_rows: tuple[treatment.NewSignal, ...],
         chunk_rows: tuple[chunker.NewChunk, ...], at: datetime,
     ) -> None:
@@ -521,6 +525,7 @@ class _Record:
 
     def write_signals(
         self, doc_id: str, pipeline: str,
+        pick_rows: tuple[citations.NewPick, ...],
         signal_rows: tuple[treatment.NewSignal, ...], at: datetime,
     ) -> None:
         row = self._row(doc_id)
@@ -640,6 +645,7 @@ class WorkerCaselaw(unittest.TestCase):
                    find: Callable[[str], tuple[FoundCitation, ...]] = lambda _text: (),
                    courts: dict[str, dict[str, object]] | None = None,
                    pipeline_version: str | None = None,
+                   map_input: dict[str, str] | None = None,
                    counter_loader: Callable[..., Callable[[str], int]] | None = None,
                    ) -> caselaw.IngestCounts:
         if courts is None:
@@ -649,7 +655,7 @@ class WorkerCaselaw(unittest.TestCase):
             self.work_root, self.store_root,
             self.label, self.snapshot, self.court, limit, self.job,
             self.record if record is None else record,
-            courts=courts,
+            courts=courts, map_input=map_input, snapshots_root=self.work_root.parent,
             pipeline=self.pipeline if pipeline_version is None else pipeline_version,
             clock=lambda: self.now, monotonic=monotonic, find=find,
             counter_loader=counter_loader or (lambda _pin, _root: lambda text: len(text.split())),
@@ -671,6 +677,178 @@ class WorkerCaselaw(unittest.TestCase):
             "error": failure.error, "at": self.now.isoformat(),
         })
         self.assertEqual(stat.S_IMODE(self.failure_path.stat().st_mode), fetch.PARTIAL_MODE)
+
+    def test_gated_court_requires_a_valid_map_before_writing(self) -> None:
+        self.stage()
+        before = set(self.whole.rglob("*"))
+        with patch.object(citations, "PICK_COURTS", (self.court,)):
+            for pin in (None, {"path": "../map", "sha256": "a" * 64}):
+                with self.subTest(pin=pin), self.assertRaises(caselaw.CaselawFailure) as raised:
+                    self.run_ingest(map_input=pin)
+                self.assertEqual(raised.exception.reason, "invalid")
+        self.assertEqual(set(self.whole.rglob("*")), before)
+        self.assertEqual(self.record.rows, {})
+        self.assertEqual(self.record.present_calls, [])
+
+    def _map_input(self, rows: bytes) -> dict[str, str]:
+        directory = self.work_root.parent / self.snapshot
+        directory.mkdir()
+        path = directory / "citation-map.csv.bz2"
+        body = bz2.compress(b"citing_opinion_id,cited_opinion_id\n" + rows)
+        digest = hashlib.sha256(body).hexdigest()
+        path.write_bytes(body)
+        fetch.write_record(path.with_name(path.name + fetch.RECORD_SUFFIX), fetch.FetchRecord(
+            "whole", fetch.KEPT_FORM, "archive.example.test", f"/{path.name}",
+            None, None, len(body), len(body), len(body), digest,
+            self.now.isoformat(), 3, 0.0, 0,
+        ))
+        return {"path": path.name, "sha256": digest}
+
+    def test_map_failures_name_the_map_before_tokenization_or_record_reads(self) -> None:
+        self.stage()
+
+        def refuse(reason: str, item: dict[str, str]) -> None:
+            with self.assertRaises(caselaw.CaselawFailure) as raised:
+                self.run_ingest(map_input=item, counter_loader=lambda *_: self.fail("tokenizer loaded"))
+            failure = raised.exception
+            self.assertEqual((failure.reason, failure.table), (reason, "citation-map"))
+            self.assert_failure(failure)
+            self.assertEqual(self.record.present_calls, [])
+            self.assertEqual(self.record.rows, {})
+
+        with patch.object(citations, "PICK_COURTS", (self.court,)):
+            refuse("missing-input", {"path": "citation-map.csv.bz2", "sha256": "a" * 64})
+            pin = self._map_input(b"1,broken\n")
+            refuse("input-mismatch", {**pin, "sha256": "0" * 64})
+            refuse("malformed", pin)
+
+    def _stage_shared_cite(self, *, separate: bool = False) -> dict[str, str]:
+        """Two clusters on one page: one case's on one docket, or two decisions on two."""
+
+        self.stage(
+            dockets=[
+                {"id": "10", "docket_number": "23-A", "court_id": self.court},
+                {"id": "11", "docket_number": "24-B", "court_id": self.court},
+            ],
+            opinions=[
+                _opinion("1", "100", type="020lead", plain_text="We overruled 1 Example 2."),
+                _opinion("2", "211", plain_text="Fictitious Quillmist."),
+                _opinion("3", "322", plain_text="Imaginary Brookfern."),
+            ],
+            clusters=[
+                _cluster(), _cluster(id="211", case_name="Quillmist"),
+                _cluster(id="322", case_name="Brookfern", docket_id="11" if separate else "10"),
+            ],
+            citations=[
+                {"id": "1", "cluster_id": "211", "volume": "1", "reporter": "Example", "page": "2"},
+                {"id": "2", "cluster_id": "322", "volume": "1", "reporter": "Example", "page": "2"},
+            ],
+        )
+        return self._map_input(b"1,3\n")
+
+    def _assert_pick_write(self, arguments: tuple[object, ...]) -> None:
+        row = self.record.rows[1]
+        edge, = row.citations[self.pipeline]
+        self.assertIsNone(edge.to_cluster)
+        pick = citations.NewPick(edge.citation_id, row.document.doc_id, 322)
+        hit, = (signal for signal in row.signals[self.pipeline] if signal.pattern_set == treatment.PATTERN_SET_ID)
+        self.assertIn(((pick,), (hit,)), pairwise(arguments))
+        self.assertEqual((hit.citation_id, hit.state, hit.no_state_reason), (edge.citation_id, "negative", None))
+
+    def test_gated_ingest_refuses_without_map_then_picks_once_and_replays_without_writes(self) -> None:
+        pin = self._stage_shared_cite()
+        with patch.object(citations, "PICK_COURTS", (self.court,)):
+            with self.assertRaises(caselaw.CaselawFailure) as raised:
+                self.run_ingest(limit=1, find=_walk_citations)
+            self.assertEqual(raised.exception.reason, "invalid")
+            self.assertEqual(self.record.rows, {})
+            self.assertEqual(self.record.events, [])
+            self.assertEqual(self._objects(), set())
+            with (
+                patch.object(self.record, "finish_ready", wraps=self.record.finish_ready) as finish,
+                self.assertLogs(caselaw.logger, level="INFO") as captured,
+            ):
+                counts = self.run_ingest(limit=1, find=_walk_citations, map_input=pin)
+            finish.assert_called_once()
+            self._assert_pick_write(finish.call_args.args)
+            self.assertEqual((counts.ready, counts.picked, counts.signalled), (1, 1, 1))
+            self.assertIn("action=caselaw_end", captured.output[-1])
+            self.assertIn(f" picked={counts.picked} ", captured.output[-1])
+            self.record.events.clear()
+            again = self.run_ingest(limit=1, find=_walk_citations, map_input=pin)
+            self.assertEqual((again.present, again.picked, again.treated, again.signalled), (1, 0, 0, 0))
+            self.assertEqual(self.record.events, [])
+
+    def test_separate_decisions_on_one_page_take_no_pick_though_the_map_credits_one(self) -> None:
+        pin = self._stage_shared_cite(separate=True)
+        with patch.object(citations, "PICK_COURTS", (self.court,)):
+            counts = self.run_ingest(limit=1, find=_walk_citations, map_input=pin)
+        row = self.record.rows[1]
+        edge, = row.citations[self.pipeline]
+        self.assertIsNone(edge.to_cluster)
+        self.assertEqual((counts.ready, counts.picked), (1, 0))
+        hit, = (signal for signal in row.signals[self.pipeline] if signal.pattern_set == treatment.PATTERN_SET_ID)
+        self.assertEqual((hit.citation_id, hit.state, hit.no_state_reason), (edge.citation_id, None, "unresolved"))
+
+    def test_unsectioned_backfill_writes_shared_pick_and_signal_with_walk(self) -> None:
+        self._ready_from_original("We overruled 1 Example 2.", anchored=False)
+        pin = self._stage_shared_cite()
+        with (
+            patch.object(citations, "PICK_COURTS", (self.court,)),
+            patch.object(self.record, "write_walk", wraps=self.record.write_walk) as walk,
+        ):
+            counts = self.run_ingest(limit=1, find=_walk_citations, map_input=pin)
+        self.assertEqual((counts.sectioned, counts.picked, counts.signalled), (1, 1, 1))
+        walk.assert_called_once()
+        self._assert_pick_write(walk.call_args.args)
+
+    def test_unanchored_backfill_writes_pick_and_signal_together_after_rewalk(self) -> None:
+        text = "We overruled 1 Example 2."
+        row = self._ready_from_original(text, sectioned=True, anchored=False)
+        row.cited_at = None
+        row.treatment_pattern_set = None
+        row.treated_at = None
+        row.treated_pipeline = None
+        row.sections[self.pipeline] = (caselaw.NewSection(
+            "9" * 64, row.document.doc_id, 0, "majority", "line", 0, len(text), None, None, None,
+        ),)
+        pin = self._stage_shared_cite()
+        with (
+            patch.object(citations, "PICK_COURTS", (self.court,)),
+            patch.object(self.record, "write_signals", wraps=self.record.write_signals) as write,
+        ):
+            counts = self.run_ingest(limit=1, find=_walk_citations, map_input=pin)
+        self.assertEqual((counts.sectioned, counts.anchored, counts.cited, counts.picked), (0, 1, 1, 1))
+        write.assert_called_once()
+        self._assert_pick_write(write.call_args.args)
+
+    def test_ungated_court_leaves_edge_unresolved_then_gated_backfill_reads_that_edge(self) -> None:
+        pin = self._stage_shared_cite()
+        with (
+            patch.object(citations, "PICK_COURTS", ("othercourt",)),
+            patch.object(treatment, "PATTERN_SET_ID", "fictional-treatment@12"),
+            patch.object(caselaw, "_load_credits", side_effect=AssertionError("ungated map read")),
+            patch.object(self.record, "finish_ready", wraps=self.record.finish_ready) as finish,
+        ):
+            counts = self.run_ingest(limit=1, find=_walk_citations, map_input=pin)
+        row = self.record.rows[1]
+        original = row.citations[self.pipeline]
+        self.assertIsNone(original[0].to_cluster)
+        self.assertEqual(counts.picked, 0)
+        finish.assert_called_once()
+        self.assertEqual(finish.call_args.args[8], ())
+        self.assertEqual(row.signals[self.pipeline][0].no_state_reason, "unresolved")
+        with (
+            patch.object(citations, "PICK_COURTS", (self.court,)),
+            patch.object(self.record, "read_citations", wraps=self.record.read_citations) as read,
+            patch.object(self.record, "write_signals", wraps=self.record.write_signals) as write,
+        ):
+            counts = self.run_ingest(limit=1, find=lambda _: self.fail("adapter used"), map_input=pin)
+        read.assert_called_once_with(row.document.doc_id, self.pipeline)
+        self.assertIs(row.citations[self.pipeline], original)
+        self.assertEqual((counts.cited, counts.picked, counts.signalled), (0, 1, 1))
+        write.assert_called_once()
+        self._assert_pick_write(write.call_args.args)
 
     def _objects(self) -> set[str]:
         return {path.name for path in self.store_root.rglob("*") if path.is_file()}
@@ -787,7 +965,7 @@ class WorkerCaselaw(unittest.TestCase):
         second_chunks = tuple(chunk for chunk in row.chunks if chunk.pipeline == second)
         write_walk.assert_called_once_with(
             row.document.doc_id, second, row.sections[second], row.anchors[second],
-            row.citations[second], row.signals[second], second_chunks, self.now,
+            row.citations[second], (), row.signals[second], second_chunks, self.now,
         )
         self.assertEqual((counts.ready, counts.retried, counts.sectioned, counts.anchored,
                           counts.cited, counts.treated, counts.chunked), (0, 0, 1, 1, 1, 1, 1))
@@ -1233,6 +1411,7 @@ class WorkerCaselaw(unittest.TestCase):
         with (
             patch.dict(enbanc.ENABLED, {self.court: ("headmatter_phrase",)}, clear=True),
             patch.object(enbanc, "read_cluster", side_effect=AssertionError("no non-circuit read")),
+            patch.object(citations, "PICK_COURTS", ()),
         ):
             counts = self.run_ingest(courts={self.court: {"level": "scotus", "circuit": None, "state": None}})
         self.assertEqual((counts.ready, counts.en_banc_backfilled, counts.en_banc_true), (1, 0, 0))
@@ -1352,7 +1531,7 @@ class WorkerCaselaw(unittest.TestCase):
             _opinion("5", "103", plain_text="Fictitious opinion with a whitespace count."),
         ]
         for court, level, circuit in ((self.court, "circuit", "ca6"), ("scotus", "scotus", None)):
-            with self.subTest(court=court):
+            with self.subTest(court=court), patch.object(citations, "PICK_COURTS", ()):
                 self.court = court
                 self.court_dir = self.whole / court
                 self.record = _Record()
@@ -3322,6 +3501,7 @@ class WorkerCaselaw(unittest.TestCase):
             self.assertIn("pgmap_disagreeing=", line)
             self.assertIn("cited=", line)
             self.assertIn("treated=", line)
+            self.assertIn("picked=", line)
             self.assertIn("signalled=", line)
             self.assertIn("named=", line)
             self.assertRegex(line, r"\bflagged=\d+ authored=\d+\b")
@@ -3484,12 +3664,12 @@ class PsycopgDocumentRecord(unittest.TestCase):
         record.give_back(document.doc_id)
         record.finish_ready(
             document.doc_id, version, "b" * 64, "c" * 64, now, (section,), (anchor,), (citation,),
-            (signal,), (chunk,),
+            (), (signal,), (chunk,),
         )
         commits = self.connection.commits
         record.write_walk(
             document.doc_id, version, (backfilled,), (backfilled_anchor,),
-            (backfilled_citation,), (backfilled_signal,), (backfilled_chunk,), now,
+            (backfilled_citation,), (), (backfilled_signal,), (backfilled_chunk,), now,
         )
         self.assertEqual(self.connection.commits, commits + 1)
         record.write_anchors(document.doc_id, version, (backfilled_anchor,), now)
@@ -3498,7 +3678,7 @@ class PsycopgDocumentRecord(unittest.TestCase):
         record.write_citations(document.doc_id, version, (backfilled_citation,), now)
         self.connection.rows = [astuple(citation)]
         self.assertEqual(record.read_citations(document.doc_id, version), (citation,))
-        record.write_signals(document.doc_id, version, (backfilled_signal,), now)
+        record.write_signals(document.doc_id, version, (), (backfilled_signal,), now)
         record.write_chunks(document.doc_id, (backfilled_chunk,))
         record.finish_failed(document.doc_id, "unparseable", now, "b" * 64)
         record.close()
@@ -3911,10 +4091,10 @@ class PsycopgDocumentRecord(unittest.TestCase):
         record = caselaw.PsycopgRecord(connect=self.connect, worker_settings=self.configuration)
         record.finish_ready(
             doc_id, pipeline.PIPELINE_VERSION, "b" * 64, "c" * 64, now,
-            (footnote, middle, parent), (), (), (), (),
+            (footnote, middle, parent), (), (), (), (), (),
         )
         record.write_walk(
-            doc_id, pipeline.PIPELINE_VERSION, (footnote, middle, parent), (), (), (), (), now,
+            doc_id, pipeline.PIPELINE_VERSION, (footnote, middle, parent), (), (), (), (), (), now,
         )
         written = [parameters[0] for statement, parameters in self.connection.statements
                    if statement == caselaw.SECTION_SQL]

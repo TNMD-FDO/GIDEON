@@ -15,7 +15,7 @@ from gideon.host.lock import render_errors as render_lock_errors
 from gideon.host.report import StageResult, print_stage, stage_line
 from gideon.host.stages import site_problem
 from gideon.host.steps.services import acceptance_image_path
-from gideon.host.sysio import Host
+from gideon.host.sysio import Host, LstatHost
 from tools.acceptance import (
     cotenant,
     domain,
@@ -474,6 +474,7 @@ FULL_RESTORE_STAGES: Final[tuple[Stage, ...]] = (
     # Second, so a set the box cannot open boots nothing.
     Stage("set", fullrestore.select_set, fullrestore.SET_FIX),
     *_SHARED,
+    Stage("passphrase", fullrestore.place_passphrase, fullrestore.FULL_RESTORE_FIX),
     Stage("apply", fullrestore.apply_fresh, fullrestore.FULL_RESTORE_FIX),
     Stage("snapshot", fullrestore.snapshot, fullrestore.FULL_RESTORE_FIX),
     Stage("restore", fullrestore.restore_target, fullrestore.FULL_RESTORE_FIX),
@@ -644,7 +645,7 @@ def form_stages(spec: RunSpec) -> tuple[Stage, ...]:
 def run(
     spec: RunSpec,
     *,
-    host: Host,
+    host: LstatHost,
     fetcher: Fetcher,
     checkout: Path,
     source: Path | None = None,

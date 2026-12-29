@@ -33,7 +33,7 @@ from gideon.turn.states import State
 TURN_PATH: Final = "/turn"
 # exempt: a starting bound, corrected by the M1 reading.
 TURN_TIMEOUT_SECONDS: Final = 60.0
-# M5: twice the greater of the 240 s target and the 421 s p95 at 15 sessions, rounded up to a whole minute.
+# M5: twice the greater of the 300 s target and the 421 s p95 at 15 sessions, rounded up to a whole minute.
 FULL_TURN_TIMEOUT_SECONDS: Final = 900.0
 # An override key no release configuration holds, so the turn refuses it at admission,
 # before it reads the record or a store.

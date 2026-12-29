@@ -6,7 +6,7 @@ import hashlib
 import json
 import tempfile
 import unittest
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -102,6 +102,29 @@ class RowMapping(unittest.TestCase):
             self.assertIsNot(row.attrs, span.attrs)
         first_attrs["marker"] = "changed"
         self.assertEqual(rows[0].attrs["marker"], "*")
+
+    def test_chunk_edges_respect_citations_and_protected_ranges_together(self) -> None:
+        text = "abcDEFgHIJklmno"
+        small = replace(PIPELINE, chunk_minimum=1, chunk_target=5, chunk_maximum=5)
+        rows = documents.section_rows(DOC_ID, VERSION, (
+            sections.Section("body", "element", 0, len(text), None, None, None),
+        ))
+        start = text.index("DEF")
+        end = start + len("DEF")
+        citation = citations.NewCitation(
+            "b" * 64, DOC_ID, 0, start, end, rows[0].section_id, rows[0].section_type,
+            "case_cite", "full", text[start:end], None, None, None, None, "fictional-pattern",
+        )
+        mark = (text.index("HIJ"), text.index("HIJ") + len("HIJ"))
+        ordinary = documents.chunk_rows(DOC_ID, small, text, rows, (citation,), len)
+        self.assertEqual(ordinary, chunker.chunk(DOC_ID, small, text, rows, ((start, end),), len))
+        self.assertTrue(any(mark[0] < row.char_end < mark[1] for row in ordinary))
+        protected = documents.chunk_rows(DOC_ID, small, text, rows, (citation,), len, protected=(mark,))
+        self.assertEqual("".join(text[row.char_start:row.char_end] for row in protected), text)
+        for row in protected:
+            for edge in (row.char_start, row.char_end):
+                for left, right in ((start, end), mark):
+                    self.assertFalse(left < edge < right)
 
     def test_anchor_without_scheme_has_no_id(self) -> None:
         span = anchors.Anchor("pdf_page", "1", 0, 19, ())
@@ -267,7 +290,7 @@ class PsycopgDocumentRecord(unittest.TestCase):
         self.addCleanup(record.close)
         record.finish_ready(
             DOC_ID, VERSION, self.original_hash, self.canonical_hash, NOW,
-            self.sections, self.anchors, (), (), self.chunks,
+            self.sections, self.anchors, (), (), (), self.chunks,
         )
         self.assertEqual(self.connection.statements[0][0], caselaw.FINISH_READY_SQL)
         self.assertEqual(self.connection.statements[-len(self.chunks):], list(documents.chunk_statements(DOC_ID, self.chunks)))

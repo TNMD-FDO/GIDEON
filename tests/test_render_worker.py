@@ -268,8 +268,12 @@ class WorkerIdentity(unittest.TestCase):
         )
         self.assertEqual(worker.SECTION_TYPES, sections.SECTION_TYPES)
         self.assertEqual(worker.SECTION_TYPED_BY, sections.TYPED_BY)
-        self.assertEqual(worker.ANCHOR_KINDS, anchors.ANCHOR_KINDS)
+        self.assertEqual(
+            worker.ANCHOR_KINDS, anchors.ANCHOR_KINDS,
+            "Fix: keep the rendered anchor kinds in the worker's order.",
+        )
         self.assertEqual(worker.CITE_TYPES, citations.CITE_TYPES)
+        self.assertEqual(worker.PICK_COURTS, citations.PICK_COURTS)
         self.assertEqual(worker.CITE_FORMS, CITE_FORMS)
         self.assertEqual(worker.PATTERN_SET_ID, treatment.PATTERN_SET_ID)
         self.assertEqual(worker.SIGNAL_PATTERN, treatment.SIGNAL_PATTERN)

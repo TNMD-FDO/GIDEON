@@ -16,9 +16,8 @@ from gideon.host.sysio import Host
 # corrected by a failed reading on a night the target's own schedule ran.
 PROTECTED_MAX_AGE_HOURS: Final = 36
 MARKER_NAME: Final = ".gideon-protected-marker"
-# Each of the three target commands is bounded, so a target that accepts the
-# connection and then stalls reads as unreadable instead of holding the push.
-_REMOTE_TIMEOUT_SECONDS: Final = 120
+# Bound each command so a stalled target reads as unreadable.
+REMOTE_TIMEOUT_SECONDS: Final = 120
 
 type State = Literal[
     "unset", "ok", "unverified", "unreadable", "no-copy", "stale", "writable"
@@ -93,6 +92,12 @@ class ProtectedVerdict:
 
 def _rounded(value: float | None) -> float | None:
     return None if value is None else round(value, 1)
+
+
+def protected_unset_sentence() -> str:
+    """The shared explanation for an unconfigured protected path."""
+
+    return _SENTENCES["unset"]
 
 
 def protected_fix(command_path: str) -> str:
@@ -251,7 +256,7 @@ def _run_remote(io: Host, config: SiteConfig, script: str) -> str | None:
     try:
         result = io.run(
             sshtarget.ssh_argv(config, sshtarget.remote_script(script)),
-            timeout=_REMOTE_TIMEOUT_SECONDS,
+            timeout=REMOTE_TIMEOUT_SECONDS,
         )
     except (OSError, UnicodeError, subprocess.SubprocessError):
         return None
@@ -260,6 +265,86 @@ def _run_remote(io: Host, config: SiteConfig, script: str) -> str | None:
 
 def _label_instant(label: str) -> datetime:
     return datetime.strptime(label, "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC)
+
+
+@dataclass(frozen=True, slots=True)
+class ProtectedSnapshot:
+    """The newest complete snapshot and one copy holding it."""
+
+    state: Literal["unset", "unreadable", "no-copy", "stale", "found"]
+    copies: int | None = None
+    newest_label: str | None = None
+    newest_age_hours: float | None = None
+    copy_name: str | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class _Selection:
+    holders: tuple[_Copy, ...]
+    newest_label: str
+    newest_age_hours: float
+    oldest_label: str
+    oldest_age_days: float
+
+    @property
+    def stale(self) -> bool:
+        return self.newest_age_hours > PROTECTED_MAX_AGE_HOURS
+
+
+def _select(copies: tuple[_Copy, ...], now: datetime) -> _Selection | None:
+    labels = {label for copy in copies for label in copy.labels}
+    if not labels:
+        return None
+    dated_labels = [(_label_instant(label), label) for label in labels]
+    oldest_instant, oldest = min(dated_labels)
+    newest_instant, newest = max(dated_labels)
+    return _Selection(
+        tuple(copy for copy in copies if newest in copy.labels),
+        newest, (now - newest_instant).total_seconds() / 3600,
+        oldest, (now - oldest_instant).total_seconds() / 86400,
+    )
+
+
+def _list_copies(io: Host, config: SiteConfig, path: str) -> tuple[_Copy, ...] | None:
+    listing = _run_remote(io, config, _listing_script(path))
+    if listing is None:
+        return None
+    try:
+        return _parse_listing(listing)
+    except ValueError:
+        return None
+
+
+def read_protected_snapshot(io: Host, config: SiteConfig, *, now: datetime) -> ProtectedSnapshot:
+    """List snapshots without writing a marker or probing a copy."""
+
+    path = config.backup.target.protected_path
+    if path is None:
+        return ProtectedSnapshot("unset")
+    copies = _list_copies(io, config, path)
+    if copies is None:
+        return ProtectedSnapshot("unreadable")
+    try:
+        selection = _select(copies, now)
+    except ValueError:
+        return ProtectedSnapshot("unreadable", len(copies))
+    if selection is None:
+        return ProtectedSnapshot("no-copy", len(copies))
+    copy = min(selection.holders, key=lambda copy: copy.name)
+    return ProtectedSnapshot(
+        "stale" if selection.stale else "found",
+        len(copies), selection.newest_label, selection.newest_age_hours, copy.name,
+    )
+
+
+def protected_fetch_source(config: SiteConfig, snapshot: ProtectedSnapshot) -> str:
+    """Build the rsync source word for the selected snapshot's contents."""
+
+    target = config.backup.target
+    if target.protected_path is None or snapshot.copy_name is None or snapshot.newest_label is None:
+        raise ValueError("no protected snapshot selected")
+    path = posixpath.join(target.protected_path, snapshot.copy_name, snapshot.newest_label, "")
+    return f"{target.user}@{target.host}:{path}"
 
 
 def _parse_attempts(stdout: str | None, has_marker: bool) -> tuple[Attempt, Attempt]:
@@ -285,27 +370,18 @@ def read_protected_copy(io: Host, config: SiteConfig, *, now: datetime) -> Prote
     if protected_path is None:
         return replace(verdict, state="unset")
 
-    listing = _run_remote(io, config, _listing_script(protected_path))
-    if listing is None:
+    copies = _list_copies(io, config, protected_path)
+    if copies is None:
         return verdict
+    verdict = replace(verdict, copies=len(copies))
     try:
-        copies = _parse_listing(listing)
-        verdict = replace(verdict, copies=len(copies))
-        labels = {label for copy in copies for label in copy.labels}
-        if not labels:
-            return replace(verdict, state="no-copy")
-        dated_labels = [(_label_instant(label), label) for label in labels]
+        selection = _select(copies, now)
     except ValueError:
         return verdict
+    if selection is None:
+        return replace(verdict, state="no-copy")
 
-    oldest_instant, oldest = min(dated_labels)
-    newest_instant, newest = max(dated_labels)
-    newest_age = (now - newest_instant).total_seconds() / 3600
-    oldest_age = (now - oldest_instant).total_seconds() / 86400
-    copy = max(
-        (copy for copy in copies if newest in copy.labels),
-        key=lambda copy: copy.has_marker,
-    )
+    copy = max(selection.holders, key=lambda copy: copy.has_marker)
     attempts = _run_remote(
         io, config,
         _attempts_script(posixpath.join(protected_path, copy.name), has_marker=copy.has_marker),
@@ -316,16 +392,16 @@ def read_protected_copy(io: Host, config: SiteConfig, *, now: datetime) -> Prote
         state = "writable"
     elif create == "refused":
         if remove == "refused":
-            state = "stale" if newest_age > PROTECTED_MAX_AGE_HOURS else "ok"
+            state = "stale" if selection.stale else "ok"
         elif remove == "not-attempted":
             state = "unverified"
     return replace(
         verdict,
         state=state,
-        newest_label=newest,
-        newest_age_hours=newest_age,
-        oldest_label=oldest,
-        oldest_age_days=oldest_age,
+        newest_label=selection.newest_label,
+        newest_age_hours=selection.newest_age_hours,
+        oldest_label=selection.oldest_label,
+        oldest_age_days=selection.oldest_age_days,
         create=create,
         remove=remove,
     )

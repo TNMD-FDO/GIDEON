@@ -49,6 +49,7 @@ from gideon.host.render.stackroots import DRILL_ROOT
 
 DRILL_PROJECT: Final = "gideon-drill"
 DRILL_PORT: Final = 18090
+DRILL_PROTECTED_ROOT: Final = f"{DRILL_ROOT}/protected"
 DRILL_QDRANT_DATA_ROOT: Final = f"{DRILL_ROOT}/qdrant"
 DRILL_QDRANT_SNAPSHOTS_ROOT: Final = f"{DRILL_ROOT}/qdrant-snapshots"
 DRILL_OPENSEARCH_DATA_ROOT: Final = f"{DRILL_ROOT}/opensearch"
@@ -116,7 +117,9 @@ def _drill_sources(volumes: object, sources: Mapping[str, str]) -> list[str]:
     return swapped
 
 
-def drill_compose_document(inputs: RenderInputs) -> Mapping[str, object]:
+def drill_compose_document(
+    inputs: RenderInputs, *, repository_source: str = REPOSITORY_PATH,
+) -> Mapping[str, object]:
     """Build the isolated drill Compose document without host I/O."""
 
     target = registry_target(inputs, "drill Compose")
@@ -125,7 +128,7 @@ def drill_compose_document(inputs: RenderInputs) -> Mapping[str, object]:
     postgres = dict(postgres_definition.block(inputs, target))
     postgres["volumes"] = [
         f"{DRILL_ROOT}/postgres:/var/lib/postgresql",
-        f"{REPOSITORY_PATH}:{REPOSITORY_PATH}:ro",
+        f"{repository_source}:{REPOSITORY_PATH}:ro",
         f"/etc/gideon/rendered/postgres/pgbackrest.conf:{PG_BACKREST_CONF_PATH}:ro",
     ]
     postgres["networks"] = [NETWORK_NAME]

@@ -84,6 +84,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
+from unittest.mock import ANY, Mock, patch
 from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -94,6 +95,7 @@ import stackguard
 
 import gideon
 import gideon.host.secrets as secret_files
+from gideon.evaluation.turns import browser, chromium, run
 from gideon.host import (
     keepingrecord,
     keptturns,
@@ -110,7 +112,7 @@ from gideon.host.index import generations, matters, room
 from gideon.host.index import record as indexrecord
 from gideon.host.models import HardwareProfile, load_models_lock, select_profile
 from gideon.host.render import worker
-from gideon.host.render.api import EXTRACTION_SIZE_LIMIT_MB
+from gideon.host.render.api import EXTRACTION_SIZE_LIMIT_MB, UPLOAD_ROLE
 from gideon.host.render.owui import (
     ALLOWED_ENDPOINTS,
     AUDIO_STT_PLACEHOLDER_CONTENT_TYPE,
@@ -132,6 +134,8 @@ from gideon.host.site import group_name, load_site
 from gideon.host.sysio import RealHost
 from gideon.improvement import keptfeedback, owuifeedback
 from gideon.improvement.feedback import DOWN_REASONS, FeedbackReading, FeedbackRecord
+from gideon.parse import limits
+from tools.turns.cli import TEST_ACCOUNT
 
 _HOLD_LABEL = "corpus-2099-01-08"
 _OTHER_COLLECTION = generations.generation_name("caselaw", _HOLD_LABEL, "fictitious-other")
@@ -415,25 +419,69 @@ class FrontendContract(unittest.TestCase):
     def admin_session(self) -> owui.Client:
         return client_factory(token=self.admin_token())
 
-    def _assert_manifest_function_state(self, admin: owui.Client) -> None:
-        """Hold the live Function rows and their valves to the manifest."""
+    def _bootstrap_admin(self) -> owui.Client:
+        report = owui.bootstrap(ContractHost(), client_factory, self.manifest(), rendered_dir=self.stack.directory)
+        self.assertTrue(report.ok, report.problem)
+        return client_factory(api_key=(self.stack.secrets / "gideon_admin_api_key").read_text().strip())
 
-        rendered = self.manifest()["functions"]
-        assert isinstance(rendered, list)
-        expected_by_id = {row["id"]: row for row in rendered}
-        listing = admin.request("GET", "/api/v1/functions/")
-        self.assertEqual(listing.status, 200)
-        assert isinstance(listing.body, list)
-        self.assertCountEqual([row["id"] for row in listing.body], list(expected_by_id))
-        for function_id, expected in expected_by_id.items():
-            observed = admin.function_by_id(function_id)
-            self.assertIsNotNone(observed, function_id)
-            assert observed is not None
-            difference = owui._function_difference(expected, observed, admin.function_valves(function_id))
-            self.assertIsNone(difference)
+    def _users_group_token(self, admin: owui.Client, name: str) -> str:
+        site = load_site(self.stack.site_path).config
+        assert site is not None
+        groups = {group.name: group for group in admin.groups()}
+        users_group = groups[group_name(site.auth.ldap.users_group)]
+        password = token_secrets.token_urlsafe(24)
+        user = admin.add_user(name, f"{name}@example.invalid", password, "user")
+        self.assertEqual(user.role, "user")
+        admin.add_group_users(users_group.id, [user.id])
+        self.assertIn(user.id, admin.group_members(users_group.id))
+        self.assertNotIn(user.id, admin.group_members(groups[SERVICE_GROUP].id))
+        return owuiturn.signin(client_factory, user.email, password)
 
+    def _clear_process_stub(self) -> None:
+        (self.stack.turn_scripts / "process.json").unlink(missing_ok=True)
+        (self.stack.turn_scripts / "process-name.txt").unlink(missing_ok=True)
+        for path in self.stack.turn_verdicts.glob("process-*"):
+            path.unlink()
 
-class ApplyManifestContract(FrontendContract):
+    def _upload_to_frontend(
+        self, filename: str, content_type: str, contents: bytes, *,
+        reply: Mapping[str, object] | None = None, token: str | None = None,
+    ) -> tuple[owui.Client, owui.Response]:
+        self._clear_process_stub()
+        self.addCleanup(self._clear_process_stub)
+        (self.stack.turn_scripts / "process-name.txt").write_bytes(filename.encode("utf-8"))
+        if reply is not None:
+            (self.stack.turn_scripts / "process.json").write_text(json.dumps(dict(reply)), encoding="utf-8")
+        if token is None:
+            token = self.admin_token()
+        return client_factory(token=token), _post_file(token, filename, content_type, contents)
+
+    def _processed_file(self, reader: owui.Client, uploaded: owui.Response) -> Mapping[str, object]:
+        """Wait for the background extraction's terminal status, then read the stored data."""
+
+        self.assertEqual(uploaded.status, 200)
+        assert isinstance(uploaded.body, dict)
+        file_id = uploaded.body["id"]
+        assert isinstance(file_id, str) and file_id
+        path = f"/api/v1/files/{quote(file_id, safe='')}"
+        deadline = time.monotonic() + UPLOAD_STATUS_TIMEOUT_SECONDS
+        while time.monotonic() < deadline:
+            response = reader.request("GET", f"{path}/process/status?stream=false")
+            self.assertEqual(response.status, 200)
+            assert isinstance(response.body, Mapping)
+            status = response.body["status"]
+            if status in ("completed", "failed"):
+                stored = reader.request("GET", path)
+                self.assertEqual(stored.status, 200)
+                assert isinstance(stored.body, Mapping)
+                data = stored.body["data"]
+                assert isinstance(data, Mapping)
+                self.assertEqual(data["status"], status)
+                return data
+            self.assertIn(status, ("pending", "processing"))
+            time.sleep(0.5)
+        self.fail(f"File did not reach a terminal status within {UPLOAD_STATUS_TIMEOUT_SECONDS:g} seconds.")
+
     def _base_models(self, admin: owui.Client) -> dict[str, dict[str, Any]]:
         base = admin.request("GET", "/api/v1/models/base")
         self.assertEqual(base.status, 200, base.body)
@@ -542,19 +590,6 @@ class ApplyManifestContract(FrontendContract):
             self.assertEqual(legal["info"]["meta"]["description"], legal_description)
         return rows
 
-    def _bootstrap_admin(self) -> owui.Client:
-        report = owui.bootstrap(ContractHost(), client_factory, self.manifest(), rendered_dir=self.stack.directory)
-        self.assertTrue(report.ok, report.problem)
-        return client_factory(api_key=(self.stack.secrets / "gideon_admin_api_key").read_text().strip())
-
-    def _assert_copy_on_legal_alone(self, client: owui.Client) -> None:
-        rows = self._assert_live_model_listing(client, [GENERAL_MODEL_ID, LEGAL_PIPE_ID])
-        actions = [
-            (row["id"], action["id"], action["name"])
-            for row in rows for action in (row.get("actions") or [])
-        ]
-        self.assertEqual(actions, [(LEGAL_PIPE_ID, LEGAL_COPY_ID, LEGAL_COPY_NAME)])
-
     def _assert_office_model_access(
         self, admin: owui.Client, users_group: owui.Group, service_group: owui.Group
     ) -> None:
@@ -585,6 +620,33 @@ class ApplyManifestContract(FrontendContract):
                     self.assertEqual(refused.status, 400, refused.body)
                     self.assertEqual(refused.body, {"detail": "Model not found"})
 
+    def _assert_manifest_function_state(self, admin: owui.Client) -> None:
+        """Hold the live Function rows and their valves to the manifest."""
+
+        rendered = self.manifest()["functions"]
+        assert isinstance(rendered, list)
+        expected_by_id = {row["id"]: row for row in rendered}
+        listing = admin.request("GET", "/api/v1/functions/")
+        self.assertEqual(listing.status, 200)
+        assert isinstance(listing.body, list)
+        self.assertCountEqual([row["id"] for row in listing.body], list(expected_by_id))
+        for function_id, expected in expected_by_id.items():
+            observed = admin.function_by_id(function_id)
+            self.assertIsNotNone(observed, function_id)
+            assert observed is not None
+            difference = owui._function_difference(expected, observed, admin.function_valves(function_id))
+            self.assertIsNone(difference)
+
+
+class ApplyManifestContract(FrontendContract):
+    def _assert_copy_on_legal_alone(self, client: owui.Client) -> None:
+        rows = self._assert_live_model_listing(client, [GENERAL_MODEL_ID, LEGAL_PIPE_ID])
+        actions = [
+            (row["id"], action["id"], action["name"])
+            for row in rows for action in (row.get("actions") or [])
+        ]
+        self.assertEqual(actions, [(LEGAL_PIPE_ID, LEGAL_COPY_ID, LEGAL_COPY_NAME)])
+
     def _assert_banner_list(
         self, response: owui.Response, announcements: tuple[Announcement, ...]
     ) -> None:
@@ -611,147 +673,6 @@ class ApplyManifestContract(FrontendContract):
         )
         self.assertTrue(report.ok, report.problem)
         return report
-
-    def test_hand_added_function_and_model_are_removed_and_restorations_are_idempotent(self) -> None:
-        site = load_site(self.stack.site_path).config
-        assert site is not None
-        users_group_name = group_name(site.auth.ldap.users_group)
-        session = self.admin_session()
-        created = session.request("POST", "/api/v1/functions/create", HAND_ADDED_FUNCTION)
-        self.assertEqual(created.status, 200, created.body)
-        stray = session.request("POST", "/api/v1/groups/create", {"name": "stray", "description": "", "permissions": {}})
-        self.assertEqual(stray.status, 200, stray.body)
-
-        first = owui.bootstrap(ContractHost(), client_factory, self.manifest(), rendered_dir=self.stack.directory)
-        self.assertTrue(first.ok, first.problem)
-        self.assertEqual(first.created_groups, (users_group_name, "GIDEON-Admins", SERVICE_GROUP))
-        self.assertEqual(first.removed_groups, ("stray",))
-        self.assertEqual(first.removed_functions, ("hand_added",))
-        self.assertEqual(first.minted, ("gideon_admin_api_key", "gideon_eval_api_key"))
-        for name in first.minted:
-            self.assertEqual((self.stack.secrets / name).stat().st_mode & 0o777, 0o440)
-
-        admin = client_factory(api_key=(self.stack.secrets / "gideon_admin_api_key").read_text().strip())
-        self._assert_manifest_function_state(admin)
-        groups = {group.name: group for group in admin.groups()}
-        self.assertEqual(set(groups), {users_group_name, "GIDEON-Admins", SERVICE_GROUP})
-
-        def features_of(group: owui.Group) -> Any:
-            return group.permissions["features"]
-
-        self.assertTrue(features_of(groups[SERVICE_GROUP])["api_keys"])
-        self.assertFalse(features_of(groups[users_group_name])["api_keys"])
-        self.assertFalse(features_of(groups["GIDEON-Admins"])["api_keys"])
-        users = {user.email: user for user in admin.users_all()}
-        self.assertEqual(users[EVAL_IDENTITY.email].role, "user")
-        self.assertEqual(admin.group_members(groups[SERVICE_GROUP].id), (users[EVAL_IDENTITY.email].id,))
-        admin_id = users[BREAK_GLASS.email].id
-        self._assert_manifest_model_state(admin, admin_id, users_group_name)
-        both_models = [GENERAL_MODEL_ID, LEGAL_PIPE_ID]
-        self._assert_live_model_listing(admin, both_models)
-
-        # The eval key reaches what it is for and nothing administrative.
-        eval_client = client_factory(api_key=(self.stack.secrets / "gideon_eval_api_key").read_text().strip())
-        self._assert_live_model_listing(eval_client, both_models)
-        self.assertIn(eval_client.request("GET", "/api/v1/users/all").status, (401, 403))
-        # The admin model-record route remains admin-only.
-        self.assertIn(eval_client.request("GET", "/api/v1/models/base").status, (401, 403))
-        # The admin key is bound to the allowlist too.
-        self.assertEqual(admin.request("GET", "/api/v1/auths/").status, 403)
-        users_group = groups[users_group_name]
-        self._assert_office_model_access(admin, users_group, groups[SERVICE_GROUP])
-
-        # The admin model editor uses full-column update and create routes; use
-        # its session, not the API key, for the hand edits.
-        edited_capabilities = dict(GENERAL_CAPABILITIES)
-        edited_capabilities["builtin_tools"] = True
-        # The update replaces General's params, description, capabilities,
-        # grants, and attachment list; the next push must restore each field.
-        edited_general = session.request(
-            "POST",
-            "/api/v1/models/model/update",
-            {
-                "id": GENERAL_MODEL_ID,
-                "base_model_id": None,
-                "name": "General",
-                "meta": {
-                    "description": "hand-edited",
-                    "capabilities": edited_capabilities,
-                    "suggestion_prompts": [
-                        {"title": ["Fictitious", "hand-edit"], "content": "hand-edited"}
-                    ],
-                    "filterIds": [HAND_ADDED_FUNCTION["id"]],
-                },
-                "params": {"system": "hand-edited"},
-                "access_grants": [],
-                "is_active": True,
-            },
-        )
-        self.assertEqual(edited_general.status, 200, edited_general.body)
-
-        legal = self._base_models(admin)[LEGAL_PIPE_ID]
-        legal_meta = legal["meta"]
-        edited_legal = session.request(
-            "POST",
-            "/api/v1/models/model/update",
-            {
-                "id": LEGAL_PIPE_ID,
-                "base_model_id": legal["base_model_id"],
-                "name": legal["name"],
-                "meta": {
-                    **legal_meta,
-                    "capabilities": {**legal_meta["capabilities"], "file_upload": True, "file_context": True},
-                },
-                "params": legal["params"],
-                "access_grants": [],
-                "is_active": legal["is_active"],
-            },
-        )
-        self.assertEqual(edited_legal.status, 200, edited_legal.body)
-        edited_row = self._base_models(admin)[LEGAL_PIPE_ID]
-        self.assertIs(edited_row["meta"]["capabilities"]["file_upload"], True)
-        self.assertIs(edited_row["meta"]["capabilities"]["file_context"], True)
-        self.assertEqual(edited_row["access_grants"], [])
-
-        permissions = dict(users_group.permissions)
-        chat = permissions["chat"]
-        assert isinstance(chat, dict)
-        permissions["chat"] = {**chat, "web_upload": True}
-        edited_group = session.request(
-            "POST",
-            f"/api/v1/groups/id/{users_group.id}/update",
-            {"name": users_group.name, "description": "", "permissions": permissions},
-        )
-        self.assertEqual(edited_group.status, 200, edited_group.body)
-
-        old_served_name = engine_served_name()
-        self.assertNotEqual(old_served_name, stub_model_id())
-        stray = session.request(
-            "POST",
-            "/api/v1/models/create",
-            {
-                "id": old_served_name,
-                "base_model_id": None,
-                "name": "Stray engine row",
-                "meta": {},
-                "params": {},
-            },
-        )
-        self.assertEqual(stray.status, 200, stray.body)
-
-        second = owui.bootstrap(ContractHost(), client_factory, self.manifest(), rendered_dir=self.stack.directory)
-        self.assertTrue(second.ok, second.problem)
-        self.assertEqual(second.updated_groups, (users_group_name,))
-        self.assertEqual(second.removed_models, (old_served_name,))
-        self.assertEqual(second.removed_functions, ())
-        self._assert_manifest_function_state(admin)
-        self._assert_manifest_model_state(admin, admin_id, users_group_name)
-
-        third = owui.bootstrap(ContractHost(), client_factory, self.manifest(), rendered_dir=self.stack.directory)
-        self.assertTrue(third.ok, third.problem)
-        self.assertEqual(third, owui.BootstrapReport())
-        self._assert_manifest_function_state(admin)
-        self._assert_manifest_model_state(admin, admin_id, users_group_name)
 
     def test_legal_coverage_is_written_by_both_manifest_entries(self) -> None:
         host = ContractHost()
@@ -992,55 +913,11 @@ class ApplyManifestContract(FrontendContract):
         self.assertEqual(cleared.removed_banners, (_BANNER.id,))
         self._assert_banner_list(admin.request("GET", BANNERS_ROUTE), ())
 
-    def _clear_process_stub(self) -> None:
-        (self.stack.turn_scripts / "process.json").unlink(missing_ok=True)
-        (self.stack.turn_scripts / "process-name.txt").unlink(missing_ok=True)
-        for path in self.stack.turn_verdicts.glob("process-*"):
-            path.unlink()
-
     def _process_records(self) -> list[object]:
         return [
             json.loads(path.read_text(encoding="utf-8"))
             for path in sorted(self.stack.turn_verdicts.glob("process-*.json"))
         ]
-
-    def _upload_to_frontend(
-        self, filename: str, content_type: str, contents: bytes, *,
-        reply: Mapping[str, object] | None = None,
-    ) -> tuple[owui.Client, owui.Response]:
-        self._clear_process_stub()
-        self.addCleanup(self._clear_process_stub)
-        (self.stack.turn_scripts / "process-name.txt").write_bytes(filename.encode("utf-8"))
-        if reply is not None:
-            (self.stack.turn_scripts / "process.json").write_text(json.dumps(dict(reply)), encoding="utf-8")
-        token = self.admin_token()
-        return client_factory(token=token), _post_file(token, filename, content_type, contents)
-
-    def _processed_file(self, admin: owui.Client, uploaded: owui.Response) -> Mapping[str, object]:
-        """Wait for the background extraction's terminal status, then read the stored data."""
-
-        self.assertEqual(uploaded.status, 200, uploaded.body)
-        assert isinstance(uploaded.body, dict)
-        file_id = uploaded.body["id"]
-        assert isinstance(file_id, str) and file_id
-        path = f"/api/v1/files/{quote(file_id, safe='')}"
-        deadline = time.monotonic() + UPLOAD_STATUS_TIMEOUT_SECONDS
-        while time.monotonic() < deadline:
-            response = admin.request("GET", f"{path}/process/status?stream=false")
-            self.assertEqual(response.status, 200, response.body)
-            assert isinstance(response.body, Mapping)
-            status = response.body["status"]
-            if status in ("completed", "failed"):
-                stored = admin.request("GET", path)
-                self.assertEqual(stored.status, 200, stored.body)
-                assert isinstance(stored.body, Mapping)
-                data = stored.body["data"]
-                assert isinstance(data, Mapping)
-                self.assertEqual(data["status"], status)
-                return data
-            self.assertIn(status, ("pending", "processing"))
-            time.sleep(0.5)
-        self.fail(f"File {file_id} did not reach a terminal status within {UPLOAD_STATUS_TIMEOUT_SECONDS:g} seconds.")
 
     def _assert_process_record(
         self, uploaded: owui.Response, content_type: str, contents: bytes, status: int, *, boundary: str = "underscore",
@@ -1898,6 +1775,187 @@ class ApplyManifestContract(FrontendContract):
             role="gideon_upload",
         ))
 
+    def _session_upload(self, text: bytes) -> tuple[str, str]:
+        digest, doc, job = self._new_upload(text)
+        file = str(uuid.uuid4())
+        self.assertEqual(self._upload_open_file(digest, file)["state"], "processing")
+        self.assertEqual(self._upload_sql(f"SELECT upload_start('{doc}', {job});"), "run")
+        self._reserve_upload(doc, job)
+        self._upload_sql(f"SELECT upload_finish_ready('{doc}', {job}, '{digest}', '{digest}', clock_timestamp());")
+        return file, doc
+
+    def test_session_bind_reports_missing_processing_and_failed_uploads(self) -> None:
+        file = str(uuid.uuid4())
+        query = f"SELECT doc_id IS NULL, state FROM session_bind('invented', '{file}', 'person');"
+        self.assertEqual(self._upload_sql(query, role=UPLOAD_ROLE), "t|unrecorded")
+        digest, doc, job = self._new_upload(b"Fictitious failed attachment")
+        self._upload_open_file(digest, file)
+        self.assertEqual(self._upload_sql(query, role=UPLOAD_ROLE), "f|processing")
+        self.assertEqual(self._upload_sql(f"SELECT upload_start('{doc}', {job});"), "run")
+        self.assertEqual(self._upload_sql(
+            f"SELECT upload_finish_failed('{doc}', {job}, 'undecodable', '{digest}');",
+        ), "t")
+        self.assertEqual(self._upload_sql(query, role=UPLOAD_ROLE), "f|failed")
+        self.assertEqual(self._upload_sql(f"SELECT count(*) FROM kb_documents WHERE doc_id = '{doc}';"), "0")
+
+    def test_session_bind_shares_a_document_within_one_chat_and_keeps_chats_apart(self) -> None:
+        text = b"Fictitious shared attachment"
+        first, doc = self._session_upload(text)
+        second = str(uuid.uuid4())
+        self.assertEqual(self._upload_open_file(hashlib.sha256(text).hexdigest(), second)["state"], "ready")
+
+        def bind(chat: str, file: str) -> str:
+            return self._upload_sql(
+                f"SELECT doc_id = '{doc}', state FROM session_bind('{chat}', '{file}', 'person');",
+                role=UPLOAD_ROLE,
+            )
+
+        def states(chat: str) -> str:
+            return self._upload_sql(
+                f"SELECT doc_id = '{doc}', state FROM session_binding_states('{chat}', ARRAY['{doc}']);",
+                role=UPLOAD_ROLE,
+            )
+
+        self.assertEqual(bind("first", first), "t|pending")
+        self.assertEqual(bind("first", second), "t|pending")
+        self.assertEqual(bind("first", first), "t|pending")
+        self.assertEqual(self._upload_sql(f"SELECT count(*) FROM kb_documents WHERE doc_id = '{doc}';"), "1")
+        self.assertEqual(self._upload_sql(
+            f"SELECT count(*) FROM procrastinate_jobs WHERE task_name = '{worker.BIND_TASK}' "
+            f"AND status = 'todo' AND args = jsonb_build_object('kb_id', 'session:first', 'doc_id', '{doc}');",
+        ), "1")
+        self.assertEqual(states("first"), "t|pending")
+        self.assertEqual(states("second"), "")
+
+        # The worker would mark the first binding once its points were searchable.
+        self._upload_sql(
+            "UPDATE kb_documents SET state = 'indexed', indexed_at = now() "
+            f"WHERE kb_id = 'session:first' AND doc_id = '{doc}';",
+        )
+        self.assertEqual(bind("first", second), "t|indexed")
+        self.assertEqual(bind("second", first), "t|pending")
+        self.assertEqual(states("second"), "t|pending")
+        self._upload_sql(f"SELECT binding_close('session:second', '{doc}');")
+        self.assertEqual(states("second"), "t|removing")
+        self.assertEqual(states("first"), "t|indexed")
+
+    def test_session_bind_distinguishes_full_room_from_an_expired_reading(self) -> None:
+        file, doc = self._session_upload(b"Fictitious attachment needing more room")
+        self._upload_sql(f"SELECT binding_open('invented-original', '{doc}', 'person');")
+        # Only a further binding needs room. Roll back each reading so later cases inherit a valid one.
+        for reading, expected in (
+            ("SELECT room_read(0, 0, 0, 0, 600);", "room"),
+            ("UPDATE search_room SET valid_until = read_at WHERE id = 1;", "unread"),
+        ):
+            with self.subTest(expected=expected):
+                rows = self._upload_sql(f"""
+                    BEGIN;
+                    {reading}
+                    SET LOCAL ROLE {UPLOAD_ROLE};
+                    SELECT state FROM session_bind('extra', '{file}', 'person');
+                    SELECT count(*) FROM session_binding_states('extra', ARRAY['{doc}']);
+                    ROLLBACK;
+                """, role=keptturns.SUPERUSER)
+                self.assertEqual(rows.splitlines()[-2:], [expected, "0"])
+
+    def test_session_functions_refuse_every_application_role_except_upload(self) -> None:
+        for statement in (
+            f"SELECT * FROM session_bind('invented', '{uuid.uuid4()}', 'person');",
+            "SELECT * FROM session_binding_states('invented', ARRAY[repeat('a', 64)]);",
+        ):
+            for spec in stores.ROLE_SPECS:
+                # The function owner always has execute. SET ROLE also covers roles without login.
+                if spec.name in ("gideon", UPLOAD_ROLE):
+                    continue
+                with self.subTest(role=spec.name):
+                    refused = self._capture_psql(f"SET ROLE {spec.name};\n{statement}")
+                    self.assertNotEqual(refused.returncode, 0)
+                    self.assertIn("42501", refused.stderr)
+
+    def test_session_bind_commits_each_reserved_document_before_taking_the_next(self) -> None:
+        left, left_doc = self._session_upload(b"Fictitious left attachment")
+        right, right_doc = self._session_upload(b"Fictitious right attachment")
+
+        def bind_pair(chat: str, first: str, second: str, peer: str, peer_doc: str) -> str:
+            # Each connection must see the other's first commit before either takes its second lock.
+            return self._upload_sql(f"""
+                SET statement_timeout = '20s';
+                BEGIN;
+                SELECT state FROM session_bind('{chat}', '{first}', 'person');
+                COMMIT;
+                DO $wait$ BEGIN
+                    WHILE NOT EXISTS (SELECT FROM session_binding_states('{peer}', ARRAY['{peer_doc}'])) LOOP
+                        PERFORM pg_sleep(0.05);
+                    END LOOP;
+                END; $wait$;
+                BEGIN;
+                SELECT state FROM session_bind('{chat}', '{second}', 'person');
+                COMMIT;
+                SELECT count(*) FROM session_binding_states('{chat}', ARRAY['{left_doc}', '{right_doc}']);
+            """, role=UPLOAD_ROLE)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            forward = pool.submit(bind_pair, "forward", left, right, "reverse", right_doc)
+            reverse = pool.submit(bind_pair, "reverse", right, left, "forward", left_doc)
+            for result in (forward, reverse):
+                self.assertEqual(result.result().splitlines(), ["pending", "pending", "2"])
+
+    def test_asserted_citations_belong_only_to_the_matter_and_leave_with_it(self) -> None:
+        _, matter, _ = self._archive_upload()
+        opinion = hashlib.sha256(f"Invented opinion {uuid.uuid4()}".encode()).hexdigest()
+        section = hashlib.sha256(f"Invented section {matter}".encode()).hexdigest()
+        citation = hashlib.sha256(f"Invented citation {matter}".encode()).hexdigest()
+        # A fictitious pipeline keeps the fixture independent of the installed corpus.
+        pipeline = "99.88.77"
+        insert = (
+            "INSERT INTO document_citations (doc_id, pipeline, ordinal, char_start, char_end, "
+            "cite_type, cite_form, reporter_cite, pattern_id) VALUES "
+        )
+        first = f"'{pipeline}', 0, 0, 11, 'case_cite', 'full', '1 Example 2', 'invented-case'"
+        self._upload_sql(
+            f"{insert}('{matter}', {first}), "
+            f"('{matter}', '{pipeline}', 1, 13, 16, 'case_cite', 'id', '1 Example 2', 'invented-id');"
+        )
+        count = f"SELECT count(*) FROM document_citations WHERE doc_id = '{matter}';"
+        self.assertEqual(self._upload_sql(count, role=keptturns.SUPERUSER), "2")
+
+        # ON_ERROR_STOP closes each failed transaction with its fixtures still uncommitted.
+        outside_matter = self._capture_psql(f"""
+            BEGIN;
+            INSERT INTO source_snapshots (source, snapshot_date, base_url, sidecar_sha256, fetched_at, verified_at)
+            VALUES ('{opinion}', current_date, 'https://invented.invalid/', '{opinion}', now(), now());
+            INSERT INTO documents (doc_id, profile, source, source_snapshot, status, attempts, begun_at)
+            VALUES ('{opinion}', 'caselaw', '{opinion}', current_date, 'processing', 0, now());
+            {insert}('{opinion}', {first});
+            ROLLBACK;
+        """, role="gideon_worker")
+        self.assertNotEqual(outside_matter.returncode, 0)
+        self.assertIn("PGC03", outside_matter.stderr)
+
+        in_graph = self._capture_psql(f"""
+            BEGIN;
+            INSERT INTO sections (section_id, doc_id, pipeline, ordinal, section_type, typed_by, char_start, char_end)
+            VALUES ('{section}', '{matter}', '{pipeline}', 0, 'unknown', 'none', 0, 16);
+            INSERT INTO citations (citation_id, doc_id, pipeline, ordinal, char_start, char_end,
+                                   section_id, section_type, cite_type, cite_form, raw_cite, pattern_id)
+            VALUES ('{citation}', '{matter}', '{pipeline}', 0, 0, 11, '{section}', 'unknown',
+                    'case_cite', 'full', '1 Example 2', 'invented-case');
+            ROLLBACK;
+        """, role="gideon_worker")
+        self.assertNotEqual(in_graph.returncode, 0)
+        self.assertIn("PGC01", in_graph.stderr)
+
+        for role in ("gideon_ro_turn", "gideon_ro_metrics", "gideon_ro_session", "gideon_ro_sibling"):
+            with self.subTest(role=role):
+                denied = self._capture_psql(
+                    f"SELECT * FROM document_citations WHERE doc_id = '{matter}';", role=role,
+                )
+                self.assertNotEqual(denied.returncode, 0)
+                self.assertIn("42501", denied.stderr)
+
+        self._upload_sql(f"DELETE FROM documents WHERE doc_id = '{matter}';", role=keptturns.SUPERUSER)
+        self.assertEqual(self._upload_sql(count, role=keptturns.SUPERUSER), "0")
+
     def test_upload_open_file_records_each_id_once_and_cascades_on_delete(self) -> None:
         sha256 = hashlib.sha256(b"FICTITIOUS_SHARED_UPLOAD").hexdigest()
         first, second = str(uuid.uuid4()), str(uuid.uuid4())
@@ -2250,6 +2308,455 @@ class ApplyManifestContract(FrontendContract):
                     self.assertNotEqual(invalid.returncode, 0)
                     self.assertIn("P0001", invalid.stderr)
 
+    def test_member_binding_grants_exclude_other_roles_and_keep_the_internal_step_private(self) -> None:
+        for signature, allowed in (
+            ("binding_members(text,text)", True),
+            ("binding_close(text,text,text)", True),
+            ("binding_open_members(text,text,text,boolean)", False),
+        ):
+            with self.subTest(signature=signature):
+                # Include roles without LOGIN or CONNECT and privileges inherited through other roles.
+                rows = self._upload_sql(f"""
+                    SELECT pg_get_userbyid(p.proowner), p.prosecdef, r.rolname
+                    FROM pg_proc AS p CROSS JOIN pg_roles AS r
+                    WHERE p.oid = 'public.{signature}'::regprocedure
+                      AND NOT r.rolsuper AND r.oid <> p.proowner
+                      AND has_function_privilege(r.oid, p.oid, 'EXECUTE');
+                """).splitlines()
+                self.assertEqual(rows, [f"gideon|t|{worker.WORKER_ROLE}"] if allowed else [])
+        pair = "'invented-private', repeat('a', 64)"
+        for role, call in (
+            (worker.WORKER_ROLE, f"binding_open_members({pair}, NULL, false)"),
+            ("gideon_upload", f"binding_members({pair})"),
+            ("gideon_upload", f"binding_close({pair}, 'learned')"),
+        ):
+            with self.subTest(role=role, call=call):
+                denied = self._capture_psql(f"SELECT * FROM public.{call};", role=role)
+                self.assertNotEqual(denied.returncode, 0)
+                self.assertIn("42501", denied.stderr)
+
+    def _binding_archive(self) -> tuple[str, str, str, str, str]:
+        """A ready zip with two files, a nested zip holding a file, and a failed upload."""
+        root = self._archive_upload()
+        small = self._archive_upload()
+        large = self._archive_upload()
+        inner = self._archive_upload()
+        leaf = self._archive_upload()
+        failure = self._archive_upload()
+        digest, failed, job = failure
+        self.assertEqual(self._upload_sql(f"SELECT upload_finish_failed('{failed}', {job}, 'empty', '{digest}');"), "t")
+        for position, (sha, doc, _) in enumerate((small, large, inner, failure)):
+            self.assertEqual(self._put_member(root[1], root[2], position, digest=sha)["doc_id"], doc)
+        self.assertEqual(self._put_member(inner[1], inner[2], 0, digest=leaf[0])["doc_id"], leaf[1])
+        for (sha, doc, attempt), chunks in ((leaf, 1), (inner, 2), (small, 1), (large, 2), (root, 1)):
+            self._reserve_upload(doc, attempt, chunks)
+            self._upload_sql(f"SELECT upload_finish_ready('{doc}', {attempt}, '{sha}', '{sha}', clock_timestamp());")
+        return root[1], small[1], large[1], inner[1], leaf[1]
+
+    def _check_archive_open(
+        self, tenant: str, root: str, members: set[str], *, learned: bool = False, prior: tuple[str, ...] = (),
+        retry: set[str] | None = None,
+    ) -> None:
+        pending = worker.BINDING_STATES[0]
+        mark = ", true" if learned else ""
+        # A first binding inherits the upload reservation. Only another tenant's copy costs room.
+        previous = "\n".join(f"SELECT binding_open('invented-prior', '{doc}', 'invented');" for doc in prior)
+        reading = f"""
+            SELECT doc_id, state, own, learned, added_by FROM kb_documents WHERE kb_id = '{tenant}' ORDER BY doc_id;
+            SELECT lock, status, queue_name, task_name,
+                   args = jsonb_build_object('kb_id', '{tenant}', 'doc_id', lock)
+            FROM procrastinate_jobs WHERE args->>'kb_id' = '{tenant}' ORDER BY lock;
+        """
+
+        def expected(standing: set[str]) -> list[str]:
+            docs = sorted(standing | {root})
+            bindings = [
+                f"{doc}|{pending}|{'t' if doc == root else 'f'}|{'t' if doc == root and learned else 'f'}|invented"
+                for doc in docs
+            ]
+            jobs = [f"{doc}|todo|{worker.BINDING_QUEUE}|{worker.BIND_TASK}|t" for doc in docs]
+            return [*bindings, *jobs]
+
+        answers = [*([pending] * len(prior)), pending, *expected(members)]
+        recovery = ""
+        if retry:
+            ask = f"SELECT opened, refused FROM binding_members('{tenant}', '{root}');"
+            # A refused parent counts once. Once room returns, the whole skipped subtree opens.
+            recovery = rf"""
+                {ask}
+                SELECT room_read(1000000, 0, 0, 0, 600) AS restored \gset
+                {ask}
+                {ask}
+                {reading}
+            """
+            answers.extend(["0|1", f"{len(retry)}|0", "0|0", *expected(members | retry)])
+        rows = self._upload_sql(f"""
+            BEGIN;
+            {previous}
+            SELECT binding_open('{tenant}', '{root}', 'invented'{mark});
+            {reading}
+            {recovery}
+            ROLLBACK;
+        """).splitlines()
+        self.assertEqual(rows, answers)
+
+    def test_binding_open_binds_ready_members_at_both_levels_for_each_caller(self) -> None:
+        root, small, large, inner, leaf = self._binding_archive()
+        for tenant, learned in (("invented-frontend", True), ("invented-import", False), ("session:invented", False)):
+            with self.subTest(tenant=tenant):
+                self._check_archive_open(tenant, root, {small, large, inner, leaf}, learned=learned)
+
+    def test_binding_open_skips_a_refused_member_and_descends_only_through_accepted_zips(self) -> None:
+        root, small, large, inner, leaf = self._binding_archive()
+        self.addCleanup(self._upload_sql, "SELECT room_read(1000000, 0, 0, 0, 600);")
+        reserved = self._room_snapshot()["reserved_chunks"]
+        self._room_read({}, self._release_count(), ceiling=reserved + 1, margin=0)
+        self.assertEqual(self._room_snapshot()["room_left"], 1)
+        # The two-chunk file is refused. The small file fits and the inner zip opens with its file.
+        self._check_archive_open("invented-siblings", root, {small, inner, leaf}, prior=(large, small), retry={large})
+        # The prior zip holds its file too. The file would fit again, but its parent cannot.
+        self._check_archive_open("invented-subtree", root, {small, large}, prior=(inner,), retry={inner, leaf})
+
+    def test_binding_members_waits_for_a_processing_zip_then_opens_its_ready_file_once(self) -> None:
+        digest, root, attempt = self._archive_upload()
+        sha, member, job = self._archive_upload()
+        self._reserve_upload(member, job)
+        self._upload_sql(f"SELECT upload_finish_ready('{member}', {job}, '{sha}', '{sha}', clock_timestamp());")
+        self.assertEqual(self._put_member(root, attempt, 0, digest=sha)["doc_id"], member)
+        tenant = self._binding_tenant()
+        pair = f"'{tenant}', '{root}'"
+        pending = worker.BINDING_STATES[0]
+        self.assertEqual(self._upload_row(root)["status"], "processing")
+        self.assertEqual(self._upload_sql(f"""
+            SELECT binding_open({pair}, 'invented', true);
+            SELECT * FROM binding_members({pair});
+            SELECT doc_id, state FROM kb_documents WHERE kb_id = '{tenant}';
+        """).splitlines(), [pending, "0|0", f"{root}|{pending}"])
+
+        self._reserve_upload(root, attempt)
+        self._upload_sql(f"SELECT upload_finish_ready('{root}', {attempt}, '{digest}', '{digest}', clock_timestamp());")
+        self.assertEqual(self._upload_sql(f"""
+            SELECT * FROM binding_members({pair});
+            SELECT * FROM binding_members({pair});
+            SELECT doc_id, state, own, learned FROM kb_documents WHERE kb_id = '{tenant}' ORDER BY own;
+            SELECT lock FROM procrastinate_jobs WHERE args->>'kb_id' = '{tenant}'
+                AND task_name = '{worker.BIND_TASK}' AND status = 'todo' ORDER BY lock;
+        """).splitlines(), [
+            "1|0", "0|0", f"{member}|{pending}|f|f", f"{root}|{pending}|t|t", *sorted((root, member)),
+        ])
+
+    def test_binding_members_neither_creates_an_absent_root_nor_revives_a_removing_one(self) -> None:
+        root, small, large, inner, leaf = self._binding_archive()
+        pending, _, removing = worker.BINDING_STATES
+        tenant = "invented-absent"
+        pair = f"'{tenant}', '{root}'"
+        rows = self._upload_sql(f"""
+            BEGIN;
+            SELECT binding_open('{tenant}', '{small}', 'invented');
+            SELECT * FROM binding_members({pair});
+            SELECT doc_id FROM kb_documents WHERE kb_id = '{tenant}';
+            SELECT binding_open({pair}, 'invented');
+            SELECT binding_close({pair});
+            SELECT * FROM binding_members({pair});
+            SELECT doc_id, state FROM kb_documents WHERE kb_id = '{tenant}' ORDER BY doc_id;
+            ROLLBACK;
+        """).splitlines()
+        self.assertEqual(rows, [
+            pending, "0|0", small, pending, removing, "0|0",
+            *(f"{doc}|{pending if doc == small else removing}" for doc in sorted((root, small, large, inner, leaf))),
+        ])
+
+    def _check_binding_release(
+        self, tenant: str, steps: list[tuple[str, str]], released: set[str], standing: set[str],
+        *, seed: str = "",
+    ) -> None:
+        # Only the owner seeds extra links. All the calls run under the worker's grants.
+        calls = "\n".join(statement for statement, _ in steps)
+        rows = self._upload_sql(f"""
+            BEGIN;
+            {seed}
+            SET LOCAL ROLE {worker.WORKER_ROLE};
+            {calls}
+            SELECT doc_id, state FROM kb_documents WHERE kb_id = '{tenant}' ORDER BY doc_id;
+            SELECT lock, status, queue_name, args = jsonb_build_object('kb_id', '{tenant}', 'doc_id', lock)
+            FROM procrastinate_jobs WHERE args->>'kb_id' = '{tenant}' AND task_name = '{worker.UNBIND_TASK}'
+            ORDER BY lock;
+            ROLLBACK;
+        """, role=keptturns.SUPERUSER).splitlines()
+        pending, _, removing = worker.BINDING_STATES
+        bindings = [f"{doc}|{removing if doc in released else pending}" for doc in sorted(released | standing)]
+        jobs = [f"{doc}|todo|{worker.BINDING_QUEUE}|t" for doc in sorted(released)]
+        self.assertEqual(rows, [*(answer for _, answer in steps), *bindings, *jobs])
+
+    def test_close_preserves_a_direct_binding_and_a_file_shared_with_a_second_zip(self) -> None:
+        root, small, large, inner, leaf = self._binding_archive()
+        digest, second, job = self._archive_upload()
+        self.assertEqual(self._put_member(second, job, 0, digest=self._upload_row(large)["sha256"])["doc_id"], large)
+        self._reserve_upload(second, job)
+        self._upload_sql(f"SELECT upload_finish_ready('{second}', {job}, '{digest}', '{digest}', clock_timestamp());")
+        tenant = "invented-holders"
+        pending, _, removing = worker.BINDING_STATES
+        steps = [
+            (f"SELECT binding_open('{tenant}', '{root}', 'invented');", pending),
+            (f"SELECT binding_open('{tenant}', '{small}', 'invented', true);", pending),
+            (f"SELECT binding_open('{tenant}', '{second}', 'invented');", pending),
+            (f"SELECT binding_close('{tenant}', '{root}');", removing),
+        ]
+        self._check_binding_release(tenant, steps, {root, inner, leaf}, {small, large, second})
+        steps.extend([
+            (f"SELECT binding_close('{tenant}', '{second}');", removing),
+            (f"SELECT binding_close('{tenant}', '{small}', 'learned');", removing),
+        ])
+        self._check_binding_release(tenant, steps, {root, small, large, inner, leaf, second}, set())
+
+    def test_binding_close_drops_the_mark_and_own_hold_but_keeps_the_indexed_member(self) -> None:
+        root, small, large, inner, leaf = self._binding_archive()
+        pending, indexed, removing = worker.BINDING_STATES
+        tenant = "invented-held"
+        pair = f"'{tenant}', '{small}'"
+        where = f"kb_id = '{tenant}' AND doc_id = '{small}'"
+        rows = self._upload_sql(f"""
+            BEGIN;
+            SELECT binding_open('{tenant}', '{root}', 'invented');
+            SELECT binding_open({pair}, 'invented', true);
+            UPDATE kb_documents SET state = '{indexed}', indexed_at = now() WHERE {where};
+            SELECT state, own, learned FROM kb_documents WHERE {where};
+            SELECT binding_close({pair}, 'learned');
+            SELECT state, own, learned, indexed_at = now() FROM kb_documents WHERE {where};
+            SELECT task_name FROM procrastinate_jobs WHERE args->>'kb_id' = '{tenant}' AND lock = '{small}';
+            SELECT binding_close('{tenant}', '{root}');
+            SELECT doc_id, state FROM kb_documents WHERE kb_id = '{tenant}' ORDER BY doc_id;
+            ROLLBACK;
+        """).splitlines()
+        self.assertEqual(rows, [
+            pending, pending, f"{indexed}|t|t", "held", f"{indexed}|f|f|t", worker.BIND_TASK, removing,
+            *(f"{doc}|{removing}" for doc in sorted((root, small, large, inner, leaf))),
+        ])
+
+    def _binding_tenant(self) -> str:
+        # Committed bindings must leave before the archive cleanups delete their documents.
+        tenant = f"invented-{uuid.uuid4().hex}"
+        self.addCleanup(
+            self._upload_sql,
+            f"DELETE FROM kb_documents WHERE kb_id = '{tenant}'; DELETE FROM kb_registry WHERE kb_id = '{tenant}';",
+            role=keptturns.SUPERUSER,
+        )
+        return tenant
+
+    def test_binding_registry_hold_across_more_ready_descendants_than_one_archive_can_contain(self) -> None:
+        # The root names two inner archives. Split the files across them so each
+        # individual archive fits the reader's limit and the whole tree exceeds it.
+        descendants = limits.MEMBER_COUNT + 1
+        prefix = uuid.uuid4().hex
+        root = prefix + "0" * len(prefix)
+        owner = next(spec.owner for spec in stores.DATABASE_SPECS if spec.name == keptturns.KEEPER_DATABASE)
+        self.addCleanup(
+            self._upload_sql,
+            f"DELETE FROM document_members WHERE starts_with(container, '{prefix}'); "
+            f"DELETE FROM documents WHERE starts_with(doc_id, '{prefix}');",
+            role=owner,
+        )
+        tenant = self._binding_tenant()
+        self.addCleanup(
+            self._upload_sql, f"DELETE FROM procrastinate_jobs WHERE args->>'kb_id' = '{tenant}';",
+            role=keptturns.SUPERUSER,
+        )
+        self._upload_sql(f"""
+            BEGIN;
+            CREATE TEMP TABLE archive ON COMMIT DROP AS
+                SELECT n, '{prefix}' || lpad(to_hex(n), {len(prefix)}, '0') AS doc_id
+                FROM generate_series(0, {descendants}) AS series(n);
+            INSERT INTO documents (
+                doc_id, profile, status, attempts, begun_at, ingested_at, anchored_at, sha256, canonical_text_sha256, room_chunks
+            )
+            SELECT doc_id, 'matter', 'ready', 1, now(), now(), now(), doc_id, doc_id, 1 FROM archive;
+            INSERT INTO document_members (container, position, member)
+            SELECT parent.doc_id, CASE WHEN child.n <= 2 THEN child.n - 1 ELSE (child.n - 3) / 2 END, child.doc_id
+            FROM archive AS child JOIN archive AS parent
+                ON parent.n = CASE WHEN child.n <= 2 THEN 0 ELSE 1 + child.n % 2 END
+            WHERE child.n > 0;
+            UPDATE search_room SET reserved_chunks = reserved_chunks + (SELECT count(*) FROM archive) WHERE id = 1;
+            COMMIT;
+        """, role=owner)
+
+        pending, _, removing = worker.BINDING_STATES
+        pair = f"'{tenant}', '{root}'"
+        for function, arguments, state in (
+            ("binding_open", f"{pair}, 'invented'", pending),
+            ("binding_close", pair, removing),
+        ):
+            # Keep connection setup, the state count and cleanup outside the reading.
+            answer, seconds, count = self._upload_sql(rf"""
+                BEGIN;
+                SELECT statement_timestamp() AS started, {function}({arguments}) AS answer \gset
+                COMMIT;
+                SELECT extract(epoch FROM clock_timestamp() - :'started'::timestamptz) AS elapsed \gset
+                SELECT :'answer', :'elapsed', count(DISTINCT b.doc_id)
+                FROM kb_documents AS b JOIN document_members AS m ON m.member = b.doc_id
+                WHERE b.kb_id = '{tenant}' AND b.state = '{state}' AND starts_with(m.container, '{prefix}');
+            """).split("|")
+            self.assertEqual(answer, state)
+            self.assertEqual(int(count), descendants)
+            print(f"{function} descendants={descendants} seconds={float(seconds):.6f}", flush=True)
+
+    def test_one_open_and_close_reach_beyond_the_nesting_depth_of_one_upload(self) -> None:
+        uploads = [self._archive_upload() for _ in range(limits.NESTING_DEPTH + 2)]
+        prior = self._binding_tenant()
+        pending, _, removing = worker.BINDING_STATES
+        for level, (digest, doc, job) in enumerate(uploads):
+            if level:
+                sha, child, _ = uploads[level - 1]
+                self.assertEqual(self._put_member(doc, job, 0, digest=sha)["doc_id"], child)
+            self._reserve_upload(doc, job)
+            self._upload_sql(f"SELECT upload_finish_ready('{doc}', {job}, '{digest}', '{digest}', clock_timestamp());")
+            if level < len(uploads) - 1:
+                self.assertEqual(self._upload_sql(f"SELECT binding_open('{prior}', '{doc}', 'invented');"), pending)
+        root = uploads[-1][1]
+        members = {doc for _, doc, _ in uploads[:-1]}
+        tenant = "invented-deep"
+        self._check_archive_open(tenant, root, members)
+        self._check_binding_release(tenant, [
+            (f"SELECT binding_open('{tenant}', '{root}', 'invented');", pending),
+            (f"SELECT binding_close('{tenant}', '{root}');", removing),
+        ], members | {root}, set())
+
+    def test_outer_close_releases_a_direct_and_nested_file_in_both_document_orders(self) -> None:
+        root, small, large, inner, leaf = self._binding_archive()
+        pending, _, removing = worker.BINDING_STATES
+        tenant = "invented-shared"
+        # Both are direct links. Give each the role of the second zip in turn
+        # so the file sorts before its other holder once and after it once.
+        for container, member in ((small, large), (large, small)):
+            with self.subTest(file_first=member < container):
+                self._check_binding_release(tenant, [
+                    (f"SELECT binding_open('{tenant}', '{root}', 'invented');", pending),
+                    (f"SELECT binding_close('{tenant}', '{root}');", removing),
+                ], {root, small, large, inner, leaf}, set(), seed=(
+                    "INSERT INTO document_members (container, position, member) "
+                    f"VALUES ('{container}', 0, '{member}');"
+                ))
+
+    def test_binding_close_checks_each_guard_against_the_current_binding(self) -> None:
+        _, doc, _ = self._archive_upload()
+        pending, _, removing = worker.BINDING_STATES
+        pair = f"'invented-guards', '{doc}'"
+        where = f"kb_id = 'invented-guards' AND doc_id = '{doc}'"
+        rows = self._upload_sql(f"""
+            BEGIN;
+            SELECT binding_open({pair}, 'invented', true);
+            SELECT binding_close({pair}, '{removing}');
+            SELECT state, own, learned FROM kb_documents WHERE {where};
+            SELECT binding_close({pair}, 'learned');
+            SELECT state, own, learned FROM kb_documents WHERE {where};
+            UPDATE procrastinate_jobs SET status = 'succeeded' WHERE lock = '{doc}';
+            SELECT binding_close({pair}, '{removing}');
+            SELECT count(*) FROM procrastinate_jobs
+            WHERE lock = '{doc}' AND task_name = '{worker.UNBIND_TASK}' AND status = 'todo';
+            SELECT binding_open({pair}, 'invented', false);
+            SELECT binding_close({pair}, 'learned');
+            SELECT state, own, learned FROM kb_documents WHERE {where};
+            ROLLBACK;
+        """).splitlines()
+        self.assertEqual(rows, [
+            pending, "changed", f"{pending}|t|t", removing, f"{removing}|f|f", removing, "1",
+            pending, "changed", f"{pending}|t|f",
+        ])
+
+    def test_deleted_tenant_releases_all_bindings_in_member_first_and_zip_first_order(self) -> None:
+        root, small, large, inner, leaf = self._binding_archive()
+        pending, _, removing = worker.BINDING_STATES
+        tenant = "invented-deleted"
+        docs = [root, small, large, inner, leaf]
+        for order in (docs, docs[::-1]):
+            with self.subTest(root_first=order[0] == root):
+                steps = [(f"SELECT binding_open('{tenant}', '{root}', 'invented');", pending)]
+                for doc in order:
+                    answer = "held" if doc != root and order[0] != root else removing
+                    steps.append((f"SELECT binding_close('{tenant}', '{doc}');", answer))
+                self._check_binding_release(tenant, steps, set(docs), set())
+
+    def _binding_interleaving(self, lock: str, first: str, second: str) -> tuple[str, str]:
+        # The first call takes the next lock only once the second session is
+        # waiting on its first row. Reversing the order would now deadlock.
+        name = f"invented-lock-{uuid.uuid4().hex}"
+        script = f"""SET application_name = '{name}';
+            SET statement_timeout = '35s';
+            BEGIN;
+            {lock}
+            DO $wait$ BEGIN
+                FOR probe IN 1..300 LOOP
+                    IF EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted
+                               AND pg_backend_pid() = ANY(pg_blocking_pids(pid))) THEN RETURN; END IF;
+                    PERFORM pg_sleep(0.1);
+                END LOOP;
+                RAISE EXCEPTION 'second binding session never blocked';
+            END; $wait$;
+            SET LOCAL ROLE {worker.WORKER_ROLE};
+            {first}
+            COMMIT;
+        """
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            holding = pool.submit(self._capture_psql, script)
+            bound = time.monotonic() + 20
+            while self._upload_sql(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity "
+                f"WHERE application_name = '{name}' AND state = 'active' AND query LIKE '%DO $wait$%');",
+                role=keptturns.SUPERUSER,
+            ) != "t":
+                if holding.done():
+                    early = holding.result()
+                    self.fail(f"First transaction exited before the second ({early.returncode}): {early.stderr}")
+                self.assertLess(time.monotonic(), bound, "The first transaction never held its lock.")
+                time.sleep(0.1)
+            waiting = self._capture_psql(
+                f"SET statement_timeout = '35s';\nBEGIN;\n{second}\nCOMMIT;", role=worker.WORKER_ROLE,
+            )
+            committed = holding.result()
+            self.assertEqual(committed.returncode, 0, committed.stderr)
+            self.assertEqual(waiting.returncode, 0, waiting.stderr)
+            return committed.stdout.strip(), waiting.stdout.strip()
+
+    def test_guarded_close_waits_for_the_open_before_locking_the_binding(self) -> None:
+        _, doc, _ = self._archive_upload()
+        tenant = self._binding_tenant()
+        pair = f"'{tenant}', '{doc}'"
+        pending, _, removing = worker.BINDING_STATES
+        self.assertEqual(self._upload_sql(f"""
+            SELECT binding_open({pair}, 'invented', true);
+            SELECT binding_close({pair});
+        """).splitlines(), [pending, removing])
+        opened, closed = self._binding_interleaving(
+            f"SELECT kb_id FROM kb_registry WHERE kb_id = '{tenant}' FOR UPDATE;",
+            f"SELECT binding_open({pair}, 'invented', true);",
+            f"SELECT binding_close({pair}, '{removing}');",
+        )
+        self.assertEqual((opened.splitlines(), closed), ([tenant, pending], "changed"))
+        self.assertEqual(self._upload_sql(
+            f"SELECT state, own, learned FROM kb_documents WHERE kb_id = '{tenant}' AND doc_id = '{doc}';",
+        ), f"{pending}|t|t")
+
+    def test_a_new_root_waits_for_the_members_reservation_before_taking_room(self) -> None:
+        root, small, large, inner, leaf = self._binding_archive()
+        tenant = self._binding_tenant()
+        row = self._upload_row(small)
+        reserved = self._room_snapshot()["reserved_chunks"]
+        # The open sees the committed ready file while the upload owns its
+        # document row. Publish the new reservation and ready state together.
+        answer, opened = self._binding_interleaving(
+            "UPDATE documents SET status = 'processing', sha256 = NULL, canonical_text_sha256 = NULL, "
+            f"ingested_at = NULL, anchored_at = NULL WHERE doc_id = '{small}';",
+            f"SELECT upload_reserve('{small}', {row['job_id']}, {row['room_chunks'] + 1});\n"
+            f"SELECT upload_finish_ready('{small}', {row['job_id']}, '{row['sha256']}', "
+            f"'{row['canonical_text_sha256']}', clock_timestamp());",
+            f"SELECT binding_open('{tenant}', '{root}', 'invented');",
+        )
+        pending = worker.BINDING_STATES[0]
+        self.assertEqual((answer, opened), ("reserved", pending))
+        self.assertEqual(self._room_snapshot()["reserved_chunks"], reserved + 1)
+        self.assertEqual(self._upload_sql(
+            f"SELECT doc_id, state FROM kb_documents WHERE kb_id = '{tenant}' ORDER BY doc_id;",
+        ).splitlines(), [f"{doc}|{pending}" for doc in sorted((root, small, large, inner, leaf))])
+
     def test_binding_reopen_preserves_the_mark_and_room_and_defers_nothing(self) -> None:
         doc = hashlib.sha256(b"Fictitious binding to reopen").hexdigest()
         pair = f"'invented-reopen', '{doc}'"
@@ -2278,7 +2785,8 @@ class ApplyManifestContract(FrontendContract):
         pending, _, removing = worker.BINDING_STATES
         self.assertEqual(rows, [
             "absent", pending, pending, "reopened", f"{pending}|t|t", "t", "0",
-            removing, removing, f"{removing}|t", "0",
+            # The close drops the mark with the own hold; a reopen of the removing row writes neither.
+            removing, removing, f"{removing}|f", "0",
         ])
 
     def test_binding_ask_uses_current_state_and_only_a_waiting_job_covers_it(self) -> None:
@@ -2419,6 +2927,113 @@ class ApplyManifestContract(FrontendContract):
     def _delete_knowledge(self, admin: owui.Client, kb_id: str) -> None:
         deleted = admin.request("DELETE", f"/api/v1/knowledge/{quote(kb_id, safe='')}/delete")
         self.assertEqual(deleted.status, 200, "Knowledge deletion was refused.")
+
+    def test_browser_matters_checks_the_direct_read_as_one_users_group_member(self) -> None:
+        directory = self._bootstrap_admin()
+        admin = self.admin_session()
+        site = load_site(self.stack.site_path).config
+        assert site is not None
+        groups = {group.name: group for group in directory.groups()}
+        users = groups[group_name(site.auth.ldap.users_group)]
+        password = token_secrets.token_urlsafe(24)
+        user = admin.add_user("Fictitious Reader", f"{TEST_ACCOUNT}@example.invalid", password, "user")
+        def delete_user() -> None:
+            deleted = admin.request("DELETE", f"/api/v1/users/{quote(user.id, safe='')}")
+            self.assertEqual(deleted.status, 200, "The fixture user could not be removed.")
+
+        self.addCleanup(delete_user)
+        admin.add_group_users(users.id, [user.id])
+        self.assertIn(user.id, admin.group_members(users.id))
+        token = owuiturn.signin(client_factory, user.email, password)
+        reader = client_factory(token=token)
+        self.assertEqual(reader.session_user(), user)
+        self.assertFalse(directory.knowledge_all(), "the stack must start with no knowledge bases")
+
+        def create(owner: owui.Client, shape: str, principal: str = "", who: str = "") -> str:
+            response = owner.request("POST", "/api/v1/knowledge/create", {
+                "name": f"Fictitious observatory {shape} {uuid.uuid4().hex}",
+                "description": "Invented records for the direct-read oracle.",
+                "access_grants": [
+                    {"principal_type": principal, "principal_id": who, "permission": "read"}
+                ] if principal else [],
+            })
+            self.assertEqual(response.status, 200, f"{shape} creation was refused")
+            assert isinstance(response.body, dict)
+            kb_id = response.body["id"]
+            assert isinstance(kb_id, str) and kb_id
+            self.addCleanup(self._delete_knowledge, admin, kb_id)
+            self.assertEqual(response.body["user_id"] == user.id, shape == "owned")
+            return kb_id
+
+        # The manifest disables workspace creation. Lend it only for the owner's
+        # POST, then take it away before exercising the five read decisions.
+        creators = admin.create_group(f"fixture-{uuid.uuid4().hex}", {"workspace": {"knowledge": True}})
+        self.addCleanup(admin.delete_group, creators.id)
+        admin.add_group_users(creators.id, [user.id])
+        try:
+            owned = create(reader, "owned")
+        finally:
+            admin.remove_group_users(creators.id, [user.id])
+        self.assertNotIn(user.id, admin.group_members(creators.id))
+        bases = {
+            "owned": owned,
+            "by name": create(admin, "by name", "user", user.id),
+            "by group": create(admin, "by group", "group", users.id),
+            "public": create(admin, "public", "user", "*"),
+            "private": create(admin, "private"),
+        }
+        self.assertCountEqual([item.id for item in directory.knowledge_all()], bases.values())
+        for shape, kb_id in bases.items():
+            with self.subTest(shape=shape):
+                self.assertEqual(reader.knowledge_read(kb_id), shape != "private")
+
+        # Stand in for the page's form, which returns no token, and for the
+        # LDAP route, which this stack has no directory to answer: the
+        # driver's account and password reach the fixture's own email
+        # sign-in, so its client holds a real session. The driver keeps the
+        # contract host's separate administrator key.
+        setup = run.BrowserSetup(
+            page=Mock(spec=browser.Page), close=lambda: None, detail="", hostname="localhost",
+            account=TEST_ACCOUNT, request_log=chromium.RequestLog(), page_timeout=1.0,
+        )
+        driver = run.BrowserTurnDriver(
+            setup, client_factory, password, guardrail=None, out=self.stack.directory,
+        )
+
+        def email_signin(_client: owui.Client, account: str, secret: str) -> str:
+            self.assertEqual(account, TEST_ACCOUNT)
+            return owuiturn.signin(client_factory, user.email, secret)
+
+        with (
+            patch.object(browser, "signin", return_value=None),
+            patch.object(owui.Client, "signin_ldap", autospec=True, side_effect=email_signin) as ldap,
+        ):
+            driver.signin()
+        ldap.assert_called_once_with(ANY, TEST_ACCOUNT, password)
+        self.assertEqual(driver.client.session_user(), user)
+        verdict = driver.matters(ContractHost())
+        self.assertFalse(verdict.ok)
+        self.assertEqual(verdict.detail, "5 listed; 4 permitted; 1 denied; 4 unexpected")
+        allowed = frozenset(value for shape, value in bases.items() if shape != "private")
+        # Isolate the negative controls from the release's empty allowlist.
+        with patch.object(run, "ALLOWED_MATTERS", allowed):
+            self.assertTrue(driver.matters(ContractHost()).ok)
+            with self.subTest(shape="missing id"):
+                missing = str(uuid.uuid4())
+                with self.assertRaises(owui.OwuiError):
+                    reader.knowledge_read(missing)
+                # Model a deletion between the administrator listing and the direct read.
+                stale = replace(directory.knowledge_all()[0], id=missing)
+                with patch.object(owui.Client, "knowledge_all", return_value=(stale,)):
+                    self.assertFalse(driver.matters(ContractHost()).ok)
+            with self.subTest(shape="invalid session"):
+                invalid = client_factory(token="fictitious-non-session")
+                with self.assertRaises(owui.OwuiError):
+                    invalid.knowledge_read(bases["private"])
+                with self.assertRaises(owui.OwuiError):
+                    invalid.session_user()
+                with patch.object(run.BrowserTurnDriver, "client", invalid):
+                    self.assertFalse(driver.matters(ContractHost()).ok)
 
     def test_knowledge_all_reads_past_one_page_and_matches_the_last_total(self) -> None:
         reader = self._bootstrap_admin()
@@ -3300,6 +3915,179 @@ COMMIT;
         ):
             with self.subTest(path=path):
                 self.assertEqual(user.request("GET", path).status, expected_status)
+
+
+class FirstBootstrapContract(FrontendContract):
+    """Push the manifest first, alone on a stack, then restore and repeat it."""
+
+    def test_hand_added_function_and_model_are_removed_and_restorations_are_idempotent(self) -> None:
+        # A first bootstrap's creations and keys show only on a frontend no case has
+        # bootstrapped, so this case alone has its class and stack, whatever other names sort first.
+        site = load_site(self.stack.site_path).config
+        assert site is not None
+        users_group_name = group_name(site.auth.ldap.users_group)
+        session = self.admin_session()
+        created = session.request("POST", "/api/v1/functions/create", HAND_ADDED_FUNCTION)
+        self.assertEqual(created.status, 200, created.body)
+        stray = session.request("POST", "/api/v1/groups/create", {"name": "stray", "description": "", "permissions": {}})
+        self.assertEqual(stray.status, 200, stray.body)
+
+        first = owui.bootstrap(ContractHost(), client_factory, self.manifest(), rendered_dir=self.stack.directory)
+        self.assertTrue(first.ok, first.problem)
+        self.assertEqual(first.created_groups, (users_group_name, "GIDEON-Admins", SERVICE_GROUP))
+        self.assertEqual(first.removed_groups, ("stray",))
+        self.assertEqual(first.removed_functions, ("hand_added",))
+        self.assertEqual(first.minted, ("gideon_admin_api_key", "gideon_eval_api_key"))
+        for name in first.minted:
+            self.assertEqual((self.stack.secrets / name).stat().st_mode & 0o777, 0o440)
+
+        admin = client_factory(api_key=(self.stack.secrets / "gideon_admin_api_key").read_text().strip())
+        self._assert_manifest_function_state(admin)
+        groups = {group.name: group for group in admin.groups()}
+        self.assertEqual(set(groups), {users_group_name, "GIDEON-Admins", SERVICE_GROUP})
+
+        def features_of(group: owui.Group) -> Any:
+            return group.permissions["features"]
+
+        self.assertTrue(features_of(groups[SERVICE_GROUP])["api_keys"])
+        self.assertFalse(features_of(groups[users_group_name])["api_keys"])
+        self.assertFalse(features_of(groups["GIDEON-Admins"])["api_keys"])
+        users = {user.email: user for user in admin.users_all()}
+        self.assertEqual(users[EVAL_IDENTITY.email].role, "user")
+        self.assertEqual(admin.group_members(groups[SERVICE_GROUP].id), (users[EVAL_IDENTITY.email].id,))
+        admin_id = users[BREAK_GLASS.email].id
+        self._assert_manifest_model_state(admin, admin_id, users_group_name)
+        both_models = [GENERAL_MODEL_ID, LEGAL_PIPE_ID]
+        self._assert_live_model_listing(admin, both_models)
+
+        # The eval key reaches what it is for and nothing administrative.
+        eval_client = client_factory(api_key=(self.stack.secrets / "gideon_eval_api_key").read_text().strip())
+        self._assert_live_model_listing(eval_client, both_models)
+        self.assertIn(eval_client.request("GET", "/api/v1/users/all").status, (401, 403))
+        # The admin model-record route remains admin-only.
+        self.assertIn(eval_client.request("GET", "/api/v1/models/base").status, (401, 403))
+        # The admin key is bound to the allowlist too.
+        self.assertEqual(admin.request("GET", "/api/v1/auths/").status, 403)
+        users_group = groups[users_group_name]
+        self._assert_office_model_access(admin, users_group, groups[SERVICE_GROUP])
+
+        # The admin model editor uses full-column update and create routes; use
+        # its session, not the API key, for the hand edits.
+        edited_capabilities = dict(GENERAL_CAPABILITIES)
+        edited_capabilities["builtin_tools"] = True
+        # The update replaces General's params, description, capabilities,
+        # grants, and attachment list; the next push must restore each field.
+        edited_general = session.request(
+            "POST",
+            "/api/v1/models/model/update",
+            {
+                "id": GENERAL_MODEL_ID,
+                "base_model_id": None,
+                "name": "General",
+                "meta": {
+                    "description": "hand-edited",
+                    "capabilities": edited_capabilities,
+                    "suggestion_prompts": [
+                        {"title": ["Fictitious", "hand-edit"], "content": "hand-edited"}
+                    ],
+                    "filterIds": [HAND_ADDED_FUNCTION["id"]],
+                },
+                "params": {"system": "hand-edited"},
+                "access_grants": [],
+                "is_active": True,
+            },
+        )
+        self.assertEqual(edited_general.status, 200, edited_general.body)
+
+        legal = self._base_models(admin)[LEGAL_PIPE_ID]
+        legal_meta = legal["meta"]
+        edited_legal = session.request(
+            "POST",
+            "/api/v1/models/model/update",
+            {
+                "id": LEGAL_PIPE_ID,
+                "base_model_id": legal["base_model_id"],
+                "name": legal["name"],
+                "meta": {
+                    **legal_meta,
+                    "capabilities": {**legal_meta["capabilities"], "file_upload": True, "file_context": True},
+                },
+                "params": legal["params"],
+                "access_grants": [],
+                "is_active": legal["is_active"],
+            },
+        )
+        self.assertEqual(edited_legal.status, 200, edited_legal.body)
+        edited_row = self._base_models(admin)[LEGAL_PIPE_ID]
+        self.assertIs(edited_row["meta"]["capabilities"]["file_upload"], True)
+        self.assertIs(edited_row["meta"]["capabilities"]["file_context"], True)
+        self.assertEqual(edited_row["access_grants"], [])
+
+        permissions = dict(users_group.permissions)
+        chat = permissions["chat"]
+        assert isinstance(chat, dict)
+        permissions["chat"] = {**chat, "web_upload": True}
+        edited_group = session.request(
+            "POST",
+            f"/api/v1/groups/id/{users_group.id}/update",
+            {"name": users_group.name, "description": "", "permissions": permissions},
+        )
+        self.assertEqual(edited_group.status, 200, edited_group.body)
+
+        old_served_name = engine_served_name()
+        self.assertNotEqual(old_served_name, stub_model_id())
+        stray = session.request(
+            "POST",
+            "/api/v1/models/create",
+            {
+                "id": old_served_name,
+                "base_model_id": None,
+                "name": "Stray engine row",
+                "meta": {},
+                "params": {},
+            },
+        )
+        self.assertEqual(stray.status, 200, stray.body)
+
+        second = owui.bootstrap(ContractHost(), client_factory, self.manifest(), rendered_dir=self.stack.directory)
+        self.assertTrue(second.ok, second.problem)
+        self.assertEqual(second.updated_groups, (users_group_name,))
+        self.assertEqual(second.removed_models, (old_served_name,))
+        self.assertEqual(second.removed_functions, ())
+        self._assert_manifest_function_state(admin)
+        self._assert_manifest_model_state(admin, admin_id, users_group_name)
+
+        third = owui.bootstrap(ContractHost(), client_factory, self.manifest(), rendered_dir=self.stack.directory)
+        self.assertTrue(third.ok, third.problem)
+        self.assertEqual(third, owui.BootstrapReport())
+        self._assert_manifest_function_state(admin)
+        self._assert_manifest_model_state(admin, admin_id, users_group_name)
+
+
+class FileStatusContract(FrontendContract):
+    """Hold the file status route on a stack of its own."""
+
+    def test_file_status_checks_the_session_and_hides_denied_and_deleted_files(self) -> None:
+        key_client = self._bootstrap_admin()
+        owner_token = self._users_group_token(key_client, "fictitious-file-owner")
+        other = client_factory(token=self._users_group_token(key_client, "fictitious-file-reader"))
+        owner, uploaded = self._upload_to_frontend(
+            "fictitious.txt", "text/plain", b"Fictitious note.",
+            reply={"status": 200, "text": "Fictitious note."}, token=owner_token,
+        )
+        self._processed_file(owner, uploaded)
+        assert isinstance(uploaded.body, dict)
+        path = f"/api/v1/files/{quote(uploaded.body['id'], safe='')}"
+        status = f"{path}/process/status"
+        for reader in (owner, self.admin_session()):
+            response = reader.request("GET", status)
+            self.assertEqual(response.status, 200)
+            assert isinstance(response.body, dict)
+            self.assertIsInstance(response.body.get("status"), str)
+        self.assertEqual(other.request("GET", status).status, 404)
+        self.assertEqual(key_client.request("GET", status).status, 403)
+        self.assertEqual(owner.request("DELETE", path).status, 200)
+        self.assertEqual(owner.request("GET", status).status, 404)
 
 
 if __name__ == "__main__":

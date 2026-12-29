@@ -387,6 +387,28 @@ class FeedbackBoundary(unittest.TestCase):
         self.assertEqual(len(result.records), 2)
         self.assertEqual(client.calls, [("GET", f"{FEEDBACK_LIST_ROUTE}?page=1"), ("GET", f"{FEEDBACK_LIST_ROUTE}?page=2")])
 
+    def test_malformed_rating_ids_are_never_quoted_and_other_models_are_filtered_first(self) -> None:
+        malformed = f"{SENTINEL}.example"
+        for field in ("chat_id", "message_id", "model_id"):
+            item = _rated_item(LEGAL_PIPE_ID, "fictional-rating", -1, 10)
+            target = "data" if field == "model_id" else "meta"
+            cast(dict[str, object], item[target])[field] = malformed
+            for model in (LEGAL_PIPE_ID, None):
+                with self.subTest(field=field, model=model):
+                    reading = owuifeedback.decode_items([item], model_id=model)
+                    skipped = 0 if field == "model_id" and model is not None else 1
+                    self.assertEqual(reading, FeedbackReading((), skipped))
+                    self.assertNotIn(SENTINEL, repr(reading))
+
+    def test_a_browser_word_can_match_the_message_id_shape(self) -> None:
+        item = _rated_item(LEGAL_PIPE_ID, "fictional-rating", -1, 10)
+        cast(dict[str, object], item["meta"])["message_id"] = "FictionalSurname"
+        for model in (LEGAL_PIPE_ID, None):
+            with self.subTest(model=model):
+                reading = owuifeedback.decode_items([item], model_id=model)
+                self.assertEqual(reading.skipped, 0)
+                self.assertEqual(tuple(record.message_id for record in reading.records), ("FictionalSurname",))
+
     def test_loaded_read_counts_only_legal_and_unidentified_rows_on_a_mixed_page(self) -> None:
         unidentified = _rated_item("fictional-model", "fictional-unidentified", 1, 9)
         del cast(dict[str, object], unidentified["data"])["model_id"]
@@ -631,7 +653,8 @@ class FeedbackSectionCase(unittest.TestCase):
                 assert not isinstance(report, Problem)
                 assert not isinstance(turn_records, Problem)
                 summary = feedback.summarise(reading, turn_records, now)[LEGAL_PIPE_ID]
-                downs, unjoined = (7, 2) if kept else (8, 3)
+                self.assertEqual(reading.skipped, 0 if kept else 1)
+                downs, unjoined = 7, 2
                 self.assertEqual((summary.up, summary.down, summary.unjoined), (1, downs, unjoined))
                 self.assertEqual(summary.refused_by_family, ((first, 1), (second, 1), ("unnamed", 1), ("unlisted", 1)))
                 (row,) = report.rows

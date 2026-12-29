@@ -40,7 +40,7 @@ from gideon.cli import (
     build_parser,
     main,
 )
-from gideon.evaluation import cross_judge, self_agreement
+from gideon.evaluation import cross_judge, keeping, self_agreement
 from gideon.evaluation.baselines import BASELINES
 from gideon.host import (
     backup,
@@ -62,7 +62,7 @@ from gideon.turn.research import INSTRUCTION_IDS, SAMPLING_IDS
 
 TOP_LEVEL = [
     "host", "render", "apply", "preflight", "install", "upgrade", "uninstall", "tls",
-    "users", "secrets", "engine", "worker", "models", "corpus", "index", "registry", "eval", "proposals", "feedback",
+    "users", "matters", "secrets", "engine", "worker", "models", "corpus", "index", "registry", "eval", "proposals", "feedback",
     "status", "logs", "backup", "archive", "restore", "audit", "tables", "retention", "window", "announcements", "alerts",
 ]
 
@@ -391,6 +391,24 @@ class Help(unittest.TestCase):
     def test_index_promote_stack_is_optional_and_selects_the_matters_stores(self) -> None:
         self.assert_stack_selection("promote")
 
+    def test_index_promote_unattended_is_the_matters_timer_form(self) -> None:
+        parser = build_parser()
+        tokens = ["index", "promote", "matters__m1__fictitious-space"]
+        self.assertFalse(parser.parse_args(tokens).unattended)
+        args = parser.parse_args([*tokens, "--unattended", "--stack", "ci"])
+        self.assertTrue(args.unattended)
+        self.assertEqual((args.gen, args.stack), (tokens[2], "ci"))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as ctx:
+            main(["index", "promote", "--help"])
+        self.assertEqual(ctx.exception.code, 0)
+        help_text = collapsed(out.getvalue())
+        for phrase in (
+            "--unattended", "release's matters generation only", "exit 0 while a fill or another command is running",
+            "never retry a failed fill",
+        ):
+            self.assertIn(phrase, help_text)
+
     def test_index_retire_stack_selects_the_matters_record(self) -> None:
         self.assert_stack_selection("retire")
 
@@ -528,8 +546,8 @@ class Help(unittest.TestCase):
             run_help,
         )
         self.assertIn(
-            "--keep FILE keep the run's graded answers in a new root-only file "
-            "at this absolute path, outside backup roots and every checkout. "
+            "--keep [FILE] keep the run's graded answers in the box's root-only home by run id, "
+            "or give an absolute path for a new root-only file outside backup roots and every checkout. "
             "Use one slice: research-qa-synthesis, research-qa-trap or research-qa-poisoned-premise "
             "with --kind manual or --kind candidate --stack ci.",
             run_help,
@@ -610,6 +628,8 @@ class Help(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 0)
         help_text = collapsed(out.getvalue())
         self.assertIn("Grade kept answers as root and compare the two judges' grades.", help_text)
+        self.assertIn("Without --kept, read the run's kept answers from the box's root-only home.", help_text)
+        self.assertIn("Omit --kept to read the run's kept answers from the box's root-only home", help_text)
         for name in cross_judge.SLICES:
             self.assertEqual(help_text.count(name), 1, help_text)
         self.assertIn("For synthesis, use --self-agreement with --seed", help_text)
@@ -620,6 +640,13 @@ class Help(unittest.TestCase):
             "regrade with the generator that wrote the kept answers", "shipped settings or sampling every grading",
         ):
             self.assertIn(phrase, help_text)
+
+    def test_keep_accepts_a_bare_flag_or_a_file(self) -> None:
+        parser = build_parser()
+        for words, expected in (([], None), (["--keep"], keeping.KEEP_HOME), (["--keep", "/fictional"], "/fictional")):
+            args = parser.parse_args(["eval", "run", *words, "--force"])
+            self.assertEqual(args.keep, expected)
+            self.assertTrue(args.force)
 
     def test_eval_baseline_choices_follow_the_closed_registry(self) -> None:
         parser = build_parser()
@@ -793,6 +820,59 @@ class BackupDrill(unittest.TestCase):
         self.assertEqual(stdout.getvalue(), drawn_output(plain, 100, colour=False))
 
 
+class MatterCommands(unittest.TestCase):
+    def test_group_and_reassign_help(self) -> None:
+        """Describe the move, unchanged sharing and the reconcile that clears the mark."""
+        for path, phrases in (
+            (["matters"], ("reassign", "unowned matter", "active account", "sharing")),
+            (["matters", "reassign"], ("<matter-id> <address>", "active account", "sharing", "users reconcile --now")),
+        ):
+            with self.subTest(path=path):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as exit:
+                    main([*path, "--help"])
+                self.assertEqual(exit.exception.code, 0)
+                for phrase in phrases:
+                    self.assertIn(phrase, collapsed(out.getvalue()))
+
+    def test_reassignment_requires_both_values_and_dispatches_without_echoing_them(self) -> None:
+        """Check required inputs, command routing and private diagnostics."""
+        address = "fictional-astronomer@example.invalid"
+        parser = build_parser()
+        for argv in (
+            ["matters"], ["matters", "reassign"], ["matters", "reassign", "kb-example"],
+            ["matters", "reassign", address],
+            ["matters", "reassign", "kb-example", "first", address],
+            ["matters", "reassign", "kb-example", f"--help={address}"],
+        ):
+            with self.subTest(argc=len(argv)):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as exit:
+                    parser.parse_args(argv)
+                self.assertEqual(exit.exception.code, 2)
+                self.assertNotIn(address, err.getvalue())
+                if len(argv) >= 2:
+                    self.assertIn("expected one matter id and one sign-in address", err.getvalue())
+
+        argv = ["matters", "reassign", "kb-example", address]
+        with patch("gideon.host.matterreassign.run_matters_reassign", return_value=0) as run:
+            self.assertEqual(main(argv, host=host_without_units()), 0)
+            run.assert_called_once()
+            args = run.call_args.args[0]
+            self.assertEqual((args.command_path, args.matter_id, args.address), ("matters reassign", "kb-example", address))
+            self.assertNotIn(address, repr(args))
+
+        err = io.StringIO()
+        with (
+            patch("gideon.host.matterreassign.run_matters_reassign", side_effect=RuntimeError(address)),
+            contextlib.redirect_stderr(err),
+        ):
+            self.assertEqual(main(argv), 1)
+        self.assertIn("gideon matters reassign:", err.getvalue())
+        self.assertIn("Fix:", err.getvalue())
+        self.assertNotIn(address, err.getvalue())
+
+
 class TablesCommands(unittest.TestCase):
     def test_read_dispatches_repeatable_bindings_through_the_guard(self) -> None:
         bindings = ["label=fictitious observatory", "count=7"]
@@ -964,14 +1044,14 @@ class EvalCrossJudgeCommands(unittest.TestCase):
                 args = parser.parse_args([*argv, "--self-agreement", decoding, "--seed", "23"])
                 self.assertEqual((args.self_agreement, args.seed), (decoding, 23))
 
-    def test_cross_judge_requires_the_run_and_kept_file(self) -> None:
-        for supplied, missing in (("--run", "--kept"), ("--kept", "--run")):
-            with self.subTest(missing=missing):
-                stderr = io.StringIO()
-                with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as ctx:
-                    main(["eval", "cross-judge", supplied, "fictional-argument"])
-                self.assertEqual(ctx.exception.code, 2)
-                self.assertIn(f"required: {missing}", stderr.getvalue())
+    def test_cross_judge_requires_the_run_and_defaults_to_the_home(self) -> None:
+        args = build_parser().parse_args(["eval", "cross-judge", "--run", "fictional-run"])
+        self.assertIsNone(args.kept)
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as ctx:
+            main(["eval", "cross-judge", "--kept", "fictional-argument"])
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("required: --run", stderr.getvalue())
 
     def test_cross_judge_dispatches_through_the_guard(self) -> None:
         argv = ["eval", "cross-judge", "--run", "fictional-run", "--kept", "/fictional-kept.jsonl",

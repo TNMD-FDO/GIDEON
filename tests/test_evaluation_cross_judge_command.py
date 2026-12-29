@@ -13,7 +13,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 from uuid import UUID
 
 import test_evaluation_cross_judge as fixture
@@ -36,6 +36,9 @@ from gideon.evaluation import (
     cross_judge_command,
     judge,
     kept_answers,
+    kepthome,
+    panel_claims,
+    panel_record,
     record,
     research_qa_slice,
     sampling,
@@ -81,6 +84,7 @@ WRITER = tuple(stack.exec_argv(
     "-v", "ON_ERROR_STOP=1", "--single-transaction", "-f", "-",
 ))
 SNAPSHOT = {"temperature": 0.43, "top_p": 0.71, "top_k": 11}
+CLAIM = "FICTIONAL_CLAIM_SENTINEL"
 DIAGNOSTIC = "Fictitious private engine diagnostic."
 
 
@@ -186,8 +190,8 @@ def _psql_values(sql: str) -> dict[str, str]:
 
 
 def invoke_cli(
-    host: EngineHost, checkout: Path, path: Path, flags: Sequence[str], *,
-    conditions: ConditionsReader, run_id: str = fixture.RUN,
+    host: EngineHost, checkout: Path, path: Path | None, flags: Sequence[str], *,
+    conditions: ConditionsReader, run_id: str = fixture.RUN, kept_home: kepthome.Home | None = None,
 ) -> tuple[int, str, str]:
     """Dispatch through cli.main with the fake host and clock."""
 
@@ -197,22 +201,26 @@ def invoke_cli(
     def injected(args: argparse.Namespace) -> int:
         return run(
             args, host=host, checkout_root=checkout, rendered_dir=RENDERED, site_path=SITE_PATH,
-            models_path=MODELS_PATH, models_root=MODELS_ROOT, clock=host.now, conditions=conditions,
+            models_path=MODELS_PATH, models_root=MODELS_ROOT, clock=host.now, conditions=conditions, kept_home=kept_home,
         )
 
     with (
         contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr),
         patch.object(cross_judge_command, "run_cross_judge", side_effect=injected),
     ):
-        code = main(["eval", "cross-judge", "--run", run_id, "--kept", str(path), *flags], host=host_without_units())
+        file_args = [] if path is None else ["--kept", str(path)]
+        code = main(["eval", "cross-judge", "--run", run_id, *file_args, *flags], host=host_without_units())
     return code, stdout.getvalue(), stderr.getvalue()
 
 
 def _answer_with_sentinels(case: int, repeat: int, score: int) -> kept_answers.KeptAnswer:
     answer = fixture._answer(case, repeat, score)
     passage, = answer.passages
+    assert answer.support is not None
+    claim, = answer.support.claims
     return replace(
-        answer, question=f"FICTIONAL_QUESTION_SENTINEL_{case}", reference=f"FICTIONAL_REFERENCE_SENTINEL_{case}",
+        answer, support=replace(answer.support, claims=(replace(claim, text=CLAIM),)),
+        question=f"FICTIONAL_QUESTION_SENTINEL_{case}", reference=f"FICTIONAL_REFERENCE_SENTINEL_{case}",
         answer=f"FICTIONAL_ANSWER_SENTINEL_{case}", passages=tuple(
             replace(
                 passage, number=number, chunk_id=f"fictional-chunk-{number}",
@@ -235,6 +243,10 @@ class CrossJudgeCommand(unittest.TestCase):
             kept_answers.FORMAT, fixture.RUN, cross_judge.SLICE, fixture.PROMPT, "0.0.0-fictional",
             "example/fictional-answering-generator", "a1" * 20,
         )
+        self.home = kepthome.Home(root / "state" / "private-home", os.getuid(), os.getgid())
+        run = self.home.run(fixture.RUN)
+        assert isinstance(run, kepthome.Run)
+        self.run_paths = run
         self.answers: tuple[kept_answers.KeptAnswer, ...] = (
             _answer_with_sentinels(932, 2, 1), _answer_with_sentinels(931, 1, 3),
         )
@@ -243,21 +255,22 @@ class CrossJudgeCommand(unittest.TestCase):
                 answer.question, answer.reference, answer.answer,
                 *(text for passage in answer.passages for text in (passage.caption, passage.text)),
             )
-        )
+        ) + (CLAIM,)
 
     def assert_no_kept_text(self, value: str) -> None:
         for sentinel in self.text_sentinels:
             self.assertNotIn(sentinel, value)
 
     def _invoke(
-        self, *flags: str, path: Path | None = None, run_id: str = fixture.RUN,
+        self, *flags: str, path: Path | None = None, run_id: str = fixture.RUN, home: bool = False,
     ) -> tuple[int, str, str]:
         code, stdout, stderr = invoke_cli(
-            self.host, self.checkout, path or self.path, flags, run_id=run_id, conditions=self.conditions,
+            self.host, self.checkout, None if home else path or self.path, flags, run_id=run_id,
+            conditions=self.conditions, kept_home=self.home,
         )
         self.assert_no_kept_text(stdout)
         self.assert_no_kept_text(stderr)
-        for private in (fixture.REASON, fixture.DETAIL, DIAGNOSTIC):
+        for private in (fixture.REASON, fixture.DETAIL, DIAGNOSTIC, str(self.home.path), self.home.path.name):
             self.assertNotIn(private, stdout + stderr)
         for _, sql in self.host.statements:
             self.assert_no_kept_text(sql)
@@ -1183,3 +1196,213 @@ class CrossJudgeCommand(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), contents)
         self.assertEqual(self.host.calls, [READER])
         self.assertEqual(self.host.lock_events, [])
+
+    def make_home_run(self) -> None:
+        self.assertIsNone(self.home.prepare(self.host, self.checkout))
+        self.assertIsNone(self.run_paths.create())
+
+    def make_packet(self, digest: str) -> Path:
+        packets = self.run_paths.packets
+        packets.mkdir(mode=0o700, exist_ok=True)
+        packet = packets / digest
+        packet.mkdir(mode=0o700)
+        (packet / kepthome.PAGE).write_text(self.answers[0].question)
+        manifest = packet / kepthome.MANIFEST
+        manifest.write_text("fictional manifest")
+        return manifest
+
+    def test_home_and_file_grade_and_regrade_the_same_bytes_with_identical_rows_and_record(self) -> None:
+        self.make_home_run()
+        original = self.header
+        for decoding in (None, *self_agreement.DECODINGS):
+            with self.subTest(decoding=decoding):
+                self.header = original
+                self.host = EngineHost()
+                flags: tuple[str, ...] = ()
+                if decoding is not None:
+                    self._serve_answering_generator()
+                    flags = ("--self-agreement", decoding, "--seed", str(self_agreement.seed_range(decoding).start))
+                self.path.unlink(missing_ok=True)
+                self._recorded_source()
+                home_file = self.run_paths.answers
+                home_file.unlink(missing_ok=True)
+                home_file.write_bytes(self.path.read_bytes())
+                home_file.chmod(0o600)
+                path_host = self.host
+                calls = []
+                for home in (False, True):
+                    if home:
+                        self.host = EngineHost(snapshot=sampling.THINKING_SAMPLING) if decoding else EngineHost()
+                        self.host.source_reply = path_host.source_reply
+                    self.host.replies.extend((_reply(0), _reply(3)))
+                    with (
+                        patch.object(cross_judge_command, "uuid4", return_value=UUID(int=45)),
+                        patch.object(record, "write_rows", wraps=record.write_rows) as write,
+                        patch.object(kept_answers, "read", wraps=kept_answers.read) as read,
+                        patch.object(kepthome.Run, "lock", side_effect=AssertionError("grading took the run lock")),
+                    ):
+                        result = self._invoke("--judge", self.host.pin.repo, *flags, home=home)
+                    self.assertEqual((result[0], result[2]), (0, ""), result)
+                    read.assert_called_once_with(home_file if home else self.path)
+                    write.assert_called_once()
+                    calls.append((result, write.call_args.args[2:], self.host.statements))
+                    self.assert_lock_released()
+                self.assertEqual(calls[0], calls[1])
+                self.assertEqual(self.path.read_bytes(), home_file.read_bytes())
+
+    def test_missing_home_answers_refuse_grading_without_creating_or_changing_anything(self) -> None:
+        seed = self_agreement.seed_range(self_agreement.SHIPPED).start
+        for state in ("missing home", "missing run", "missing file"):
+            if state == "missing run":
+                self.assertIsNone(self.home.prepare(self.host, self.checkout))
+            if state == "missing file":
+                self.make_home_run()
+                self.make_packet("a" * 64)
+            for flags in ((), ("--self-agreement", self_agreement.SHIPPED, "--seed", str(seed))):
+                with self.subTest(state=state, flags=flags):
+                    before = self.snapshot_home()
+                    result = self._invoke("--judge", self.host.pin.repo, *flags, home=True)
+                    self.assert_stage_refusal(result, "kept", "no kept answers", "eval run --slice")
+                    self.assertIn("--keep", result[1])
+                    self.assertNotIn("<file>", result[1])
+                    self.assertEqual(self.snapshot_home(), before)
+        self.assertEqual((self.host.calls, self.host.lock_events), ([], []))
+
+    def snapshot_home(self) -> dict[Path, bytes | None]:
+        state = self.home.path.parent
+        return {p: p.read_bytes() if p.is_file() else None for p in state.rglob("*")}
+
+    def test_home_checks_the_run_id_privilege_and_directories_before_the_file(self) -> None:
+        self.make_home_run()
+        self._recorded_source()
+        self.path.rename(self.run_paths.answers)
+        with patch.object(kept_answers, "read") as read:
+            for bad in ("../" + fixture.RUN, "FICTIONAL_UNSAFE_RUN"):
+                result = self._invoke("--close", run_id=bad, home=True)
+                self.assert_stage_refusal(result, "kept", "invalid run id", "UUID")
+                self.assertNotIn(bad, result[1] + result[2])
+            self.host.euid = 123
+            self.assert_stage_refusal(self._invoke("--close", home=True), "kept", "root", "sudo")
+            self.host.euid = 0
+            for path in (self.home.path.parent, self.home.path, self.run_paths.directory):
+                mode = path.stat().st_mode & 0o777
+                path.chmod(mode ^ 0o040)
+                with self.subTest(level=path.name):
+                    self.assert_stage_refusal(self._invoke("--close", home=True), "kept", "directory", "administrator")
+                    self.assert_stage_refusal(self._invoke("--judge", self.host.pin.repo, home=True), "kept", "directory", "administrator")
+                path.chmod(mode)
+            self.run_paths.answers.chmod(0o640)
+            self.assert_stage_refusal(self._invoke("--close", home=True), "kept", "unsafe kept file", "administrator")
+            read.assert_not_called()
+        self.assertTrue(self.run_paths.answers.exists())
+        self.assertEqual(self.host.calls, [])
+
+    def test_home_findings_are_counts_alone_for_grading_and_close(self) -> None:
+        self.make_home_run()
+        self.run_paths.answers.write_text(self.answers[0].question + "\n")
+        self.run_paths.answers.chmod(0o600)
+        count = len(kept_answers.read(self.run_paths.answers).findings)
+        self.assertGreater(count, 0)
+        for flags in (("--close",), ("--judge", self.host.pin.repo)):
+            with self.subTest(flags=flags):
+                result = self._invoke(*flags, home=True)
+                self.assert_stage_refusal(result, "kept", f"findings: {count}", "administrator")
+                self.assertEqual(result[2], "")
+                self.assertTrue(self.run_paths.answers.exists())
+        self.assertEqual(self.host.calls, [])
+
+    def test_home_close_refuses_a_held_lock_then_sweeps_under_it_and_leaves_unrecorded_manifests(self) -> None:
+        self.make_home_run()
+        self._recorded_source()
+        run = self.run_paths
+        self.path.rename(run.answers)
+        run.set_copy.mkdir(mode=0o700)
+        version = run.set_copy / "eval-v77"
+        version.mkdir(mode=0o700)
+        (version / "private").write_text(self.answers[0].reference)
+        digests = tuple(letter * 64 for letter in "abcd")
+        graded, claimed, pending, unread = (self.make_packet(digest) for digest in digests)
+        before = self.snapshot_home()
+        with run.lock() as lock:
+            self.assertEqual(lock, kepthome.Lock.TAKEN)
+            result = self._invoke("--close", "--rehearsal", home=True)
+            self.assert_stage_refusal(result, "kept", "held", f"eval cross-judge --close --rehearsal --run {fixture.RUN}")
+            self.assertEqual(self.host.calls, [])
+            self.assertEqual(self.snapshot_home(), before)
+
+        def read_grade(host: Host, rendered_dir: PathLike, digest: str) -> object:
+            with run.lock() as held:
+                self.assertEqual(held, kepthome.Lock.HELD)
+            self.assertFalse(run.answers.exists())
+            return Mock(spec=panel_record.Sitting) if digest == digests[0] else None
+
+        private = report.Problem(DIAGNOSTIC, str(run.answers))
+        with (
+            patch.object(panel_record, "read_sitting", side_effect=read_grade) as grades,
+            patch.object(panel_claims, "read_sitting", side_effect=(None, Mock(spec=panel_claims.Sitting), None, private)) as claims,
+        ):
+            code, stdout, stderr = self._invoke("--close", home=True)
+        self.assertEqual((code, stderr), (0, ""), stdout)
+        for reader in (grades, claims):
+            self.assertEqual(reader.call_args_list, [call(self.host, RENDERED, digest) for digest in digests])
+        self.assertIn("close: ok", stdout)
+        for count in ("sets removed 1", "pages removed 4", "manifests removed 2", "manifests left 2", "record reads failed 1"):
+            self.assertIn(count, stdout)
+        self.assertFalse(run.set_copy.exists())
+        self.assertFalse(graded.parent.exists())
+        self.assertFalse(claimed.parent.exists())
+        for manifest in (pending, unread):
+            self.assertEqual(list(manifest.parent.iterdir()), [manifest])
+        with (
+            patch.object(panel_record, "read_sitting", return_value=Mock(spec=panel_record.Sitting)),
+            patch.object(panel_claims, "read_sitting", return_value=None),
+        ):
+            self.assertEqual(self._invoke("--close", home=True)[0], 0)
+        self.assertFalse(run.directory.exists())
+        self.assertEqual(self.host.calls, [READER])
+        self.assertEqual(self.host.lock_events, [])
+
+    def test_interrupted_close_retries_the_sweep_after_unlink_and_then_reports_absence(self) -> None:
+        self.make_home_run()
+        run = self.run_paths
+        self._recorded_source()
+        self.path.rename(run.answers)
+        page = self.make_packet("a" * 64).parent / kepthome.PAGE
+        page.unlink()
+        page.mkdir()
+        with (
+            patch.object(panel_record, "read_sitting", return_value=Mock(spec=panel_record.Sitting)),
+            patch.object(panel_claims, "read_sitting", return_value=None),
+        ):
+            self.assertEqual(self._invoke("--close", home=True)[0], 1)
+            self.assertFalse(run.answers.exists())
+            self.assertTrue((page.parent / kepthome.MANIFEST).exists())
+            page.rmdir()
+            code, stdout, stderr = self._invoke("--close", home=True)
+            self.assertEqual((code, stderr), (0, ""), stdout)
+            self.assertIn("manifests removed 1", stdout)
+        self.assertEqual(self.host.calls, [READER])
+        self.assertFalse(run.directory.exists())
+        self.assertEqual(self._invoke("--close", home=True), (0, "kept: ok — already absent\n", ""))
+
+    def test_home_close_holds_the_pin_and_removes_a_premise_set_without_packets(self) -> None:
+        self.make_home_run()
+        self._use_premise(cross_judge.PREMISE_SLICES[0])
+        self._recorded_source(slice=self.header.slice)
+        run = self.run_paths
+        self.path.rename(run.answers)
+        run.set_copy.mkdir(mode=0o700)
+        premise_set = run.set_copy / "eval-v662"
+        premise_set.mkdir(mode=0o700)
+        (premise_set / "fictional").write_text(self.answers[0].question)
+        original = run.answers.read_bytes()
+        run.answers.write_bytes(original.replace(b"\n", b"\r\n"))
+        self.assert_stage_refusal(self._invoke("--close", home=True), "read", "does not match", "original kept file")
+        self.assertTrue(run.answers.exists())
+        self.assertTrue(run.set_copy.exists())
+        run.answers.write_bytes(original)
+        code, stdout, stderr = self._invoke("--close", home=True)
+        self.assertEqual((code, stderr), (0, ""), stdout)
+        self.assertIn("sets removed 1, pages removed 0", stdout)
+        self.assertFalse(run.directory.exists())
+        self.assertEqual(self.host.calls, [READER, READER])

@@ -15,7 +15,7 @@ from xml.sax.saxutils import quoteattr
 
 import openpyxl
 
-from gideon.parse import sheet, table
+from gideon.parse import package, sheet, table
 from gideon.parse.limits import SHEET_OUTPUT_BYTES, LimitExceeded, Limits, ReaderRefusal
 from gideon.parse.readers import READERS, load_reader
 from gideon.turn import details, kinds
@@ -288,15 +288,15 @@ class Workbook(_WorkbookReader):
                        shared="<sst><si><t>invented value</t></si></sst>",
                        styles='<styleSheet><cellXfs><xf numFmtId="0"/></cellXfs></styleSheet>')
         for part in parts.keys() - {"[Content_Types].xml"}:
-            for block in (sheet.XML_BLOCK_BYTES, 3, 7):
-                with self.subTest(part=part, block=block), patch.object(sheet, "XML_BLOCK_BYTES", block):
+            for block in (package.XML_BLOCK_BYTES, 3, 7):
+                with self.subTest(part=part, block=block), patch.object(package, "XML_BLOCK_BYTES", block):
                     corrupt = dict(parts)
                     corrupt[part] = '<!DOCTYPE invented [<!ENTITY invented "invented text">]>' + parts[part]
                     with self.assertRaises(sheet.WorkbookError):
                         self.read(corrupt)
         corrupted: dict[str, str | bytes] = dict(parts)
         corrupted[_SHEET] = ('<!DOCTYPE worksheet>' + parts[_SHEET]).encode("utf-16")
-        with patch.object(sheet, "XML_BLOCK_BYTES", 3), self.assertRaises(sheet.WorkbookError):
+        with patch.object(package, "XML_BLOCK_BYTES", 3), self.assertRaises(sheet.WorkbookError):
             self.read(corrupted)
 
     def test_missing_listed_worksheet_and_missing_relationship_refuse_the_entire_workbook(self) -> None:

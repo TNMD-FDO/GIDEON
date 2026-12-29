@@ -18,6 +18,7 @@ from gideon.host import (
     engine,
     install,
     logs,
+    matterreassign,
     preflight,
     provision,
     registry,
@@ -112,6 +113,11 @@ def run_retention_sweep(args: argparse.Namespace) -> int:
     return _guarded("retention sweep", retention.run_retention_sweep, args)
 
 
+def run_matters_reassign(args: argparse.Namespace) -> int:
+    """Run a matter transfer without exposing the address in a diagnostic."""
+    return _guarded("matters reassign", matterreassign.run_matters_reassign, args, echo=False)
+
+
 def run_audit_query(args: argparse.Namespace) -> int:
     return _guarded("audit query", auditquery.run_audit_query, args)
 
@@ -140,13 +146,21 @@ def run_announcements_sync(args: argparse.Namespace) -> int:
     return _guarded("announcements sync", announcesync.run_announcements_sync, args)
 
 
-def _guarded(command: str, run: Callable[[argparse.Namespace], int], args: argparse.Namespace) -> int:
-    """The command boundary: an unexpected exception is one refusal line, never a traceback."""
+def _guarded(
+    command: str, run: Callable[[argparse.Namespace], int], args: argparse.Namespace, *, echo: bool = True,
+) -> int:
+    """The command boundary: an unexpected exception is one refusal line, never a traceback.
+
+    ``echo=False`` keeps the exception's text out for a command whose arguments
+    a message could quote, naming only its type.
+    """
 
     try:
         return run(args)
     except Exception as exc:  # noqa: BLE001  # CLI boundary
-        detail = type(exc).__name__ if report.session_wrapper_invoked() else f"{type(exc).__name__}: {exc}"
+        detail = type(exc).__name__
+        if echo and not report.session_wrapper_invoked():
+            detail += f": {exc}"
         print(
             refusal(
                 command,

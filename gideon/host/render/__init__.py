@@ -238,6 +238,8 @@ def _registered_artifacts() -> tuple[Artifact, ...]:
         DrillRetryTimerArtifact,
         DrillServiceArtifact,
         DrillTimerArtifact,
+        MattersSwitchServiceArtifact,
+        MattersSwitchTimerArtifact,
         NightlyServiceArtifact,
         NightlyTimerArtifact,
         ProposalsTallyServiceArtifact,
@@ -321,6 +323,8 @@ def _registered_artifacts() -> tuple[Artifact, ...]:
         AnnouncementsSyncTimerArtifact(),
         AttentionCountServiceArtifact(),
         AttentionCountTimerArtifact(),
+        MattersSwitchServiceArtifact(),
+        MattersSwitchTimerArtifact(),
         DcgmCountersArtifact,
     )
 

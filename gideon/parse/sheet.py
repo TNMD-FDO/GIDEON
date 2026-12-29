@@ -2,20 +2,17 @@
 
 import re
 import zipfile
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Final
-from urllib.parse import unquote, urlsplit
-from xml.parsers import expat
 
 from . import delimited, sheet_formats, sheet_values, table, text
 from .filetype import ZIP_SIGNATURES
 from .limits import SHEET_OUTPUT_BYTES, Limits, ReaderRefusal
+from .package import ElementPath, Package, related
+from .package import PackageError as WorkbookError
 
-# exempt: a bounded read from a member into the parser; nothing is sized from it.
-XML_BLOCK_BYTES: Final = 64 * 1024
-_ASCII_CASE: Final = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 _REL_NAMESPACES: Final = (
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
     "http://purl.oclc.org/ooxml/officeDocument/relationships",
@@ -31,124 +28,6 @@ _INLINE_TEXT: Final = ((*_CELL, "is", "t"), (*_CELL, "is", "r", "t"))
 _SHARED_TEXT: Final = (("sst", "si", "t"), ("sst", "si", "r", "t"))
 
 
-type _ElementPath = tuple[str, ...]
-
-
-class WorkbookError(ValueError):
-    """A workbook's package or part has an invalid structure or value."""
-
-
-def _doctype(*_args: object) -> None:
-    raise WorkbookError("workbook XML contains a document type declaration")
-
-
-def _target(source: str, target: str) -> str:
-    """Resolve an internal part reference, refusing a traversal above the package root."""
-    if "\\" in target or any(ord(character) < 32 for character in target):
-        raise WorkbookError("invalid workbook relationship target")
-    reference = urlsplit(target)
-    if reference.scheme or reference.netloc or reference.query or reference.fragment or not reference.path:
-        raise WorkbookError("invalid workbook relationship target")
-    parts = [] if reference.path.startswith("/") else source.split("/")[:-1]
-    for segment in reference.path.removeprefix("/").split("/"):
-        decoded = unquote(segment, errors="strict")
-        if "/" in decoded or "\\" in decoded or any(ord(character) < 32 for character in decoded):
-            raise WorkbookError("invalid workbook relationship target")
-        if decoded == "..":
-            if not parts:
-                raise WorkbookError("workbook relationship leaves the package")
-            parts.pop()
-        elif decoded == ".":
-            continue
-        elif not segment:
-            raise WorkbookError("invalid workbook relationship target")
-        else:
-            parts.append(segment)
-    if not parts:
-        raise WorkbookError("invalid workbook relationship target")
-    return "/".join(parts)
-
-
-@dataclass(frozen=True, slots=True)
-class _Relationship:
-    kind: str
-    target: str | None
-
-
-class _Package:
-    def __init__(self, archive: zipfile.ZipFile) -> None:
-        self.archive = archive
-        self.members: dict[str, zipfile.ZipInfo] = {}
-        for member in archive.infolist():
-            name = member.filename.translate(_ASCII_CASE)
-            if name in self.members:
-                raise WorkbookError("duplicate workbook member name")
-            self.members[name] = member
-
-    def xml(
-        self, part: str, root: str,
-        *, start: Callable[[_ElementPath, dict[str, str]], None] | None = None,
-        end: Callable[[_ElementPath], None] | None = None,
-        characters: Callable[[_ElementPath, str], None] | None = None,
-    ) -> None:
-        member = self.members.get(part.translate(_ASCII_CASE))
-        if member is None or member.is_dir():
-            raise WorkbookError("workbook part missing")
-        parser = expat.ParserCreate(namespace_separator="}")
-        path: list[str] = []
-
-        def begin(name: str, attrs: dict[str, str]) -> None:
-            local = name.rsplit("}", 1)[-1]
-            if not path and local != root:
-                raise WorkbookError("unexpected workbook part root")
-            path.append(local)
-            if start is not None:
-                start(tuple(path), attrs)
-
-        def finish(_name: str) -> None:
-            if end is not None:
-                end(tuple(path))
-            path.pop()
-
-        parser.StartElementHandler = begin
-        parser.EndElementHandler = finish
-        parser.StartDoctypeDeclHandler = _doctype
-        if characters is not None:
-            parser.CharacterDataHandler = lambda value: characters(tuple(path), value)
-        with self.archive.open(member) as source:
-            while block := source.read(XML_BLOCK_BYTES):
-                parser.Parse(block, False)
-            parser.Parse(b"", True)
-
-    def relationships(self, source: str) -> dict[str, _Relationship]:
-        parent, _, name = source.rpartition("/")
-        prefix = parent + "/" if parent else ""
-        rels = f"{prefix}_rels/{name}.rels"
-        relationships: dict[str, _Relationship] = {}
-
-        def start(path: _ElementPath, attrs: dict[str, str]) -> None:
-            if path != ("Relationships", "Relationship"):
-                return
-            identifier = attrs["Id"]
-            if identifier in relationships:
-                raise WorkbookError("duplicate workbook relationship id")
-            mode = attrs.get("TargetMode", "Internal")
-            if mode not in ("Internal", "External"):
-                raise WorkbookError("invalid workbook relationship mode")
-            target = _target(source, attrs["Target"]) if mode == "Internal" else None
-            relationships[identifier] = _Relationship(attrs["Type"].rsplit("/", 1)[-1], target)
-
-        self.xml(rels, "Relationships", start=start)
-        return relationships
-
-
-def _related(relationships: dict[str, _Relationship], kind: str) -> str | None:
-    matches = [rel.target for rel in relationships.values() if rel.kind == kind]
-    if len(matches) > 1 or matches == [None]:
-        raise WorkbookError("invalid workbook part relationship")
-    return matches[0] if matches else None
-
-
 def _unescape(value: str) -> str:
     decoded = _ESCAPE.sub(lambda match: chr(int(match[1], 16)), value)
     if _SURROGATE.search(decoded):
@@ -161,11 +40,11 @@ def _string(value: str) -> str:
     return table.cell_text(_unescape(value))
 
 
-def _workbook_metadata(package: _Package, part: str) -> tuple[list[tuple[str, str, str]], sheet_values.DateSystem]:
+def _workbook_metadata(package: Package, part: str) -> tuple[list[tuple[str, str, str]], sheet_values.DateSystem]:
     sheets: list[tuple[str, str, str]] = []
     strict = date1904 = False
 
-    def start(path: _ElementPath, attrs: dict[str, str]) -> None:
+    def start(path: ElementPath, attrs: dict[str, str]) -> None:
         nonlocal strict, date1904
         if path == ("workbook",):
             strict = attrs.get("conformance") == "strict"
@@ -186,16 +65,16 @@ def _workbook_metadata(package: _Package, part: str) -> tuple[list[tuple[str, st
     return sheets, sheet_values.DateSystem.STRICT if strict else sheet_values.DateSystem.COMPATIBILITY
 
 
-def _shared_strings(package: _Package, part: str) -> list[str]:
+def _shared_strings(package: Package, part: str) -> list[str]:
     strings: list[str] = []
     pieces: list[str] = []
     chunks: list[str] = []
 
-    def characters(path: _ElementPath, value: str) -> None:
+    def characters(path: ElementPath, value: str) -> None:
         if path in _SHARED_TEXT:
             chunks.append(value)
 
-    def end(path: _ElementPath) -> None:
+    def end(path: ElementPath) -> None:
         if path in _SHARED_TEXT:
             pieces.append(_unescape("".join(chunks)))
             chunks.clear()
@@ -222,11 +101,11 @@ class _Style:
 _DEFAULT_STYLE: Final = _Style()
 
 
-def _styles(package: _Package, part: str) -> tuple[_Style, ...]:
+def _styles(package: Package, part: str) -> tuple[_Style, ...]:
     cell_xfs: list[int] = []
     formats: dict[int, str] = {}
 
-    def start(path: _ElementPath, attrs: dict[str, str]) -> None:
+    def start(path: ElementPath, attrs: dict[str, str]) -> None:
         if path == ("styleSheet", "cellXfs", "xf"):
             cell_xfs.append(_unsigned(attrs.get("numFmtId", "0")))
         elif path == ("styleSheet", "numFmts", "numFmt"):
@@ -307,7 +186,7 @@ class _Worksheet:
         self.inline: list[str] = []
         self.chunks: list[str] = []
 
-    def start(self, path: _ElementPath, attrs: dict[str, str]) -> None:
+    def start(self, path: ElementPath, attrs: dict[str, str]) -> None:
         if path == _ROW:
             number = _unsigned(attrs["r"]) if "r" in attrs else self.number + 1
             if number <= self.number:
@@ -364,13 +243,13 @@ class _Worksheet:
                 reached = last
         return tuple(hidden)
 
-    def characters(self, path: _ElementPath, value: str) -> None:
+    def characters(self, path: ElementPath, value: str) -> None:
         if path == (*_CELL, "v"):
             self.value.append(value)
         elif path in _INLINE_TEXT:
             self.chunks.append(value)
 
-    def end(self, path: _ElementPath) -> None:
+    def end(self, path: ElementPath) -> None:
         if path in _INLINE_TEXT:
             self.inline.append(_unescape("".join(self.chunks)))
             self.chunks.clear()
@@ -404,15 +283,15 @@ class _Worksheet:
 
 
 def _write_workbook(writer: table.TableWriter, archive: zipfile.ZipFile) -> table.Closing:
-    package = _Package(archive)
-    workbook = _related(package.relationships(""), "officeDocument")
+    package = Package(archive)
+    workbook = related(package.relationships(""), "officeDocument")
     if workbook is None:
         raise WorkbookError("workbook relationship missing")
     sheets, system = _workbook_metadata(package, workbook)
     relationships = package.relationships(workbook)
-    shared_part = _related(relationships, "sharedStrings")
+    shared_part = related(relationships, "sharedStrings")
     shared = _shared_strings(package, shared_part) if shared_part is not None else []
-    styles_part = _related(relationships, "styles")
+    styles_part = related(relationships, "styles")
     styles = _styles(package, styles_part) if styles_part is not None else ()
     formats_not_rendered = 0
     rows = cells = formulas_without_cache = sheets_not_read = drawings = 0

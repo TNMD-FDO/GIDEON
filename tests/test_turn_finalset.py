@@ -6,6 +6,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import replace
 
 from gideon.turn.amendment import AMENDMENT_SEATS
+from gideon.turn.casenames import CASE_NAME_MAX_CASES
 from gideon.turn.config import OverrideRefusal, RetrievalConfig, effective_config
 from gideon.turn.finalset import choose, emptied_by_scope, support_exemption
 from gideon.turn.fusion import PoolEntry
@@ -467,6 +468,66 @@ class FinalSet(unittest.TestCase):
         self.assertEqual([hit.chunk_id for hit in result.hits if hit.seat == "pin"], [
             first.chunk_id, others[0].chunk_id, others[1].chunk_id,
         ])
+
+    def test_a_matched_name_deals_one_pin_per_case_before_second_pins(self) -> None:
+        # The best-ranked case comes last in case order and has two pins ranked
+        # above every other case's pins. Each other case must get its turn first.
+        cases = tuple(range(CASE_NAME_MAX_CASES))
+        ranked = tuple(
+            entry(f"fixture-case-{case}-pin-{offset}", rank, 1 - rank / (2 * len(cases) + 1), pinned=True)
+            for rank, (case, offset) in enumerate(
+                ((case, offset) for case in reversed(cases) for offset in (1, 2)), start=1,
+            )
+        )
+        groups = tuple(
+            tuple(item.chunk_id for item in reversed(ranked) if item.chunk_id.startswith(f"fixture-case-{case}-"))
+            for case in cases
+        )
+        best = {case: f"fixture-case-{case}-pin-1" for case in cases}
+        deal = (best[cases[-1]], *(best[case] for case in cases[:-1]), *(
+            item.chunk_id for item in ranked if item.chunk_id not in best.values()
+        ))
+        for stage_scored in (True, False):
+            entries = ranked if stage_scored else tuple(replace(item, stage2_score=None) for item in ranked)
+            for seats in range(1, len(deal) + 1):
+                with self.subTest(stage_scored=stage_scored, seats=seats):
+                    config = config_for({
+                        "final_reserved_exact_object": seats, "final_reserved_controlling": 0, "final_k": 1,
+                    }, stage_scored=stage_scored)
+                    result = choose(
+                        entries, documents(entries), config, {}, found_pins(entries),
+                        stage_scored=stage_scored, case_groups={0: groups},
+                    )
+                    self.assertEqual({hit.chunk_id for hit in result.hits if hit.seat == "pin"}, set(deal[:seats]))
+                    self.assertEqual(result.hits[0].chunk_id, deal[0])
+                    self.assertEqual(result.counts["object_seats"], {0: seats})
+                    self.assertEqual(result.counts["pins_past_share"], len(deal) - seats)
+
+    def test_an_object_without_case_groups_keeps_its_deal_beside_a_name(self) -> None:
+        name_first = entry("fixture-name-first", 1, 0.95, pinned=True)
+        name_second = entry("fixture-name-second", 2, 0.9, pinned=True)
+        name_other_case = entry("fixture-name-other-case", 3, 0.1, pinned=True)
+        ordinary = tuple(
+            replace(entry(f"fixture-ordinary-{rank}", rank, score, pinned=True), object=1)
+            for rank, score in ((4, 0.8), (5, 0.7), (6, 0.6))
+        )
+        entries = (name_first, name_second, name_other_case, *ordinary)
+        passages = documents(entries)
+        found = found_pins(entries)
+        config = config_for({"final_reserved_exact_object": 4, "final_reserved_controlling": 0}, stage_scored=True)
+        baseline = choose(entries, passages, config, {}, found, stage_scored=True)
+        self.assertEqual(choose(entries, passages, config, {}, found, stage_scored=True, case_groups={}), baseline)
+        result = choose(
+            entries, passages, config, {}, found, stage_scored=True,
+            case_groups={0: ({name_first.chunk_id, name_second.chunk_id}, {name_other_case.chunk_id})},
+        )
+        ordinary_pins = {item.chunk_id for item in ordinary[:2]}
+        self.assertEqual({hit.chunk_id for hit in baseline.hits if hit.seat == "pin"},
+                         {name_first.chunk_id, name_second.chunk_id, *ordinary_pins})
+        self.assertEqual({hit.chunk_id for hit in result.hits if hit.seat == "pin"},
+                         {name_first.chunk_id, name_other_case.chunk_id, *ordinary_pins})
+        self.assertEqual(result.hits[:2], baseline.hits[:2])
+        self.assertEqual(result.counts, baseline.counts)
 
     def test_three_pin_seats_go_to_the_first_three_objects_in_message_order(self) -> None:
         pins = [

@@ -20,6 +20,7 @@ from gideon.api.priority import EVAL_PRIORITY
 from gideon.evaluation import research_door
 from gideon.evaluation.turns import (
     browser,
+    browserseat,
     chromium,
     classify,
     door,
@@ -34,6 +35,7 @@ from gideon.host.render.ci import CI_STACK, PRODUCTION_STACK
 from gideon.host.render.engine import GENERATOR
 from gideon.host.render.owui import EVAL_IDENTITY, GENERAL_MODEL_ID, LEGAL_PIPE_ID
 from gideon.host.report import Problem, StageResult, Timeout, print_stage
+from gideon.host.secrets import read_secret
 from gideon.host.sysio import Host, PathLike, RealHost
 from gideon.turn.events import ClosingPartKind, EndWord
 
@@ -59,8 +61,8 @@ CUT_AT: Final[str] = f"cut at {TURN_TIMEOUT_SECONDS:.0f} s"
 # two existence cases, four engine calls each, joined smoke. A worktree's or
 # a push's smoke meets the installed release's allowance. The harness's
 # daytime guard and eval run's window waiver both read it. A browser turn
-# counts BROWSER_ENGINE_CALLS_PER_TURN engine calls, a Legal turn
-# LEGAL_ENGINE_CALLS_PER_TURN.
+# counts BROWSER_ENGINE_CALLS_PER_TURN engine calls, a searched one
+# SEARCH_ADDED_ENGINE_CALLS more, and a Legal turn LEGAL_ENGINE_CALLS_PER_TURN.
 SMOKE_TURNS: Final[int] = 38
 # exempt: a frontend load stands in for the office's 50 users; the service
 # door keeps the engine's widest batch as its ceiling.
@@ -81,6 +83,13 @@ SIGNIN_WINDOW_SECONDS: Final[int] = 240
 # Correct it from the engine access log's POST /v1/chat/completions lines over a
 # run's span, divided by that run's browser turns.
 BROWSER_ENGINE_CALLS_PER_TURN: Final[int] = 2
+# The frontend's search-query task adds one call, a starting value. Correct
+# it from the change in the engine's finished-request counter over a bracketed
+# run of one searched browser turn, less BROWSER_ENGINE_CALLS_PER_TURN.
+SEARCH_ADDED_ENGINE_CALLS: Final[int] = 1
+# Empty until the invented matter has an identity a release holds, so a browser
+# run stops when the test account can open any knowledge base.
+ALLOWED_MATTERS: Final[frozenset[str]] = frozenset()
 # exempt: a count of the Legal route's generator requests, never a tuned
 # figure: the query plan, the answer, the answer's one thinking-off retry, and
 # the one repair.
@@ -95,6 +104,10 @@ STREAM_LEAK_FAILS: Final[bool] = True
 # every painted frame regardless, so this is the drain interval, not the
 # resolution of what the screen showed — a starting value.
 LIVE_POLL_SECONDS: Final[float] = 1.0
+# The final chat save can trail the painted search answer. Eight seconds is
+# a starting value, corrected from the delay to a finished stored message
+# with its expected sources on the box.
+SEARCH_SAVE_SECONDS: Final[float] = 8.0
 
 
 def signin_batches(sessions: int) -> int:
@@ -393,6 +406,7 @@ class RunSpec:
     stack: str = PRODUCTION_STACK
     beside: bool = False
     answers: bool = False
+    images: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -712,7 +726,7 @@ class ApiTurnDriver:
             return TurnOutcome(
                 chat_id=previous.chat_id, assistant=None, user=None, elapsed=None, problem=listed_model, sent=False,
             )
-        user_id = str(uuid.uuid4())
+        user_id = previous.user_id if case.regenerates else str(uuid.uuid4())
         assistant_id = str(uuid.uuid4())
         _in_flight.swap(previous, _InFlightTurn(
             client=self.client,
@@ -724,28 +738,40 @@ class ApiTurnDriver:
             rendered_dir=self._rendered_dir,
             chat_id=previous.chat_id,
         ))
-        sent = False
         started: float | None = None
         elapsed: float | None = None
         problem: Problem | None = None
         found: owuiturn.TurnChat | None = None
-        try:
-            history = owuiturn.chat_history(self.client, previous.chat_id, previous.assistant_id)
+
+        def before_post() -> None:
+            nonlocal started
             _in_flight.check_admission()
             started = monotonic()
-            sent = True
-            problem = owuiturn.managed_turn(
-                self.client, listed_model=listed_model, prompt=prompt,
-                user_id=user_id, assistant_id=assistant_id, timestamp=_timestamp(now),
-                features={"web_search": True} if case.search else None, rendered_dir=self._rendered_dir,
-                chat_id=previous.chat_id, parent_message_id=previous.assistant_id, history_messages=history,
-            )
-            del history
-            elapsed = None if isinstance(problem, Timeout) else monotonic() - started
-            found = owuiturn.read_turn_chat(
-                self.client, previous.chat_id, user_id=user_id, assistant_id=assistant_id,
-                rendered_dir=self._rendered_dir,
-            )
+
+        try:
+            if case.regenerates:
+                problem = owuiturn.managed_regeneration(
+                    self.client, listed_model=listed_model, chat_id=previous.chat_id,
+                    user_id=user_id, previous_assistant_id=previous.assistant_id,
+                    assistant_id=assistant_id, regeneration_prompt=prompt,
+                    before_post=before_post, rendered_dir=self._rendered_dir,
+                )
+            else:
+                history = owuiturn.chat_history(self.client, previous.chat_id, previous.assistant_id)
+                before_post()
+                problem = owuiturn.managed_turn(
+                    self.client, listed_model=listed_model, prompt=prompt,
+                    user_id=user_id, assistant_id=assistant_id, timestamp=_timestamp(now),
+                    features={"web_search": True} if case.search else None, rendered_dir=self._rendered_dir,
+                    chat_id=previous.chat_id, parent_message_id=previous.assistant_id, history_messages=history,
+                )
+                del history
+            if started is not None:
+                elapsed = None if isinstance(problem, Timeout) else monotonic() - started
+                found = owuiturn.read_turn_chat(
+                    self.client, previous.chat_id, user_id=user_id, assistant_id=assistant_id,
+                    rendered_dir=self._rendered_dir,
+                )
         except owui.OwuiError as exc:
             problem = problem or Problem(exc.problem, exc.fix)
         except Exception as exc:  # noqa: BLE001 - return the known chat for cleanup even on unexpected failures.
@@ -765,7 +791,7 @@ class ApiTurnDriver:
             user_id=user_id,
             assistant_id=assistant_id,
             started=started,
-            sent=sent,
+            sent=started is not None,
         )
 
 
@@ -1029,8 +1055,15 @@ class BrowserSetup:
     settle: Callable[[], None] | None = None
 
 
+def _names_account(user: owui.User, account: str) -> bool:
+    """The frontend takes an LDAP name from the directory's cn and its email from the UPN."""
+
+    wanted = account.casefold()
+    return user.name.casefold() == wanted or user.email.casefold().partition("@")[0] == wanted
+
+
 class BrowserTurnDriver:
-    """Drive one browser page, then read its chat through the API client with the page's token."""
+    """Drive one browser page and read its chat with a client signed in by the LDAP route."""
 
     def __init__(
         self,
@@ -1077,6 +1110,38 @@ class BrowserTurnDriver:
     def account(self) -> str:
         return self._setup.account
 
+    def matters(self, host: Host) -> StageResult:
+        """Bracket direct reads with the same browser session, even for an empty listing."""
+
+        listed = permitted = denied = unexpected = 0
+        complete = False
+        try:
+            key = read_secret(host, "gideon_admin_api_key")
+            if key.ok and key.value:
+                knowledge = self._client_factory(api_key=key.value).knowledge_all()
+                listed = len(knowledge)
+                before = self.client.session_user()
+                if _names_account(before, self.account) and before.role == "user":
+                    try:
+                        for item in knowledge:
+                            if self.client.knowledge_read(item.id):
+                                permitted += 1
+                                unexpected += int(item.id not in ALLOWED_MATTERS)
+                            else:
+                                denied += 1
+                    finally:
+                        after = self.client.session_user()
+                    complete = after == before
+        except (owui.OwuiError, OSError, ValueError):
+            # Client diagnostics may include a route containing a knowledge id.
+            complete = False
+        ok = complete and not unexpected
+        detail = f"{listed} listed; {permitted} permitted; {denied} denied; {unexpected} unexpected"
+        return StageResult(
+            "matters", ok, detail,
+            "" if ok else "Check the administrator listing and the test account's session and read permissions, then retry.",
+        )
+
     def observe(self) -> browser.Observation | Problem:
         """The page-only observations, once, before the first case; kept for the run record."""
 
@@ -1093,18 +1158,22 @@ class BrowserTurnDriver:
         return self._observation
 
     def signin(self) -> str:
-        """Sign in through the page and retain only the authenticated client."""
+        """Submit the page's form, then sign the API client in with the same credentials."""
 
-        result = browser.signin(
+        issue = browser.signin(
             self._setup.page,
             self._setup.account,
             self._password,
             timeout=self._setup.page_timeout,
             rendered_dir=self._rendered_dir,
         )
-        if isinstance(result, Problem):
-            raise owui.OwuiError(result.problem, result.fix)
-        self._client = self._client_factory(token=result)
+        if issue is not None:
+            raise owui.OwuiError(issue.problem, issue.fix)
+        try:
+            token = self._client_factory().signin_ldap(self._setup.account, self._password)
+        except owui.OwuiError as exc:
+            raise owui.OwuiError(exc.problem, owuiturn.logs_fix(self._rendered_dir)) from exc
+        self._client = self._client_factory(token=token)
         leftover = len(owuiturn.chat_ids(self.client))
         return (
             f"signed in as {self._setup.account} through the LDAP form; "
@@ -1125,6 +1194,7 @@ class BrowserTurnDriver:
         browser_turn = browser.turn(
             self._setup.page,
             prompt,
+            search=case.search,
             judge=classify.live_judge(self._guardrail, case.prompt),
             is_replacement=classify.refusal_test(self._guardrail),
             continues=classify.continuity_test(),
@@ -1141,9 +1211,30 @@ class BrowserTurnDriver:
         stored_problem = browser_turn.problem
         if browser_turn.chat_id is not None:
             try:
-                stored = owuiturn.stored_current(
-                    self.client, browser_turn.chat_id, rendered_dir=self._rendered_dir,
-                )
+                # The final chat save can trail a searched answer's paint, so
+                # such a read is repeated until it settles or the bound passes.
+                deadline = monotonic() + SEARCH_SAVE_SECONDS
+                while True:
+                    stored = owuiturn.stored_current(
+                        self.client, browser_turn.chat_id, rendered_dir=self._rendered_dir,
+                    )
+                    remaining = deadline - monotonic()
+                    if not case.search or _stored_settled(case, stored) or remaining <= 0:
+                        break
+                    try:
+                        self._setup.page.sleep(min(self._setup.poll, remaining))
+                    except browser.PageError:
+                        # The chat id is already known, so the outcome still
+                        # returns it and the run's cleanup deletes the chat.
+                        stored = owuiturn.StoredTurn(
+                            assistant=stored.assistant,
+                            user=stored.user,
+                            problem=Problem(
+                                "the browser page failed while the stored answer was awaited",
+                                owuiturn.logs_fix(self._rendered_dir),
+                            ),
+                        )
+                        break
             except owui.OwuiError as exc:
                 stored = owuiturn.StoredTurn(problem=Problem(exc.problem, exc.fix))
             # The page's problem first, then the record's: an errored or
@@ -1155,6 +1246,7 @@ class BrowserTurnDriver:
             user=stored.user,
             elapsed=browser_turn.elapsed,
             problem=stored_problem,
+            sent=browser_turn.sent,
             extras=browser_turn,
         )
 
@@ -1193,6 +1285,10 @@ class SeatTurnDriver(BrowserTurnDriver):
 def _record_home(spec: RunSpec) -> str:
     """Where to read a row's evidence, or how to keep its record."""
 
+    # The framed form's directory is removed at the run's end and its record is
+    # never printed, so its evidence is the rows and the images the reader saved.
+    if spec.images:
+        return "the failing row and the images in the reader's directory"
     if spec.out is not None:
         return f"the record in {spec.out}"
     if spec.answers:
@@ -1252,6 +1348,7 @@ def _case_data(case: Case) -> dict[str, object]:
         "overrides": dict(case.overrides) if case.overrides is not None else None,
         "stop_after": case.stop_after,
         "follows": case.follows,
+        "regenerates": case.regenerates,
     }
 
 
@@ -1301,9 +1398,26 @@ def _stream_data(
 
 
 def _browser_turn_fix(spec: RunSpec, turn: browser.BrowserTurn) -> str:
+    if spec.images:
+        # The run's directory is removed at its end, so name the framed copy alone.
+        return (
+            f"Read the failing row and image {turn.screenshot.name} in the reader's "
+            "directory, then retry the browser turn."
+        )
     return (
         f"Read {_record_home(spec)} and screenshot {turn.screenshot}, then retry the browser turn."
     )
+
+
+def _stored_settled(case: Case, stored: owuiturn.StoredTurn) -> bool:
+    """Whether a stored read needs no repeat: an error, or finished with what the case expects."""
+
+    assistant = stored.assistant
+    if assistant is None or "error" in assistant:
+        return True
+    if assistant.get("done") is not True:
+        return False
+    return case.sources != "present" or classify.stored_facts(assistant)[2]
 
 
 def _browser_data(
@@ -1314,6 +1428,7 @@ def _browser_data(
     return {
         "chat_id": turn.chat_id,
         "screenshot": str(turn.screenshot),
+        "search_state": turn.search_state,
         "block_opened_at": turn.block_opened_at,
         "line_painted_at": verdict.line_painted_at,
         "line_class": verdict.line_class,
@@ -2406,7 +2521,9 @@ def frontend_turn(
     result: StageResult
     try:
         ids_before = owuiturn.chat_ids(client) if open_chat is None else frozenset()
-        if prompt is None:
+        if case.regenerates:
+            prompt = case.prompt
+        elif prompt is None:
             prompt = session.prompt_text(case.id, spec.sentinel, case.prompt)
         if open_chat is None:
             sent = True
@@ -2840,6 +2957,11 @@ def _run_cases(
         batch_detail = f" in {batches} sign-in batches" if batches > 1 else ""
         signin_detail = f"{len(drivers)} sessions{batch_detail} {signin_detail}"
     emit(StageResult(first_driver.opening_row, True, signin_detail, ""))
+    if isinstance(first_driver, BrowserTurnDriver) and browser_setup is not None and browser_setup.seat is None:
+        matters = first_driver.matters(host)
+        emit(matters)
+        if not matters.ok:
+            return 1
     observation = first_driver.observe()
     if isinstance(observation, Problem):
         emit(StageResult("observe", False, observation.problem, observation.fix))
@@ -2869,7 +2991,7 @@ def _run_cases(
         origin=monotonic() if len(drivers) > 1 else None,
     )
     units = _units(cases, spec.repeat)
-    followers = {case.follows for case in cases if case.follows is not None}
+    followers = {target for case in cases if (target := case.follows or case.regenerates) is not None}
     cases_by_id = {case.id: case for case in cases}
 
     def run_session(session_number: int) -> None:
@@ -2878,9 +3000,10 @@ def _run_cases(
         try:
             for case, repetition in _session_units(units, session_number):
                 name = _row_name(case, repetition, session_number, spec)
-                previous = open_chats.pop((case.follows, repetition), None) if case.follows is not None else None
-                if case.follows is not None and previous is None:
-                    earlier = _row_name(cases_by_id[case.follows], repetition, session_number, spec)
+                target = case.follows or case.regenerates
+                previous = open_chats.pop((target, repetition), None) if target else None
+                if target and previous is None:
+                    earlier = _row_name(cases_by_id[target], repetition, session_number, spec)
                     problem = Problem(f"earlier row {earlier} has no finished answer.", f"Read the {earlier} row, then retry.")
                     record = _case_record(
                         case, spec, session=session_number, chat_id=None, candidates=None, user_id="", assistant_id="",
@@ -3033,20 +3156,22 @@ def _run_cases(
             )
         else:
             off_host_detail = "0 off-host"
-        requests_detail = (
-            f"{request_counts.on_host} requests to {browser_setup.hostname}; "
-            f"{off_host_detail}"
-        )
         log_problem = _write_requests_log(host, browser_setup, spec.out)
-        if settle_failure:
-            requests_detail += f"; {settle_failure}"
-        if log_problem:
-            requests_detail += f"; {log_problem.problem}"
+        if spec.images:
+            requests_detail = f"{request_counts.on_host} kept; {request_counts.off_host} refused"
+        else:
+            requests_detail = f"{request_counts.on_host} requests to {browser_setup.hostname}; {off_host_detail}"
+            if settle_failure:
+                requests_detail += f"; {settle_failure}"
+            if log_problem:
+                requests_detail += f"; {log_problem.problem}"
         requests_ok = not (settle_failure or request_counts.answered or request_counts.unresolved or log_problem)
         fix = log_problem.fix if log_problem else _turn_fix(spec)
         emit(StageResult("requests", requests_ok, requests_detail, "" if requests_ok else fix))
     record_problem: Problem | None = None
-    if spec.out is not None:
+    if spec.images:
+        emit(StageResult("record", True, "record was not kept", ""))
+    elif spec.out is not None:
         run_data: dict[str, object] = {
             "arguments": _arguments(spec),
             "origin": origin,
@@ -3110,7 +3235,7 @@ def run(
     code = 1
     try:
         if output is not None:
-            io.mkdir(output, mode=0o755, parents=True, exist_ok=True)
+            io.mkdir(output, mode=0o700 if spec.images else 0o755, parents=True, exist_ok=True)
             output_ready = True
         drivers: tuple[TurnDriver, ...]
         if spec.service and spec.model == LEGAL_PIPE_ID:
@@ -3207,6 +3332,9 @@ def run(
                 _write_requests_log(io, browser_setup, output)
                 try:
                     browser_setup.close()
+                except browserseat.SeatFailure as exc:
+                    code = 1
+                    print_stage(StageResult("browser", False, exc.problem.problem, exc.problem.fix))
                 except Exception as exc:  # noqa: BLE001 - teardown owns its traceback.
                     code = 1
                     print_stage(
@@ -3218,6 +3346,6 @@ def run(
                         )
                     )
         finally:
-            if output_ready and output is not None and hand_back is not None:
+            if not spec.images and output_ready and output is not None and hand_back is not None:
                 hand_back(io, output)
     return code

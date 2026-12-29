@@ -376,9 +376,9 @@ above 0.98 and page anchors at 1.00.
 
 The document's bytes live in the `discovery-50/` directory beside this page,
 one PDF per case, named by its id. The export omits the directory because it
-holds third parties' pages, so a public tree has this page and the case lines
-and id list, without the PDFs. The slice counts the documents and pages and
-reports unproven until a reader exists.
+holds third parties' pages, so a public tree has this page, the case lines, the
+page marks, and the id list, without the PDFs or the transcriptions. The slice
+counts the documents and pages and reports unproven until a reader exists.
 
 ## The collections and rights
 
@@ -509,14 +509,200 @@ born-digital page contributes neither scan word.
 `clean-print` requires a visible stamp on a born-digital page that carries text.
 An unstamped born-digital control carries `unstamped` and never `clean-print`.
 
+## The page marks
+
+`discovery-50.marks.jsonl` holds one line per document and a mark for every
+page of it, drafted from the page images and checked by a person. The page is
+the file's own, counted from 1. A line's keys, in this order:
+
+- `case_id` — the case it marks.
+- `file` — `sha256` and `pages`, the case's own.
+- `pages` — one object per page, in order:
+  - `page` — the number, from 1.
+  - `kinds` — the page-kind words that hold, sorted. The list may be empty.
+  - `numbers` — every stamped number on the page, sorted by text. Each has
+    `text`, the number as printed; `what`, `production-stamp` or
+    `release-stamp`; and `where`, the stamp-corner words for its place.
+  - `expected` — the answer a reader should give. `state` is `number`, `none`,
+    or `unreadable`, and `any_of` lists the numbers any of which is right.
+  - `drafted` — only on a page the person corrected: the drafted value of each
+    of `kinds`, `numbers`, and `expected` that changed.
+- `signed` — `by`, the checker's role id, and `on`, the ISO date.
+
+### What a number is
+
+- **The page is the only source.** A number is copied from what the page
+  prints, never from a catalogue or a load file, whose numbers can differ from
+  the page.
+- **As printed.** Every leading zero, letter, hyphen, and underscore is kept. A
+  gap is written as one space. Several numbers printed side by side are
+  several numbers.
+- **Read whole or left out.** A number is entered only when every character can
+  be read on that page. It is never completed from the pages around it. A stamp
+  partly covered or broken is entered only when every character of it is read
+  on that page, and one not settled at a glance is left out.
+- **Printed twice is one number**, with both places listed. Two printings that
+  differ in a character or a space are two numbers.
+- **An archive's release stamp is recorded and never expected.** The National
+  Archives' `NW 66000 DocId:32271919 Page 2` is a release stamp: it numbers a
+  public release, not a party's production.
+- **Not a number at all:** a confidentiality or source legend, a court's filing
+  header, a library's footer, a fax line or its page counter, the document's
+  own page, form, or file number, a received or date stamp, a number written by
+  hand, and a number in the page's own text. `discovery-047`'s privilege logs
+  list hundreds of production numbers, and none of them is that page's number.
+  A numbering machine's stamp from the office that wrote the document, as on
+  page 45 of `discovery-035`, is the document's own numbering and not a
+  production's.
+- **The place** is one of the five stamp-corner words, the nearest one as the
+  file shows the page. A number reading sideways along either side is
+  `stamp-margin-vertical`.
+
+### Which number is expected
+
+Where a page carries one production's number, that number is expected. Where it
+carries several, the latest production's is, decided from the set's files alone
+by three signs: its series runs on across documents, it is typed over the scan
+rather than part of it, or it sits at the page's outer edge.
+
+- `discovery-043` shows all three. `USACE0000323` is typed at the outer corner
+  over `0016000_001276`, and its series runs on from `discovery-040` through
+  `discovery-044`, so the `USACE` number is expected.
+- `discovery-003` prints three numbers on one line, and the files show none of
+  them later than the others, so any of the three is right.
+
+A page with no production number expects `none`. A page whose expected stamp is
+there and cannot be read whole expects `unreadable`. A second, older stamp that
+cannot be read is left out and changes nothing.
+
+### What each page kind means
+
+- `scan-text-layer`, `scan-no-text-layer` — an image covers the page, with or
+  without text of the document's own beneath it. A library's footer and a
+  court's filing header are laid over the page and are not the document's text.
+- `clean-print` — a born-digital page that carries a stamp. A born-digital page
+  with no stamp takes neither this word nor a scan word.
+- `fax` — the page shows a fax machine's transmission line, or is a
+  transmission report or a fax's cover sheet.
+- `rotated-page` — the page has to be turned to read its text, or its sheet
+  lies landscape. This is read from the page and never from the PDF's rotation
+  flag, which no page sets.
+- `table` — rows and columns of data, ruled or not: each row reads across as
+  one record, in two or more aligned columns over three or more rows. Ditto
+  marks count as cells. A contents list, a glossary, a roster, an address
+  block, a list of one item a line, and a plain list run in two columns are not
+  tables.
+- `handwriting` — any letter, word, or figure written by hand, a single one
+  and a signature among them. A drawn symbol, a bracket, an arrow, a strike,
+  or an underline alone is not.
+
+## The transcriptions
+
+`discovery-50.transcriptions.jsonl` holds the checked text of 48 pages, eight
+for each of six sample words. The export omits it, because its words are third
+parties' pages. A line's keys, in this order: `case_id`; `page`; `kind`, the
+sample word the page was drawn for; `text`; `drafted`, the drafted text, only
+where the person corrected it; and `signed`, as above.
+
+A page is admitted to a sample word by its own mark:
+
+| Sample word | The page's mark |
+|---|---|
+| `fax`, `rotated-page`, `table`, `handwriting` | holds that word |
+| `typed-scan` | holds a scan word and none of the four above |
+| `born-digital` | holds neither scan word |
+
+**The draw** is code's, under the seed 69. A page serves one word. The words are
+taken in order of fewest eligible pages. Within a word, each document that has
+an eligible page gives one a round, in an order the seed fixes, until eight are
+drawn, and a document gives a page free of the other three marks first. A drawn
+page that shows no legible word of its own, a stamp and a library's footer
+apart, is passed, and its place goes to the word's next page. The first page of
+`discovery-025`, a blank sheet with a stamp, is the one page passed.
+
+**The text** is what the page shows, word for word:
+
+- Everything legible is copied: the body, stamps, legends, headers, footers, fax
+  lines, and handwriting. Nothing is corrected, expanded, or explained.
+- The order is the reading order of the page, header first. Two columns are
+  read one after the other.
+- A line on the page is a line of text. A table's row is one line, each cell read
+  whole and the cells separated by one space. A word broken at a line's end stays
+  broken.
+- A word struck out that can still be read is copied in its place, and one
+  written in above the line is copied where it is inserted. A word blotted out
+  beyond reading, a blank to fill in, a leader, a ruled or dashed line, and a
+  redaction's empty box are left out.
+- Turned text is written as it reads upright. Margin text and stamps come after
+  the body. The order of those trailing items — stamps, legends, footers, and
+  seals — among themselves is not a correction, and a reading should not be
+  scored on it.
+- A word takes its best careful reading. A word nobody can read, one with a
+  character in doubt among them, is `[illegible]`, one for each such word. A
+  figure readers disagree on, or one not clear, is `[illegible]` unless it is
+  read clearly. Line 15 of `discovery-022`'s first page holds the token
+  attached to a figure's prefix, as the check approved.
+- A printed symbol is copied as printed. A raised digit or sign is written as
+  its superscript character, and a raised letter with no superscript form is
+  written on the line.
+- Spacing is not kept: one space between words, none at a line's ends, and no
+  tabs. Blank lines are left out.
+
+## The check
+
+The marks and transcriptions were drafted from the page images and checked in
+one workbook by the role `CSA-1`, returned whole on 2026-12-27 with every
+document and every drawn page checked, and imported that day. Both files'
+lines are signed `CSA-1` on 2026-12-27. A first pass read every page against
+the draft. Agents that never saw the drafts read 207 of the pages again blind,
+code compared the three readings, and every disagreement went to the person.
+An audit of 89 pages drawn at random found no misread number.
+
+A corrected page keeps its drafted value beside the checked one, and the counts
+below are taken from those lines. A page counts once for each field corrected.
+
+| Measure | Word | Count |
+|---|---|---:|
+| Pages | Checked | 975 |
+| Pages | Corrected | 34 |
+| Page field corrected | `kinds` | 13 |
+| Page field corrected | `numbers` | 22 |
+| Page field corrected | `expected` | 1 |
+| Transcriptions | Checked | 48 |
+| Transcriptions | Corrected | 14 |
+| Transcription corrected | `typed-scan` | 0 |
+| Transcription corrected | `fax` | 2 |
+| Transcription corrected | `rotated-page` | 2 |
+| Transcription corrected | `table` | 5 |
+| Transcription corrected | `handwriting` | 5 |
+| Transcription corrected | `born-digital` | 0 |
+
+## Where the pages and the case differ
+
+A case's shape words were read at acceptance. The marks are the checked reading
+of each page, and each case line stays as accepted. The table lists each
+document whose pages' kinds, taken together, differ from its case's page-kind
+words, and each whose numbers' places differ from its stamp-corner words. No
+document's `unstamped` word differs from whether its pages hold a number.
+
+| Case | Words | Pages alone | Case alone |
+|---|---|---|---|
+| `discovery-002` | Stamp corner | `stamp-top` | — |
+| `discovery-005` | Page kind | `handwriting` | — |
+| `discovery-013` | Stamp corner | `stamp-top` | `stamp-bottom-right` |
+| `discovery-016` | Page kind | — | `table` |
+| `discovery-033` | Page kind | — | `table` |
+| `discovery-038` | Page kind | — | `table` |
+
+The place words are the five corners alone, so a stamp at the middle of a top
+edge, as on the first page of `discovery-013`, is `stamp-top`.
+
 ## What the set lacks
 
 No document holds a parenthesised stamp format, so that format is absent from
 the vocabulary. The three `clean-print` documents are one-page born-digital
 native-file slipsheets bearing the producing agency's stamp as text. The Vault
-supplies two unstamped scans and no litigation stamp. The set has no TIFF files. The
-page marks, every page's Bates number or none and a checked transcription,
-remain to be supplied.
+supplies two unstamped scans and no litigation stamp. The set has no TIFF files.
 
 ## The pin and the rule
 
@@ -536,3 +722,10 @@ been superseded.
 `../slices/discovery-50/sample.ids` lists each case id in file order and changes
 only by append, with a superseding id appended after its predecessor. The
 loader counts every active case without a sign-off.
+
+`discovery-50.marks.jsonl` and `discovery-50.transcriptions.jsonl` change only
+by append, and a line is never edited. `tests/test_discovery_set.py` holds each
+file's first lines by SHA-256 prefix, a marks line for every active case and a
+mark for every page, no page expecting a release stamp, eight transcriptions to
+each sample word, and the two tables above, counted from the lines. The export
+keeps the marks and omits the transcriptions.

@@ -35,6 +35,8 @@ _ANNOUNCEMENTS_SYNC_SERVICE_TEMPLATE = "systemd/gideon-announcements-sync.servic
 _ANNOUNCEMENTS_SYNC_TIMER_TEMPLATE = "systemd/gideon-announcements-sync.timer.tmpl"
 _ATTENTION_COUNT_SERVICE_TEMPLATE = "systemd/gideon-attention-count.service.tmpl"
 _ATTENTION_COUNT_TIMER_TEMPLATE = "systemd/gideon-attention-count.timer.tmpl"
+_MATTERS_SWITCH_SERVICE_TEMPLATE = "systemd/gideon-matters-switch.service.tmpl"
+_MATTERS_SWITCH_TIMER_TEMPLATE = "systemd/gideon-matters-switch.timer.tmpl"
 
 RECONCILE_CALENDAR: Final = "*-*-* 03:00:00"
 BACKUP_CALENDAR: Final = "*-*-* 01:00:00"
@@ -52,6 +54,8 @@ VERIFY_ALL_CALENDAR: Final = "Sat *-01,04,07,10-8..14 04:00:00"
 # with Legal thinking off: 276 turns in 19 minutes against the 84 the width-4
 # projection estimated, moving its 01:55 end to about 00:50. The ten nights
 # of 2026-12-11 to 12-20 at width 4 ran 3 h 06 min to 3 h 27 min.
+# On 2026-12-20 planted-instructions ran 56 full turns at width 4 in 57 s,
+# adding about a minute to the measured night.
 # The 01:00 backup shares the disk and not the engine; at a 22:00 start,
 # those measured durations put the night's end at 01:06 to 01:27.
 NIGHTLY_CALENDAR: Final = "*-*-* 22:00:00"
@@ -84,6 +88,12 @@ ATTENTION_COUNT_CALENDAR: Final = "*-*-* *:*:00"
 # Exempt operational starting value: allow the Grafana read and file replacement
 # while ending a stalled run before the next firing.
 ATTENTION_COUNT_TIMEOUT_START_SECONDS: Final = 45
+# Exempt operational starting value: check each minute so a finished fill can switch promptly.
+MATTERS_SWITCH_CALENDAR: Final = "*-*-* *:*:00"
+# Exempt operational starting value: allow a full matters census until measured on the host.
+MATTERS_SWITCH_TIMEOUT_START_SECONDS: Final = 900
+# Exempt mechanics: allow a minute for systemd to stop a timed-out check and release its flock.
+MATTERS_LOCK_WAIT_SECONDS: Final = MATTERS_SWITCH_TIMEOUT_START_SECONDS + 60
 # The evaluation set's slices directory, copied across the render boundary and held equal by test.
 NIGHTLY_SET_SLICES: Final = Path("eval/sets/eval-v1/slices")
 # One undashed command runs the suites in order, so a stop's SIGTERM ends the unit.
@@ -94,11 +104,15 @@ NIGHTLY_SET_SLICES: Final = Path("eval/sets/eval-v1/slices")
 # slices, so a night that overruns still reads the Legal chat's stored answers.
 # guardrails-legal follows it and precedes the Research slices, so an overrun
 # cuts a Research suite before the guardrail families at the Legal door.
+# planted-instructions follows guardrails-legal so an overrun cuts a Research
+# suite first. It reads no generation, so it runs and the rules expect its row
+# even on a box with no live generation.
 NIGHTLY_SUITES: Final = (
     "general-smoke",
     "guardrails",
     "pipe-last-mile",
     "guardrails-legal",
+    "planted-instructions",
     "research-qa-lookup",
     "research-qa-unanswerable",
     "research-qa-section-attribution",
@@ -131,8 +145,10 @@ WEEKLY_TIMEOUT_START_SECONDS: Final = 57600
 # exempt: allow the drill's 04:00 start to wait for the 06:00 quiet-window close.
 DRILL_ENGINE_WAIT_SECONDS: Final = 7200
 # exempt: budget two hours for the restore and checks, two for the engine wait,
-# and one for starting the stores, putting back the indexes, and serving a turn.
-DRILL_TIMEOUT_START_SECONDS: Final = 18000
+# one for starting the stores, putting back the indexes, and serving a turn, and
+# four for the protected pass, which took 2.7 hours at its first reading, its
+# whole-snapshot fetch from the target most of that.
+DRILL_TIMEOUT_START_SECONDS: Final = 32400
 
 # Use the drill's hour in the quiet window. Skip missed firings so a restart
 # during office hours does not start a drill while the engine serves users.
@@ -557,4 +573,41 @@ class AttentionCountTimerArtifact(_SystemdArtifact):
     def _substitutions(self, inputs: RenderInputs) -> Mapping[str, str]:
         substitutions = dict(super()._substitutions(inputs))
         substitutions["calendar"] = _calendar_with_zone(ATTENTION_COUNT_CALENDAR, inputs)
+        return substitutions
+
+
+class MattersSwitchServiceArtifact(_SystemdArtifact):
+    """Switch a filled matters generation for the release embedding space."""
+
+    name = "gideon-matters-switch-service"
+    relative_path = "systemd/gideon-matters-switch.service"
+    template_paths = (_MATTERS_SWITCH_SERVICE_TEMPLATE,)
+
+    def applies(self, inputs: RenderInputs) -> bool:
+        return inputs.profile.embedding_space is not None
+
+    def _substitutions(self, inputs: RenderInputs) -> Mapping[str, str]:
+        from gideon.host.index import matters
+
+        substitutions = dict(super()._substitutions(inputs))
+        space = inputs.profile.embedding_space
+        assert space is not None
+        substitutions["generation"] = matters.generation_name(space.id)
+        substitutions["timeout_start_seconds"] = str(MATTERS_SWITCH_TIMEOUT_START_SECONDS)
+        return substitutions
+
+
+class MattersSwitchTimerArtifact(_SystemdArtifact):
+    """Check for a completed matters fill on the office clock."""
+
+    name = "gideon-matters-switch-timer"
+    relative_path = "systemd/gideon-matters-switch.timer"
+    template_paths = (_MATTERS_SWITCH_TIMER_TEMPLATE,)
+
+    def applies(self, inputs: RenderInputs) -> bool:
+        return inputs.profile.embedding_space is not None
+
+    def _substitutions(self, inputs: RenderInputs) -> Mapping[str, str]:
+        substitutions = dict(super()._substitutions(inputs))
+        substitutions["calendar"] = _calendar_with_zone(MATTERS_SWITCH_CALENDAR, inputs)
         return substitutions

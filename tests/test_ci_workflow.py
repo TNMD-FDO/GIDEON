@@ -1,21 +1,31 @@
-"""Check CI runner routing, labels, Docker context, concurrency, job limits, guards, gate flags, crash reporting, and the smoke step's skips."""
+"""Check CI triggers, hosted toolchain, runner routing, labels, Docker context, concurrency, job limits, guards, gate flags, crash reporting, and the smoke step's skips."""
 
 from __future__ import annotations
 
+import contextlib
 import copy
+import io
 import json
 import os
 import re
 import subprocess
 import tempfile
 import unittest
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import yaml  # type: ignore[import-untyped]
 
+from gideon.evaluation import command as evaluation_command
+from gideon.evaluation import evalset
+from gideon.host.courts import load_court_map
+from gideon.host.report import StageResult, print_stage
 from gideon.host.steps import runnerdaemon
 from gideon.host.steps.services import RUNNER_INSTANCES
+from tools.cistack import run as cistack_run
+from tools.exportboundary import absent_from_export
 
 WORKFLOW = Path(__file__).resolve().parent.parent / ".github/workflows/ci.yml"
 _CONTEXT_JOBS = {"mirror-images", "frontend-contract", "search-sentinel"}
@@ -37,6 +47,8 @@ _STEP_GUARD = re.compile(
 _PULL_REQUEST_GATE = "runner.environment == 'github-hosted' && github.event_name == 'pull_request'"
 _HOSTED_GATE = "runner.environment == 'github-hosted' && github.event_name != 'pull_request'"
 _BOX_GATE = "runner.environment == 'self-hosted'"
+# The hosted toolchain step's line prefix, the one constant a reader of a run's log searches for.
+TOOLCHAIN_PREFIX = "GIDEON toolchain: "
 _PRIVATE_LIMIT = 30
 _PUBLIC_LIMIT = 60
 _TIMEOUT = re.compile(
@@ -124,10 +136,18 @@ def _crash_report_findings(steps: list[dict[str, Any]], listing_indices: list[in
     return findings
 
 
-def workflow_findings(workflow: dict[str, Any]) -> list[str]:
+def workflow_findings(workflow: dict[str | bool, Any]) -> list[str]:
     """Name each workflow, runner, or step contract the parsed workflow violates."""
 
     findings: list[str] = []
+    # PyYAML reads the unquoted key 'on' as True.
+    events = workflow.get(True)
+    if (
+        not isinstance(events, dict)
+        or "pull_request" not in events
+        or events.get("push") != {"branches": ["main"]}
+    ):
+        findings.append("workflow: trigger")
     jobs = workflow["jobs"]
     checks = jobs["checks"]
     if "concurrency" in workflow:
@@ -212,6 +232,20 @@ def workflow_findings(workflow: dict[str, Any]) -> list[str]:
             findings.append("checks: public timeout")
 
     steps = checks["steps"]
+    setup = [i for i, step in enumerate(steps) if step.get("uses", "").startswith("actions/setup-python@")]
+    toolchain = [
+        i for i, step in enumerate(steps)
+        if step.get("name") == "Hosted toolchain" or TOOLCHAIN_PREFIX in step.get("run", "")
+    ]
+    report = steps[toolchain[0]] if len(toolchain) == 1 else {}
+    if (
+        len(setup) != 1
+        or toolchain != [setup[0] + 1]
+        or "uses" in report
+        or f'echo "{TOOLCHAIN_PREFIX}' not in str(report.get("run", ""))
+        or not re.fullmatch(_RUNNER_KIND + "'github-hosted'", str(report.get("if", "")).strip())
+    ):
+        findings.append("checks: hosted toolchain")
     hosted: dict[str | None, list[str]] = {"==": [], "!=": [], None: []}
     box: list[str] = []
     checkout_seen = False
@@ -257,12 +291,12 @@ def workflow_findings(workflow: dict[str, Any]) -> list[str]:
 
 class CiWorkflowTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.workflow: dict[str, Any] = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+        self.workflow: dict[str | bool, Any] = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
 
-    def seeded_findings(self, workflow: dict[str, Any]) -> list[str]:
+    def seeded_findings(self, workflow: dict[str | bool, Any]) -> list[str]:
         return workflow_findings(yaml.safe_load(yaml.safe_dump(workflow)))
 
-    def gate_step(self, workflow: dict[str, Any], condition: str) -> dict[str, Any]:
+    def gate_step(self, workflow: dict[str | bool, Any], condition: str) -> dict[str, Any]:
         steps = [
             step for step in workflow["jobs"]["checks"]["steps"]
             if step.get("if") == condition and "-m tools.gate" in step.get("run", "")
@@ -468,6 +502,40 @@ class CiWorkflowTests(unittest.TestCase):
                 self.assertNotIn(other, findings)
                 self.assertNotIn("checks: timeout", findings)
 
+    def test_seeded_push_trigger_requires_main_alone(self) -> None:
+        for case in ("second branch", "tags", "pull request"):
+            with self.subTest(case=case):
+                seed = copy.deepcopy(self.workflow)
+                events = seed[True]
+                if case == "second branch":
+                    events["push"]["branches"].append("example-branch")
+                elif case == "tags":
+                    events["push"]["tags"] = ["example-tag"]
+                else:
+                    del events["pull_request"]
+                self.assertEqual(self.seeded_findings(seed), ["workflow: trigger"])
+
+    def test_seeded_toolchain_requires_one_hosted_run(self) -> None:
+        for case in ("missing", "box", "action", "duplicate", "pull request", "prefix"):
+            with self.subTest(case=case):
+                seed = copy.deepcopy(self.workflow)
+                steps = seed["jobs"]["checks"]["steps"]
+                step = next(step for step in steps if step.get("name") == "Hosted toolchain")
+                if case == "missing":
+                    steps.remove(step)
+                elif case == "box":
+                    step["if"] = _BOX_GATE
+                elif case == "action":
+                    del step["run"]
+                    step["uses"] = "example/toolchain@test-ref"
+                elif case == "duplicate":
+                    steps.insert(steps.index(step), copy.deepcopy(step))
+                elif case == "pull request":
+                    step["if"] = _PULL_REQUEST_GATE
+                else:
+                    step["run"] = step["run"].replace(TOOLCHAIN_PREFIX, "Example: ")
+                self.assertEqual(self.seeded_findings(seed), ["checks: hosted toolchain"])
+
     def test_seeded_checks_step_requires_environment_guard(self) -> None:
         seed = copy.deepcopy(self.workflow)
         del seed["jobs"]["checks"]["steps"][0]["if"]
@@ -652,6 +720,63 @@ _SKEW_TRANSCRIPT = (
 )
 
 
+def _stage_rows(*stages: StageResult) -> str:
+    rows = io.StringIO()
+    with contextlib.redirect_stdout(rows):
+        for stage in stages:
+            print_stage(stage)
+    return rows.getvalue()
+
+
+def older_loader_findings(set_root: Path, court_ids: Iterable[str] | None = None) -> list[evalset.Finding]:
+    """Load *set_root* with a loader that predates the follow-up shape, as the installed v0.5.9 did."""
+
+    older = {key: spec for key, spec in evalset.SHAPE_REGISTRY.items() if key != ("judgments", evalset.FOLLOWUP_CATEGORY)}
+    if len(older) != len(evalset.SHAPE_REGISTRY) - 1:
+        raise AssertionError("expected the follow-up shape in the registry")
+    with patch.object(evalset, "SHAPE_REGISTRY", older):
+        return list(evalset.load_set(set_root, court_ids).findings)
+
+
+def shape_skew_transcript() -> str:
+    """Rebuild run 52078235001's refusal through the real loader and printers.
+
+    The installed v0.5.9 loaded the pushed set and refused every follow-up row as
+    an unknown suite/category shape. The rows here come from two follow-up rows in
+    a temporary set, so the exported tree, which omits the committed follow-ups,
+    rebuilds the same transcript.
+    """
+
+    with tempfile.TemporaryDirectory() as raw:
+        set_root = Path(raw) / evalset.SET_ROOT.name
+        (set_root / "judgments").mkdir(parents=True)
+        (set_root / "judgments" / "followups.jsonl").write_text(
+            "".join(
+                json.dumps({"id": f"followup-{number:03d}", "suite": "judgments", "category": evalset.FOLLOWUP_CATEGORY})
+                + "\n"
+                for number in (1, 2)
+            ),
+            encoding="utf-8",
+        )
+        findings = older_loader_findings(set_root)
+    rules = [finding.rule for finding in findings]
+    if rules != ["unknown suite/category shape"] * 2:
+        raise AssertionError(f"expected the shape refusal alone, found {rules}")
+    return (
+        _stage_rows(
+            StageResult("preconditions", True, "root, render inputs, and CI data root are available; engine lock taken", ""),
+            StageResult("sample-texts", True, "the sample's texts present", ""),
+        )
+        + "".join(finding.text() + "\n" for finding in findings)
+        + _stage_rows(
+            StageResult("load", False, "eval set refused", evaluation_command._LOAD_FIX),
+            StageResult(
+                "smoke", False, "eval run --slice smoke --stack ci --kind smoke exited 1", cistack_run._SMOKE_FAILED_FIX
+            ),
+        )
+    )
+
+
 def smoke_step() -> tuple[str, str]:
     """Return the push smoke's `Smoke on the sibling` shell line and script from the checked-in workflow."""
 
@@ -714,9 +839,54 @@ class SmokeStepTests(unittest.TestCase):
     def test_the_release_skew_refusal_reads_as_a_skip(self) -> None:
         self.assertEqual(self.run_step(_SKEW_TRANSCRIPT, 1), (0, "skipped=true\n"))
 
+    def test_the_shape_skew_refusal_reads_as_a_skip(self) -> None:
+        self.assertEqual(self.run_step(shape_skew_transcript(), 1), (0, "skipped=true\n"))
+
+    def test_the_committed_set_under_the_older_loader_is_the_shape_skew_alone(self) -> None:
+        """Run 52078235001's 53 findings: the committed set refused on its follow-up rows and nothing else."""
+
+        root = WORKFLOW.parents[2]
+        followups = evalset.SET_ROOT / "judgments" / "followups.jsonl"
+        if absent_from_export(followups, root):
+            self.skipTest("the export omits the committed follow-up cases")
+        court_map = load_court_map(root / "courts.yaml").court_map
+        assert court_map is not None
+        findings = older_loader_findings(root / evalset.SET_ROOT, court_map.courts)
+        self.assertEqual({finding.rule for finding in findings}, {"unknown suite/category shape"})
+        self.assertEqual({finding.file for finding in findings}, {"judgments/followups.jsonl"})
+        self.assertEqual(len(findings), 53)
+
+    def test_a_shape_refusal_beside_anything_else_stays_red(self) -> None:
+        """Every finding the unknown-shape rule and no stage refusing but load and the smoke's exit, else red."""
+
+        transcript = shape_skew_transcript()
+        rows = transcript.splitlines(keepends=True)
+        load_row = next(row for row in rows if row.startswith("load: refuse — "))
+        first_finding = next(row for row in rows if ": unknown suite/category shape Fix: " in row)
+        findings = [row for row in rows if ": unknown suite/category shape Fix: " in row]
+        other_rule = first_finding.replace("unknown suite/category shape", "history shape")
+        by_line = re.sub(r":id [^ ]+ line ", ":line ", first_finding)
+        for name, variant in (
+            ("another rule", transcript.replace(first_finding, first_finding + other_rule, 1)),
+            ("a finding located by line alone", transcript.replace(first_finding, by_line, 1)),
+            (
+                "another stage refusing",
+                transcript.replace("sample-texts: ok — the sample's texts present\n",
+                                   "sample-texts: refuse — a text absent Fix: Rebuild the sample, then retry.\n"),
+            ),
+            ("no load refusal", transcript.replace(load_row, "")),
+            ("no finding", transcript.replace("".join(findings), "")),
+            ("the set not loaded", transcript.replace("eval set refused", "eval set was not loaded")),
+        ):
+            with self.subTest(name):
+                self.assertNotEqual(variant, transcript)
+                self.assertEqual(self.run_step(variant, 1), (1, ""))
+
     def test_a_failed_transcript_or_output_write_stays_red(self) -> None:
         skipped = "preconditions: ok — lock held\nskipped: ok — engine busy; the sibling untouched\n"
-        for name, transcript, code in (("skew", _SKEW_TRANSCRIPT, 1), ("skip", skipped, 0)):
+        for name, transcript, code in (
+            ("skew", _SKEW_TRANSCRIPT, 1), ("shape", shape_skew_transcript(), 1), ("skip", skipped, 0),
+        ):
             with self.subTest(name, write="tee"):
                 self.assertEqual(self.run_step(transcript, code, tee_fails=True), (1, ""))
             with self.subTest(name, write="output"):
@@ -748,3 +918,4 @@ class SmokeStepTests(unittest.TestCase):
         self.assertEqual(self.run_step("smoke: ok — eval run exited 0\n", 0), (0, ""))
         self.assertEqual(self.run_step(skipped, 1), (1, ""))
         self.assertEqual(self.run_step(_SKEW_TRANSCRIPT, 0), (0, ""))
+        self.assertEqual(self.run_step(shape_skew_transcript(), 0), (0, ""))

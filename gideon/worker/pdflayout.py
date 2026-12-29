@@ -68,7 +68,7 @@ def _render(region: layoutwire.Region, lines: list[str]) -> str:
     )
 
 
-def _sections(openings: list[tuple[int, str, str]], end: int) -> tuple[Section, ...]:
+def heading_sections(openings: list[tuple[int, str, str]], end: int) -> tuple[Section, ...]:
     """Give a heading run to the body or table it introduces, then merge like neighbours."""
 
     starts: list[tuple[int, str, str]] = []
@@ -119,4 +119,4 @@ def build(
         spans.append(LaidPage(replace(page, char_start=start, char_end=offset), state))
 
     counts = tuple((f"layout_{state}", sum(item.state == state for item in spans)) for state in LAYOUT_STATES)
-    return "".join(parts), tuple(spans), _sections(openings, offset), (*counts, ("tables", tables), ("rows", rows))
+    return "".join(parts), tuple(spans), heading_sections(openings, offset), (*counts, ("tables", tables), ("rows", rows))

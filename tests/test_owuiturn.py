@@ -210,6 +210,63 @@ class ListedModelTests(unittest.TestCase):
 class ManagedTurnTests(unittest.TestCase):
     listed_model = owuiturn.ListedModel("fixture-model")
 
+    def test_regeneration_reuses_the_stored_question_and_appends_a_sibling(self) -> None:
+        question = {
+            "id": USER_ID, "parentId": None, "childrenIds": [ASSISTANT_ID],
+            "role": "user", "content": "Fictitious question.", "timestamp": 123,
+            "models": [self.listed_model.id],
+        }
+        answer = {"role": "assistant", "parentId": USER_ID, "content": "Fictitious answer."}
+        path = owuifeedbackshapes.chat_path(CHAT_ID)
+        words = "Fictitious revision."
+        for response, expected in (
+            (Response(200, None), None), (Response(200, words), Problem),
+            (Response(503, words), Problem), (OwuiTimeout("fixture timeout"), Timeout),
+        ):
+            messages = {USER_ID: question, ASSISTANT_ID: answer}
+            client = FakeClient({
+                ("GET", path): Response(200, {"chat": {"history": {"messages": messages}}}),
+                ("POST", owuiturn.COMPLETIONS_PATH): response,
+            })
+            result = owuiturn.managed_regeneration(
+                client, listed_model=self.listed_model, chat_id=CHAT_ID, user_id=USER_ID,
+                previous_assistant_id=ASSISTANT_ID, assistant_id="new", regeneration_prompt=words,
+            )
+            self.assertEqual(client.requests, [
+                ("GET", path, None),
+                ("POST", owuiturn.COMPLETIONS_PATH, {
+                    "model": self.listed_model.id, "stream": True, "chat_id": CHAT_ID,
+                    "id": "new", "parent_id": None, "regeneration_prompt": words,
+                    "user_message": question | {"childrenIds": [ASSISTANT_ID, "new"]},
+                    "messages": [
+                        {"role": "user", "content": question["content"]},
+                        {"role": "assistant", "content": answer["content"]},
+                    ],
+                }),
+            ])
+            self.assertEqual(question["childrenIds"], [ASSISTANT_ID])
+            if expected is None:
+                self.assertIsNone(result)
+            else:
+                self.assertIsInstance(result, expected)
+                self.assertNotIn(words, repr(result))
+                self.assertNotIn(question["content"], repr(result))
+
+    def test_bad_regeneration_record_refuses_before_post_without_text(self) -> None:
+        path = owuifeedbackshapes.chat_path(CHAT_ID)
+        for record in (None, {"role": "user", "content": "Fictitious private question."}):
+            client = FakeClient({
+                ("GET", path): Response(200, {"chat": {"history": {"messages": {USER_ID: record}}}}),
+            })
+            problem = owuiturn.managed_regeneration(
+                client, listed_model=self.listed_model, chat_id=CHAT_ID, user_id=USER_ID,
+                previous_assistant_id=ASSISTANT_ID, assistant_id="new", regeneration_prompt="Fictitious change.",
+            )
+            assert isinstance(problem, Problem)
+            self.assertEqual(problem.fix, owuiturn.logs_fix(owuiturn.PRODUCTION_RENDERED_DIR))
+            self.assertNotIn("Fictitious", repr(problem))
+            self.assertEqual(client.requests, [("GET", path, None)])
+
     def test_managed_turn_sends_the_exact_new_chat_body_and_requires_null(self) -> None:
         client = FakeClient({("POST", owuiturn.COMPLETIONS_PATH): Response(200, None)})
         prompt = "fixture prompt"

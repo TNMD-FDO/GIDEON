@@ -3,6 +3,7 @@
 import contextlib
 import io
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -23,6 +24,7 @@ from test_evaluation_sampling import (
     REPOSITORY,
     REVISION,
 )
+from test_evaluation_set import SENTINEL, _case
 from test_judge import PREMISE_CORRECTION_PROMPT
 from test_pool_coordinates import SIBLING, completed
 from test_research_door import turn_pool_fixture, turn_pool_reply
@@ -30,8 +32,10 @@ from test_turns_door import FakeHost
 
 import gideon
 from gideon.evaluation import (
+    evalset,
     keeping,
     kept_answers,
+    kepthome,
     pool_coordinates,
     record,
     span_grounding,
@@ -88,7 +92,7 @@ class KeepAnswers(unittest.TestCase):
                 collector, (row,), run_id=RUN_ID, slice_name=name, judge_prompt_id=prompt.id,
                 generation=turn_pool_reply()["generation"]["gen_id"], host=host, production_dir=RENDERED,
                 turns_dir=SIBLING, checkout=path.parent / "fixture-checkout",
-                retry_command=f"eval run --slice {name} --keep <file>",
+                retry_command=f"eval run --slice {name} --keep <file>", set_root=path.parent, set_digest="fictional",
             )
             kept = kept_answers.read(path)
         assert isinstance(outcome, keeping.KeepOutcome), outcome
@@ -169,7 +173,7 @@ class KeepAnswers(unittest.TestCase):
             outcome = keeping.write(
                 collector, rows, run_id=RUN_ID, slice_name=SLICE, judge_prompt_id=PROMPT_ID,
                 generation=generation, host=host, production_dir=RENDERED, turns_dir=SIBLING,
-                checkout=path.parent / "fixture-checkout", retry_command=RETRY,
+                checkout=path.parent / "fixture-checkout", retry_command=RETRY, set_root=path.parent, set_digest="fictional",
             )
             kept = kept_answers.read(path)
             data = path.read_bytes()
@@ -238,7 +242,8 @@ class KeepAnswers(unittest.TestCase):
 
     def test_import_boundary_excludes_the_eval_command(self) -> None:
         assert_import_boundary(self, keeping, {
-            "gideon", "gideon.evaluation", "gideon.evaluation.kept_answers", "gideon.evaluation.pool_coordinates",
+            "gideon", "gideon.evaluation", "gideon.evaluation.kept_answers", "gideon.evaluation.kepthome",
+            "gideon.evaluation.pool_coordinates",
             "gideon.evaluation.sampling", "gideon.evaluation.research_door", "gideon.evaluation.results",
             "gideon.evaluation.span_grounding",
             "gideon.host", "gideon.host.backupset", "gideon.host.report", "gideon.host.sysio",
@@ -358,7 +363,7 @@ class KeepFailures(unittest.TestCase):
                 collector, rows, run_id=RUN_ID, slice_name=SLICE, judge_prompt_id=PROMPT_ID,
                 generation=turn_pool_reply()["generation"]["gen_id"], host=self.host,
                 production_dir=RENDERED, turns_dir=SIBLING,
-                checkout=self.directory / "fixture-checkout", retry_command=RETRY,
+                checkout=self.directory / "fixture-checkout", retry_command=RETRY, set_root=self.directory, set_digest="fictional",
             )
         assert isinstance(refused, report.Problem)
         self.assertEqual(refused.problem, problem)
@@ -422,6 +427,117 @@ class KeepFailures(unittest.TestCase):
             with self.subTest(problem=problem), patch.object(self.host, "run", side_effect=replies) as run:
                 self.assert_refused((self.turn,), (self.row,), problem)
                 self.assertEqual(run.call_count, len(replies))
+
+    def write_home(self, *, digest: str | None = None) -> keeping.KeepOutcome | report.Problem:
+        checkout = self.directory / "fixture-checkout"
+        source = checkout / "eval-v99"
+        cases = source / "build-gates" / "fixture.jsonl"
+        cases.parent.mkdir(parents=True, exist_ok=True)
+        cases.write_text(_case("extraction-001") + "\n")
+        loaded = evalset.load_set(source).loaded
+        assert loaded is not None
+        home = kepthome.Home(self.directory / "state" / "private-home", os.getuid(), os.getgid())
+        self.assertIsNone(home.prepare(self.host, checkout))
+        run = home.run(RUN_ID)
+        assert isinstance(run, kepthome.Run)
+        self.run_paths = run
+        collector = keeping.Collector(home)
+        collector.collect(replace(self.turn, claim_texts={1: CLAIM}))
+        support = span_grounding.row_mapping(span_grounding.Reading((
+            span_grounding.ClaimOutcome(1, (1,), (self.passage.chunk_id,), span_grounding.SUPPORTED),
+        ), unread=0, citation_only=0))
+        facts = pool_coordinates.PassageFacts(
+            ("fictitious/source", "a" * 64, 0, len(self.passage.text)), sha256(self.passage.text.encode()).hexdigest(),
+            self.caption, (), None, "fictitious1", date(2099, 4, 3),
+        )
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with (
+            contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr),
+            patch.object(self.host, "run", side_effect=_pin_replies()),
+            patch.object(pool_coordinates, "read_passage_facts", return_value={self.passage.chunk_id: facts}),
+        ):
+            result = keeping.write(
+                collector, (replace(self.row, support=support),), run_id=RUN_ID, slice_name=SLICE, judge_prompt_id=PROMPT_ID,
+                generation=turn_pool_reply()["generation"]["gen_id"], host=self.host,
+                production_dir=RENDERED, turns_dir=SIBLING, checkout=checkout,
+                retry_command=f"eval run --slice {SLICE} --keep", set_root=source,
+                set_digest=loaded.digest if digest is None else digest,
+            )
+        self.assertEqual((stdout.getvalue(), stderr.getvalue()), ("", ""))
+        for sentinel in (*self.sentinels, SENTINEL, str(home.path), home.path.name):
+            self.assertNotIn(sentinel, repr((result, collector)))
+        return result
+
+    def test_home_holds_the_lock_through_publication_and_preserves_an_occupied_run(self) -> None:
+        publish = kept_answers.write
+
+        def write(
+            path: Path, header: kept_answers.KeptHeader, answers: list[kept_answers.KeptAnswer], *, staging_prefix: str,
+        ) -> kept_answers.KeptPin:
+            self.assertEqual(staging_prefix, kepthome.STAGING)
+            with self.run_paths.lock() as lock:
+                self.assertEqual(lock, kepthome.Lock.HELD)
+            return publish(path, header, answers, staging_prefix=staging_prefix)
+
+        with patch.object(kept_answers, "write", side_effect=write):
+            outcome = self.write_home()
+        assert isinstance(outcome, keeping.KeepOutcome), outcome
+        run = self.run_paths
+        saved = kept_answers.read(run.answers)
+        self.assertEqual(saved.pin, outcome.pin)
+        answer, = saved.answers
+        self.assertIsNotNone(answer.support)
+        self.assertIn(CLAIM, run.answers.read_text())
+        self.assertIn(self.reason, run.answers.read_text())
+        self.assertEqual(run.answers.stat().st_mode & 0o777, 0o600)
+        version = run.set_root()
+        assert isinstance(version, Path)
+        case = version / "build-gates" / "fixture.jsonl"
+        self.assertEqual(json.loads(case.read_text())["question"], SENTINEL)
+        before = {p: (p.stat(), p.read_bytes()) for p in (run.answers, case)}
+        occupied = self.write_home()
+        assert isinstance(occupied, report.Problem)
+        self.assertIn("occupied", occupied.problem)
+        self.assertEqual({p: (p.stat(), p.read_bytes()) for p in before}, before)
+
+    def test_a_replacement_during_lock_acquisition_survives_rollback(self) -> None:
+        def replace_run(run: kepthome.Run) -> contextlib.AbstractContextManager[report.Problem]:
+            run.directory.rename(self.directory / "original")
+            run.directory.mkdir(mode=0o700)
+            run.answers.write_text(self.reason)
+            return contextlib.nullcontext(report.Problem("unsafe run", "Check ownership."))
+
+        with patch.object(kepthome.Run, "lock", replace_run):
+            self.assertIsInstance(self.write_home(), report.Problem)
+        self.assertEqual(self.run_paths.answers.read_text(), self.reason)
+
+    def test_home_rolls_back_a_lock_refusal_copy_failure_digest_change_or_publication_failure(self) -> None:
+        private = "\n".join(self.sentinels)
+        error = kept_answers.KeptWriteError((kept_answers.Finding(0, "file", private),), private)
+        for lock in (kepthome.Lock.HELD, kepthome.Lock.GONE, report.Problem("unsafe run", "Check ownership.")):
+            with (
+                self.subTest(lock=lock),
+                patch.object(kepthome.Run, "lock", return_value=contextlib.nullcontext(lock)),
+                patch.object(kepthome.Run, "copy_set") as copy,
+            ):
+                self.assertIsInstance(self.write_home(), report.Problem)
+                copy.assert_not_called()
+                self.assertFalse(self.run_paths.directory.exists())
+        with patch.object(kepthome.Run, "copy_set", return_value=report.Problem("findings: 1", "Repair the set.")):
+            self.assertIsInstance(self.write_home(), report.Problem)
+            self.assertFalse(self.run_paths.directory.exists())
+        with patch.object(kept_answers, "write") as publish:
+            changed = self.write_home(digest="fictional changed digest")
+            assert isinstance(changed, report.Problem)
+            self.assertIn("digest", changed.problem)
+            self.assertNotIn("<file>", changed.fix)
+            self.assertFalse(self.run_paths.directory.exists())
+            publish.assert_not_called()
+        for failure in (error, OSError(private)):
+            with self.subTest(error=type(failure)), patch.object(kept_answers, "write", side_effect=failure) as publish:
+                self.assertIsInstance(self.write_home(), report.Problem)
+                publish.assert_called_once()
+                self.assertFalse(self.run_paths.directory.exists())
 
     def test_occupied_target_refuses_publication_and_prints_only_its_finding(self) -> None:
         existing = b"Fictitious contents before the write."

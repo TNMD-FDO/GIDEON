@@ -12,14 +12,20 @@ from test_turn_prompt import fictitious_instruction
 
 from gideon.extraction.contract import ExactObject, ObjectType
 from gideon.host.index.serving import StoreNames
+from gideon.turn import attachments
 from gideon.turn.carry import Thread, provenance_entry
+from gideon.turn.casenames import CASE_NAME_MAX_CASES, CASE_NAME_PATTERN_ID
 from gideon.turn.config import effective_config
 from gideon.turn.finalset import FinalHit, FinalSet, emptied_by_scope
 from gideon.turn.fusion import FusionResult, LegHit, PoolEntry
 from gideon.turn.generation import MATTERS_COLLECTION, TURN_COLLECTION, PinnedGeneration
 from gideon.turn.history import HistoryCounts
 from gideon.turn.notice import OverflowCounts
-from gideon.turn.objectleg import ObjectLegResult, SearchResult
+from gideon.turn.objectleg import (
+    CASE_NAME_MAX_CANDIDATES,
+    ObjectLegResult,
+    SearchResult,
+)
 from gideon.turn.objects import ObjectSearch, TurnObject
 from gideon.turn.plan import PlanFallback, QueryPlan
 from gideon.turn.prompt import (
@@ -32,6 +38,9 @@ from gideon.turn.prompt import (
 from gideon.turn.provenance import (
     AmendmentRun,
     CaseCiteOutcome,
+    CaseNameOccurrenceRecord,
+    CaseNameRow,
+    CaseNameRun,
     LegRun,
     MatterRun,
     RequestSpan,
@@ -63,6 +72,182 @@ class TurnProvenance(unittest.TestCase):
             {"floor": 0, "floor_dropped": 0, "best_under_floor": None}, "thin", (),
         )
         self.carry = provenance_entry(Thread("no_parent"), seated=0)
+        self.attachments = attachments.provenance_entry(attachments.Counts())
+
+    def _case_name_reply(
+        self, run: CaseNameRun, objects: tuple[TurnObject, ...], object_leg: ObjectLegResult,
+    ) -> dict[str, object]:
+        config = effective_config({"case_name_search": "on" if run.state != "off" else "off"}, reranker=False)
+        assert isinstance(config, dict)
+        generation = PinnedGeneration(
+            "fixture-generation", "fixture-caselaw", "fixture-space", self.lockfiles, FICTITIOUS_PIPELINE,
+            StoreNames("fixture-lexical", "fixture-dense"),
+        )
+        timings = TurnTimings(
+            record=0, extraction=0, plan=0, embedding=0, dense=(), controlling=None, lexical=(), objects=None,
+            fusion=0, rerank_passages=0, rerank_queue=0, rerank=0, passages=0, total=1,
+        )
+        reply = reply_body(
+            generation, FusionResult((), {}), self.final_set, config=config, legs={}, objects=objects,
+            object_leg=object_leg, stated_scope=None, retrieval_config_hash="fixture-config-hash", timings=timings,
+            plan_outcome=None, route=None, sub_queries=(), exemption=None, out_of_corpus_scope=False,
+            history_counts=HistoryCounts(0, 0), every_instance=False, carry=self.carry, attachments=self.attachments,
+            case_name_run=run,
+        )
+        provenance = reply["provenance"]
+        assert isinstance(provenance, dict)
+        return provenance
+
+    def test_name_rows_for_too_many_and_no_case_hold_their_own_offsets_and_counts(self) -> None:
+        too_many, no_case = "Velquill v. Dusklark", "Fernquartz v. Frostplume"
+        message = f"review {too_many} and {no_case}"
+        excess = CASE_NAME_MAX_CASES + 1
+        first = CaseNameOccurrenceRecord(message.index(too_many), message.index(too_many) + len(too_many))
+        second = CaseNameOccurrenceRecord(message.index(no_case), message.index(no_case) + len(no_case))
+        run = CaseNameRun(
+            state="ran", names_read=2, forms_sent=2, candidates_read=excess + 2, no_case=1, too_many=1,
+            candidates_span=RequestSpan(0, 0.25), record_span=RequestSpan(0.25, 0.5),
+            rows=(CaseNameRow((first,), "too_many", excess, excess), CaseNameRow((second,), "no_case", 2, 0)),
+        )
+        leg = ObjectLegResult({}, None, 3, 0, 0, {}, cap=0, past_cap=(), past_cap_legs=0)
+
+        reply = self._case_name_reply(run, (), leg)
+
+        self.assertEqual(reply["case_names"], {
+            "state": "ran", "names_read": 2, "forms_sent": 2, "candidates_read": excess + 2, "names_searched": 0,
+            "no_case": 1, "too_many": 1, "past_bound": 0, "scope_moved": False,
+            "rows": [
+                {"occurrences": [{"start": message.index(too_many), "end": message.index(too_many) + len(too_many),
+                                  "object_index": None}], "outcome": "too_many", "candidates": excess,
+                 "matched": excess, "form": None, "case_ids": []},
+                {"occurrences": [{"start": message.index(no_case), "end": message.index(no_case) + len(no_case),
+                                  "object_index": None}], "outcome": "no_case", "candidates": 2,
+                 "matched": 0, "form": None, "case_ids": []},
+            ],
+        })
+        self.assertEqual(reply["objects"], [])
+        self.assertEqual(reply["out_of_corpus_objects"], [])
+        for text in (too_many, no_case, message, *too_many.split(" v. "), *no_case.split(" v. ")):
+            self.assertNotIn(text, json.dumps(reply["case_names"]))
+            self.assertNotIn(text, repr(run))
+
+    def test_name_rows_retain_each_occurrence_and_sum_the_matched_searches(self) -> None:
+        name = "Velquill v. Dusklark"
+        case_ids = (101001, 101002)
+        for repetitions in (1, 2):
+            sentence = f"In {name} held."
+            message = " ".join([sentence] * repetitions)
+            starts = tuple(index * (len(sentence) + 1) + sentence.index(name) for index in range(repetitions))
+            occurrences = tuple(CaseNameOccurrenceRecord(start, start + len(name), index) for index, start in enumerate(starts))
+            objects = tuple(
+                TurnObject(index, ExactObject(
+                    "caption", start, start + len(name), message[start:start + len(name)], pattern_id=CASE_NAME_PATTERN_ID,
+                ), None, case_ids=case_ids)
+                for index, start in enumerate(starts)
+            )
+            run = CaseNameRun(
+                state="ran", names_read=1, forms_sent=2, candidates_read=len(case_ids), names_searched=1,
+                rows=(CaseNameRow(occurrences, "searched", len(case_ids), len(case_ids), "shorter", case_ids),),
+            )
+            for hits in ((_SELECTED, replace(_CUT, rank=2)), ()):
+                with self.subTest(repetitions=repetitions, hits=len(hits)):
+                    results = tuple(
+                        SearchResult(ObjectSearch("matched", "cluster_id", "term", (str(case_id),)), found)
+                        for case_id, found in zip(case_ids, (hits, ()), strict=True)
+                    )
+                    owners = dict.fromkeys(range(repetitions), 0)
+                    leg = ObjectLegResult(
+                        dict.fromkeys(owners, results), None, 3, len(hits), len(results), owners,
+                        cap=1, past_cap=(), past_cap_legs=0,
+                    )
+                    reply = self._case_name_reply(run, objects, leg)
+                    detail = reply["case_names"]
+                    assert isinstance(detail, dict)
+                    self.assertEqual(detail["names_searched"], 1)
+                    self.assertEqual(detail["rows"], [{
+                        "occurrences": [
+                            {"start": start, "end": start + len(name), "object_index": index}
+                            for index, start in enumerate(starts)
+                        ],
+                        "outcome": "searched", "candidates": len(case_ids), "matched": len(case_ids),
+                        "form": "shorter", "case_ids": list(case_ids),
+                    }])
+                    entries = reply["objects"]
+                    assert isinstance(entries, list)
+                    self.assertEqual([entry["hits"] for entry in entries], [{"matched": len(hits)}] * repetitions)
+                    self.assertEqual([entry["fields"] for entry in entries], [["cluster_id"] * len(case_ids)] * repetitions)
+                    self.assertEqual([entry["out_of_corpus"] for entry in entries], [not hits] * repetitions)
+                    self.assertEqual(reply["out_of_corpus_objects"], [] if hits else [
+                        {"index": index, "type": "caption", "resolved": "unresolved", "citing_hits": 0}
+                        for index in range(repetitions)
+                    ])
+                    for text in (name, *name.split(" v. ")):
+                        self.assertNotIn(text, json.dumps(detail))
+                        self.assertNotIn(text, repr(run))
+
+    def test_name_row_past_cap_retains_its_cases_and_agrees_with_the_object(self) -> None:
+        config = effective_config(reranker=False)
+        assert isinstance(config, dict)
+        cap = config["exact_object_cap"]
+        dockets = tuple(f"Fictitious docket {index}" for index in range(cap))
+        name = "Velquill v. Dusklark"
+        case_ids = (101001, 101002, 101003)
+        message = "; ".join((*dockets, name))
+        earlier = tuple(
+            TurnObject(index, ExactObject("docket", message.index(docket), message.index(docket) + len(docket), docket), None)
+            for index, docket in enumerate(dockets)
+        )
+        start = message.index(name)
+        occurrence = CaseNameOccurrenceRecord(start, start + len(name), cap)
+        matched = TurnObject(cap, ExactObject("caption", start, start + len(name), name, pattern_id=CASE_NAME_PATTERN_ID),
+                             None, case_ids=case_ids)
+        by_object: dict[int, tuple[SearchResult, ...]] = {
+            index: (SearchResult(ObjectSearch("matched", "caption", "phrase", (docket,)), (_SELECTED,)),)
+            for index, docket in enumerate(dockets)
+        }
+        leg = ObjectLegResult(by_object, None, 3, cap, cap, {index: index for index in by_object},
+                              cap=cap, past_cap=(cap,), past_cap_legs=1)
+        run = CaseNameRun(state="ran", names_read=1, forms_sent=1, candidates_read=len(case_ids), names_searched=1,
+                          rows=(CaseNameRow((occurrence,), "searched", len(case_ids), len(case_ids), case_ids=case_ids),))
+
+        reply = self._case_name_reply(run, (*earlier, matched), leg)
+
+        detail, entries = reply["case_names"], reply["objects"]
+        assert isinstance(detail, dict) and isinstance(entries, list)
+        self.assertEqual(detail["names_searched"], 0)
+        self.assertEqual(detail["rows"], [{
+            "occurrences": [{"start": start, "end": start + len(name), "object_index": cap}],
+            "outcome": "past_cap", "candidates": len(case_ids), "matched": len(case_ids),
+            "form": None, "case_ids": list(case_ids),
+        }])
+        self.assertEqual(entries[-1]["index"], cap)
+        self.assertEqual((entries[-1]["searched"], entries[-1]["hits"], entries[-1]["out_of_corpus"]), (False, {}, False))
+        self.assertEqual(reply["out_of_corpus_objects"], [])
+        self.assertEqual(run.rows[0].outcome, "searched")
+
+    def test_none_read_and_scope_moved_and_bound_outcomes_have_no_objects(self) -> None:
+        empty = ObjectLegResult({}, None, 3, 0, 0, {}, cap=0, past_cap=(), past_cap_legs=0)
+        none = self._case_name_reply(CaseNameRun(state="none_read"), (), empty)["case_names"]
+        self.assertEqual(none, {"state": "none_read", "names_read": 0, "forms_sent": 0, "candidates_read": 0,
+                                "names_searched": 0, "no_case": 0, "too_many": 0, "past_bound": 0,
+                                "scope_moved": False, "rows": []})
+        capped_name, moved_name = "Velquill v. Dusklark", "Fernquartz v. Frostplume"
+        message = f"review {capped_name}; about {moved_name}"
+        bound = CASE_NAME_MAX_CANDIDATES + 1
+        rows = (
+            CaseNameRow((CaseNameOccurrenceRecord(message.index(capped_name), message.index(capped_name) + len(capped_name)),),
+                        "past_bound", bound, 0),
+            CaseNameRow((CaseNameOccurrenceRecord(message.index(moved_name), len(message)),), "scope_moved", 1, 1),
+        )
+        run = CaseNameRun(state="ran", names_read=2, forms_sent=2, candidates_read=1, past_bound=1,
+                          scope_moved=True, rows=rows)
+        reply = self._case_name_reply(run, (), empty)
+        detail = reply["case_names"]
+        assert isinstance(detail, dict)
+        self.assertEqual((detail["past_bound"], detail["scope_moved"], detail["names_searched"]), (1, True, 0))
+        self.assertEqual([row["outcome"] for row in detail["rows"]], ["past_bound", "scope_moved"])
+        self.assertEqual(reply["objects"], [])
+        self.assertEqual(reply["out_of_corpus_objects"], [])
 
     def test_repeated_references_share_final_seats_and_each_affected_occurrence_is_named_in_the_prompt(self) -> None:
         config = effective_config({"exact_object_cap": 2, "final_reserved_exact_object": 1}, reranker=False)
@@ -86,7 +271,7 @@ class TurnProvenance(unittest.TestCase):
             config=config, collection="fixture-caselaw", legs={}, fusion=FusionResult((), {}),
             objects=objects, object_leg=object_leg, stated_scope=None, final_set=final_set,
             plan_outcome=None, route=None, sub_queries=(), exemption=None, out_of_corpus_scope=False,
-            history_counts=HistoryCounts(0, 0), every_instance=False, carry=self.carry,
+            history_counts=HistoryCounts(0, 0), every_instance=False, carry=self.carry, attachments=self.attachments,
         )
 
         entries, final_detail = reply["objects"], reply["final_set"]
@@ -182,6 +367,7 @@ class TurnProvenance(unittest.TestCase):
                     objects=objects, object_leg=object_leg, stated_scope=scope, final_set=self.final_set,
                     plan_outcome=None, route=None, sub_queries=(), exemption=None, out_of_corpus_scope=False,
                     history_counts=HistoryCounts(0, 0), every_instance=False, case_cite_outcomes=outcomes, carry=self.carry,
+                    attachments=self.attachments,
                 )
                 self.assertEqual(out_of_corpus_case_cites(objects, object_leg, scope), objects[1:4])
                 searched = self.court_file.searched_corpus(self.lockfiles, scope)
@@ -328,7 +514,8 @@ class TurnProvenance(unittest.TestCase):
             objects=(), object_leg=ObjectLegResult({}, None, 3, 0, 0, {}, cap=0, past_cap=(), past_cap_legs=0),
             stated_scope=None, final_set=self.final_set, plan_outcome=None, route=None, sub_queries=(),
             exemption=None, out_of_corpus_scope=False, history_counts=HistoryCounts(0, 0), every_instance=False,
-            carry=self.carry, floor_collections={TURN_COLLECTION, MATTERS_COLLECTION}, granted={kb}, matter_run=run,
+            carry=self.carry,
+            attachments=self.attachments, floor_collections={TURN_COLLECTION, MATTERS_COLLECTION}, granted={kb}, matter_run=run,
         )
         self.assertEqual(provenance["filters"], {
             "floor": {"collections": sorted([TURN_COLLECTION, MATTERS_COLLECTION]), "kb_ids": [kb]},
@@ -360,21 +547,25 @@ class TurnProvenance(unittest.TestCase):
         selected = replace(
             self.final_set.hits[0], number=2, chunk_id=shared.chunk_id, pool_rank=2, rank=2, authority_tier="matter",
         )
-        final = replace(self.final_set, hits=(*self.final_set.hits, selected))
+        carried = replace(selected, number=3, chunk_id=other.chunk_id, pool_rank=other.pool_rank, rank=other.rank, seat="carried")
+        final = replace(self.final_set, hits=(*self.final_set.hits, selected, carried), carried_count=1)
         timings = TurnTimings(
             record=0, extraction=0, plan=0, embedding=0, dense=(), controlling=None, lexical=(), objects=None,
-            fusion=0, rerank_passages=0, rerank_queue=0, rerank=0, passages=0, total=1, matters=0.375,
+            fusion=0, rerank_passages=0, rerank_queue=0, rerank=0, passages=0, total=1, matters=0.375, attachments=0.125,
         )
+        entry = attachments.provenance_entry(attachments.Counts(named=4, searched=2, preparing=1, unconfirmed=1))
         reply = reply_body(
             generation, fusion, final, config=config, legs={"dense": LegRun("qdrant", config["leg_limit"], 1)},
             objects=(), stated_scope=None,
             object_leg=ObjectLegResult({}, None, 3, 0, 0, {}, cap=0, past_cap=(), past_cap_legs=0),
             retrieval_config_hash="fixture-hash", timings=timings, plan_outcome=None, route=None, sub_queries=(),
             exemption=None, out_of_corpus_scope=False, history_counts=HistoryCounts(0, 0), every_instance=False,
-            carry=self.carry, floor_collections=(MATTERS_COLLECTION, TURN_COLLECTION), granted=(second, first), matter_run=run,
+            carry=self.carry,
+            attachments=entry, floor_collections=(MATTERS_COLLECTION, TURN_COLLECTION), granted=(second, first), matter_run=run,
         )
         provenance = reply["provenance"]
         assert isinstance(provenance, dict)
+        self.assertEqual(provenance["attachments"], entry)
         self.assertEqual(provenance["filters"]["floor"], {
             "collections": [TURN_COLLECTION, MATTERS_COLLECTION], "kb_ids": [first, second],
         })
@@ -388,6 +579,7 @@ class TurnProvenance(unittest.TestCase):
         self.assertEqual(set(provenance["legs"]), {"dense", "objects"})
         self.assertEqual(provenance["final_set"]["reserved_matter"], config["final_reserved_matter"])
         self.assertEqual(reply["timings_ms"], {**replace(timings, matters=None).to_milliseconds(), "matters": 375.0})
+        self.assertEqual(timings.to_milliseconds()["attachments"], 125.0)
 
     def test_reply_serializes_history_counts_timing_and_every_instance(self) -> None:
         config = effective_config(reranker=False)
@@ -417,9 +609,12 @@ class TurnProvenance(unittest.TestCase):
                     retrieval_config_hash="fixture-config-hash", timings=stages, plan_outcome=None, route=None,
                     sub_queries=(), exemption=None, out_of_corpus_scope=False, history_counts=counts,
                     every_instance=every_instance, later_copies=later_copies, carry=self.carry,
+                    attachments=self.attachments,
                 )
                 provenance, timing_ms = reply["provenance"], reply["timings_ms"]
                 assert isinstance(provenance, dict) and isinstance(timing_ms, dict)
+                self.assertEqual(provenance["attachments"], self.attachments)
+                self.assertEqual(timing_ms["attachments"], 0.0)
                 self.assertEqual(provenance["history"], {"entries": 2, "assistant_entries": 1, "citations_removed": removed})
                 self.assertEqual(timing_ms["history"], milliseconds)
                 self.assertEqual(provenance["filters"]["floor"], {"collections": [generation.collection], "kb_ids": []})
@@ -439,6 +634,10 @@ class TurnProvenance(unittest.TestCase):
                     "controlling_returned": 0, "later_copies_substituted": 0, "candidates_read": 0,
                     "amendment_candidates": 0, "amendment_seated": 0, "amendment_under_floor": 0,
                     "amendment_repeats": 0, "appended": 0,
+                })
+                self.assertEqual(provenance["case_names"], {
+                    "state": "off", "names_read": 0, "forms_sent": 0, "candidates_read": 0, "names_searched": 0,
+                    "no_case": 0, "too_many": 0, "past_bound": 0, "scope_moved": False, "rows": [],
                 })
                 self.assertEqual(timing_ms["amendment_search"], 0.0)
 
@@ -466,7 +665,7 @@ class TurnProvenance(unittest.TestCase):
             object_leg=ObjectLegResult({}, None, 3, 0, 0, {}, cap=0, past_cap=(), past_cap_legs=0),
             retrieval_config_hash="fixture-config-hash", timings=timings, plan_outcome=None, route=None,
             sub_queries=(), exemption=None, out_of_corpus_scope=False, history_counts=HistoryCounts(0, 0),
-            every_instance=False, amendment_run=run, carry=self.carry,
+            every_instance=False, amendment_run=run, carry=self.carry, attachments=self.attachments,
         )
         self.assertEqual(reply["pool"], [own.to_wire(), appended.to_wire()])
         self.assertEqual(reply["final_set"], [item.to_wire() for item in final_set.hits])
@@ -505,6 +704,7 @@ class TurnProvenance(unittest.TestCase):
                     objects=(), object_leg=object_leg, stated_scope=stated_scope, final_set=final_set,
                     plan_outcome=None, route=None, sub_queries=(), exemption=None, out_of_corpus_scope=rule_applied,
                     history_counts=HistoryCounts(0, 0), every_instance=False, carry=self.carry,
+                    attachments=self.attachments,
                 )
                 filters, support, final_detail = reply["filters"], reply["support"], reply["final_set"]
                 assert isinstance(filters, dict) and isinstance(support, dict) and isinstance(final_detail, dict)
@@ -537,6 +737,8 @@ class TurnProvenance(unittest.TestCase):
         self.assertIs(provenance["support"]["out_of_corpus_scope"], False)
         self.assertEqual(reply["final_set"], [hit.to_wire() for hit in self.final_set.hits])
         self.assertNotIn("carry", provenance)
+        self.assertNotIn("attachments", provenance)
+        self.assertNotIn("case_names", provenance)
 
     def test_servable_spans_change_only_retrieval_and_count_overlap_once(self) -> None:
         stages = TurnTimings(
@@ -547,11 +749,13 @@ class TurnProvenance(unittest.TestCase):
         )
         expected = {
             "record": 500, "extraction": 250, "history": 125, "plan": 1000, "embedding": 1500,
-            "dense": 2000, "controlling": 1000, "lexical": 2000, "objects": 1000, "later_copies": 0, "carry": 0, "fusion": 250,
+            "dense": 2000, "controlling": 1000, "lexical": 2000, "objects": 1000, "later_copies": 0, "carry": 0,
+            "attachments": 0, "fusion": 250,
             "rerank_passages": 500, "rerank_queue": 125, "rerank": 750, "passages": 250, "total": 12000,
             "amendment_search": 0, "retrieval": 5250,  # [0, 4] and [5, 6] plus fusion
         }
         self.assertEqual(stages.to_milliseconds(), expected)
+        self.assertEqual(replace(stages, attachments=0.625).to_milliseconds(), {**expected, "attachments": 625})
         guarded = replace(stages, servable=(RequestSpan(3, 7), RequestSpan(6, 8)))
         self.assertEqual(guarded.to_milliseconds(), {**expected, "retrieval": 8250})  # [0, 8] plus fusion
         self.assertEqual(replace(stages, amendment_search=0.75).to_milliseconds(), {**expected, "amendment_search": 750})
@@ -609,7 +813,7 @@ class TurnProvenance(unittest.TestCase):
             generation, fusion, final_set, config=config, legs={}, objects=(), object_leg=object_leg,
             stated_scope=None, retrieval_config_hash="fixture-hash", timings=timings, plan_outcome=None, route=None,
             sub_queries=(), exemption=None, out_of_corpus_scope=False, history_counts=HistoryCounts(0, 0),
-            every_instance=False, carry=entry,
+            every_instance=False, carry=entry, attachments=self.attachments,
         )
         self.assertEqual(reply["pool"], [pool.to_wire(), tail.to_wire()])
         self.assertEqual(reply["final_set"], [own.to_wire(), carried.to_wire()])

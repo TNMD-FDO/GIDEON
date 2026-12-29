@@ -10,8 +10,7 @@ from typing import Final, TextIO, TypedDict
 
 from gideon.evaluation import kept_answers, panel_claims, panel_record, span_grounding
 from gideon.evaluation.evalset import RESEARCH_QA_ID_PATTERN
-from gideon.host import report
-from gideon.host.report import Problem
+from gideon.host.report import Problem, command
 from gideon.host.sysio import Host, PathLike
 from tools import kits
 from tools.panel import (
@@ -66,19 +65,20 @@ class _Item:
         return hash_json({"claim": self.claim_text, "passages": self.passages})
 
 
-def _keep_fix() -> str:
-    return f"Run {report.command(f'eval run --slice {_packet.SLICE} --keep <file>')} from this release, then retry."
+def _keep_fix(home: bool) -> str:
+    keep = command(f"eval run --slice {_packet.SLICE} --keep" if home else f"eval run --slice {_packet.SLICE} --keep <file>")
+    return f"Run {keep} from this release, then retry."
 
 
-def _support_prompt(answers: Sequence[kept_answers.KeptAnswer]) -> str:
+def _support_prompt(answers: Sequence[kept_answers.KeptAnswer], *, home: bool) -> str:
     prompts = {answer.support.prompt for answer in answers if answer.support is not None}
     if not prompts:
-        raise kits.DraftError("kept", "kept file has no span-grounding support readings", _keep_fix())
+        raise kits.DraftError("kept", "kept file has no span-grounding support readings", _keep_fix(home))
     if len(prompts) != 1:
-        raise kits.DraftError("kept", f"kept file has {len(prompts)} support prompts", _keep_fix())
+        raise kits.DraftError("kept", f"kept file has {len(prompts)} support prompts", _keep_fix(home))
     prompt, = prompts
     if prompt not in _VERDICT_WORDING:
-        raise kits.DraftError("kept", "support prompt has no packet verdict wording", _keep_fix())
+        raise kits.DraftError("kept", "support prompt has no packet verdict wording", _keep_fix(home))
     return prompt
 
 
@@ -213,9 +213,9 @@ def _render_page(items: Sequence[_Item], *, prompt: str, reader: str, rehearsal:
 
 
 def _write(
-    out: Path, header: kept_answers.KeptHeader, run: panel_claims.RunSupport, draw: _Draw,
-    options: Namespace, *, prompt: str, pin: kept_answers.KeptPin, unkept: int, publish: Callable[[Path, bytes, bytes], None],
-) -> str:
+    header: kept_answers.KeptHeader, run: panel_claims.RunSupport, draw: _Draw,
+    options: Namespace, *, prompt: str, pin: kept_answers.KeptPin, unkept: int, publish: Callable[[str, bytes, bytes], None],
+) -> None:
     items = [_item(ordinal, pick) for ordinal, pick in enumerate(draw.picks, 1)]
     manifest: dict[str, object] = {
         CLAIMS_FORMAT_FIELD: CLAIMS_FORMAT,
@@ -240,23 +240,17 @@ def _write(
         page = _render_page(items, prompt=prompt, reader=options.reader, rehearsal=options.rehearsal, digest=digest)
     except (OSError, KeyError, ValueError) as error:
         raise kits.DraftError("write", "claims template could not be rendered", "Restore the kit's claims template, then retry.") from error
-    try:
-        publish(out, page, _packet.manifest_bytes(manifest, CLAIMS_MANIFEST_KEYS))
-    except OSError as error:
-        raise kits.DraftError(
-            "write", "packet files could not be published", "Choose a writable, empty output directory outside the checkout.",
-        ) from error
-    return digest
+    publish(digest, page, _packet.manifest_bytes(manifest, CLAIMS_MANIFEST_KEYS))
 
 
 def build(
-    host: Host, production_dir: PathLike, kept_path: Path, out: Path, options: Namespace, stdout: TextIO,
-    *, publish: Callable[[Path, bytes, bytes], None],
+    host: Host, production_dir: PathLike, header: kept_answers.KeptHeader,
+    answers: Sequence[kept_answers.KeptAnswer], pin: kept_answers.KeptPin, options: Namespace, stdout: TextIO,
+    *, publish: Callable[[str, bytes, bytes], None],
 ) -> None:
     """Build one claims packet after the panel command's shared preparation."""
 
-    header, answers, pin = _packet.read_kept(kept_path, options.run, run_fix=_packet.RUN_FIX)
-    prompt = _support_prompt(answers)
+    prompt = _support_prompt(answers, home=options.home)
     print(f"kept: ok → {len(answers)} answers", file=stdout)
     kept = {(answer.case_id, answer.repeat): answer for answer in answers}
     run, unkept = _hold_record(host, production_dir, header, kept, pin, rehearsal=options.rehearsal)
@@ -264,5 +258,4 @@ def build(
     print(f"record: ok → {len(answers)} support readings match, {pin_status}, unkept eligible claims {unkept}", file=stdout)
     draw = _draw(kept, run.rows, seed=options.seed, random_count=options.random, enriched_count=options.enriched)
     print(f"draw: ok → {draw.detail}", file=stdout)
-    digest = _write(out, header, run, draw, options, prompt=prompt, pin=pin, unkept=unkept, publish=publish)
-    print(f"write: ok → packet.html and manifest.json, {digest}", file=stdout)
+    _write(header, run, draw, options, prompt=prompt, pin=pin, unkept=unkept, publish=publish)

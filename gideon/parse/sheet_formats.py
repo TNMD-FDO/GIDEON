@@ -9,7 +9,7 @@ from enum import Enum
 from typing import Final
 
 # exempt: identity of the spreadsheet number-format rule.
-NUMBER_FORMAT_RULE: Final = 1
+NUMBER_FORMAT_RULE: Final = 2
 # exempt: Office's maximum number of characters in a format code.
 _MAX_CODE: Final = 255
 # exempt: section roles and the decimal shifts defined by the format grammar.
@@ -248,7 +248,7 @@ def _layout(section: Section, rounded: Decimal) -> str | None:
 
 
 def render(compiled: CompiledFormat, value: Decimal) -> str | None:
-    """Select by the stored sign, then scale and round the magnitude."""
+    """Select by the stored sign, then scale and round the magnitude. One section adds a minus unless every shown digit is zero."""
     if not isinstance(compiled, tuple) or not compiled or not isinstance(value, Decimal) or not value.is_finite():
         return None
     negative = value < 0
@@ -274,6 +274,6 @@ def render(compiled: CompiledFormat, value: Decimal) -> str | None:
     if not rounded.is_finite():
         return None
     text = _layout(section, rounded)
-    if text and negative and len(compiled) == 1:
+    if text and negative and len(compiled) == 1 and (rounded or (not section.integer and not section.places)):
         return "-" + text
     return text

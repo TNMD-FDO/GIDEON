@@ -16,13 +16,14 @@ from unittest.mock import patch
 import test_worker_caselaw
 import test_worker_staging
 
-from gideon.worker import agreement, fetch, settings, staging
+from gideon.worker import agreement, citations, fetch, settings, staging
 from gideon.worker.pipeline import PIPELINE_VERSION
 
 
 class FakeEdges:
     def __init__(self) -> None:
         self.resolved: dict[int, set[int]] = {10: {200}, 11: set()}
+        self.picked: set[tuple[int, int]] = set()
         self.unresolved: dict[int, set[str]] = {11: {"1 Fiction 2"}}
         self.closed = 0
         self.reads: list[tuple[str, str, datetime.date, str, str]] = []
@@ -30,6 +31,10 @@ class FakeEdges:
     def ready_edges(self, source: str, snapshot_date: datetime.date, court: str, pipeline: str) -> dict[int, set[int]]:
         self.reads.append(("ready", source, snapshot_date, court, pipeline))
         return self.resolved
+
+    def picked_edges(self, source: str, snapshot_date: datetime.date, court: str, pipeline: str) -> set[tuple[int, int]]:
+        self.reads.append(("picked", source, snapshot_date, court, pipeline))
+        return self.picked
 
     def unresolved_cites(self, source: str, snapshot_date: datetime.date, court: str, pipeline: str) -> dict[int, set[str]]:
         self.reads.append(("unresolved", source, snapshot_date, court, pipeline))
@@ -117,8 +122,8 @@ class WorkerAgreement(unittest.TestCase):
 
     def stage_map(self, *, input: dict[str, str] | None = None) -> agreement.MapRecord:
         progress = self.progress()
-        opinions = agreement._load_opinions(self.fixture.whole, self.staged, progress)
-        return agreement._stage_map(
+        opinions = agreement.load_opinions(self.fixture.whole, self.staged, progress)
+        return agreement.stage_map(
             self.fixture.dump, self.fixture.whole, self.staged,
             self.input if input is None else input, opinions, progress,
             clock=lambda: self.fixture.instant,
@@ -172,14 +177,14 @@ class WorkerAgreement(unittest.TestCase):
         self.assertEqual(edges.reads, [
             (kind, self.staged.source, datetime.date.fromisoformat(self.fixture.snapshot[-10:]),
              self.fixture.courts[0], other.version)
-            for kind in ("ready", "unresolved")
+            for kind in ("ready", "picked", "unresolved")
         ])
 
     def test_opinions_index_and_map_files_keep_selected_input_bytes(self) -> None:
         progress = self.progress()
-        opinions = agreement._load_opinions(self.fixture.whole, self.staged, progress)
+        opinions = agreement.load_opinions(self.fixture.whole, self.staged, progress)
         self.assertEqual(opinions, {10: (0, 100), 11: (0, 100), 20: (1, 200)})
-        record = agreement._stage_map(
+        record = agreement.stage_map(
             self.fixture.dump, self.fixture.whole, self.staged, self.input,
             opinions, progress, clock=lambda: self.fixture.instant,
         )
@@ -200,6 +205,21 @@ class WorkerAgreement(unittest.TestCase):
         self.assertEqual(json.loads((self.map_dir / agreement.AGREEMENT_MAP_RECORD_NAME).read_text()),
                          asdict(record))
         self.assertTrue((self.fixture.whole / agreement.MAP_LOCK_NAME).is_file())
+
+    def test_credited_clusters_filter_one_court_and_collapse_parallel_opinions(self) -> None:
+        pin = self.replace_map(self.header + b"10,20,a\n10,11,b\n10,10,c\n11,99,d\n20,10,e\n")
+        self.stage_map(input=pin)
+        progress = self.progress()
+        opinions = agreement.load_opinions(self.fixture.whole, self.staged, progress)
+        court = self.fixture.courts[0]
+        self.assertEqual(
+            agreement.load_credited_clusters(self.fixture.whole, court, opinions, {100, 200}, progress),
+            {10: {100, 200}},
+        )
+        self.assertEqual(
+            agreement.load_credited_clusters(self.fixture.whole, court, opinions, {200}, progress),
+            {10: {200}},
+        )
 
     def test_second_call_finds_whole_record_without_restaging(self) -> None:
         first = self.stage_map()
@@ -253,7 +273,7 @@ class WorkerAgreement(unittest.TestCase):
     def test_missing_staged_court_directory_is_stage_mismatch(self) -> None:
         shutil.rmtree(self.fixture.whole / self.fixture.courts[1])
         with self.assertRaises(agreement.AgreementFailure) as raised:
-            agreement._load_opinions(self.fixture.whole, self.staged, self.progress())
+            agreement.load_opinions(self.fixture.whole, self.staged, self.progress())
         self.assertEqual((raised.exception.reason, raised.exception.table),
                          ("stage-mismatch", "opinions"))
 
@@ -265,35 +285,40 @@ class WorkerAgreement(unittest.TestCase):
         result = agreement.compare(
             {10, 11, 20, 40},
             {10: {100, 200}, 11: set(), 20: {200}, 40: set()},
+            {(10, 200), (11, 100), (40, 300)},
             {11: {"3 Fiction 4"}, 20: {"other cite"}},
             {300: {"3 Fiction 4"}, 100: {"1 Fiction 2"}},
             {10: (0, 100), 11: (0, 100), 20: (1, 200),
              21: (1, 200), 30: (0, 300), 40: (0, 400)},
             [(10, 10), (10, 20), (10, 21), (11, 30),
-             (20, 10), (20, 999), (30, 10)],
+             (11, 10), (20, 10), (20, 999), (30, 10)],
         )
-        self.assertEqual(result, agreement.Comparison(4, 3, 6, 1, 4, 2, 1, 1, 1))
+        self.assertEqual(result, agreement.Comparison(4, 3, 7, 1, 5, 2, 1, 1, 1, 1))
         self.assertEqual(
-            agreement.compare({10}, {10: set()}, {}, {}, {10: (0, 100)}, []),
-            agreement.Comparison(1, 0, 0, 0, 0, 0, 0, 0, 0),
+            agreement.compare({10}, {10: set()}, set(), {}, {}, {10: (0, 100)}, []),
+            agreement.Comparison(1, 0, 0, 0, 0, 0, 0, 0, 0, 0),
         )
 
     def test_job_writes_figure_and_rewrites_it_without_restaging(self) -> None:
         edges = FakeEdges()
+        edges.picked = {(10, 200), (11, 100)}
+        self.input = self.replace_map(self.header + b"".join(self.lines) + b"11,10,fictional\n")
         with self.assertLogs(agreement.logger, level="INFO") as captured:
             figure = self.run_agreement(edges)
         self.assertEqual(edges.closed, 1)
         self.assertEqual(
             (figure.documents, figure.gideon_pairs, figure.map_rows,
              figure.map_outside, figure.map_pairs, figure.agreed,
-             figure.gideon_only, figure.map_only_seen, figure.map_only_missed),
-            (2, 1, 2, 1, 1, 1, 0, 0, 0),
+             figure.gideon_only, figure.map_picked, figure.map_only_seen, figure.map_only_missed),
+            (2, 1, 3, 1, 2, 1, 0, 1, 0, 0),
         )
+        self.assertEqual(figure.schema, 2)
         path = self.fixture.whole / f"{self.fixture.courts[0]}.{agreement.AGREEMENT_RECORD_NAME}"
         self.assertEqual(json.loads(path.read_text()), asdict(figure))
         log = "\n".join(captured.output)
         self.assertIn("action=agreement_end", log)
         self.assertIn("map_outside=1", log)
+        self.assertIn(f"map_picked={figure.map_picked} ", log)
         self.assertNotIn("PRIVATE_MAP_SENTINEL", log)
         self.assertNotIn("PRIVATE_STAGE_SENTINEL", log)
         map_record = (self.map_dir / agreement.AGREEMENT_MAP_RECORD_NAME).read_bytes()
@@ -483,11 +508,15 @@ class PsycopgEdgeRecord(unittest.TestCase):
             connection.rows = [(10, 100), (10, 100), (11, None)]
             ready = record.ready_edges("fictional-dump", snapshot_date, "court1", version)
             self.assertEqual(ready, {10: {100}, 11: set()})
+            connection.rows = [(11, 200), (11, 200), (11, 300)]
+            self.assertEqual(record.picked_edges("fictional-dump", snapshot_date, "court1", version),
+                             {(11, 200), (11, 300)})
             connection.rows = [(11, "1 Fiction 2"), (11, "1 Fiction 2")]
             self.assertEqual(record.unresolved_cites("fictional-dump", snapshot_date, "court1", version),
                              {11: {"1 Fiction 2"}})
             self.assertEqual(connection.statements, [
                 (agreement.READY_EDGES_SQL, (version, "fictional-dump", snapshot_date, "court1")),
+                (agreement.PICKED_EDGES_SQL, (version, citations.PICK_RULE_ID, "fictional-dump", snapshot_date, "court1")),
                 (agreement.UNRESOLVED_CITES_SQL, ("fictional-dump", snapshot_date, "court1", version)),
             ])
             join, separator, where = agreement.READY_EDGES_SQL.partition("WHERE")
@@ -495,7 +524,11 @@ class PsycopgEdgeRecord(unittest.TestCase):
             self.assertIn("LEFT JOIN citations AS c ON c.doc_id = d.doc_id AND c.pipeline = %s", join)
             self.assertNotIn("c.pipeline", where)
             self.assertIn("c.pipeline = %s", agreement.UNRESOLVED_CITES_SQL.partition("WHERE")[2])
-            comparison = agreement.compare(set(ready), ready, {}, {}, {20: (1, 200)}, [(11, 20)])
+            self.assertIn("SELECT o.opinion_id, p.to_cluster", agreement.PICKED_EDGES_SQL)
+            self.assertIn("JOIN citation_picks AS p ON p.doc_id = d.doc_id", agreement.PICKED_EDGES_SQL)
+            self.assertIn("p.pipeline = %s AND p.rule = %s", agreement.PICKED_EDGES_SQL)
+            self.assertEqual(agreement.PICKED_EDGES_SQL.partition("WHERE")[2], where)
+            comparison = agreement.compare(set(ready), ready, set(), {}, {}, {20: (1, 200)}, [(11, 20)])
             self.assertEqual((comparison.documents, comparison.map_only_missed), (2, 1))
             for statement, parameters in connection.statements:
                 self.assertEqual(statement.count("%s"), len(parameters))
@@ -504,7 +537,7 @@ class PsycopgEdgeRecord(unittest.TestCase):
             self.assertIn("d.status = 'ready'", agreement.READY_EDGES_SQL)
             self.assertIn("c.to_cluster IS NULL", agreement.UNRESOLVED_CITES_SQL)
             self.assertIn("c.reporter_cite IS NOT NULL", agreement.UNRESOLVED_CITES_SQL)
-            self.assertEqual((connection.commits, connection.rollbacks), (2, 0))
+            self.assertEqual((connection.commits, connection.rollbacks), (3, 0))
             record.close()
             self.assertTrue(connection.closed)
 

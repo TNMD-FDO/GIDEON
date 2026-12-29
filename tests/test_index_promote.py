@@ -21,7 +21,9 @@ from forms_harness import assert_logs_fix, command_form
 from test_corpus_install import HOLDINGS, NOW, ROOT, SITE_PATH
 from test_derivedstores import os_reply, q_reply
 from test_engine_verify import models_text
-from test_index_bindingcheck import DOC, KB, CensusHost
+from test_index_bindingcheck import DOC, KB, OTHER, PAYLOAD, CensusHost
+from test_index_inventory import FakeHost as InventoryHost
+from test_index_inventory import run_report
 from test_index_matters import ROOT as MATTERS_ROOT
 from test_index_matters import SITE_PATH as MATTERS_SITE
 from test_index_record import LABEL, NAME, RENDERED, SPACE, row_for
@@ -39,10 +41,12 @@ from gideon.host import (
     worker,
 )
 from gideon.host.index import (
+    bindingcheck,
     build,
     buildreport,
     generations,
     guards,
+    inventory,
     lexical,
     matters,
     promote,
@@ -59,6 +63,7 @@ from gideon.host.render.worker import (
     CLUSTER_BUDGET_SECONDS,
     DENSE_LOCK_PREFIX,
     DUPES_LOCK_PREFIX,
+    FILL_TASK,
 )
 from gideon.host.report import StageResult
 from gideon.host.sysio import Command, PathLike, RealHost
@@ -315,6 +320,8 @@ class SwitchHost(CensusHost):
         profile = build.selected_profile(self, MATTERS_ROOT, MATTERS_SITE, promote.COMMAND_PATH)
         assert not isinstance(profile, report.Problem) and profile.embedding_space is not None
         self.space = profile.embedding_space.id
+        self.dimensions = profile.embedding_space.dimensions
+        self.ceiling = profile.chunk_guards.serving_ceiling_chunks
         self.name = matters.generation_name(self.space)
         self.rows[self.name] = matters_generation(self.space, "built")
         self.marks: set[tuple[str, str]] = set()
@@ -322,18 +329,46 @@ class SwitchHost(CensusHost):
         self.pending = (KB, DOC)
         self.rows_by_read["bindings"] = [[KB, DOC, "pending", 1]]
         self.locks: list[str] = []
+        self.claims: list[str] = []
+        self.history: list[tuple[str, tuple[str, ...]]] = []
+        self.held: set[str] = set()
+        self.block_flip = ""
+        self.unreadable_lock: str | None = None
+        self.fail_late_page = False
+        self.manual = True
+        self.files[backuplock.LOCK_TABLE] = ""
         self.promoted_at = "2099-03-01T08:30:00.000001+00:00"
 
     def geteuid(self) -> int:
         return 0
 
+    def stat(self, path: PathLike) -> os.stat_result:
+        if os.fspath(path) not in self.held:
+            raise FileNotFoundError(path)
+        return os.stat_result((0, 31, os.makedev(1, 2), 1, 0, 0, 0, 0, 0, 0))
+
+    def occupy(self, lock: backuplock.Lock) -> None:
+        text = backuplock.Record("fixture build", os.getpid() + 1, NOW).to_json()
+        self.held.add(lock.path)
+        self.files[lock.path] = text
+        info = self.stat(lock.path)
+        identity = f"{os.major(info.st_dev):x}:{os.minor(info.st_dev):x}:{info.st_ino}"
+        self.files[backuplock.LOCK_TABLE] = f"1: FLOCK ADVISORY WRITE {os.getpid() + 1} {identity} 0 EOF\n"
+
     def listdir(self, path: PathLike) -> list[str]:
+        if self.block_flip == "reseed" and backuplock.CORPUS_LOCK.path in self.locks:
+            return [derivedstores.OPENSEARCH_RESEED_ASIDE.name]
         return []
 
     def mkdir(self, path: PathLike, *, mode: int = 0o755, parents: bool = False, exist_ok: bool = False) -> None:
         assert path == backuplock.LOCK_DIR
 
     def take_lock(self, path: PathLike, text: str) -> str | None:
+        self.claims.append(os.fspath(path))
+        if path == self.unreadable_lock or (path == backuplock.CORPUS_LOCK.path and self.block_flip == "unreadable"):
+            raise PermissionError(path)
+        if os.fspath(path) in self.held:
+            return self.files[os.fspath(path)]
         self.locks.append(os.fspath(path))
         return None
 
@@ -346,9 +381,16 @@ class SwitchHost(CensusHost):
         timeout: float | None = None, passthrough: bool = False,
     ) -> subprocess.CompletedProcess[str]:
         assert input is not None
-        # A production matters retry holds the backup lock beside the corpus lock, as a restore's check does.
-        assert self.locks == [backuplock.CORPUS_LOCK.path, backuplock.BACKUP_LOCK.path]
+        if self.manual:
+            assert self.locks == [backuplock.CORPUS_LOCK.path, backuplock.BACKUP_LOCK.path, backuplock.MATTERS_LOCK.path]
+        self.history.append((input, tuple(self.locks)))
         if list(argv) == worker.psql_argv(RENDERED):
+            if "SELECT to_json(EXISTS" in input and "binding_switch_asks" in input:
+                live = self.rows[self.name]
+                key = self.name, live.promoted_at
+                recorded = live.state == "live" and key in self.marks
+                self.stores.events.append("ask read")
+                return subprocess.CompletedProcess(list(argv), 0, json.dumps(recorded), "")
             if "binding_switch_asks" in input:
                 live = self.rows[self.name]
                 assert live.state == "live" and live.promoted_at is not None
@@ -361,38 +403,451 @@ class SwitchHost(CensusHost):
                 self.jobs.append(self.pending)
                 self.stores.events.append("switch ask")
                 return subprocess.CompletedProcess(list(argv), 0, "1", "")
-            if "row_to_json(generation) FROM public.index_generations" in input and "WHERE gen_id =" in input:
+            if (
+                "row_to_json(generation) FROM public.index_generations" in input
+                and "WHERE gen_id =" in input and "LOCK TABLE" not in input
+            ):
                 assert worker.bind("v_name", self.name) in input
                 self.stores.events.append("candidate")
                 return subprocess.CompletedProcess(list(argv), 0, json.dumps(asdict(self.rows[self.name])), "")
         try:
-            return super().run(argv, input=input)
+            reply = super().run(argv, input=input)
+            if self.block_flip == "held" and self.stores.events[-1] == "record fill":
+                self.occupy(backuplock.CORPUS_LOCK)
+            if self.fail_late_page and "/points/scroll " in input and '"offset"' in input:
+                reply.returncode = 3
+            return reply
         finally:
             if "promotion_outcome" in input and self.rows[self.name].state == "live":
                 self.rows[self.name] = replace(self.rows[self.name], promoted_at=self.promoted_at)
 
 
-class MattersPromotion(unittest.TestCase):
-    """A live retry finishes only the asks owed by that precise promotion."""
+class SwitchCase(unittest.TestCase):
+    """Run the release's promotion against the same record over successive checks."""
 
     def setUp(self) -> None:
         previous = secrets.current_directory()
         self.addCleanup(secrets.select_directory, previous)
         self.host = SwitchHost()
         self.addCleanup(self.assertEqual, self.host.locks, [])
-        self.enterContext(patch.object(guards, "read_resident", return_value=guards.Residents((), 0, {})))
 
-    def invoke(self, expected: int) -> str:
+    def invoke(self, expected: int, *, unattended: bool = False) -> str:
+        self.host.manual = not unattended
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = promote.run_index_promote(
-                argparse.Namespace(gen=self.host.name, stack=None), host=self.host, rendered_dir=RENDERED,
+                argparse.Namespace(gen=self.host.name, stack=None, unattended=unattended), host=self.host, rendered_dir=RENDERED,
                 checkout=MATTERS_ROOT, site_path=MATTERS_SITE, run_gates=self.fail,
             )
         self.assertEqual((code, err.getvalue()), (expected, ""), out.getvalue())
         self.assertNotIn("gates:", out.getvalue())
         self.assertFalse(self.host.locks)
         return out.getvalue()
+
+
+class Unattended(SwitchCase):
+    """Each firing reads the persisted result of the preceding switch attempt."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.name = self.host.name
+        self.host.rows_by_read["bindings"].append([KB, OTHER, "indexed", 1])
+        point = {**PAYLOAD, "doc_id": OTHER}
+        self.host.stores.points = [point]
+        self.host.stores.documents = [point]
+        self.host.stores.indices[self.name] = matters.INDEX_BODY
+        body = matters.collection_body(self.host.dimensions)
+        self.host.stores.collections[self.name] = {
+            "config": {"params": {"vectors": body.pop("vectors")}, **body},
+            "payload_schema": {
+                field: {"data_type": schema} if isinstance(schema, str) else {"data_type": schema["type"], "params": schema}
+                for field, schema in matters.PAYLOAD_INDEXES.items()
+            },
+        }
+
+    def fire(self, expected: int = 0) -> str:
+        self.host.history.clear()
+        self.host.claims.clear()
+        self.host.stores.events.clear()
+        self.host.stores.writes.clear()
+        output = self.invoke(expected, unattended=True)
+        self.assertNotIn(backuplock.BACKUP_LOCK.path, self.host.claims)
+        self.assertTrue(all(backuplock.BACKUP_LOCK.path not in locks for _, locks in self.host.history))
+        return output
+
+    def assert_wait(self, phrase: str) -> None:
+        output = self.fire()
+        self.assertEqual(len(output.splitlines()), 1, output)
+        self.assertIn(phrase, output)
+        self.assertFalse(any(event.endswith(("/scroll", "/_search")) for event in self.host.stores.events))
+        self.assertFalse(self.host.jobs)
+
+    def assert_candidate(self) -> None:
+        self.assertIn(self.host.rows[self.name].state, ("building", "built"))
+        self.assertFalse(any(self.host.stores.aliases.values()))
+        self.assertFalse(self.host.jobs)
+        self.assertFalse(self.host.marks)
+
+    def assert_read_only(self) -> None:
+        for sql, _ in self.host.history:
+            self.assertNotRegex(sql, r"(?i)\b(INSERT|UPDATE|DELETE|binding_ask|binding_fill|binding_reopen)\b")
+        self.assertFalse(self.host.stores.writes)
+        self.assertFalse(self.host.fills)
+
+    def test_filled_switch_holds_matters_throughout_and_adds_corpus_from_the_guard_through_the_ask(self) -> None:
+        self.assertIn("switched", self.fire())
+        self.assertEqual(self.host.rows[self.name].state, "live")
+        self.assertEqual(self.host.rows[self.name].counts["fill_begun"], 0)
+        for store in (OPENSEARCH_SERVICE_NAME, QDRANT_SERVICE_NAME):
+            self.assertEqual(self.host.stores.aliases[store]["matters"], (self.name,))
+        self.assertEqual(self.host.marks, {(self.name, self.host.promoted_at)})
+        self.assertEqual(self.host.jobs, [self.host.pending])
+        self.assertEqual(self.host.claims, [backuplock.MATTERS_LOCK.path, backuplock.CORPUS_LOCK.path])
+        calls = self.host.history
+        self.assertIn("FROM public.index_generations", calls[0][0])
+        self.assertEqual(calls[0][1], ())
+        self.assertIn("WHERE gen_id =", calls[1][0])
+        figures = next(i for i, (request, _) in enumerate(calls) if "fill_checked_at" in request)
+        self.assertIn("FROM public.index_generations", calls[figures + 1][0])
+        self.assertIn("binding_switch_asks", calls[-1][0])
+        for request, locks in calls[1:figures + 1]:
+            self.assertEqual(locks, (backuplock.MATTERS_LOCK.path,), request)
+        for request, locks in calls[figures + 1:]:
+            self.assertEqual(locks, (backuplock.MATTERS_LOCK.path, backuplock.CORPUS_LOCK.path), request)
+
+    def test_running_matters_check_makes_the_timer_wait_once_before_the_candidate_read(self) -> None:
+        self.host.occupy(backuplock.MATTERS_LOCK)
+        self.assert_wait("matters lock held by fixture build")
+        self.assertEqual(self.host.claims, [backuplock.MATTERS_LOCK.path])
+        self.assertEqual(self.host.stores.events, ["record read"])
+        self.assert_read_only()
+        self.assert_candidate()
+
+    def test_matters_holder_with_an_unwritten_record_is_a_wait_before_the_candidate(self) -> None:
+        self.host.occupy(backuplock.MATTERS_LOCK)
+        self.host.files[backuplock.MATTERS_LOCK.path] = "fictitious unreadable record"
+        out = self.fire(0)
+        self.assertEqual(len(out.splitlines()), 1, out)
+        self.assertIn("matters lock held by another gideon command", out)
+        self.assertEqual(self.host.claims, [backuplock.MATTERS_LOCK.path])
+        self.assertEqual(self.host.stores.events, ["record read"])
+
+    def test_inaccessible_matters_lock_refuses_the_timer_before_the_candidate_read(self) -> None:
+        self.host.unreadable_lock = backuplock.MATTERS_LOCK.path
+        out = self.fire(1)
+        self.assertEqual(len(out.splitlines()), 1, out)
+        self.assertIn("preconditions: refuse", out)
+        self.assertIn("Repair access to the matters lock", out)
+        self.assertEqual(self.host.claims, [backuplock.MATTERS_LOCK.path])
+        self.assertEqual(self.host.stores.events, ["record read"])
+        self.assert_read_only()
+        self.assert_candidate()
+
+    def test_live_aliases_and_the_current_ask_are_a_single_read_only_row(self) -> None:
+        self.host.rows[self.name] = matters_generation(self.host.space, "live")
+        live = self.host.rows[self.name]
+        assert live.promoted_at is not None
+        self.host.marks.add((self.name, live.promoted_at))
+        for store in (OPENSEARCH_SERVICE_NAME, QDRANT_SERVICE_NAME):
+            self.host.stores.aliases[store] = {"matters": (self.name,)}
+        self.assert_wait("nothing owed")
+        self.assertEqual(self.host.claims, [])
+        self.assert_read_only()
+        self.assertFalse(self.host.jobs)
+        self.assertEqual(self.host.stores.events, [
+            "record read", f"{OPENSEARCH_SERVICE_NAME} GET /_alias/matters",
+            f"{QDRANT_SERVICE_NAME} GET /aliases", "ask read",
+        ])
+
+    def test_live_alias_drift_and_an_older_ask_converge_under_the_corpus_claim(self) -> None:
+        self.host.rows[self.name] = replace(matters_generation(self.host.space, "live"), promoted_at=self.host.promoted_at)
+        self.host.marks.add((self.name, "2099-01-01T00:00:00+00:00"))
+        for store in (OPENSEARCH_SERVICE_NAME, QDRANT_SERVICE_NAME):
+            self.host.stores.aliases[store] = {"matters": (self.name,)}
+        self.assertIn("live", self.fire())
+        self.assertEqual(self.host.claims, [backuplock.MATTERS_LOCK.path, backuplock.CORPUS_LOCK.path])
+        self.assertIn((self.name, self.host.promoted_at), self.host.marks)
+        self.assertEqual(self.host.jobs, [self.host.pending])
+        self.assertFalse(self.host.stores.writes)
+        self.host.jobs.clear()
+        self.host.stores.aliases[QDRANT_SERVICE_NAME].clear()
+        self.fire()
+        self.assertEqual(self.host.claims, [backuplock.MATTERS_LOCK.path, backuplock.CORPUS_LOCK.path])
+        self.assertEqual(self.host.stores.aliases[QDRANT_SERVICE_NAME]["matters"], (self.name,))
+        self.assertFalse(self.host.jobs)
+        for sql, locks in self.host.history:
+            if "POST /collections/aliases" in sql or "INSERT INTO public.binding_switch_asks" in sql:
+                self.assertEqual(locks, (backuplock.MATTERS_LOCK.path, backuplock.CORPUS_LOCK.path))
+
+    def test_restore_and_first_install_wait_for_apply_and_a_person_can_finish_them(self) -> None:
+        marker = backupset.UNCHECKED_MATTERS_MARKER
+        self.host.rows_by_read["bindings"] = []
+        self.host.stores.points.clear()
+        self.host.stores.documents.clear()
+        for state, marked in (("live", True), ("building", True), ("building", False)):
+            with self.subTest(state=state, marked=marked):
+                row = matters_generation(self.host.space, state)
+                self.host.rows[self.name] = row
+                self.host.stores.aliases.clear()
+                self.host.files.pop(str(marker), None)
+                if marked:
+                    self.host.files[str(marker)] = "restore\n"
+                files = self.host.files.copy()
+                self.assert_wait("apply")
+                self.assertEqual(self.host.files, files)
+                self.assertEqual(self.host.exists(marker), marked)
+                self.assertEqual(self.host.rows[self.name], row)
+                self.assertTrue(set(self.host.stores.events) <= {"record read", "candidate"}, self.host.stores.events)
+                self.assert_read_only()
+                self.assertIn("made live", self.invoke(0))
+                self.assertFalse(self.host.exists(marker))
+                self.assertEqual(self.host.rows[self.name].state, "live")
+                self.assertIn("record make live", self.host.stores.events)
+                self.assertIn("ask", self.host.stores.events)
+                for store in (OPENSEARCH_SERVICE_NAME, QDRANT_SERVICE_NAME):
+                    self.assertEqual(self.host.stores.aliases[store]["matters"], (self.name,))
+
+    def test_outstanding_bindings_and_an_earlier_corpus_holder_wait_before_scrolling(self) -> None:
+        self.host.rows_by_read["outstanding"] = [2]
+        self.assert_wait("2 binding jobs outstanding")
+        self.assert_read_only()
+        self.assert_candidate()
+        self.host.rows_by_read["outstanding"] = [0]
+        self.host.occupy(backuplock.CORPUS_LOCK)
+        self.assert_wait("corpus lock held by fixture build")
+        self.assertEqual(self.host.claims, [backuplock.MATTERS_LOCK.path])
+        self.assert_read_only()
+        self.assert_candidate()
+
+    def test_restore_from_before_the_release_row_waits_for_apply(self) -> None:
+        marker = backupset.UNCHECKED_MATTERS_MARKER
+        del self.host.rows[self.name]
+        self.host.files[str(marker)] = "restore\n"
+        self.assert_wait("apply")
+        self.assertTrue(self.host.exists(marker))
+        self.assertNotIn(self.name, self.host.rows)
+        self.assert_read_only()
+
+    def test_outstanding_bindings_wait_without_reading_an_unreachable_store(self) -> None:
+        self.host.rows_by_read["outstanding"] = [2]
+        self.host.fail_event = f"{QDRANT_SERVICE_NAME} GET /collections/{self.name}"
+        self.assert_wait("2 binding jobs outstanding")
+        stores = (OPENSEARCH_SERVICE_NAME, QDRANT_SERVICE_NAME)
+        self.assertFalse(any(event.startswith(stores) for event in self.host.stores.events), self.host.stores.events)
+        self.assertNotIn("fill_begun", self.host.rows[self.name].counts)
+        self.assert_read_only()
+
+    def test_outstanding_query_failure_refuses_before_counting_or_scanning(self) -> None:
+        self.host.fail = "outstanding"
+        out = self.fire(1)
+        self.assertIn("binding read failed", out)
+        self.assertIn("Fix:", out)
+        self.assertEqual(self.host.claims, [backuplock.MATTERS_LOCK.path])
+        self.assertIn("outstanding", self.host.stores.events)
+        self.assertFalse(any(event.endswith("/scroll") for event in self.host.stores.events))
+        self.assert_read_only()
+        self.assert_candidate()
+
+    def test_short_wait_clears_the_count_after_a_guard_read_error(self) -> None:
+        self.host.fail_event = "room read"
+        self.fire(1)
+        self.assertEqual(self.host.rows[self.name].counts["fill_begun"], 1)
+        self.host.fail_event = None
+        self.host.rows_by_read["bindings"] = [[KB, DOC, "indexed", 1]]
+        self.host.stores.points.clear()
+        self.host.stores.documents.clear()
+        self.assertIn("1 fills asked", self.fire())
+        self.assertEqual(self.host.rows[self.name].counts["fill_begun"], 0)
+        self.assert_candidate()
+
+    def test_corpus_holder_at_the_switch_waits_and_a_lost_lock_or_reseed_refuses(self) -> None:
+        for fault, code, phrase in (
+            ("held", 0, "corpus lock held by fixture build"), ("unreadable", 1, "corpus lock"),
+            ("reseed", 1, "unfinished OpenSearch reseed"),
+        ):
+            with self.subTest(fault=fault):
+                previous = self.host.rows[self.name].counts.get("fill_begun", 0)
+                self.host.block_flip = fault
+                out = self.fire(code)
+                self.assertIn(phrase, out)
+                if code:
+                    self.assertIn("Fix:", out)
+                else:
+                    self.assertEqual(len(out.splitlines()), 1)
+                self.assertEqual(self.host.claims, [backuplock.MATTERS_LOCK.path, backuplock.CORPUS_LOCK.path])
+                self.assertEqual(self.host.rows[self.name].counts["fill_begun"], previous + 1 if code else 0)
+                self.assertIn("record fill", self.host.stores.events)
+                self.assertNotIn("room read", self.host.stores.events)
+                self.assert_candidate()
+                self.host.held.clear()
+                self.host.files[backuplock.LOCK_TABLE] = ""
+
+    def assert_recorded(self, reason: str, check: str) -> None:
+        row = self.host.rows[self.name]
+        output = self.fire(1)
+        self.assertEqual(len(output.splitlines()), 1, output)
+        self.assertIn(f"fill: {reason}", output)
+        self.assertIn(report.command(check), output)
+        self.assertIn(report.command(f"index promote {self.name}"), output)
+        self.assertNotIn("--unattended", output)
+        if "fill_checked_at" in row.counts:
+            self.assertIn("checked 1970-01-01T00:00:42+00:00", output)
+        else:
+            self.assertIn("no completed check", output)
+        self.assertTrue(set(self.host.stores.events) <= {"record read", "candidate"}, self.host.stores.events)
+        self.assertIn("candidate", self.host.stores.events)
+        self.assert_read_only()
+        self.assert_candidate()
+        self.assertEqual(self.host.rows[self.name], row)
+
+    def test_failed_fill_stays_unasked_until_a_person_records_a_new_ask(self) -> None:
+        self.host.rows_by_read["bindings"] = [[KB, DOC, "indexed", 1]]
+        self.host.rows_by_read["jobs"] = [[KB, DOC, FILL_TASK, "failed"]]
+        self.host.stores.points.clear()
+        self.host.stores.documents.clear()
+        out = self.fire(1)
+        self.assertIn("fill failed", out)
+        self.assertIn("1 fills failed", out)
+        self.assertIn("logs gideon-worker", out)
+        self.assertFalse(self.host.fills)
+        self.assertFalse(any("binding_fill(" in sql for sql in self.host.statements))
+        self.assertEqual(self.host.rows[self.name].counts["fill_failed"], 1)
+        self.assert_recorded("fill failed", "logs gideon-worker")
+        self.assertIn("1 fills asked", self.invoke(1))
+        self.assertEqual(self.host.fills, [[PAYLOAD]])
+        counts = self.host.rows[self.name].counts
+        self.assertEqual((counts["fill_failed"], counts["fill_asked"]), (0, 1))
+        self.host.rows_by_read["jobs"] = []
+        self.host.stores.points = [PAYLOAD]
+        self.host.stores.documents = [PAYLOAD]
+        self.assertIn("switched", self.fire())
+        self.assertEqual(len(self.host.fills), 1)
+
+    def test_serving_guard_refuses_the_whole_candidate_until_a_person_checks_room(self) -> None:
+        self.host.reserved = self.host.ceiling + 1
+        out = self.fire(1)
+        self.assertIn("room refused", out)
+        self.assertIn("serving ceiling", out)
+        self.assertIn("record fill", self.host.stores.events)
+        self.assertEqual(self.host.rows[self.name].counts["fill_room_refused"], 1)
+        self.host.reserved = 0
+        self.assert_recorded("room refused", f"index report {self.name}")
+
+    def test_build_admission_refusal_is_recorded_before_the_scroll(self) -> None:
+        self.host.rows[self.name] = matters_generation(self.host.space)
+        old = matters_generation("fixture-preceding-space")
+        self.host.rows[old.gen_id] = old
+        self.host.reserved = self.host.ceiling + 1
+        out = self.fire(1)
+        self.assertIn("room refused", out)
+        self.assertIn("projection", out)
+        self.assertFalse(any(event.endswith("/scroll") for event in self.host.stores.events))
+        self.assert_recorded("room refused", f"index report {self.name}")
+
+    def test_absent_collection_refuses_until_a_person_creates_it(self) -> None:
+        del self.host.stores.collections[self.name]
+        out = self.fire(1)
+        self.assertIn("qdrant collection absent", out)
+        self.assertIn(report.command("apply"), out)
+        self.assertFalse(self.host.stores.writes)
+        self.assert_candidate()
+        self.assertIn("switched", self.invoke(0))
+        self.assertIn(self.name, self.host.stores.collections)
+
+    def test_late_scroll_error_twice_stops_the_next_scroll(self) -> None:
+        self.host.stores.points = [PAYLOAD] * (bindingcheck.PAGE_SIZE + 1)
+        self.host.fail_late_page = True
+        for count in range(1, inventory.FILL_BEGUN_LIMIT + 1):
+            out = self.fire(1)
+            self.assertIn("qdrant", out)
+            self.assertIn("Fix:", out)
+            pages = [request for request, _ in self.host.history if "/points/scroll " in request]
+            self.assertEqual(len(pages), 2)
+            self.assertNotIn('"offset"', pages[0])
+            self.assertIn('"offset"', pages[1])
+            self.assertEqual(self.host.rows[self.name].counts["fill_begun"], count)
+            self.assertNotIn("record fill", self.host.stores.events)
+            self.assert_candidate()
+        self.assert_recorded("check unfinished", "logs matters-switch")
+
+    def test_unreadable_store_refuses_before_a_fill_or_a_flip(self) -> None:
+        self.host.fail_event = f"{QDRANT_SERVICE_NAME} GET /collections/{self.name}"
+        out = self.fire(1)
+        self.assertIn("qdrant", out)
+        self.assertIn("Fix:", out)
+        self.assertFalse(self.host.stores.writes)
+        self.assertFalse(self.host.fills)
+        self.assert_candidate()
+
+    def test_interruption_before_any_figures_twice_stops_the_third_fire(self) -> None:
+        for count in range(1, inventory.FILL_BEGUN_LIMIT + 1):
+            self.host.kill_after = "begin pass"
+            self.assertIn("interrupted", self.fire(1))
+            self.assertEqual(self.host.rows[self.name].counts, {"fill_begun": count})
+            self.assertFalse(self.host.figures)
+            self.assert_candidate()
+        self.assert_recorded("check unfinished", "logs matters-switch")
+
+    def test_guard_read_failure_after_each_figures_write_survives_until_the_next_fire(self) -> None:
+        self.host.fail_event = "room read"
+        for count in range(1, inventory.FILL_BEGUN_LIMIT + 1):
+            out = self.fire(1)
+            self.assertIn("room", out)
+            self.assertIn("Fix:", out)
+            self.assertEqual(self.host.stores.events[-3:], ["record fill", "record read", "room read"])
+            self.assertEqual(self.host.rows[self.name].counts["fill_begun"], count)
+            self.assert_candidate()
+        self.assert_recorded("check unfinished", "logs matters-switch")
+
+    def test_two_stopped_passes_override_the_earlier_busy_result(self) -> None:
+        row = self.host.rows[self.name]
+        self.host.rows[self.name] = replace(row, counts={"fill_build_busy": 1, "fill_checked_at": 42})
+        for _ in range(inventory.FILL_BEGUN_LIMIT):
+            self.host.kill_after = "begin pass"
+            self.assertIn("interrupted", self.fire(1))
+        row = self.host.rows[self.name]
+        self.assertEqual(row.counts["fill_build_busy"], 1)
+        reader = InventoryHost()
+        reader.generation_rows = (row,)
+        code, out, err = run_report(reader, row.gen_id)
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("fill: " + inventory.fill_reason(row), out)
+        self.assertNotIn("fill: busy", out)
+        self.assertIn(f"{inventory.FILL_BEGUN_LIMIT} passes begun", out)
+        self.assert_recorded("check unfinished", "logs matters-switch")
+
+    def test_manual_wait_clears_a_pass_left_open_by_the_timer(self) -> None:
+        self.host.kill_after = "begin pass"
+        self.assertIn("interrupted", self.fire(1))
+        self.assertEqual(self.host.rows[self.name].counts["fill_begun"], 1)
+        self.host.rows_by_read["bindings"] = [[KB, DOC, "indexed", 1]]
+        self.host.stores.points.clear()
+        self.host.stores.documents.clear()
+        self.assertIn("1 fills asked", self.invoke(1))
+        self.assertEqual(self.host.rows[self.name].counts["fill_begun"], 0)
+        self.assert_candidate()
+
+    def test_manual_switch_of_a_candidate_with_no_pass_open_never_writes_the_counter(self) -> None:
+        self.assertIn("switched", self.invoke(0))
+        self.assertFalse(any("fill_begun" in sql for sql, _ in self.host.history))
+        self.assertNotIn("fill_begun", self.host.rows[self.name].counts)
+
+    def test_short_fill_waits_without_switching(self) -> None:
+        self.host.rows_by_read["bindings"] = [[KB, DOC, "indexed", 1]]
+        self.host.stores.points.clear()
+        self.host.stores.documents.clear()
+        out = self.fire()
+        self.assertIn("1 fills asked", out)
+        self.assertEqual(len(out.splitlines()), 1)
+        self.assertEqual(self.host.fills, [[PAYLOAD]])
+        self.assertEqual(self.host.claims, [backuplock.MATTERS_LOCK.path])
+        self.assert_candidate()
+
+
+class MattersPromotion(SwitchCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.enterContext(patch.object(guards, "read_resident", return_value=guards.Residents((), 0, {})))
 
     def test_alias_failure_after_the_flip_leaves_a_pending_pair_for_the_live_retry(self) -> None:
         self.host.fail_event = f"{OPENSEARCH_SERVICE_NAME} POST /_aliases"
@@ -492,14 +947,17 @@ class Promote(unittest.TestCase):
             self.after_gates()
         return self.gate_code
 
-    def run_promote(self, name: str | None = None, *, stack_name: str | None = None) -> tuple[int, str, str]:
+    def run_promote(
+        self, name: str | None = None, *, stack_name: str | None = None, unattended: bool = False,
+    ) -> tuple[int, str, str]:
         out, err = io.StringIO(), io.StringIO()
         before_locks = dict(self.host.locks)
         attempts = len(self.host.lock_paths)
         releases = len(self.host.releases)
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = promote.run_index_promote(
-                argparse.Namespace(gen=self.host.name if name is None else name, stack=stack_name), run_gates=self.run_gates,
+                argparse.Namespace(gen=self.host.name if name is None else name, stack=stack_name, unattended=unattended),
+                run_gates=self.run_gates,
                 host=self.host, rendered_dir=RENDERED, checkout=CHECKOUT, clock=lambda: NOW,
             )
         # Every return, successful or refused, must leave only pre-existing holders.
@@ -590,6 +1048,39 @@ class Promote(unittest.TestCase):
         self.assertIn("preconditions: refuse", out)
         self.assertEqual(self.host.lock_paths, [backuplock.CORPUS_LOCK.path, backuplock.BACKUP_LOCK.path])
         self.assertFalse(self.host.calls)
+
+    def test_manual_matters_refuses_a_named_holder_and_releases_backup_then_corpus(self) -> None:
+        name = self.release_row().gen_id
+        holder = backuplock.Record("fixture apply", os.getpid() + 1, NOW)
+        self.host.locks[backuplock.MATTERS_LOCK.path] = holder.to_json()
+        code, out, err = self.run_promote(name)
+        self.assertEqual((code, err), (1, ""), out)
+        self.assertIn("preconditions: refuse", out)
+        self.assertIn(f"matters lock is held by {holder.command}", out)
+        self.assertIn(f"Wait for {holder.command} to finish", out)
+        self.assertIn(report.command(f"index promote {name}"), out)
+        self.assertEqual(self.host.lock_paths, [
+            backuplock.CORPUS_LOCK.path, backuplock.BACKUP_LOCK.path, backuplock.MATTERS_LOCK.path,
+        ])
+        self.assertEqual(self.host.releases, [backuplock.BACKUP_LOCK.path, backuplock.CORPUS_LOCK.path])
+        self.assertFalse(self.host.calls)
+
+    def test_unattended_sibling_waits_for_the_engine_or_an_index_job(self) -> None:
+        for busy in (True, False):
+            with self.subTest(busy=busy):
+                self.host = FakeHost(sibling=True)
+                name = self.release_row().gen_id
+                if busy:
+                    self.host.sibling_job = (81, "doing")
+                else:
+                    self.host.locks[backuplock.ENGINE_LOCK.path] = backuplock.Record("fixture up", os.getpid() + 1, NOW).to_json()
+                code, out, err = self.run_promote(name, stack_name=CI_STACK, unattended=True)
+                self.assertEqual((code, err), (0, ""), out)
+                self.assertEqual(len(out.splitlines()), 1, out)
+                self.assertIn("job 81" if busy else "engine lock held by fixture up", out)
+                self.assertEqual(self.host.lock_paths, [backuplock.ENGINE_LOCK.path])
+                self.assertNotIn("candidate", self.host.events)
+                self.assertFalse(self.host.requests)
 
     def test_sibling_matters_job_and_engine_lock_refuse_before_candidate(self) -> None:
         for busy in (True, False):

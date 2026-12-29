@@ -32,6 +32,10 @@ def sample_failure(state: State) -> TurnFailure:
 
 
 class TurnStates(unittest.TestCase):
+    def test_file_request_and_attachment_stage_keep_their_failure_words(self) -> None:
+        self.assertEqual(TurnFailure(State.INVALID_REQUEST, "file_ids").to_body()["error"]["param"], "file_ids")
+        self.assertEqual(TurnFailure(State.RECORD_UNAVAILABLE, "attachments").word, "attachments")
+
     def test_only_store_failures_keep_a_cause(self) -> None:
         for state in State:
             with self.subTest(state=state):
@@ -116,6 +120,16 @@ class TurnStates(unittest.TestCase):
             failure = TurnFailure(state, word)
             self.assertEqual(failure.word, word)
             self.assertEqual(failure.to_body()["error"]["param"], word)
+
+    def test_form_request_too_long_names_the_field_and_uses_the_fixed_notice(self) -> None:
+        failure = TurnFailure(State.FORM_REQUEST_TOO_LONG, "form_request")
+        self.assertEqual(failure.status, HTTPStatus.BAD_REQUEST)
+        self.assertEqual(failure.to_body(), {"error": {
+            "message": notice.FORM_REQUEST_TOO_LONG,
+            "type": "invalid_request_error",
+            "param": "form_request",
+            "code": "form_request_too_long",
+        }})
 
     def test_window_states_require_a_bound(self) -> None:
         for state in _WINDOW_FAILURES:

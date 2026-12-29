@@ -12,7 +12,9 @@ import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import cache
 from pathlib import Path
+from types import MappingProxyType
 from typing import Final
 
 from gideon.host import (
@@ -32,8 +34,8 @@ from gideon.host.render.owui import BREAK_GLASS, MACHINE_IDENTITIES
 from gideon.host.report import refusal
 from gideon.host.sysio import Host, LockingHost, PathLike, RealHost
 
-_SITE_PATH: Final[str] = "/etc/gideon/site.yaml"
-_RENDERED_DIR: Final[str] = "/etc/gideon/rendered"
+SITE_PATH: Final[str] = "/etc/gideon/site.yaml"
+RENDERED_DIR: Final[str] = "/etc/gideon/rendered"
 _LDAP_FIX: Final[str] = (
     "Fix the LDAP bind account and group distinguished names per "
     "docs/runbooks/office-services-setup.md §1, then retry."
@@ -43,20 +45,19 @@ _LDAP_FIX: Final[str] = (
 _READY_ATTEMPTS: Final[int] = 12
 
 
-def _root_fix() -> str:
-    return report.root_fix("users reconcile")
-
-
-def _admin_key_fix() -> str:
+def admin_key_fix() -> str:
+    """Give the fix for a missing break-glass key."""
     return report.apply_fix()
 
 
-def _audit_fix() -> str:
-    return stack.logs_fix(_RENDERED_DIR, "postgres")
+def audit_fix() -> str:
+    """Name the database logs for an audit failure."""
+    return stack.logs_fix(RENDERED_DIR, "postgres")
 
 
-def _frontend_fix() -> str:
-    return stack.logs_fix(_RENDERED_DIR, "open-webui")
+def frontend_fix() -> str:
+    """Name the frontend logs for a failed request."""
+    return stack.logs_fix(RENDERED_DIR, "open-webui")
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,10 +116,16 @@ class _ConfiguredGroup:
     group_dn: str
 
 
-@dataclass(frozen=True, slots=True)
-class _DirectoryFailure:
-    problem: str
-    fix: str
+@dataclass(frozen=True, slots=True, repr=False)
+class RoleReading:
+    """The frontend accounts, directory memberships and roles after all proposed corrections."""
+
+    frontend_users: tuple[owui.User, ...]
+    users_by_upn: Mapping[str, owui.User]
+    corrections: tuple[Correction, ...]
+    inconsistencies: tuple[str, ...]
+    directory_groups: tuple[_DirectoryGroup, ...]
+    final_role: Mapping[str, str]
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,10 +139,11 @@ def _refuse(problem: str, fix: str) -> int:
     return 1
 
 
-def _frontend_failure(error: Exception) -> tuple[str, str]:
+def frontend_failure(error: Exception) -> tuple[str, str]:
+    """Return the frontend's safe refusal or the transport failure and its fix."""
     if isinstance(error, owui.OwuiError):
-        return error.problem, error.fix or _frontend_fix()
-    return "Open WebUI request failed.", _frontend_fix()
+        return error.problem, error.fix or frontend_fix()
+    return "Open WebUI request failed.", frontend_fix()
 
 
 def _read_directory_group(
@@ -145,7 +153,7 @@ def _read_directory_group(
     leaf: str,
     configured_value: str,
     group_dn: str,
-) -> _DirectoryGroup | _DirectoryFailure:
+) -> _DirectoryGroup | report.Problem:
     filter_expression = f"(&(objectClass=user)(memberOf={ldap.filter_value(group_dn)}))"
     argv = ldap.ldapsearch_argv(
         config.host,
@@ -158,11 +166,11 @@ def _read_directory_group(
     try:
         result = io.run(argv, timeout=ldap.LDAP_TIMEOUT_SECONDS)
     except (OSError, subprocess.SubprocessError):
-        return _DirectoryFailure(
+        return report.Problem(
             f"LDAP membership search failed or timed out for auth.ldap.{leaf}.", _LDAP_FIX
         )
     if result.returncode != 0:
-        return _DirectoryFailure(
+        return report.Problem(
             (
                 f"LDAP membership search failed for auth.ldap.{leaf} "
                 f"(exit {result.returncode})."
@@ -172,7 +180,7 @@ def _read_directory_group(
     try:
         entries = ldap.read_ldif(result.stdout)
     except (ValueError, UnicodeError):
-        return _DirectoryFailure(
+        return report.Problem(
             f"LDAP membership response for auth.ldap.{leaf} is invalid.", _LDAP_FIX
         )
     members: list[_DirectoryMember] = []
@@ -188,7 +196,7 @@ def _read_directory_group(
 
 def _directory_groups(
     io: Host, config: site.Ldap
-) -> tuple[_DirectoryGroup, ...] | _DirectoryFailure:
+) -> tuple[_DirectoryGroup, ...] | report.Problem:
     configured: list[_ConfiguredGroup] = [
         _ConfiguredGroup("users_group", config.users_group, config.users_group_dn),
         _ConfiguredGroup("admins_group", config.admins_group, config.admins_group_dn),
@@ -208,7 +216,7 @@ def _directory_groups(
             configured_value=group.configured_value,
             group_dn=group.group_dn,
         )
-        if isinstance(result, _DirectoryFailure):
+        if isinstance(result, report.Problem):
             return result
         groups.append(result)
     return tuple(groups)
@@ -300,9 +308,14 @@ def _correction_line(correction: Correction) -> str:
     return f"{correction.user_id}: {correction.from_role} → {correction.to_role} ({correction.reason})"
 
 
+def departed(role: str) -> bool:
+    """Return whether an account with this reconciled role has left the users group or is missing."""
+    return role in ("pending", "missing")
+
+
 def _orphan(base: owui.Knowledge, final_roles: Mapping[str, str]) -> Orphan | None:
     role = final_roles.get(base.user_id, "missing")
-    if role in ("pending", "missing"):
+    if departed(role):
         return Orphan(base.id, base.user_id, role)
     return None
 
@@ -335,27 +348,20 @@ def _write_audit_rows(
     problem = audit.write_rows(io, rendered_dir, rows)
     if problem is None:
         return None
-    return (f"{description}: {problem}", _audit_fix())
+    return (f"{description}: {problem}", audit_fix())
 
 
-def run_reconcile(
-    args: object,
-    *,
-    host: LockingHost | None = None,
-    rendered_dir: PathLike = _RENDERED_DIR,
-    site_path: PathLike = _SITE_PATH,
-    client_factory: Callable[..., owui.Client] | None = None,
-    sleep: Callable[[float], None] = time.sleep,
-) -> int:
-    """Report or enforce LDAP membership's role truth for Open WebUI."""
-
-    io: LockingHost = host or RealHost()
+def prepare_reconcile(
+    io: Host, command: str, site_path: PathLike, client_factory: Callable[..., owui.Client] | None,
+    sleep: Callable[[float], None],
+) -> tuple[site.Ldap, Callable[[], owui.Client]] | report.Problem:
+    """Check root, site, admin key and readiness before a membership reading."""
     if io.geteuid() != 0:
-        return _refuse("root is required.", _root_fix())
+        return report.Problem("root is required.", report.root_fix(command))
 
     site_result = site.load_site(Path(site_path), host=io)
     if site_result.errors or site_result.config is None:
-        return _refuse(
+        return report.Problem(
             site.render_errors(site_result.errors),
             "Correct the site file, then retry.",
         )
@@ -365,63 +371,84 @@ def run_reconcile(
     admin_secret = secrets.read_secret(io, "gideon_admin_api_key")
     if not admin_secret.ok or admin_secret.value is None:
         if admin_secret.missing:
-            return _refuse("the break-glass API key is missing.", _admin_key_fix())
-        return _refuse(
+            return report.Problem("the break-glass API key is missing.", admin_key_fix())
+        return report.Problem(
             admin_secret.problem or "the break-glass API key is unavailable.",
-            admin_secret.fix or _admin_key_fix(),
+            admin_secret.fix or admin_key_fix(),
         )
 
     try:
         ready = owui.wait_ready(make_client(), attempts=_READY_ATTEMPTS, sleep=sleep)
     except (owui.OwuiError, OSError) as exc:
-        problem, fix = _frontend_failure(exc)
-        return _refuse(problem, fix)
+        return report.Problem(*frontend_failure(exc))
     if not ready.ok:
-        return _refuse(ready.problem or "Open WebUI is not ready.", _frontend_fix())
+        return report.Problem(ready.problem or "Open WebUI is not ready.", frontend_fix())
 
-    enforce = bool(getattr(args, "now", False))
-    if not enforce:
-        return _reconcile(io, rendered_dir, config, make_client, admin_secret.value, enforce=False)
-    # One enforcing run at a time, from the directory read to the owners'
-    # write: an older reading recorded after a newer one would end a valid mark.
+    admin_key = admin_secret.value
+    # Open the authenticated client only after LDAP succeeds and reuse it
+    # for the knowledge listing and any corrections in this run.
+    @cache
+    def admin_client() -> owui.Client:
+        return make_client(api_key=admin_key)
+
+    return config.auth.ldap, admin_client
+
+
+def claim_reconcile(io: LockingHost, command: str) -> backuplock.Claim | report.Problem:
+    """Claim the reconcile lock without waiting for another owner reading."""
     claim = backuplock.claim(
-        io, command=report.command_name("users reconcile"), now=datetime.now(UTC),
+        io, command=report.command_name(command), now=datetime.now(UTC),
         lock=backuplock.RECONCILE_LOCK,
     )
     if claim.refusal is not None:
-        return _refuse(claim.refusal.detail, claim.refusal.fix)
+        return report.Problem(claim.refusal.detail, claim.refusal.fix)
     if not claim.taken:
-        return _refuse("a users reconcile is already running in this process.", backuplock.RECONCILE_LOCK.wait_fix)
+        return report.Problem("a users reconcile is already running in this process.", backuplock.RECONCILE_LOCK.wait_fix)
+    return claim
+
+
+def run_reconcile(
+    args: object,
+    *,
+    host: LockingHost | None = None,
+    rendered_dir: PathLike = RENDERED_DIR,
+    site_path: PathLike = SITE_PATH,
+    client_factory: Callable[..., owui.Client] | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+) -> int:
+    """Report or enforce LDAP membership's role truth for Open WebUI."""
+
+    io: LockingHost = host or RealHost()
+    prepared = prepare_reconcile(io, "users reconcile", site_path, client_factory, sleep)
+    if isinstance(prepared, report.Problem):
+        return _refuse(prepared.problem, prepared.fix)
+    config, admin_client = prepared
+    enforce = bool(getattr(args, "now", False))
+    if not enforce:
+        return _reconcile(io, rendered_dir, config, admin_client, enforce=False)
+    # One enforcing run at a time, from the directory read to the owners'
+    # write: an older reading recorded after a newer one would end a valid mark.
+    claim = claim_reconcile(io, "users reconcile")
+    if isinstance(claim, report.Problem):
+        return _refuse(claim.problem, claim.fix)
     try:
-        return _reconcile(io, rendered_dir, config, make_client, admin_secret.value, enforce=True)
+        return _reconcile(io, rendered_dir, config, admin_client, enforce=True)
     finally:
         backuplock.release_claim(io, claim, lock=backuplock.RECONCILE_LOCK)
 
 
-def _reconcile(
-    io: Host,
-    rendered_dir: PathLike,
-    config: site.SiteConfig,
-    make_client: Callable[..., owui.Client],
-    admin_key: str,
-    *,
-    enforce: bool,
-) -> int:
-    if enforce:
-        audit_problem = audit.probe(io, rendered_dir)
-        if audit_problem is not None:
-            return _refuse(f"audit writer is unavailable: {audit_problem}", _audit_fix())
-
-    directory_groups = _directory_groups(io, config.auth.ldap)
-    if isinstance(directory_groups, _DirectoryFailure):
-        return _refuse(directory_groups.problem, directory_groups.fix)
+def read_roles(
+    io: Host, config: site.Ldap, admin_client: Callable[[], owui.Client],
+) -> RoleReading | report.Problem:
+    """Read directory membership and frontend accounts and project the reconciled roles."""
+    directory_groups = _directory_groups(io, config)
+    if isinstance(directory_groups, report.Problem):
+        return directory_groups
 
     try:
-        admin_client = make_client(api_key=admin_key)
-        frontend_users = admin_client.users_all()
+        frontend_users = admin_client().users_all()
     except (owui.OwuiError, OSError) as exc:
-        problem, fix = _frontend_failure(exc)
-        return _refuse(problem, fix)
+        return report.Problem(*frontend_failure(exc))
 
     machine_emails = frozenset(
         identity.email.casefold() for identity in MACHINE_IDENTITIES
@@ -446,8 +473,8 @@ def _reconcile(
     admins_ids = frozenset(
         matched.user_id for matched in matched_admins if matched.user_id is not None
     )
-    users_group_name = site.group_name(config.auth.ldap.users_group)
-    admins_group_name = site.group_name(config.auth.ldap.admins_group)
+    users_group_name = site.group_name(config.users_group)
+    admins_group_name = site.group_name(config.admins_group)
 
     corrections: list[Correction] = []
     for user in humans:
@@ -482,17 +509,45 @@ def _reconcile(
         )
     )
 
+    final_role = {user.id: user.role for user in frontend_users}
+    final_role.update((correction.user_id, correction.to_role) for correction in corrections)
+    return RoleReading(
+        frontend_users=frontend_users,
+        users_by_upn=MappingProxyType(users_by_upn),
+        corrections=tuple(corrections),
+        inconsistencies=inconsistencies,
+        directory_groups=directory_groups,
+        final_role=MappingProxyType(final_role),
+    )
+
+
+def _reconcile(
+    io: Host,
+    rendered_dir: PathLike,
+    config: site.Ldap,
+    admin_client: Callable[[], owui.Client],
+    *,
+    enforce: bool,
+) -> int:
+    if enforce:
+        audit_problem = audit.probe(io, rendered_dir)
+        if audit_problem is not None:
+            return _refuse(f"audit writer is unavailable: {audit_problem}", audit_fix())
+
+    reading = read_roles(io, config, admin_client)
+    if isinstance(reading, report.Problem):
+        return _refuse(reading.problem, reading.fix)
+
     try:
-        knowledge = admin_client.knowledge_all()
+        knowledge = admin_client().knowledge_all()
     except (owui.OwuiError, OSError) as exc:
-        problem, fix = _frontend_failure(exc)
+        problem, fix = frontend_failure(exc)
         return _refuse(problem, fix)
+
     # An orphan's owner is gone or pending once this run's corrections land:
     # judged on the post-reconcile role, so a restored owner is not an orphan
     # and one being set pending is reported now.
-    final_role = {user.id: user.role for user in frontend_users}
-    final_role.update((correction.user_id, correction.to_role) for correction in corrections)
-    orphans = tuple(orphan for base in knowledge if (orphan := _orphan(base, final_role)) is not None)
+    orphans = tuple(orphan for base in knowledge if (orphan := _orphan(base, reading.final_role)) is not None)
     recordable = tuple(
         base for base in knowledge
         if ID_SHAPE.fullmatch(base.id) and ID_SHAPE.fullmatch(base.user_id)
@@ -501,30 +556,30 @@ def _reconcile(
     snapshots = tuple(
         _snapshot(
             group,
-            users_by_upn=users_by_upn,
+            users_by_upn=reading.users_by_upn,
         )
-        for group in directory_groups
+        for group in reading.directory_groups
     )
     if not enforce:
         for line in (
-            *(_correction_line(correction) for correction in corrections),
+            *(_correction_line(correction) for correction in reading.corrections),
             f"record owners for {len(recordable)} knowledge base(s)",
-            *inconsistencies,
+            *reading.inconsistencies,
             *(_orphan_line(orphan) for orphan in orphans),
             f"snapshot: {len(snapshots)} groups recorded",
-            _summary(len(corrections), len(orphans), len(snapshots)),
+            _summary(len(reading.corrections), len(orphans), len(snapshots)),
         ):
             print(f"would {line}")
         return 0
 
     break_glass = next(
-        (user for user in frontend_users if user.email.casefold() == BREAK_GLASS.email.casefold()),
+        (user for user in reading.frontend_users if user.email.casefold() == BREAK_GLASS.email.casefold()),
         None,
     )
     if break_glass is None:
         return _refuse(
             "the break-glass administrator is missing.",
-            _admin_key_fix(),
+            admin_key_fix(),
         )
     actor_user_id = break_glass.id
     run_id = str(uuid.uuid4())
@@ -542,7 +597,7 @@ def _reconcile(
     # Each correction is announced only once its applied row exists, so stdout
     # never claims work an interrupted run did not finish.
     applied_count = 0
-    for correction in corrections:
+    for correction in reading.corrections:
         detail = {
             "from": correction.from_role,
             "to": correction.to_role,
@@ -566,9 +621,9 @@ def _reconcile(
             problem, fix = intent_problem
             return _refuse(problem, fix)
         try:
-            admin_client.update_role(correction.user_id, correction.to_role)
+            admin_client().update_role(correction.user_id, correction.to_role)
         except (owui.OwuiError, OSError) as exc:
-            problem, fix = _frontend_failure(exc)
+            problem, fix = frontend_failure(exc)
             return _refuse(f"role update failed for {correction.user_id}: {problem}", fix)
         applied_problem = _write_audit_rows(
             io,
@@ -591,7 +646,7 @@ def _reconcile(
         applied_count += 1
 
     owners = tuple(
-        matterowners.Owner(base.id, base.user_id, _orphan(base, final_role) is not None)
+        matterowners.Owner(base.id, base.user_id, _orphan(base, reading.final_role) is not None)
         for base in recordable
     )
     skipped = len(knowledge) - len(owners)
@@ -602,7 +657,7 @@ def _reconcile(
         return _refuse(events.problem, events.fix)
     for event in events:
         print(matterowners.event_line(event))
-    for line in inconsistencies:
+    for line in reading.inconsistencies:
         print(line)
     for orphan in orphans:
         print(_orphan_line(orphan))

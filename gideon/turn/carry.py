@@ -14,7 +14,9 @@ from gideon.api.settings import RecordCoordinates
 from gideon.turn.finalset import FinalHit, FinalSet
 from gideon.turn.fusion import PoolEntry
 from gideon.turn.generation import Connect
+from gideon.turn.matterlegs import MatterPassageWithMetadata
 from gideon.turn.passages import Passage, PassageWithMetadata
+from gideon.turn.passagevalue import MatterPassage
 from gideon.turn.states import State, TurnFailure
 
 # exempt: starting bounds, corrected by the M1 reading.
@@ -28,7 +30,8 @@ _CHUNK_ID: Final = re.compile(r"[0-9a-f]{64}")
 # malformed citation entries project a null element, both refused by the parser.
 _PARENT_SQL: Final = """WITH parent AS (
     SELECT gate_report #> '{citations,pincite_hits}' AS cited,
-        provenance #> '{carry,held_ids}' AS held
+        provenance #> '{carry,held_ids}' AS held,
+        evidence, provenance #> '{carry,held_matter_ids}' AS held_matter
     FROM public.turn_log
     WHERE chat_id = %s AND message_id = %s
     ORDER BY at DESC, id DESC
@@ -45,11 +48,17 @@ SELECT CASE
         ), '[]'::jsonb)
         FROM jsonb_array_elements(cited) WITH ORDINALITY AS hits(hit, ordinal)
     ) ELSE 'false'::jsonb END,
-    CASE WHEN held IS NULL OR jsonb_typeof(held) = 'array' THEN held ELSE 'false'::jsonb END
+    CASE WHEN held IS NULL OR jsonb_typeof(held) = 'array' THEN held ELSE 'false'::jsonb END,
+    CASE WHEN (evidence IS NULL OR jsonb_typeof(evidence) = 'array')
+        AND (held_matter IS NULL OR jsonb_typeof(held_matter) = 'array') THEN (
+        SELECT COALESCE(jsonb_agg(hit -> 'chunk_id' ORDER BY ordinal), '[]'::jsonb)
+        FROM jsonb_array_elements(evidence) WITH ORDINALITY AS hits(hit, ordinal)
+        WHERE hit ->> 'authority_tier' = 'matter'
+    ) || COALESCE(held_matter, '[]'::jsonb) ELSE 'false'::jsonb END
 FROM parent"""
 
 ThreadState = Literal["off", "no_parent", "no_row", "empty", "cited", "held"]
-LeftOutReason = Literal["in_set", "not_in_generation", "duplicate", "outside_scope", "budget"]
+LeftOutReason = Literal["in_set", "not_in_generation", "outside_grant", "duplicate", "outside_scope", "budget"]
 LEFT_OUT_REASONS: Final[tuple[LeftOutReason, ...]] = get_args(LeftOutReason)
 
 
@@ -59,6 +68,7 @@ class Thread:
 
     state: ThreadState
     chunk_ids: tuple[str, ...] = field(default=(), repr=False)
+    matter_ids: frozenset[str] = field(default=frozenset(), repr=False)
 
 
 def _parse_ids(value: object) -> tuple[str, ...]:
@@ -66,7 +76,7 @@ def _parse_ids(value: object) -> tuple[str, ...]:
         return ()
     if not isinstance(value, list) or not all(isinstance(item, str) and _CHUNK_ID.fullmatch(item) for item in value):
         raise TurnFailure(State.RECORD_REPLY_INVALID, "carry")
-    return tuple(dict.fromkeys(value))[:THREAD_CAP]
+    return tuple(dict.fromkeys(value))
 
 
 def _parse_rows(reply: object) -> Thread:
@@ -75,14 +85,13 @@ def _parse_rows(reply: object) -> Thread:
     if not reply:
         return Thread("no_row")
     row = reply[0]
-    if not isinstance(row, tuple) or len(row) != 2:
+    if not isinstance(row, tuple) or len(row) != 3:
         raise TurnFailure(State.RECORD_REPLY_INVALID, "carry")
-    cited, held = (_parse_ids(value) for value in row)
-    if cited:
-        return Thread("cited", cited)
-    if held:
-        return Thread("held", held)
-    return Thread("empty")
+    cited, held, matter = (_parse_ids(value) for value in row)
+    ids = (cited or held)[:THREAD_CAP]
+    if not ids:
+        return Thread("empty")
+    return Thread("cited" if cited else "held", ids, frozenset(matter).intersection(ids))
 
 
 async def read_thread(
@@ -157,13 +166,19 @@ class Selection:
     """The extended final set, carried passages in seat order, and exclusion counts."""
 
     final_set: FinalSet = field(repr=False)
-    passages: tuple[Passage, ...] = field(repr=False)
+    passages: tuple[Passage | MatterPassage, ...] = field(repr=False)
     left_out: Mapping[LeftOutReason, int]
+
+
+def matter_cluster(content_hash: str) -> str:
+    """Keep matter content hashes in a separate duplicate space from corpus clusters."""
+    return f"matter:{content_hash}"
 
 
 def select(
     thread: Thread, own: FinalSet, pool: Sequence[PoolEntry], found: Mapping[str, PassageWithMetadata],
-    missing_ids: Set[str], *, courts: Sequence[str] | None, tier_for: Callable[[str, str], str], budget: int,
+    missing_ids: Set[str], *, matter: Mapping[str, MatterPassageWithMetadata], courts: Sequence[str] | None,
+    tier_for: Callable[[str, str], str], budget: int,
 ) -> Selection:
     """Seat the eligible thread's prefix under the remaining token budget.
 
@@ -177,21 +192,31 @@ def select(
     own_ids = {hit.chunk_id for hit in own.hits}
     pool_by_id = {entry.chunk_id: entry for entry in pool}
     clusters = {entry.dupe_cluster for entry in pool if entry.chunk_id in own_ids}
-    accepted: list[PassageWithMetadata] = []
+    accepted: list[PassageWithMetadata | MatterPassageWithMetadata] = []
     for chunk_id in thread.chunk_ids:
         if chunk_id in own_ids:
             left_out["in_set"] += 1
-        elif chunk_id in missing_ids:
-            left_out["not_in_generation"] += 1
+            continue
+        candidate: PassageWithMetadata | MatterPassageWithMetadata
+        if chunk_id in thread.matter_ids:
+            if chunk_id not in matter:
+                left_out["outside_grant"] += 1
+                continue
+            candidate = matter[chunk_id]
+            cluster = matter_cluster(candidate.dupe_cluster)
         else:
+            if chunk_id in missing_ids:
+                left_out["not_in_generation"] += 1
+                continue
             candidate = found[chunk_id]
-            if candidate.dupe_cluster in clusters:
-                left_out["duplicate"] += 1
-            elif courts is not None and candidate.court not in courts:
-                left_out["outside_scope"] += 1
-            else:
-                accepted.append(candidate)
-                clusters.add(candidate.dupe_cluster)
+            cluster = candidate.dupe_cluster
+        if cluster in clusters:
+            left_out["duplicate"] += 1
+        elif isinstance(candidate, PassageWithMetadata) and courts is not None and candidate.court not in courts:
+            left_out["outside_scope"] += 1
+        else:
+            accepted.append(candidate)
+            clusters.add(cluster)
 
     tokens = sum(hit.tokens for hit in own.hits) + sum(candidate.passage.token_count for candidate in accepted)
     while accepted and tokens > budget:
@@ -199,12 +224,12 @@ def select(
         left_out["budget"] += 1
 
     hits: list[FinalHit] = []
-    carried_passages: list[Passage] = []
+    carried_passages: list[Passage | MatterPassage] = []
     appended_entries: list[PoolEntry] = []
     next_pool_rank = max((entry.pool_rank for entry in pool), default=0) + 1
     for number, candidate in enumerate(accepted, start=len(own.hits) + 1):
         passage = candidate.passage
-        tier = tier_for(candidate.court, candidate.precedential)
+        tier = "matter" if isinstance(candidate, MatterPassageWithMetadata) else tier_for(candidate.court, candidate.precedential)
         entry = pool_by_id.get(passage.chunk_id)
         if entry is None:
             entry = PoolEntry(

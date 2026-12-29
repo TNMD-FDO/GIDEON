@@ -61,6 +61,7 @@ EXCLUDED_PREFIXES = (
     "tools/settings.py",  # the settings board
     "tools/settings_registry.py",  # the settings board's registry
     "tools/upstream",  # the upstream registry tool and its artifacts
+    "tools/hostedtoolchain",  # the release's local toolchain image
     "tests/test_tracker.py",  # the tracker board's tests
     "tests/test_cycles.py",  # the cycles record's tests
     "tests/test_proofs.py",  # the proofs queue's tests
@@ -87,6 +88,8 @@ EXCLUDED_PREFIXES = (
     "tests/test_release_sign.py",  # bin/release-sign's tests
     "tests/test_release_await.py",  # bin/release-await's tests
     "tests/test_export_tree_check.py",  # bin/export-tree-check's tests
+    "tests/test_export_toolchain_check.py",  # bin/export-toolchain-check's tests
+    "tests/test_hostedtoolchain.py",  # the local toolchain image's tests
     "tests/test_venv_build.py",  # bin/venv-build's tests
     "tests/test_worktree_claim.py",  # bin/worktree-claim's tests
     "tests/test_worktree_remove.py",  # bin/worktree-remove's tests
@@ -101,6 +104,7 @@ EXCLUDED_PREFIXES = (
     "tests/test_wait_for.py",  # bin/wait-for's tests
     "eval/seed/prototype-qa",  # harvested QA data pending a CSA ruling
     "eval/sets/eval-v1/judgments/queries.jsonl",  # harvest-derived judgment queries pending a CSA ruling
+    "eval/sets/eval-v1/judgments/followups.jsonl",  # follow-ups carry harvest messages and borrow the queries' grades
     "eval/sets/eval-v1/judgments/judgments.jsonl",  # grades leave with the queries they name
     "eval/sets/eval-v1/research-qa/harvest.jsonl",  # harvest-derived research questions pending the same ruling
     "eval/sets/eval-v1/research-qa/candidates.jsonl",  # reviewed candidate questions
@@ -110,6 +114,7 @@ EXCLUDED_PREFIXES = (
     "tests/test_judgments_assess.py",  # model assessor kit tests
     "tests/test_judgments_candidates.py",  # candidates intake tests
     "tests/test_judgments_cited.py",  # judgment cited pool writer tests
+    "tests/test_judgments_followups.py",  # follow-up workbook tests using the frozen flagger
     "tests/test_judgments_holes.py",  # judgment hole writer tests
     "tests/test_judgments_intake.py",  # judgment intake's excluded tests
     "tests/test_judgments_kit.py",  # judgment packet and grades intake tests
@@ -122,6 +127,7 @@ EXCLUDED_PREFIXES = (
     "eval/sets/eval-v1/build-gates/extraction.jsonl",  # the labelled harvest questions pending the same ruling
     "eval/sets/eval-v1/build-gates/extraction-variants.jsonl",  # the harvest questions' variants, pending the same ruling
     "eval/sets/eval-v1/build-gates/discovery-50",  # third parties' pages held privately, the cases carrying each source and hash
+    "eval/sets/eval-v1/build-gates/discovery-50.transcriptions.jsonl",  # third parties' words held privately, the page marks kept
     "eval/sets/eval-v1/slices/extraction/harvest.ids",  # the harvest slice ids must leave with their excluded cases
     "eval/sets/eval-v1/slices/smoke/harvest.ids",  # the smoke harvest ids must leave with their excluded cases
     "eval/sets/eval-v1/slices/build-gates/harvest.ids",  # the build-gates harvest ids must leave with their excluded cases

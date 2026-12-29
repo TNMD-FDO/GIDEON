@@ -17,8 +17,15 @@ harness          Nested Claude sessions in minimal mode
 mcp-server       A call to an MCP server the release's list does not name
 unreadable       Unreadable calls and internal errors
 
-MCP_SERVERS, the servers a fenced caller may reach, starts empty, and a server joins
-only by the developer's ruling on where its calls go. A tool named mcp__<server>__<tool>
+MCP_SERVERS, the servers a fenced caller may reach, names claude-artifacts, context7,
+and exa, and a server joins only by the developer's ruling on where its calls go.
+context7 carries a library name and a session's question to Upstash, exa a query, an
+address, or a research task to Exa Labs, and claude-artifacts a page, its data, and the
+files it reads by path to the developer's claude.ai account. None may carry a client's
+text, and each adds a party but no route, since WebFetch already reaches any host. A
+name is trusted as the account's own configuration holds it, the account and root alone
+writing that list, and the rule lists servers, so each listed server's every tool
+passes. A tool named mcp__<server>__<tool>
 names its server in the tool name; any other name carrying mcp in any letter case is
 judged by the server field of its input. An unlisted, empty, or absent server is
 refused, and a listed server's call still meets the command and path rules.
@@ -38,12 +45,37 @@ password. The corpus mount and production's metrics and turn reader passwords
 are fenced.
 
 The hook judges the calls of root, the account owning the install home, and
-the development sessions' account; another project's account on a shared box
-passes at once. It judges visible text and paths. It starts no child and reads no file
-contents, including scripts named in a command. A person with root can change
-the fence. A person's own ! command or @ mention is subject to the person's-read
-rule. Managed policy precedence, workflow agents, and harness updates need
-verification in the running harness.
+the development sessions' account. It also judges callers holding sudo, docker,
+lxd, or libvirt in the process or the account database. An unreadable owner,
+account, group list, or held group's name puts the caller under the same rules.
+Other callers holding none of the four pass at once.
+
+Outside the first three, a sudoers entry naming an account or another privileged
+group can grant root without any of the four. The group database can also return
+a partial list that the hook cannot distinguish from a complete one. A caller
+missed either way meets neither the fence nor the wall. The wall's entries apply
+only to gideon-dev and leave every other account's access as it was.
+
+The hook judges visible text and paths.
+
+It judges a word quoted $'…' or $"…" as written and as bash reads it, and refuses
+escapes outside the set it decodes. A command both readings allow is judged again
+in the words bash 5.3.9 makes: comments and here-document bodies fall outside
+them, and a substitution in an unquoted body is judged as a command, since bash
+runs it. A call whose quotes bash leaves open is refused, and so is one holding a
+case inside a substitution or group, whose pattern's ) the reading could take for
+the close. It reads a backtick body as written, before bash removes its escapes,
+and searches the text for the kept-turns table's name, so a name written with an
+escape passes that rule. An inner command's text may be prose, so in that reading
+its words after an open quote, or all of it beside the case shape, go unread. It
+follows no alias, function, or shell option that changes what bash reads. It
+cannot see a word carried in a variable or a ${…} default, or the text bash takes
+from a message catalog when it translates a $"…" string.
+
+It starts no child and reads no file contents, including scripts named in a
+command. A person with root can change the fence. A person's own ! command or
+@ mention is subject to the person's-read rule. Managed policy precedence,
+workflow agents, and harness updates need verification in the running harness.
 
 Claude Code calls the hook directly; Codex CLI and OpenCode call it through the
 session adapter. No hook sees Codex's input typed into an open shell session,
@@ -58,10 +90,12 @@ plugin skill's. A person's own prompt command or resource mention is the person'
 act. OpenCode's registry names (<namespace>_<name>) hide a tool's origin, so only
 names carrying mcp trigger the server check. Whether Codex and OpenCode resource
 tools carry either form is unverified. Names carrying neither go on to the command
-and path rules. The account wall carries what no hook sees.
+and path rules. For the sessions' account, the account wall carries what
+no hook sees.
 """
 
 import csv
+import grp
 import json
 import os
 import posixpath
@@ -216,14 +250,17 @@ _OWN_FILES_ROOTS: Final = (
 )
 SYSLOG_SOCKET: Final = "/dev/log"
 # Root, the install home's owner, and the sessions' account are fenced.
-# Another project's account on the shared box passes.
+# Other callers pass only if both group sources clear them.
 INSTALL_HOME: Final = "/opt/gideon"
 SESSIONS_ACCOUNT: Final = "gideon-dev"
-# The MCP servers a fenced caller may reach, empty until the developer rules on where a
-# server's calls go. A name is what a tool name reads between `mcp__` and the next `__`,
-# so a server whose own name holds `__` is listed by its first segment. The harness takes
-# the name from the account's own configuration, so a listing weighs who it can point to.
-MCP_SERVERS: Final[frozenset[str]] = frozenset()
+# The MCP servers a fenced caller may reach, each listed by the developer's ruling on where
+# its calls go and on who its name can point to. A name is what a tool name reads between
+# `mcp__` and the next `__`, so a server whose own name holds `__` is listed by its first
+# segment. The harness takes the name from the account's own configuration, which only the
+# account and root write, and the hook reads no file's contents to check it.
+MCP_SERVERS: Final[frozenset[str]] = frozenset({"claude-artifacts", "context7", "exa"})
+# Each group grants a way to root. These names identify groups only.
+FENCED_GROUPS: Final = frozenset({"sudo", "docker", "lxd", "libvirt"})
 
 _SEARCH_TOOLS = frozenset({"Grep", "Glob"})
 _READ_TOOLS = _SEARCH_TOOLS | {"Read"}
@@ -254,6 +291,8 @@ _MODULE_PROGRAM = re.compile(r"-[A-Za-z]*mgideon")
 # Marks a substitution inside a word; a command holding this character is refused before it is read.
 _EXPANSION: Final = "\0"
 _ASSIGNMENT = re.compile(r"[A-Za-z_]\w*=")
+# A name opening a word, which a [ straight after makes an array subscript.
+_SHELL_NAME = re.compile(r"[A-Za-z_][A-Za-z_0-9]*")
 # Readers that descend below a directory operand, or below the working directory given none.
 _RECURSIVE_TOOLS = frozenset({
     "grep", "egrep", "fgrep", "zgrep", "rg", "ag", "ack", "find", "tar", "cp", "rsync", "scp",
@@ -662,7 +701,9 @@ def _segments(command: str) -> Iterator[list[str]]:
         yield words
 
 
-def _placed_segments(command: str, *, distinguish: bool = True) -> Iterator[tuple[list[str], _Place]]:
+def _placed_segments(
+    command: str, *, distinguish: bool = True, strict: bool = False,
+) -> Iterator[tuple[list[str], _Place]]:
     """Keep the lexer segments, giving them distinct places only when both readings agree."""
 
     lexer = shlex.shlex(command, posix=True, punctuation_chars=_SHELL_PUNCTUATION)
@@ -672,6 +713,8 @@ def _placed_segments(command: str, *, distinguish: bool = True) -> Iterator[tupl
     try:
         words = list(lexer)
     except ValueError:
+        if strict:
+            raise
         # Keep the visible words when the command has an incomplete quote or escape.
         words = re.findall(r"[^\s'\"`;|&()<>]+|[;|&()`\n]+", command)
         distinguish = False
@@ -1313,6 +1356,476 @@ def _joined(command: str) -> str:
     return _shell_scan(command, drop_comments=False)
 
 
+_DOLLAR_BODY = re.compile(r"([^'\\]*(?:\\.[^'\\]*)*)'", re.DOTALL)
+_DOLLAR_ESCAPE = re.compile(
+    r"\\([0-7]{1,3}|x\{|x[0-9a-fA-F]{1,2}|u[0-9a-fA-F]{1,4}|U[0-9a-fA-F]{1,8}|c.|.)",
+    re.DOTALL,
+)
+_DOLLAR_NAMED = {
+    "a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "n": "\n",
+    "r": "\r", "t": "\t", "v": "\v", "\\": "\\", "'": "'", '"': '"', "?": "?",
+}
+
+
+class _UnreadableEscape(Exception):
+    """A $'…' escape whose text depends on the shell's version or locale, or ends its word early."""
+
+
+def _dollar_quotes(command: str) -> str:
+    """Re-spell each $'…' and $"…" the shell reads as quoting in the plain quoting it stands for.
+
+    A $'…' becomes a single-quoted string of its decoded text, cut at a decoded NUL as bash cuts
+    it, and a $"…" loses its $. The walk follows the contexts the shell scan follows, and a
+    group's parentheses inside a substitution, so the two
+    characters inside a plain quote, a comment, or after a backslash stand as written, and a $'
+    with no closing quote leaves the rest of the command as written.
+    """
+
+    if "$'" not in command and '$"' not in command:
+        return command
+
+    def decode(match: re.Match[str]) -> str:
+        escape = match[1]
+        # A \c with a character after it is a control character; at the body's end bash keeps it.
+        if escape == "x{" or (escape[0] == "c" and len(escape) == 2):
+            raise _UnreadableEscape
+        if escape[0] in "01234567":
+            value = int(escape, 8) % 256
+        elif escape[0] in "xuU" and len(escape) > 1:
+            value = int(escape[1:], 16)
+        else:
+            return _DOLLAR_NAMED.get(escape, match[0])
+        if value > 0x7F:
+            raise _UnreadableEscape
+        return chr(value)
+
+    kept: list[str] = []
+    contexts: list[str] = []
+    previous = " "
+    index = 0
+    while index < len(command):
+        char = command[index]
+        context = contexts[-1] if contexts else ""
+        if context == "'":
+            if char == "'":
+                contexts.pop()
+        elif char == "\\":
+            kept.append(command[index:index + 2])
+            if command[index + 1:index + 2] != "\n":
+                previous = "\\"
+            index += 2
+            continue
+        elif context == '"' and char == '"':
+            contexts.pop()
+        elif command.startswith("$(", index):
+            contexts.append("$(")
+            kept.append("$(")
+            previous = "("
+            index += 2
+            continue
+        elif char == "`":
+            if context == char:
+                contexts.pop()
+            else:
+                contexts.append(char)
+        elif char == "(" and context in ("$(", "("):
+            # A group inside a substitution closes before it, so its ) leaves the substitution open.
+            contexts.append(char)
+        elif context in ("$(", "(") and char == ")":
+            contexts.pop()
+        elif context != '"':
+            if command.startswith("$'", index):
+                body = _DOLLAR_BODY.match(command, index + 2)
+                if body is None:
+                    kept.append(command[index:])
+                    break
+                decoded = _DOLLAR_ESCAPE.sub(decode, body[1]).partition("\0")[0]
+                kept.append("'" + decoded.replace("'", "'\\''") + "'")
+                previous = "'"
+                index = body.end()
+                continue
+            if command.startswith('$"', index):
+                index += 1
+                char = '"'
+            if char in "'\"":
+                contexts.append(char)
+            elif char == "#" and (previous.isspace() or previous in ";|&()`"):
+                stop = index
+                while stop < len(command) and command[stop] != "\n":
+                    if context == "`" and command[stop] == "`":
+                        break
+                    stop += 1
+                kept.append(command[index:stop])
+                index = stop
+                continue
+        kept.append(char)
+        previous = char
+        index += 1
+    return "".join(kept)
+
+
+class _OpenQuote(Exception):
+    """The form before the outermost opening bash could not close."""
+
+    def __init__(self, form: str, carries_substitution: bool) -> None:
+        super().__init__(form, carries_substitution)
+        self.form = form
+        self.carries_substitution = carries_substitution
+
+
+class _Unpaired(Exception):
+    """A case pattern may have closed a command level early."""
+
+
+def _here_documents(
+    text: str, start: int, operators: list[int],
+) -> tuple[int, list[tuple[str, str, bool]]]:
+    """Read the here-documents a line's operators queue, from the offset after its newline.
+
+    Returns the offset past the last end line and, for each operator in order, its line, its
+    body, and whether the body expands. Where any delimiter or end line is unsure, the whole
+    queue is left as command lines: the offset is the start and no body is returned.
+    """
+
+    documents: list[tuple[str, str, bool]] = []
+    pos = start
+    for operator in operators:
+        tabs = text.startswith("<<-", operator)
+        index = operator + 2 + int(tabs)
+        while index < start and text[index] in " \t":
+            index += 1
+        if index >= start or text[index] == "#":
+            return start, []
+        word: list[str] = []
+        quoted = False
+        quote = ""
+        while index < start:
+            char = text[index]
+            # An unquoted parenthesis ends the word, as a group's close does.
+            if not quote and char in " \t\n;|&<>()":
+                break
+            if char in "$`()":
+                return start, []
+            if char == "\\" and quote != "'":
+                index += 1
+                if index >= start or text[index] in "$`()":
+                    return start, []
+                if text[index] == "\n":
+                    # A backslash-newline is removed before the word is read, and quotes nothing.
+                    index += 1
+                    continue
+                if quote and text[index] not in '\\"':
+                    word.append("\\")
+                quoted = True
+                word.append(text[index])
+            elif quote == char:
+                quote = ""
+            elif not quote and char in "'\"":
+                quote = char
+                quoted = True
+            else:
+                word.append(char)
+            index += 1
+        if quote or (not word and not quoted):
+            return start, []
+        delimiter = "".join(word)
+        line = text[text.rfind("\n", 0, operator) + 1:text.index("\n", operator)]
+        body: list[str] = []
+        while pos < len(text):
+            pieces: list[str] = []
+            while True:
+                end = text.find("\n", pos)
+                if end < 0:
+                    end = len(text)
+                part = text[pos:end]
+                pos = min(end + 1, len(text))
+                if quoted or end == len(text) or (len(part) - len(part.rstrip("\\"))) % 2 == 0:
+                    pieces.append(part)
+                    break
+                pieces.append(part[:-1])
+            logical = "".join(pieces)
+            if tabs:
+                logical = logical.lstrip("\t")
+            if logical == delimiter:
+                documents.append((line, "".join(body), not quoted))
+                break
+            body.append(logical)
+            if end < len(text):
+                body.append("\n")
+        else:
+            return start, []
+    return pos, documents
+
+
+def _bash_form(command: str) -> tuple[str, bool]:
+    """Re-spell the command in the words bash makes, and say whether it carries a substitution.
+
+    Comments and sure here-document bodies are dropped, continuations removed, and each quoted
+    string written as one plain single-quoted string. A substitution bash runs inside a double
+    quote or an unquoted body also stands as a word of its own, one pipeline stage before its
+    simple command. Raises _OpenQuote for a text bash leaves open and _Unpaired for a case
+    inside a substitution or group.
+    """
+
+    saw_case = False
+    # The operators a level closed with before their line's newline, for the enclosing level:
+    # each offset with the text as written from that level's start to the operator's command, so
+    # a body's substitution is judged after the directory changes standing before it.
+    closed_pending: list[tuple[int, str]] = []
+
+    def single(value: str) -> str:
+        return "'" + value.replace("'", "'\\''") + "'"
+
+    def tick_end(text: str, index: int) -> int:
+        while index < len(text):
+            if text[index] == "`":
+                return index + 1
+            index += 2 if text[index] == "\\" else 1
+        raise _OpenQuote("", False)
+
+    def backticks(text: str, start: int) -> tuple[int, str, bool]:
+        end = tick_end(text, start + 1)
+        try:
+            _, inner, carried = level(text[start + 1:end - 1], 0, "")
+        except _OpenQuote as error:
+            inner, carried = error.form, error.carries_substitution
+        # The body is a text of its own, whose offsets name nothing in the enclosing one.
+        closed_pending.clear()
+        return end, "`" + inner + "`", carried
+
+    def body_commands(body: str) -> Iterator[str]:
+        index = 0
+        while index < len(body):
+            start = index
+            try:
+                if body.startswith("$(", index):
+                    index, _, _ = level(body, index + 2, "$(")
+                    index += 1
+                elif body[index] == "`":
+                    index = tick_end(body, index + 1)
+                else:
+                    index += 2 if body[index] == "\\" else 1
+                    continue
+            except _OpenQuote:
+                index = len(body)
+            closed_pending.clear()
+            yield body[start:index]
+
+    def quoted_part(text: str, start: int, carries: list[str]) -> tuple[int, str]:
+        if text.startswith("$'", start):
+            match = _DOLLAR_BODY.match(text, start + 2)
+            if match is None:
+                raise _OpenQuote("", False)
+            return match.end(), _dollar_quotes(text[start:match.end()])
+        if text[start] == "'":
+            end = text.find("'", start + 1)
+            if end < 0:
+                raise _OpenQuote("", False)
+            return end + 1, text[start:end + 1]
+        index = start + (2 if text.startswith('$"', start) else 1)
+        end, value, _ = expansion(text, index, '"', carries, verbatim=True)
+        return end, single(value)
+
+    def expansion(
+        text: str, index: int, close: str, carries: list[str], *, verbatim: bool = False,
+    ) -> tuple[int, str, bool]:
+        """Pair a double quote, a parameter expansion, or arithmetic up to its close.
+
+        Inside a double quote the expansions stay as written, for the next level's reading.
+        """
+
+        carried = False
+        result: list[str] = []
+        while index < len(text):
+            start = index
+            char = text[index]
+            if char == close:
+                if close in ")]":
+                    result.append(close)
+                return index + 1, "".join(result), carried
+            if char == "\\":
+                pair = text[index:index + 2]
+                if pair != "\\\n":
+                    result.append(pair[1:] if close == '"' and pair[1:] in '$`"\\' else pair)
+                index += 2
+                continue
+            if text.startswith("$(", index) or char == "`":
+                if char == "`":
+                    if not verbatim:
+                        index, inner, nested = backticks(text, index)
+                        result.append(inner)
+                        carried |= nested
+                        continue
+                    index = tick_end(text, index + 1)
+                else:
+                    index, inner, nested = level(text, index + 2, "$(")
+                    index += 1
+                    if not verbatim:
+                        carried |= nested
+                        result.append("$(" + inner + ")")
+                        continue
+                if verbatim:
+                    carries.append(text[start:index])
+            elif text.startswith("${", index):
+                index, value, nested = expansion(text, index + 2, "}", carries, verbatim=verbatim)
+                carried |= nested
+                if not verbatim:
+                    result.append("${" + value + "}")
+                    continue
+            elif close != '"' and (char in "'\"" or text.startswith(("$'", '$"'), index)):
+                index, spelling = quoted_part(text, index, carries)
+                if not verbatim:
+                    result.append(spelling)
+                    continue
+            elif close in ")]" and char in "([":
+                index, value, nested = expansion(text, index + 1, ")" if char == "(" else "]", carries)
+                carried |= nested
+                result.append(char + value)
+                continue
+            else:
+                index += 1
+            result.append(text[start:index])
+        if close in ")]":
+            return index, "".join(result), carried
+        raise _OpenQuote("", False)
+
+    def level(text: str, index: int, opener: str) -> tuple[int, str, bool]:
+        # Reserve a slot before each simple command. A body can fill the slot
+        # even after the walk has passed several more commands on its line.
+        stage: list[str] = []
+        pieces: list[str | list[str]] = [stage]
+        # Each operator with its slot, where the simple command holding it at this level starts,
+        # and the text before its command in the levels inside this one: empty for this level's own.
+        pending: list[tuple[int, list[str], int, str]] = []
+        carried = False
+        begin = stage_start = word = index
+
+        def close_pending() -> None:
+            closed_pending[:] = [(operator, text[begin:cut] + inner) for operator, _, cut, inner in pending]
+
+        def form() -> str:
+            return "".join(item if isinstance(item, str) else "".join(item) for item in pieces)
+
+        def check_word() -> None:
+            nonlocal saw_case
+            token = text[word:index]
+            if opener and token == "case":
+                saw_case = True
+            if saw_case and token == "esac":
+                raise _Unpaired
+
+        while index < len(text):
+            start = index
+            char = text[index]
+            carries: list[str] = []
+            if text.startswith("\\\n", index):
+                index += 2
+                if word == start:
+                    word = index
+                continue
+            if char == "#" and word == index:
+                index = text.find("\n", start)
+                if index < 0:
+                    index = len(text)
+                word = index
+                continue
+            if char in " \t" or (char in _SHELL_PUNCTUATION and char != "`"):
+                check_word()
+            if char == ")" and opener:
+                close_pending()
+                return index, form(), carried
+            if char == "\n":
+                index += 1
+                if pending:
+                    index, documents = _here_documents(text, index, [entry[0] for entry in pending])
+                    for (_, body, expands), (_, destination, _, inner) in zip(documents, pending, strict=False):
+                        if expands:
+                            for substitution in body_commands(body):
+                                # Inside a closed level the substitution follows that level's text.
+                                word_text = f"$({inner}{substitution})" if inner else substitution
+                                destination.append(single(word_text) + " | ")
+                                carried = True
+                    pending.clear()
+                pieces.append(char)
+                stage = []
+                pieces.append(stage)
+                stage_start = word = index
+                continue
+            try:
+                if char == "\\" and start + 1 == len(text):
+                    # A backslash ending the text is literal, so it is quoted for the lexers.
+                    index += 1
+                    spelling = single(char)
+                elif char == "\\":
+                    index += 2
+                    spelling = text[start:index]
+                elif char in "'\"" or text.startswith(("$'", '$"'), start):
+                    index, spelling = quoted_part(text, start, carries)
+                elif char == "`":
+                    index, spelling, nested = backticks(text, start)
+                    carried |= nested
+                elif text.startswith("${", start):
+                    index, value, nested = expansion(text, start + 2, "}", carries)
+                    carried |= nested
+                    spelling = "${" + value + "}"
+                elif text.startswith(("$((", "((", "$["), start) or (
+                    char == "[" and _SHELL_NAME.fullmatch(text, word, start)
+                ):
+                    prefix = text[start:start + 2] if char == "$" else char
+                    close = "]" if prefix.endswith("[") else ")"
+                    index, value, nested = expansion(text, start + len(prefix), close, carries)
+                    carried |= nested
+                    spelling = prefix + value
+                elif char == "(" or text.startswith(("$(", "<(", ">("), start):
+                    opening = "(" if char == "(" else text[start:start + 2]
+                    index, inner, nested = level(text, start + len(opening), opening)
+                    spelling = opening + inner + text[index:index + 1]
+                    if index < len(text):
+                        index += 1
+                    carried |= nested
+                    if opening == "(":
+                        word = index
+                elif operator := _SHELL_OPERATOR.match(text, start):
+                    spelling = operator[0]
+                    index = operator.end()
+                    if spelling == "<<":
+                        pending.append((start, stage, stage_start, ""))
+                    word = index
+                else:
+                    index += 1
+                    spelling = char
+                    if char in " \t":
+                        word = index
+            except _OpenQuote as error:
+                if char == "(" and not text.startswith("((", start):
+                    raise _OpenQuote(form() + "(" + error.form, carried or error.carries_substitution) from error
+                if opener and opener != "(":
+                    raise _OpenQuote("", False) from error
+                raise _OpenQuote(form(), carried) from error
+
+            for substitution in carries:
+                stage.append(single(substitution) + " | ")
+                carried = True
+            # An operator inside a level closed on this line, a group, a substitution, or one in a
+            # quote, takes its body after this line's newline and its slot before this command.
+            # Its text here ends where this simple command starts, so no word of it joins the prefix.
+            pending.extend((operator, stage, stage_start, inner) for operator, inner in closed_pending)
+            closed_pending.clear()
+            pieces.append(spelling)
+            if spelling in {";", "&", "&&", "||", "|", "|&"} and word == index:
+                stage = []
+                pieces.append(stage)
+                stage_start = index
+        check_word()
+        if opener and opener != "(":
+            raise _OpenQuote("", False)
+        close_pending()
+        return index, form(), carried
+
+    _, form, carried = level(command, 0, "")
+    return form, carried
+
+
 def _shell_scan(command: str, *, drop_comments: bool) -> str:
     """Remove each active backslash-newline and, when asked, each comment, as the shell reads them.
 
@@ -1425,25 +1938,40 @@ def _implicit_search_roots(
 
 
 def _has_database_word(
-    command: str, cwd: str, resolve: Callable[[str], str], depth: int,
+    command: str, cwd: str, resolve: Callable[[str], str], depth: int, *, read_quotes: bool = False,
+    read_bash: bool = False, bash_form: bool = False,
 ) -> bool:
     """Find database access anywhere in the command, including quoted commands."""
 
-    if DATABASE_CLIENTS.intersection(_WORD.findall(command)):
-        return True
-    for words in _segments(command):
-        if ("tables", "read") in zip(words, words[1:], strict=False):
+    if read_bash and not bash_form:
+        try:
+            command, _ = _bash_form(command)
+        except _OpenQuote as error:
+            command = error.form
+        except _Unpaired:
+            # The pattern's closing parenthesis is ambiguous. Search the text as written.
+            pass
+    forms = [command]
+    if read_quotes and not read_bash and not bash_form and ("$'" in command or '$"' in command):
+        decoded = _dollar_quotes(command)
+        if decoded != command:
+            forms.append(decoded)
+    for form in forms:
+        if DATABASE_CLIENTS.intersection(_WORD.findall(form)):
             return True
-        if any(posixpath.basename(word) == TABLES_READ_WRAPPER for word in words):
-            return True
-        docker = _docker_call(words, cwd, resolve)
-        if docker is not None and docker.accesses_container():
-            return True
-        if depth < _INNER_DEPTH and any(
-            _has_database_word(word, cwd, resolve, depth + 1)
-            for word in words if _INNER_COMMAND.search(word)
-        ):
-            return True
+        for words in _segments(form):
+            if ("tables", "read") in zip(words, words[1:], strict=False):
+                return True
+            if any(posixpath.basename(word) == TABLES_READ_WRAPPER for word in words):
+                return True
+            docker = _docker_call(words, cwd, resolve)
+            if docker is not None and docker.accesses_container():
+                return True
+            if depth < _INNER_DEPTH and any(
+                _has_database_word(word, cwd, resolve, depth + 1, read_quotes=read_quotes, read_bash=read_bash)
+                for word in words if _INNER_COMMAND.search(word)
+            ):
+                return True
     return False
 
 
@@ -1535,7 +2063,7 @@ def _reviews(words: Sequence[str]) -> bool:
     return False
 
 
-def _runs_review(command: str) -> bool:
+def _runs_review(command: str, *, strict: bool = False) -> bool:
     """Find the review command in any simple command's effective arguments.
 
     Each redirection and its target leave the arguments, as the shell consumes them. A group,
@@ -1547,6 +2075,8 @@ def _runs_review(command: str) -> bool:
     try:
         tokens = _shell_tokens(command)
     except (ValueError, IndexError):
+        if strict:
+            raise
         # An incomplete quote or escape keeps the visible words as one command.
         return _reviews(re.findall(r"[^\s'\"`;|&()<>]+", command))
     commands: list[list[str]] = [[]]
@@ -1607,22 +2137,57 @@ def _runs_review(command: str) -> bool:
 def _command_rule(
     command: str, cwd: str, resolve: Callable[[str], str], *, depth: int = 0,
     prior: Sequence[str] = (), scope: _DockerCall | None = None, joined: bool = False,
+    read_quotes: bool = False, quote_form: bool = False, read_bash: bool = False, bash_form: bool = False,
     origin: tuple[str | None, str | None] = (None, None),
 ) -> Refusal | None:
     """Judge command text; an inner command takes the outer assignments and exec scope."""
 
     if "\0" in command:
         raise ValueError("invalid command")
+    if read_bash and not bash_form:
+        try:
+            form, carries = _bash_form(command)
+        except _Unpaired:
+            return Refusal("unreadable") if depth == 0 else None
+        except _OpenQuote as error:
+            form, carries = error.form, error.carries_substitution
+            incomplete = True
+        else:
+            incomplete = False
+        # The form's continuations are removed and its $-quotes re-spelled already.
+        refusal = _command_rule(
+            form, cwd, resolve, depth=depth, prior=prior, scope=scope, origin=origin,
+            joined=True, read_quotes=read_quotes, quote_form=True, read_bash=read_bash, bash_form=True,
+        )
+        if refusal:
+            return refusal
+        if carries and depth >= _INNER_DEPTH:
+            # Bash runs a carried substitution, and at the bound no inner command is judged.
+            return Refusal("unreadable")
+        # Bash runs the lines before an open quote and stops; an inner text's quote may be prose.
+        return Refusal("unreadable") if incomplete and depth == 0 else None
     if not joined and "\\\n" in command:
         # The shell removes a backslash-newline before reading words, except inside a comment or
         # single quotes; both the scan's joining and a plain one are judged, either refusing.
         for form in dict.fromkeys((_joined(command), command.replace("\\\n", ""))):
             refusal = _command_rule(
                 form, cwd, resolve, depth=depth, prior=prior, scope=scope, joined=True, origin=origin,
+                read_quotes=read_quotes, quote_form=quote_form, read_bash=read_bash,
             )
             if refusal:
                 return refusal
         return None
+    if read_quotes and not quote_form and ("$'" in command or '$"' in command):
+        decoded = _dollar_quotes(command)
+        if decoded != command:
+            for form in (command, decoded):
+                refusal = _command_rule(
+                    form, cwd, resolve, depth=depth, prior=prior, scope=scope, joined=joined,
+                    origin=origin, read_quotes=read_quotes, quote_form=True, read_bash=read_bash,
+                )
+                if refusal:
+                    return refusal
+            return None
     # Under sudo a tilde can be root's home, so a home path is judged as root's too.
     absolutes = ((match[0], match[0]) for match in _ABSOLUTE_PATH.finditer(command))
     homes = ((match[0], "/root" + match[1]) for match in _HOME_PATH.finditer(command))
@@ -1630,7 +2195,9 @@ def _command_rule(
         rule = _path_rule(_normal(path))
         if rule:
             return Refusal(rule, spelling)
-    if (table := _KEPT_TURNS_WORD.search(command)) and _has_database_word(command, cwd, resolve, depth):
+    if (table := _KEPT_TURNS_WORD.search(command)) and _has_database_word(
+        command, cwd, resolve, depth, read_quotes=read_quotes, read_bash=read_bash, bash_form=bash_form,
+    ):
         return Refusal("kept-turns", table[0])
 
     # Keep directory order, with None for the working directory and each cd, which reach all places.
@@ -1640,7 +2207,7 @@ def _command_rule(
     implicit_roots = _implicit_search_roots(command, cwd, origin)
     assignments = list(prior)
     minimal_mode = "CLAUDE_CODE_SIMPLE" in _assigned(assignments)
-    for words, place in _placed_segments(command):
+    for words, place in _placed_segments(command, strict=bash_form):
         segment_paths: dict[str, bool] = {}
         recursive, _, patterns = _recursive_reader(words)
         for index, word in enumerate(words):
@@ -1695,7 +2262,7 @@ def _command_rule(
                 if _INNER_COMMAND.search(word):
                     refusal = _command_rule(
                         word, cwd, resolve, depth=depth + 1, prior=inner_prior, scope=inner_scope,
-                        origin=origin,
+                        origin=origin, read_quotes=read_quotes, read_bash=read_bash,
                     )
                     if refusal:
                         return refusal
@@ -1707,7 +2274,7 @@ def _command_rule(
         ):
             return Refusal("harness")
 
-    if _runs_review(command):
+    if _runs_review(command, strict=bash_form):
         return Refusal("review", " ".join(REVIEW_COMMAND))
     for root, (cd_word, cd_base) in implicit_roots.items():
         for path in _path_forms(root, "/", resolve):
@@ -1761,7 +2328,17 @@ def judge(call: object, *, resolve: Callable[[str], str] = _resolve) -> Refusal 
             return refusal
         command = inputs.get("command")
         if isinstance(command, str):
-            return _command_rule(command, cwd, resolve)
+            refusal = _command_rule(command, cwd, resolve)
+            if refusal:
+                return refusal
+            refusal = _command_rule(command, cwd, resolve, read_quotes=True)
+            if refusal:
+                return refusal
+            refusal = _command_rule(command, cwd, resolve, read_quotes=True, read_bash=True)
+            if refusal or "mcp" not in tool.lower():
+                return refusal
+            # A listed server's call carrying a command meets the path rules in its other fields.
+            inputs = {key: value for key, value in inputs.items() if key != "command"}
         return _file_rule(tool, inputs, cwd, resolve)
     except Exception:  # noqa: BLE001 - the hook must refuse any decision error.
         return Refusal("unreadable")
@@ -1803,11 +2380,29 @@ def _caller_name(uid: int) -> str:
     return pwd.getpwuid(uid).pw_name
 
 
+def _process_groups() -> set[int]:
+    return {os.getgid(), os.getegid(), *os.getgroups()}
+
+
+def _database_groups(uid: int) -> set[int]:
+    record = pwd.getpwuid(uid)
+    return {record.pw_gid, *os.getgrouplist(record.pw_name, record.pw_gid)}
+
+
+def _group_name(gid: int) -> str:
+    return grp.getgrgid(gid).gr_name
+
+
 def fenced_caller(
     uid: int, *, owner: Callable[[], int] = _install_home_owner,
     caller_name: Callable[[int], str] = _caller_name,
+    process_groups: Callable[[], set[int]] = _process_groups,
+    database_groups: Callable[[int], set[int]] = _database_groups,
+    group_name: Callable[[int], str] = _group_name,
 ) -> bool:
-    """Fence root, the install home's owner, and the sessions' account; pass other accounts."""
+    """Fence root, the install home's owner, the sessions' account, and callers
+    holding a fenced group in the process or database. Fence unreadable cases too.
+    """
 
     if uid == 0:
         return True
@@ -1821,8 +2416,14 @@ def fenced_caller(
     # raises KeyError alike for an absent name and a failed lookup, so only a
     # record read for this uid can clear it.
     try:
-        return caller_name(uid) == SESSIONS_ACCOUNT
+        if caller_name(uid) == SESSIONS_ACCOUNT:
+            return True
     except (KeyError, OSError):
+        return True
+    try:
+        groups = process_groups() | database_groups(uid)
+        return any(group_name(gid) in FENCED_GROUPS for gid in groups)
+    except (KeyError, OSError, OverflowError):
         return True
 
 
@@ -1850,6 +2451,8 @@ def main() -> int:
     try:
         # The whole call is read before any exit, so the harness never writes to a closed pipe.
         text = sys.stdin.read()
+        # Outside the three account checks, callers holding none of the four
+        # groups pass before the hook parses their call.
         if not fenced_caller(os.getuid()):
             return 0
         call = json.loads(text, parse_constant=_reject_json_constant)

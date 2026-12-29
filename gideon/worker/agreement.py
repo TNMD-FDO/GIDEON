@@ -8,8 +8,8 @@ import os
 import re
 import shutil
 import time
-from collections.abc import Callable, Iterable
-from contextlib import suppress
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -17,7 +17,7 @@ from typing import Any, Final, Protocol
 
 import psycopg
 
-from . import fetch, settings, staging
+from . import citations, fetch, settings, staging
 from .pipeline import PIPELINES
 
 AGREEMENT_TASK: Final = "gideon.worker.tasks.agreement"
@@ -44,6 +44,13 @@ READY_EDGES_SQL: Final = (
     "FROM opinions AS o JOIN documents AS d ON d.doc_id = o.doc_id "
     "LEFT JOIN citations AS c ON c.doc_id = d.doc_id AND c.pipeline = %s "
     "AND c.cite_type = 'case_cite' AND c.to_cluster IS NOT NULL "
+    "WHERE d.source = %s AND d.source_snapshot = %s AND o.court = %s "
+    "AND d.status = 'ready'"
+)
+PICKED_EDGES_SQL: Final = (
+    "SELECT o.opinion_id, p.to_cluster "
+    "FROM opinions AS o JOIN documents AS d ON d.doc_id = o.doc_id "
+    "JOIN citation_picks AS p ON p.doc_id = d.doc_id AND p.pipeline = %s AND p.rule = %s "
     "WHERE d.source = %s AND d.source_snapshot = %s AND o.court = %s "
     "AND d.status = 'ready'"
 )
@@ -97,7 +104,7 @@ class MapRecord:
 
 @dataclass(frozen=True, slots=True)
 class Comparison:
-    """The nine counts comparing resolved and staged-map citation pairs."""
+    """The ten counts comparing resolved, picked, and staged-map citation pairs."""
 
     documents: int
     gideon_pairs: int
@@ -106,6 +113,7 @@ class Comparison:
     map_pairs: int
     agreed: int
     gideon_only: int
+    map_picked: int
     map_only_seen: int
     map_only_missed: int
 
@@ -125,23 +133,25 @@ class AgreementRecord:
     map_pairs: int
     agreed: int
     gideon_only: int
+    map_picked: int
     map_only_seen: int
     map_only_missed: int
     seconds: float
     computed_at: str
-    schema: int = 1
+    schema: int = 2
 
 
 class EdgeRecord(Protocol):
-    """The ready and unresolved case edges used by the comparison."""
+    """The ready, picked, and unresolved case edges used by the comparison."""
 
     def ready_edges(self, source: str, snapshot_date: date, court: str, pipeline: str) -> dict[int, set[int]]: ...
+    def picked_edges(self, source: str, snapshot_date: date, court: str, pipeline: str) -> set[tuple[int, int]]: ...
     def unresolved_cites(self, source: str, snapshot_date: date, court: str, pipeline: str) -> dict[int, set[str]]: ...
     def close(self) -> None: ...
 
 
 class PsycopgEdges:
-    """Read one court's ready resolved and unresolved case-cite rows."""
+    """Read one court's ready case citations and picks for agreement."""
 
     def __init__(
         self, *, connect: Callable[..., Any] = psycopg.connect,
@@ -186,6 +196,16 @@ class PsycopgEdges:
             if cluster_id is not None:
                 targets.add(int(cluster_id))
         return edges
+
+    def picked_edges(self, source: str, snapshot_date: date, court: str, pipeline: str) -> set[tuple[int, int]]:
+        """Count each opinion and cluster pair once across repeated citations."""
+
+        return {
+            (int(opinion_id), int(cluster_id))
+            for opinion_id, cluster_id in self._read(
+                PICKED_EDGES_SQL, (pipeline, citations.PICK_RULE_ID, source, snapshot_date, court),
+            )
+        }
 
     def unresolved_cites(self, source: str, snapshot_date: date, court: str, pipeline: str) -> dict[int, set[str]]:
         """Return each ready opinion's unresolved reporter-cite strings."""
@@ -255,7 +275,7 @@ def _staged_failure(
     return AgreementFailure("malformed", table=table, error=exc.error or type(exc).__name__)
 
 
-def _load_opinions(
+def load_opinions(
     work_dir: Path, staged: staging.StageRecord, progress: staging.Progress,
 ) -> dict[int, tuple[int, int]]:
     """Index staged opinion ids by court position and cluster id."""
@@ -346,7 +366,7 @@ def _matching_map(
     return record
 
 
-def _stage_map(
+def stage_map(
     snapshot_dir: Path, work_dir: Path, staged: staging.StageRecord,
     input: dict[str, str], opinions: dict[int, tuple[int, int]], progress: staging.Progress,
     *, clock: Callable[[], datetime] = _clock,
@@ -413,6 +433,41 @@ def _stage_map(
         raise AgreementFailure("local", error=type(exc).__name__) from exc
 
 
+@contextmanager
+def _map_pairs(
+    work_dir: Path, court: str, progress: staging.Progress,
+) -> Iterator[Iterator[tuple[int, int]]]:
+    path = work_dir / AGREEMENT_MAP_DIRECTORY / f"{court}.csv"
+    try:
+        with staging.staged_rows(path, AGREEMENT_TABLE, MAP_COLUMNS, progress.row) as (columns, rows):
+            yield (
+                (
+                    _positive_integer(fields[columns["citing_opinion_id"]], AGREEMENT_TABLE),
+                    _positive_integer(fields[columns["cited_opinion_id"]], AGREEMENT_TABLE),
+                )
+                for fields, _ in rows
+            )
+    except staging.StageFailure as exc:
+        raise _staged_failure(exc, AGREEMENT_TABLE, "invalid") from exc
+    except OSError as exc:
+        raise AgreementFailure("local", table=AGREEMENT_TABLE, error=type(exc).__name__) from exc
+
+
+def load_credited_clusters(
+    work_dir: Path, court: str, opinions: dict[int, tuple[int, int]],
+    candidates: set[int], progress: staging.Progress,
+) -> dict[int, set[int]]:
+    """Keep only candidate clusters to bound the court's in-memory map."""
+
+    credited: dict[int, set[int]] = {}
+    with _map_pairs(work_dir, court, progress) as pairs:
+        for citing, cited in pairs:
+            location = opinions.get(cited)
+            if location is not None and location[1] in candidates:
+                credited.setdefault(citing, set()).add(location[1])
+    return credited
+
+
 def _load_cluster_cites(
     work_dir: Path, staged: staging.StageRecord, progress: staging.Progress,
 ) -> dict[int, set[str]]:
@@ -441,6 +496,7 @@ def _load_cluster_cites(
 
 def compare(
     ready: set[int], gideon_edges: dict[int, set[int]],
+    picked_edges: set[tuple[int, int]],
     unresolved_cites: dict[int, set[str]], cluster_cites: dict[int, set[str]],
     opinions: dict[int, tuple[int, int]], map_rows: Iterable[tuple[int, int]],
 ) -> Comparison:
@@ -463,14 +519,18 @@ def compare(
             continue
         mapped_pairs.add((citing, location[1]))
     map_only = mapped_pairs - gideon_pairs
+    unagreed = len(map_only)
+    agreed = len(mapped_pairs) - unagreed
+    map_only.difference_update(picked_edges)
+    picked = unagreed - len(map_only)
     seen = sum(
         bool(unresolved_cites.get(citing, set()) & cluster_cites.get(cluster, set()))
         for citing, cluster in map_only
     )
     return Comparison(
         len(ready), len(gideon_pairs), rows, outside, len(mapped_pairs),
-        len(mapped_pairs & gideon_pairs), len(gideon_pairs - mapped_pairs),
-        seen, len(map_only) - seen,
+        agreed, len(gideon_pairs) - agreed,
+        picked, seen, len(map_only) - seen,
     )
 
 
@@ -513,36 +573,24 @@ def agreement(
             snapshot_dir = staging.snapshot_path(snapshots_root, snapshot)
             # Checked before the opinions' long read; a refusal maps by its reason below.
             staging.input_record(snapshot_dir, AGREEMENT_TABLE, input)
-            opinions = _load_opinions(work_dir, staged, progress)
-            _stage_map(snapshot_dir, work_dir, staged, input, opinions, progress, clock=clock)
+            opinions = load_opinions(work_dir, staged, progress)
+            stage_map(snapshot_dir, work_dir, staged, input, opinions, progress, clock=clock)
             cluster_cites = _load_cluster_cites(work_dir, staged, progress)
             snapshot_date = date.fromisoformat(snapshot[-10:])
             try:
                 gideon_edges = record.ready_edges(staged.source, snapshot_date, court, pipeline)
+                picked_edges = record.picked_edges(staged.source, snapshot_date, court, pipeline)
                 unresolved = record.unresolved_cites(staged.source, snapshot_date, court, pipeline)
-                map_path = work_dir / AGREEMENT_MAP_DIRECTORY / f"{court}.csv"
-                try:
-                    with staging.staged_rows(
-                        map_path, AGREEMENT_TABLE, MAP_COLUMNS, progress.row,
-                    ) as (columns, rows):
-                        pairs = (
-                            (
-                                _positive_integer(fields[columns["citing_opinion_id"]], AGREEMENT_TABLE),
-                                _positive_integer(fields[columns["cited_opinion_id"]], AGREEMENT_TABLE),
-                            )
-                            for fields, _ in rows
-                        )
-                        counts = compare(
-                            set(gideon_edges), gideon_edges, unresolved,
-                            cluster_cites, opinions, pairs,
-                        )
-                except staging.StageFailure as exc:
-                    raise _staged_failure(exc, AGREEMENT_TABLE, "invalid") from exc
+                with _map_pairs(work_dir, court, progress) as pairs:
+                    counts = compare(
+                        set(gideon_edges), gideon_edges, picked_edges, unresolved,
+                        cluster_cites, opinions, pairs,
+                    )
                 figure = AgreementRecord(
                     label, snapshot, court, job, counts.documents,
                     counts.gideon_pairs, counts.map_rows, counts.map_outside,
                     counts.map_pairs, counts.agreed, counts.gideon_only,
-                    counts.map_only_seen, counts.map_only_missed,
+                    counts.map_picked, counts.map_only_seen, counts.map_only_missed,
                     progress.seconds(), clock().astimezone(UTC).isoformat(),
                 )
                 path = work_dir / f"{court}.{AGREEMENT_RECORD_NAME}"
@@ -558,10 +606,10 @@ def agreement(
         logger.info(
             "action=agreement_end job_id=%d label=%s court=%s documents=%d "
             "gideon_pairs=%d map_rows=%d map_outside=%d map_pairs=%d agreed=%d "
-            "gideon_only=%d map_only_seen=%d map_only_missed=%d seconds=%.3f",
+            "gideon_only=%d map_picked=%d map_only_seen=%d map_only_missed=%d seconds=%.3f",
             job, label, court, figure.documents, figure.gideon_pairs,
             figure.map_rows, figure.map_outside, figure.map_pairs, figure.agreed,
-            figure.gideon_only, figure.map_only_seen, figure.map_only_missed,
+            figure.gideon_only, figure.map_picked, figure.map_only_seen, figure.map_only_missed,
             figure.seconds,
         )
         return figure

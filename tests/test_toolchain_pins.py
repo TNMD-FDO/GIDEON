@@ -33,6 +33,7 @@ from pathlib import Path
 import yaml  # type: ignore[import-untyped]
 
 from gideon.evaluation.turns import chromium
+from gideon.host import browserenv
 from gideon.host.images import BuiltImagePin, load_image_lock
 from tools.exportboundary import in_export_tree
 
@@ -166,6 +167,14 @@ class ToolchainCopies(unittest.TestCase):
             chromium.PLAYWRIGHT_VERSION,
             "Fix: move requirements-dev.txt's playwright line and "
             "gideon/evaluation/turns/chromium.py's PLAYWRIGHT_VERSION together",
+        )
+
+    def test_browser_lock_matches_the_playwright_pin(self) -> None:
+        lock = browserenv.read_lock(ROOT / "tools/browserenv/lock.json")
+        self.assertEqual(
+            lock.playwright,
+            chromium.PLAYWRIGHT_VERSION,
+            "Fix: regenerate the browser lock with .venv/bin/python -m tools.browserenv",
         )
 
     def test_readers_take_their_values_from_the_tree(self) -> None:

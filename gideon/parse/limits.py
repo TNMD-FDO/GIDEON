@@ -25,6 +25,9 @@ WRITTEN_BYTES: Final = 8 * 1024**3
 SHEET_OUTPUT_BYTES: Final = 128 * 1024**2
 # E73 starting value: the sheet allowance for both the page wire and its assembled text.
 PDF_OUTPUT_BYTES: Final = 128 * 1024**2
+# E73 starting value: the sheet allowance for the document wire and composed text,
+# corrected by measured matter documents and the worker's peak memory during assembly.
+WORD_OUTPUT_BYTES: Final = 128 * 1024**2
 # E73 starting value: room for sequential OCR helpers and their parent.
 # Threads are counted separately.
 PROCESSES: Final = 8

@@ -21,7 +21,7 @@ import httpx
 from starlette.types import Message, Scope
 
 from gideon import guardrail
-from gideon.api import judged, progress, searchturn, stamp
+from gideon.api import contextwindow, judged, progress, searchturn, stamp
 from gideon.api.app import create_app
 from gideon.api.priority import EVAL_PRIORITY
 from gideon.api.relay import UPSTREAM_ERROR
@@ -30,6 +30,7 @@ from gideon.api.sse import DONE_EVENT
 from gideon.api.upstream import (
     UPSTREAM_COMPLETION_READ_TIMEOUT_SECONDS,
     UPSTREAM_READ_TIMEOUT_SECONDS,
+    EngineClient,
 )
 from gideon.casecite.found import CaseCiteExtraction
 from gideon.host.render.api import (
@@ -202,7 +203,7 @@ def _event_envelope(event: Mapping[str, object]) -> dict[str, object]:
 
 @dataclass(frozen=True, slots=True)
 class ASGIResponse:
-    """The two response messages emitted for a response sent in one piece."""
+    """The response status, headers, and collected body bytes."""
 
     status_code: int
     headers: dict[bytes, bytes]
@@ -595,6 +596,10 @@ class ApiCompletions(unittest.TestCase):
             ) as session:
                 start = await session.next_message()
                 response_body = await session.next_message()
+                parts = [self.message_body(response_body)]
+                while response_body.get("more_body"):
+                    response_body = await session.next_message()
+                    parts.append(self.message_body(response_body))
 
             self.assertEqual(start["type"], "http.response.start")
             self.assertEqual(response_body["type"], "http.response.body")
@@ -602,7 +607,7 @@ class ApiCompletions(unittest.TestCase):
             return ASGIResponse(
                 status_code=int(start["status"]),
                 headers=response_headers,
-                body=cast(bytes, response_body["body"]),
+                body=b"".join(parts),
             )
 
         return asyncio.run(run())
@@ -721,6 +726,309 @@ class ApiCompletions(unittest.TestCase):
             return TripConnection(rows, row_written, search_rows)
 
         return connect
+
+    def window_request(
+        self, body: bytes, replies: Sequence[tuple[str, httpx.Response]]
+    ) -> ASGIResponse:
+        pending = iter(replies)
+        previous: httpx.Response | None = None
+
+        def engine(request: httpx.Request) -> httpx.Response:
+            nonlocal previous
+            if previous is not None:
+                self.assertTrue(previous.is_closed)
+            path, reply = next(pending)
+            self.assertEqual(request.url.path, path)
+            previous = reply
+            return reply
+
+        response = self.request(
+            httpx.MockTransport(engine), body=body, headers={"Authorization": f"Bearer {API_KEY}"},
+        )
+        self.assertIsNone(next(pending, None))
+        assert previous is not None
+        self.assertTrue(previous.is_closed)
+        return response
+
+    @staticmethod
+    def long_body() -> bytes:
+        return json.dumps({
+            "model": MODEL_ID,
+            "messages": [{"role": "user", "content": "private fixture " + "x" * contextwindow.UNCOUNTED_FLOOR_BYTES}],
+        }).encode()
+
+    def test_small_and_known_window_requests_skip_tokenization(self) -> None:
+        for body, window in ((_WHOLE_TRIP_REQUEST_BODY, None), (self.long_body(), 500_000)):
+            with self.subTest(window=window), patch.object(EngineClient, "window", window):
+                response = self.window_request(body, [
+                    ("/v1/chat/completions", httpx.Response(200, json={"choices": []})),
+                ])
+                self.assertEqual(response.status_code, 200)
+
+    def test_count_uses_served_model_and_tokenizer_reasoning_but_trip_keeps_general(self) -> None:
+        request = json.loads(_WHOLE_TRIP_REQUEST_BODY)
+        thought = "private thought " + "x" * contextwindow.UNCOUNTED_FLOOR_BYTES
+        request["messages"].insert(0, {
+            "role": "assistant", "content": "fixture", "reasoning_content": thought,
+        })
+        body = json.dumps(request).encode()
+        paths: list[str] = []
+        window = 50_000
+
+        def engine(call: httpx.Request) -> httpx.Response:
+            paths.append(call.url.path)
+            parsed = json.loads(call.content)
+            self.assertEqual(parsed["model"], ENGINE_MODEL)
+            self.assertEqual(parsed["messages"][0]["content"], INSTRUCTION)
+            message = parsed["messages"][1]
+            if call.url.path == "/tokenize":
+                self.assertEqual(message["reasoning"], thought)
+                self.assertNotIn("reasoning_content", message)
+                return httpx.Response(200, json={
+                    "count": contextwindow.budget(window), "max_model_len": window,
+                })
+            self.assertEqual(message["reasoning_content"], thought)
+            return httpx.Response(200, content=whole_completion([_TRIP_CHOICE]))
+
+        rows: list[tuple[str, str, str, str, str | None]] = []
+        written = threading.Event()
+        with trip_driver(self.recording_connect(rows, written)):
+            response = self.request(
+                httpx.MockTransport(engine), body=body, headers={"Authorization": f"Bearer {API_KEY}"},
+            )
+            self.assertTrue(written.wait(_ASGI_WAIT_SECONDS))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(paths, ["/tokenize", "/v1/chat/completions"])
+        self.assertEqual(rows, [self.expected_row("user")])
+
+    def assert_window_refused(self, response: ASGIResponse, records: list[logging.LogRecord]) -> None:
+        self.assertEqual(response.status_code, contextwindow.REFUSAL_STATUS)
+        self.assertEqual(json.loads(response.body), contextwindow.REFUSAL_ERROR)
+        self.assertEqual([record.getMessage() for record in records], [contextwindow.REFUSED_LOG_TEXT])
+
+    def test_count_over_budget_or_ceiling_refuses_before_completion(self) -> None:
+        window = 50_000
+        for reply in (
+            httpx.Response(200, json={"count": contextwindow.budget(window) + 1, "max_model_len": window}),
+            httpx.Response(400, json={"error": {"param": "input_text", "message": "private fixture"}}),
+        ):
+            with self.subTest(status=reply.status_code), self.assertLogs("gideon.api", "WARNING") as logs:
+                response = self.window_request(self.long_body(), [("/tokenize", reply)])
+            self.assert_window_refused(response, logs.records)
+
+    def test_unavailable_count_ends_the_request_before_completion(self) -> None:
+        for reply in (
+            httpx.Response(200, json={"count": "private fixture"}),
+            httpx.Response(400, json={"error": {"param": "template", "message": "private fixture"}}),
+        ):
+            with self.subTest(status=reply.status_code), self.assertLogs("gideon.api", "WARNING") as logs:
+                response = self.window_request(self.long_body(), [("/tokenize", reply)])
+            self.assertEqual(response.status_code, 502)
+            self.assertEqual(json.loads(response.body), UPSTREAM_ERROR)
+            self.assertEqual([record.getMessage() for record in logs.records], [
+                f"upstream count failed: {reply.status_code}",
+            ])
+
+    def test_uncounted_window_error_forces_one_count_and_one_more_completion(self) -> None:
+        completion = b'{"id":"fixture-whole","choices":[]}'
+        for status in (200, 400):
+            first = FixtureStream(b'{"error":{"param":"input_tokens","message":"private fixture"}}')
+            last = FixtureStream(completion if status == 200 else first.body)
+            replies = [
+                ("/v1/chat/completions", httpx.Response(400, stream=first)),
+                ("/tokenize", httpx.Response(200, json={"count": 10, "max_model_len": 50_000})),
+                ("/v1/chat/completions", httpx.Response(status, stream=last)),
+            ]
+            with self.subTest(status=status):
+                if status == 200:
+                    response = self.window_request(_WHOLE_TRIP_REQUEST_BODY, replies)
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual(response.body, completion)
+                else:
+                    with self.assertLogs("gideon.api", "WARNING") as logs:
+                        response = self.window_request(_WHOLE_TRIP_REQUEST_BODY, replies)
+                    self.assert_window_refused(response, logs.records)
+                self.assertTrue(first.closed and last.closed)
+
+    def test_counted_window_error_refuses_without_retry(self) -> None:
+        with self.assertLogs("gideon.api", "WARNING") as logs:
+            response = self.window_request(self.long_body(), [
+                ("/tokenize", httpx.Response(200, json={"count": 10, "max_model_len": 50_000})),
+                ("/v1/chat/completions", httpx.Response(400, json={"error": {"param": "input_text"}})),
+            ])
+        self.assert_window_refused(response, logs.records)
+
+    def test_a_long_body_with_no_messages_goes_uncounted_to_the_engine(self) -> None:
+        body = json.dumps({
+            "model": MODEL_ID, "prompt": "private fixture " + "x" * contextwindow.UNCOUNTED_FLOOR_BYTES,
+        }).encode()
+        content = b'{"error":{"param":"messages","message":"fixture failure"}}'
+        response = self.window_request(body, [
+            ("/v1/chat/completions", httpx.Response(400, content=content)),
+        ])
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.body, content)
+        refusal = b'{"error":{"param":"input_text","message":"private fixture"}}'
+        with self.assertLogs("gideon.api", "WARNING") as logs:
+            response = self.window_request(body, [
+                ("/v1/chat/completions", httpx.Response(400, content=refusal)),
+                ("/v1/chat/completions", httpx.Response(400, content=refusal)),
+            ])
+        self.assert_window_refused(response, logs.records)
+
+    def test_other_engine_bad_request_passes_through_whole(self) -> None:
+        content = b'{"error": {"param":"messages","message":"fixture failure"}}'
+        response = self.window_request(_WHOLE_TRIP_REQUEST_BODY, [
+            ("/v1/chat/completions", httpx.Response(400, content=content)),
+        ])
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.body, content)
+
+    @staticmethod
+    def history_body(exchanges: int) -> bytes:
+        messages = []
+        for index in range(exchanges):
+            messages.append({"role": "user", "content": f"private question {index}"})
+            messages.append({"role": "assistant", "content": f"private answer {index}"})
+        messages.append({"role": "user", "content": "private last question"})
+        return json.dumps({"model": MODEL_ID, "messages": messages}).encode()
+
+    def fit_request(
+        self,
+        body: bytes,
+        counts: Sequence[tuple[int, int | httpx.Response]],
+        *,
+        answer: bytes | None = None,
+    ) -> ASGIResponse:
+        """Check each kept suffix and reply with a budget offset or an engine error."""
+
+        messages = json.loads(body)["messages"]
+        pending = iter(counts)
+        completed = False
+        window = 50_000
+
+        def engine(request: httpx.Request) -> httpx.Response:
+            nonlocal completed
+            self.assertFalse(completed)
+            parsed = json.loads(request.content)
+            self.assertEqual(parsed["model"], ENGINE_MODEL)
+            self.assertEqual(parsed["messages"][0], {"role": "system", "content": INSTRUCTION})
+            if request.url.path == "/tokenize":
+                removed, reply = next(pending)
+                self.assertEqual(parsed["messages"][1:], messages[removed:])
+                if isinstance(reply, httpx.Response):
+                    return reply
+                return httpx.Response(200, json={
+                    "count": contextwindow.budget(window) + reply, "max_model_len": window,
+                })
+            self.assertEqual(request.url.path, "/v1/chat/completions")
+            self.assertIsNone(next(pending, None))
+            self.assertEqual(parsed["messages"][1:], messages[removed_before_send:])
+            assert answer is not None
+            completed = True
+            if parsed.get("stream"):
+                return httpx.Response(
+                    200, headers={"content-type": "text/event-stream"}, stream=FixtureStream(answer),
+                )
+            return httpx.Response(200, content=answer)
+
+        removed_before_send = counts[-1][0]
+        with patch.object(contextwindow, "UNCOUNTED_FLOOR_BYTES", 0):
+            response = self.request(
+                httpx.MockTransport(engine), body=body, headers={"Authorization": f"Bearer {API_KEY}"},
+            )
+        self.assertIsNone(next(pending, None))
+        self.assertEqual(completed, answer is not None)
+        return response
+
+    def test_fitted_stream_closes_with_the_history_note_before_the_citation_label(self) -> None:
+        body = json.loads(self.history_body(1))
+        body["stream"] = True
+        answer = "The invented reporter is 17 F.3d 204."
+        stream = (
+            _chunk_event({"content": answer})
+            + _chunk_event({}, finish_reason="stop")
+            + b"data: [DONE]\n\n"
+        )
+        response = self.fit_request(json.dumps(body).encode(), [(0, 1), (2, 0)], answer=stream)
+        self.assertEqual(response.status_code, 200)
+        events = [_parse_event(event) for event in response.body.split(b"\n\n") if event]
+        self.assertEqual(events[-1], DONE_EVENT)
+        self.assertEqual(
+            "".join(_event_content(event) for event in events),
+            answer + stamp.STAMP_SEPARATOR + contextwindow.left_out_note() + stamp.STAMP_TAIL,
+        )
+
+    def test_first_cut_then_exchange_or_ceiling_half_sends_the_recounted_messages(self) -> None:
+        body = self.history_body(4)
+        cases: tuple[list[tuple[int, int | httpx.Response]], ...] = (
+            [(0, 1), (2, 0)],
+            [(0, 1), (2, 1), (4, -1)],
+            [(0, httpx.Response(400, json={"error": {"param": "input_tokens"}})), (4, 0)],
+        )
+        for counts in cases:
+            with self.subTest(counts=counts), self.assertLogs("gideon.api", "WARNING") as logs:
+                response = self.fit_request(body, counts, answer=whole_completion([]))
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual([r.getMessage() for r in logs.records], [contextwindow.HISTORY_LEFT_LOG_TEXT])
+
+    def test_last_count_decides_with_only_the_instruction_and_turn(self) -> None:
+        exchanges = contextwindow.MAX_COUNTS + 2
+        body = self.history_body(exchanges)
+        over = [(2 * index, 1) for index in range(contextwindow.MAX_COUNTS - 1)]
+        for final in (0, 1):
+            with self.subTest(final=final), self.assertLogs("gideon.api", "WARNING") as logs:
+                response = self.fit_request(
+                    body, [*over, (2 * exchanges, final)],
+                    answer=whole_completion([]) if final == 0 else None,
+                )
+            if final == 0:
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual([r.getMessage() for r in logs.records], [contextwindow.HISTORY_LEFT_LOG_TEXT])
+            else:
+                self.assert_window_refused(response, logs.records)
+
+    def test_failed_recount_stops_without_a_completion_or_history_log(self) -> None:
+        with self.assertLogs("gideon.api", "WARNING") as logs:
+            response = self.fit_request(self.history_body(3), [
+                (0, 1), (2, httpx.Response(503, content=b"private fixture")),
+            ])
+        self.assertEqual(response.status_code, 502)
+        self.assertEqual(json.loads(response.body), UPSTREAM_ERROR)
+        self.assertEqual([r.getMessage() for r in logs.records], ["upstream count failed: 503"])
+
+    def test_the_kept_question_still_supplies_its_figure_after_a_cut(self) -> None:
+        prompt = "I count 200 calendar days elapsed before the state filing."
+        answer = "I can't confirm that 200 calendar days had elapsed."
+        body = json.dumps({"model": MODEL_ID, "messages": [
+            {"role": "user", "content": "Explain the rule."},
+            {"role": "assistant", "content": "Noted."},
+            {"role": "user", "content": prompt},
+        ]}).encode()
+        completion = whole_completion([{
+            **_TRIP_CHOICE, "message": {"role": "assistant", "content": answer},
+        }])
+        rows: list[tuple[str, str, str, str, str | None]] = []
+        written = threading.Event()
+        with trip_driver(self.recording_connect(rows, written)):
+            fitted = self.fit_request(body, [(0, 1), (2, 0)], answer=completion)
+        self.assertEqual(fitted.status_code, 200)
+        content = json.loads(fitted.body)["choices"][0]["message"]["content"]
+        self.assertTrue(content.startswith(answer + stamp.STAMP_SEPARATOR + contextwindow.left_out_note()))
+        self.assertFalse(written.is_set())
+        self.assertEqual(rows, [])
+
+    def test_search_query_row_precedes_window_refusal(self) -> None:
+        body = json.dumps({"model": MODEL_ID, "messages": [
+            {"role": "user", "content": searchturn.SEARCH_QUERY_TELL + "\nprivate fixture"},
+        ]}).encode()
+        rows: list[tuple[str | None, str | None, str]] = []
+        written = threading.Event()
+        with trip_driver(self.recording_connect([], written, rows)), self.assertLogs("gideon.api", "WARNING") as logs:
+            response = self.fit_request(body, [(0, 1)])
+            self.assertTrue(written.wait(_ASGI_WAIT_SECONDS))
+        self.assert_window_refused(response, logs.records)
+        self.assertEqual(rows, [(None, None, guardrail.USER_SOURCE)])
 
     def test_trip_row_has_branch_family_pattern_and_source_on_both_paths(self) -> None:
         headers = {

@@ -87,6 +87,8 @@ class BrowserTurn:
     line_class: str | None = None
     problem: Problem | None = None
     final_trip: str | None = None
+    sent: bool = True
+    search_state: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,8 +133,6 @@ class Page(Protocol):
 
     def url(self) -> str: ...
 
-    def storage(self, key: str) -> str | None: ...
-
     def screenshot(self, path: Path) -> None: ...
 
     def wait_until(self, predicate: Callable[[], bool], timeout_seconds: float) -> bool: ...
@@ -169,6 +169,42 @@ INTEGRATION_TOGGLE_SELECTOR = '[role="menu"] button[aria-pressed]'
 # A menu renders a moment after its button is clicked; the pause is the
 # page's own, so the render is serviced — a starting value.
 MENU_SETTLE_SECONDS = 0.5
+# The Web Search toggle and the confirmation a press on raises, read under
+# the English locale as the banner selectors are: the toggle by its name
+# among the menu's pressed-state buttons, the dialog by its title, and its
+# button by its exact name.
+SEARCH_NAME = "Web Search"
+SEARCH_TOGGLE_SELECTOR = f'{INTEGRATION_TOGGLE_SELECTOR}:has-text("{SEARCH_NAME}")'
+SEARCH_DIALOG_SELECTOR = '[role="dialog"]:has-text("Use Web Search?"):visible'
+SEARCH_CONTINUE_SELECTOR = f'{SEARCH_DIALOG_SELECTOR} >> role=button[name="Continue"s]'
+# The wait for the integrations button on an unsearched case, whose miss is
+# the off state: a frontend without web search pays this and no more. A
+# starting value, one menu settle; raised if the box reads a miss on a
+# frontend that shows the button.
+UNSEARCHED_MENU_SECONDS = 0.5
+# The wait for the confirmation to appear after the press, and again to
+# close after Continue. A starting value, ten reads 0.3 s apart, which
+# passed on the pinned frontend; corrected from the box's render times.
+SEARCH_DIALOG_SECONDS = 3.0
+# The wait for the reopened menu's toggle to read the wanted state. A
+# starting value, the same ten reads 0.3 s apart; corrected the same way.
+SEARCH_STATE_SECONDS = 3.0
+SEARCH_ON = "on"
+SEARCH_OFF = "off"
+SEARCH_ABSENT = "absent"
+
+_SEARCH_MISSING_FIX = (
+    "Check web.search in the site configuration and the observe row, then compare "
+    "INTEGRATION_MENU_SELECTOR and SEARCH_TOGGLE_SELECTOR in browser.py with the pinned frontend."
+)
+_SEARCH_DIALOG_FIX = (
+    "Compare SEARCH_DIALOG_SELECTOR and SEARCH_CONTINUE_SELECTOR in browser.py "
+    "with the pinned frontend's dialog markup and correct them."
+)
+_SEARCH_STATE_FIX = (
+    "Compare SEARCH_TOGGLE_SELECTOR in browser.py with the pinned frontend's "
+    "toggle markup and check aria-pressed after reopening the menu."
+)
 
 # A banner carries no id, test id, or role, so it is reached from its close
 # button, one per banner, by the English locale's accessible name (another
@@ -270,8 +306,11 @@ def _on_auth(page: Page) -> bool:
 def signin(
     page: Page, account: str, password: str, *, timeout: float,
     rendered_dir: PathLike = owuiturn.PRODUCTION_RENDERED_DIR,
-) -> str | Problem:
-    """Sign in through the rendered LDAP form; the token, or a problem naming no page text."""
+) -> Problem | None:
+    """Sign in through the rendered LDAP form until the composer shows; a problem naming no page text, or None.
+
+    No token is read from the page: the API client signs itself in.
+    """
 
     try:
         has_username = page.wait_until(lambda: page.count(USERNAME_SELECTOR) > 0, timeout)
@@ -296,10 +335,7 @@ def signin(
             if _on_auth(page):
                 return Problem("the sign-in did not leave the authentication page", owuiturn.logs_fix(rendered_dir))
             return Problem("the chat composer did not appear after sign-in", owuiturn.logs_fix(rendered_dir))
-        token = page.storage("token")
-        if not token:
-            return Problem("the signed-in page holds no session token", owuiturn.logs_fix(rendered_dir))
-        return token
+        return None
     except PageError:
         return Problem("the sign-in page could not be read", owuiturn.logs_fix(rendered_dir))
 
@@ -398,6 +434,64 @@ def observe(
         )
     except PageError:
         return Problem("the browser observations could not be read", owuiturn.logs_fix(rendered_dir))
+
+
+def set_search(
+    page: Page, search: bool, *, timeout: float,
+    rendered_dir: PathLike = owuiturn.PRODUCTION_RENDERED_DIR,
+) -> str | Problem:
+    """Set Web Search for this chat and return the state read from the menu."""
+
+    missing = Problem("the Web Search toggle was not found", _SEARCH_MISSING_FIX)
+    try:
+        if not page.wait_until(lambda: page.count(CHAT_INPUT_SELECTOR) > 0, timeout):
+            return Problem("the chat composer did not appear", owuiturn.logs_fix(rendered_dir))
+        if not page.wait_until(
+            lambda: page.count(INTEGRATION_MENU_SELECTOR) > 0,
+            timeout if search else UNSEARCHED_MENU_SECONDS,
+        ):
+            return missing if search else SEARCH_ABSENT
+        page.click(INTEGRATION_MENU_SELECTOR)
+        page.sleep(MENU_SETTLE_SECONDS)
+        if not page.count(SEARCH_TOGGLE_SELECTOR):
+            if search:
+                return missing
+            page.press("Escape")
+            return SEARCH_ABSENT
+
+        pressed = page.attribute(SEARCH_TOGGLE_SELECTOR, "aria-pressed")
+        if pressed == "false" and not search:
+            page.press("Escape")
+            return SEARCH_OFF
+        if pressed not in {"true", "false"}:
+            return Problem("the Web Search state could not be read", _SEARCH_STATE_FIX)
+        # Even an initially enabled toggle needs this chat's confirmation.
+        if pressed == "true":
+            page.click(SEARCH_TOGGLE_SELECTOR)
+        if search:
+            page.click(SEARCH_TOGGLE_SELECTOR)
+            if not page.wait_until(lambda: page.count(SEARCH_DIALOG_SELECTOR) > 0, SEARCH_DIALOG_SECONDS):
+                return Problem("the Web Search confirmation did not appear", _SEARCH_DIALOG_FIX)
+            if not page.count(SEARCH_CONTINUE_SELECTOR):
+                return Problem("the Web Search confirmation button was not found", _SEARCH_DIALOG_FIX)
+            page.click(SEARCH_CONTINUE_SELECTOR)
+            if not page.wait_until(lambda: page.count(SEARCH_DIALOG_SELECTOR) == 0, SEARCH_DIALOG_SECONDS):
+                return Problem("the Web Search confirmation did not close", _SEARCH_DIALOG_FIX)
+
+        # The menu left standing after a click can still show its old state.
+        page.press("Escape")
+        page.sleep(MENU_SETTLE_SECONDS)
+        page.click(INTEGRATION_MENU_SELECTOR)
+        page.sleep(MENU_SETTLE_SECONDS)
+        if not page.wait_until(
+            lambda: page.attribute(SEARCH_TOGGLE_SELECTOR, "aria-pressed") == str(search).lower(),
+            SEARCH_STATE_SECONDS,
+        ):
+            return Problem("the Web Search state did not hold", _SEARCH_STATE_FIX)
+        page.press("Escape")
+        return SEARCH_ON if search else SEARCH_OFF
+    except PageError:
+        return Problem("the Web Search toggle could not be set", owuiturn.logs_fix(rendered_dir))
 
 
 def _chat_id(url: str) -> str | None:
@@ -597,6 +691,7 @@ def turn(
     deadline: float,
     out: Path,
     row_name: str,
+    search: bool = False,
     rendered_dir: PathLike = owuiturn.PRODUCTION_RENDERED_DIR,
 ) -> BrowserTurn:
     """One turn from the composer of a new chat, every painted state judged as it arrives.
@@ -632,14 +727,33 @@ def turn(
     stop_seen = False
     done = False
     problem: Problem | None = None
+    search_state: str | None = None
 
     try:
         page.goto("/")
-        page.watch()
-        page.fill(CHAT_INPUT_SELECTOR, prompt)
-        page.click(SEND_BUTTON_SELECTOR)
+        switch_started = monotonic()
+        result = set_search(page, search, timeout=page_timeout, rendered_dir=rendered_dir)
+        switch_elapsed = monotonic() - switch_started
+        started += switch_elapsed
+        deadline += switch_elapsed
+        if isinstance(result, Problem):
+            problem = result
+        else:
+            search_state = result
     except PageError:
         problem = Problem("the browser turn could not be started", owuiturn.logs_fix(rendered_dir))
+
+    # A turn counts as sent from the send click's attempt: a failure before
+    # it leaves no chat, as a failed switch does.
+    sent = False
+    if problem is None:
+        try:
+            page.watch()
+            page.fill(CHAT_INPUT_SELECTOR, prompt)
+            sent = True
+            page.click(SEND_BUTTON_SELECTOR)
+        except PageError:
+            problem = Problem("the browser turn could not be started", owuiturn.logs_fix(rendered_dir))
 
     flipped_at = monotonic()
     if problem is None:
@@ -705,7 +819,14 @@ def turn(
         if problem is None:
             problem = Problem("the browser turn's screenshot could not be taken", owuiturn.logs_fix(rendered_dir))
 
-    if problem is None:
+    if not sent:
+        # Preserve the switch failure even if dismissing the dialog or menu fails.
+        try:
+            page.press("Escape")
+            page.press("Escape")
+        except PageError:
+            pass
+    elif problem is None:
         if page.count(MESSAGE_SELECTOR) == 0:
             problem = Problem("the browser page never showed a message", owuiturn.logs_fix(rendered_dir))
         elif not done:
@@ -722,4 +843,6 @@ def turn(
         line_class=line_class,
         problem=problem,
         final_trip=watch.final_trip,
+        sent=sent,
+        search_state=search_state,
     )

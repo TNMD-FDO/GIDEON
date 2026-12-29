@@ -10,7 +10,7 @@ from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from gideon.host import backupset, cas, servedpins
+from gideon.host import archive, backupset, cas, servedpins
 from gideon.host.render.ci import CI_ROOT
 from gideon.host.render.loki import LOKI_DATA_ROOT
 from gideon.host.render.opensearch import (
@@ -217,7 +217,12 @@ class LayoutAndLabels(unittest.TestCase):
                 "build-box",
                 "backup_age_identity",
                 "matters-unchecked",
+                "/archive-remote.conf",
             ),
+        )
+        self.assertEqual(
+            backupset.ARCHIVE_CREDENTIAL,
+            (roots[0].name, os.fspath(archive.ARCHIVE_REMOTE_CONFIG.relative_to(roots[0].source))),
         )
         self.assertEqual(roots[1].source, "/work/GIDEON")
         self.assertEqual(roots[1].exclusions, backupset.CHECKOUT_EXCLUSIONS)

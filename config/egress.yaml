@@ -3,7 +3,7 @@
 # An entry's optional `expect` lists HTTP statuses that count as the host
 # answering, beyond the global rule (2xx/3xx, 401, 404) — e.g. signed-URL
 # CDNs answer 403 to every unsigned probe.
-version: 9
+version: 10
 
 groups:
   host-provisioning:
@@ -133,3 +133,14 @@ groups:
       probe_url: https://api.box.com/2.0/
     - host: upload.box.com
       probe_url: https://upload.box.com/api/2.0/
+
+  # The build box's browser-env provision step alone probes these, before it
+  # fetches the pinned Playwright wheels and the headless shell's archive;
+  # preflight never does, since an office installs no browser. Live-verified
+  # 2026-12-26 with the preflight wget argv and no proxy: both answer 404,
+  # counted by the global rule.
+  browser-tools:
+    - host: files.pythonhosted.org
+      probe_url: https://files.pythonhosted.org/
+    - host: cdn.playwright.dev
+      probe_url: https://cdn.playwright.dev/builds/

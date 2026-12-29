@@ -18,7 +18,9 @@ from gideon.host.render.api import TURN_READER_ROLE
 from gideon.turn import carry
 from gideon.turn.finalset import FinalHit, FinalSet
 from gideon.turn.fusion import PoolEntry
+from gideon.turn.matterlegs import MatterPassageWithMetadata
 from gideon.turn.passages import Passage, PassageWithMetadata
+from gideon.turn.passagevalue import MatterPassage
 from gideon.turn.states import State, TurnFailure
 from gideon.turn.tier import Jurisdiction, authority_tier
 
@@ -43,9 +45,9 @@ class ParentRead(unittest.IsolatedAsyncioTestCase):
         self.connect = AsyncMock(return_value=self.connection)
 
     async def test_found_row_binds_both_ids_and_projects_only_the_latest_thread(self) -> None:
-        self.cursor.fetchall.return_value = [([_SECOND, _FIRST, _SECOND], [_OTHER])]
+        self.cursor.fetchall.return_value = [([_SECOND, _FIRST, _SECOND], [_OTHER], [_FIRST, _OTHER])]
         thread = await carry.read_thread(self.record, _CHAT, _PARENT, connect=self.connect)
-        self.assertEqual(thread, carry.Thread("cited", (_SECOND, _FIRST)))
+        self.assertEqual(thread, carry.Thread("cited", (_SECOND, _FIRST), frozenset({_FIRST})))
         self.connect.assert_awaited_once_with(
             host=self.record.host, port=self.record.port, dbname=self.record.database_name,
             user=self.record.role, password=self.record.password_file.read_text().strip(), autocommit=True,
@@ -56,6 +58,10 @@ class ParentRead(unittest.IsolatedAsyncioTestCase):
         self.assertIn("WHERE chat_id = %s AND message_id = %s", sql)
         self.assertIn("ORDER BY at DESC, id DESC", sql)
         self.assertIn("LIMIT 1", sql)
+        self.assertIn("provenance #> '{carry,held_matter_ids}'", sql)
+        self.assertIn("jsonb_array_elements(evidence)", sql)
+        self.assertIn("hit ->> 'authority_tier' = 'matter'", sql)
+        self.assertIn("hit -> 'chunk_id'", sql)
         self.assertIn("gate_report #> '{citations,pincite_hits}'", sql)
         self.assertIn("provenance #> '{carry,held_ids}'", sql)
         self.assertIn("ORDER BY hit -> 'number', ordinal", sql)
@@ -70,7 +76,7 @@ class ParentRead(unittest.IsolatedAsyncioTestCase):
                 self.cursor.reset_mock()
                 self.connect.reset_mock()
                 self.connection.close.reset_mock()
-                self.cursor.fetchall.side_effect = [[], [([_FIRST], None)] if appears else []]
+                self.cursor.fetchall.side_effect = [[], [([_FIRST], None, [])] if appears else []]
                 ticks = iter((0.0, carry.CARRY_ROW_WAIT_SECONDS / 2, carry.CARRY_ROW_WAIT_SECONDS))
                 with patch.object(carry.asyncio, "sleep", new_callable=AsyncMock) as sleep:
                     result = await carry.read_thread(
@@ -96,19 +102,31 @@ class ParentRead(unittest.IsolatedAsyncioTestCase):
         ):
             with self.subTest(state=expected.state):
                 self.cursor.reset_mock()
-                self.cursor.fetchall.return_value = [(cited, held)]
+                self.cursor.fetchall.return_value = [(cited, held, [])]
                 self.assertEqual(await carry.read_thread(self.record, _CHAT, _PARENT, connect=self.connect), expected)
                 self.cursor.execute.assert_awaited_once()
 
+    async def test_held_matter_ids_survive_long_evidence_and_only_the_kept_thread_counts(self) -> None:
+        ids = [chunk(str(index)) for index in range(carry.THREAD_CAP + 1)]
+        self.cursor.fetchall.return_value = [(None, ids, [*ids, _OTHER])]
+        thread = await carry.read_thread(self.record, _CHAT, _PARENT, connect=self.connect)
+        self.assertEqual(thread, carry.Thread("held", tuple(ids[:-1]), frozenset(ids[:-1])))
+        self.cursor.fetchall.return_value = [(None, [_FIRST], [*ids, _FIRST])]
+        thread = await carry.read_thread(self.record, _CHAT, _PARENT, connect=self.connect)
+        self.assertEqual(thread, carry.Thread("held", (_FIRST,), frozenset({_FIRST})))
+
     async def test_malformed_reply_is_a_refusal_even_when_the_other_path_is_valid(self) -> None:
         bad_ids: tuple[object, ...] = (False, {}, "fictitious text", (_FIRST,), [True], [None], [""], [_FIRST.upper()], [_FIRST + "\n"])
-        replies: tuple[object, ...] = (None, {}, [[[], []]], [(None,)], [(None, None, None)], [(None, None)] * 2)
+        replies: tuple[object, ...] = (
+            None, {}, [[[], [], []]], [(None,)], [(None, None)], [(None, None, None, None)],
+            [(None, None, [])] * 2,
+        )
         for reply in replies:
             with self.subTest(reply=reply):
                 self.cursor.fetchall.return_value = reply
                 await self.assert_failure(State.RECORD_REPLY_INVALID)
         for bad in bad_ids:
-            for row in ((bad, [_FIRST]), ([_FIRST], bad)):
+            for row in ((bad, [_FIRST], None), ([_FIRST], bad, None), ([_FIRST], None, bad)):
                 with self.subTest(row=row):
                     self.cursor.fetchall.return_value = [row]
                     await self.assert_failure(State.RECORD_REPLY_INVALID)
@@ -210,10 +228,76 @@ class CarrySelection(unittest.TestCase):
                budget: int = 100, own: FinalSet | None = None) -> carry.Selection:
         return carry.select(
             carry.Thread("cited", ids), self.own if own is None else own, self.pool,
-            {item.passage.chunk_id: item for item in read}, missing, courts=courts,
+            {item.passage.chunk_id: item for item in read}, missing, matter={}, courts=courts,
             tier_for=lambda court, precedential: authority_tier("caselaw", court, precedential, _JURISDICTION),
             budget=budget,
         )
+
+    def test_matter_in_own_set_precedes_a_grant_miss_which_precedes_a_corpus_duplicate(self) -> None:
+        duplicate = candidate("dup", cluster=_OWN_CLUSTER)
+        identifier = duplicate.passage.chunk_id
+        for ids in ((identifier,), (_OWN, identifier)):
+            with self.subTest(ids=ids):
+                result = carry.select(
+                    carry.Thread("cited", ids, frozenset(ids)), self.own, self.pool,
+                    {identifier: duplicate}, frozenset(), matter={}, courts=None,
+                    tier_for=lambda court, precedential: self.fail("unexpected tier lookup"), budget=100,
+                )
+                self.assertEqual(result.left_out, dict.fromkeys(carry.LEFT_OUT_REASONS, 0) | {
+                    "outside_grant": 1, "in_set": int(_OWN in ids),
+                })
+                self.assertEqual(result.final_set, self.own)
+
+    def test_matter_shares_only_matter_clusters_and_ignores_court_scope(self) -> None:
+        upload = MatterPassage(_FIRST, 0, "body", "Fictitious ledger.", "fixture-upload", 4)
+        first = MatterPassageWithMetadata(upload, _OWN_CLUSTER, True)
+        second = replace(first, passage=replace(upload, chunk_id=_SECOND))
+        ids = (_FIRST, _SECOND)
+        thread = carry.Thread("cited", ids, frozenset(ids))
+        choose = partial(
+            carry.select, thread, found={}, missing_ids=frozenset(), matter={_FIRST: first, _SECOND: second},
+            courts=(_COURT,), tier_for=lambda *_: self.fail("unexpected court lookup"), budget=100,
+        )
+        result = choose(self.own, self.pool)
+        self.assertEqual(result.left_out, dict.fromkeys(carry.LEFT_OUT_REASONS, 0) | {"duplicate": 1})
+        hit = result.final_set.hits[-1]
+        self.assertEqual((hit.chunk_id, hit.number, hit.seat, hit.authority_tier), (
+            _FIRST, self.own_hit.number + 1, "carried", "matter",
+        ))
+        entry, = result.final_set.appended_entries
+        rank = max(item.pool_rank for item in self.pool) + 1
+        self.assertEqual(entry, PoolEntry(
+            _FIRST, rank, 0.0, (), first.dupe_cluster, first.boilerplate, "matter", rank=rank, carried=True,
+        ))
+        self.assertEqual(entry.to_wire()["reserved"], "carried")
+        self.assertEqual(result.passages, (replace(upload, pool_rank=entry.pool_rank),))
+        own = replace(self.own, hits=(replace(self.own_hit, authority_tier="matter", seat="matter"),))
+        seated = replace(self.pool[0], dupe_cluster=carry.matter_cluster(first.dupe_cluster), matter_rank=1, authority_tier="matter")
+        repeated = choose(own, (seated,))
+        self.assertEqual(repeated.left_out["duplicate"], len(ids))
+        self.assertEqual(repeated.passages, ())
+
+    def test_mixed_thread_keeps_pool_ranks_and_drops_the_tail_at_the_budget_edge(self) -> None:
+        upload = MatterPassage(_FIRST, 0, "body", "Fictitious inventory.", "fixture-upload", 4)
+        matter = MatterPassageWithMetadata(upload, "fixture-inventory", False)
+        existing = replace(self.pool[1], chunk_id=_FIRST, authority_tier="matter", matter_rank=1)
+        corpus = candidate("tail")
+        tail = corpus.passage.chunk_id
+        ids = (_FIRST, tail)
+        budget = self.own_hit.tokens + upload.token_count + corpus.passage.token_count
+        for remaining, expected in ((budget, ids), (budget - 1, ids[:1]), (budget - corpus.passage.token_count - 1, ())):
+            with self.subTest(budget=remaining):
+                result = carry.select(
+                    carry.Thread("held", ids, frozenset({_FIRST})), self.own, (self.pool[0], existing),
+                    {tail: corpus}, frozenset(), matter={_FIRST: matter}, courts=None,
+                    tier_for=lambda *_: "persuasive", budget=remaining,
+                )
+                self.assertEqual(tuple(item.chunk_id for item in result.passages), expected)
+                self.assertEqual(result.left_out["budget"], len(ids) - len(expected))
+                if expected:
+                    hit = result.final_set.hits[1]
+                    self.assertEqual((hit.pool_rank, hit.rank, hit.stage2_score), (existing.pool_rank, existing.rank, existing.stage2_score))
+                    self.assertEqual(hit.authority_tier, "matter")
 
     def test_each_reason_alone_and_precedence(self) -> None:
         duplicate = candidate("dup", cluster=_OWN_CLUSTER, court=_OTHER_COURT)
@@ -241,7 +325,7 @@ class CarrySelection(unittest.TestCase):
         ids = (_OWN, _FIRST, *(item.passage.chunk_id for item in read))
         budget = self.own_hit.tokens + self.existing.passage.token_count + new.passage.token_count
         result = self.choose(ids, read, missing=frozenset({_FIRST}), courts=(_COURT,), budget=budget)
-        self.assertEqual(result.left_out, {"in_set": 1, "not_in_generation": 1, "duplicate": 2, "outside_scope": 1, "budget": 1})
+        self.assertEqual(result.left_out, {"in_set": 1, "not_in_generation": 1, "outside_grant": 0, "duplicate": 2, "outside_scope": 1, "budget": 1})
         final = result.final_set
         self.assertEqual(final.hits[0], self.own_hit)
         self.assertEqual((final.counts, final.support_level, final.floor_dropped), (self.own.counts, self.own.support_level, self.own.floor_dropped))
@@ -279,7 +363,7 @@ class CarrySelection(unittest.TestCase):
         read = (same_cluster, new)
         result = carry.select(
             carry.Thread("cited", (amendment_entry.chunk_id, *(item.passage.chunk_id for item in read))), own,
-            (*self.pool, amendment_entry), {item.passage.chunk_id: item for item in read}, frozenset(), courts=None,
+            (*self.pool, amendment_entry), {item.passage.chunk_id: item for item in read}, frozenset(), matter={}, courts=None,
             tier_for=lambda court, precedential: authority_tier("caselaw", court, precedential, _JURISDICTION), budget=100,
         )
         self.assertEqual(result.left_out, dict.fromkeys(carry.LEFT_OUT_REASONS, 0) | {"in_set": 1, "duplicate": 1})

@@ -238,7 +238,7 @@ def make_host(*, unserved: bool = False) -> FakeHost:
     host.put("/usr/bin/rclone", b"")
     groups = {
         name: [{"host": f"{name}.example", "probe_url": f"https://{name}.example/"}]
-        for name in ("host-provisioning", "install-upgrade", "corpus", "image-build")
+        for name in ("host-provisioning", "install-upgrade", "corpus", "image-build", "browser-tools")
     }
     groups["archive"] = [
         {"host": "api.archive.example", "probe_url": "https://api.archive.example/"},

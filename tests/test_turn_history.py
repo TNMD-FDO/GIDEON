@@ -119,6 +119,23 @@ class TurnHistory(unittest.TestCase):
                 self.assertEqual(result.text, f"{opening}\n\n{ending}")
                 self.assertEqual(result.citations_removed, 0)
 
+    def test_stored_answer_loses_its_retired_footer(self) -> None:
+        answer = "The fictitious harbor stayed open."
+        for labels in ("corpus-2099-09-30", "corpus-2099-09-30, corpus-2099-09-20"):
+            footer = (
+                f"Quotes and pincites verified against GIDEON's corpus text ({labels}). "
+                "Treatment signals come from explicit negative language in GIDEON's own corpus and detect nothing else — "
+                "not point-specific overruling, statutory abrogation, implicit overruling, or anything decided after the snapshot. "
+                "GIDEON is not a citator. Validate every authority in Westlaw or Lexis before filing or client reliance."
+            )
+            for paragraph_break in ("\n\n", "\r\n\r\n"):
+                with self.subTest(labels=labels, paragraph_break=paragraph_break):
+                    result = counted_name_only(answer + paragraph_break + footer, ())
+                    self.assertEqual(result.text, answer)
+                    self.assertEqual(result.citations_removed, 0)
+            quoted = f"{answer} {footer} The note ends here."
+            self.assertEqual(name_only(quoted, ()), quoted)
+
     def test_all_statutes_forms_are_stripped_with_the_other_closing_notes(self) -> None:
         answer = "Fictitious harbor ruling in Kestrel, 999 F.3d 246 (2098) [1]."
         finding = finding_at(answer, "999 F.3d 246", "full")

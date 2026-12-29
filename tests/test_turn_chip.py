@@ -69,21 +69,22 @@ class SourceChips(unittest.TestCase):
     def test_matter_chips_use_the_document_and_section_and_distinguish_unnamed_sources(self) -> None:
         """Uploaded evidence carries no opinion treatment or status."""
         hits = tuple(
-            replace(hit, authority_tier="matter", seat="score", doc_id=f"fixture-upload-{hit.number}")
-            for hit in self.hits[:3]
+            replace(hit, authority_tier="matter", seat="score", doc_id=doc_id)
+            for hit, doc_id in zip(self.hits[:4], ("fixture-ledger", "fixture-ledger", "fixture-a", "fixture-b"), strict=True)
         )
         passages = tuple(
             MatterPassage(hit.chunk_id, hit.pool_rank, section, "Fictitious upload text.", hit.doc_id, hit.tokens)
-            for hit, section in zip(hits, ("heading", "table", "unknown"), strict=True)
+            for hit, section in zip(hits, ("heading", "table", "body", "unknown"), strict=True)
         )
-        names = ("Fictitious inventory.csv", None, None)
+        names = ("Fictitious inventory.csv", "Fictitious inventory.csv", None, None)
         cited = tuple(
             replace(base, authority_tier="matter", case_name=name, case_key=None, doc_id=hit.doc_id,
                     section_type=passage.section_type, risk=None)
-            for base, hit, passage, name in zip(self.citation_hits[:3], hits, passages, names, strict=True)
+            for base, hit, passage, name in zip(self.citation_hits[:4], hits, passages, names, strict=True)
         )
         sources = chip.build_chips(hits, passages, cited, (None,) * len(hits), research.RESEARCH_CONFIG)
         self.assertEqual(len({source.name for source in sources}), len(hits))
+        self.assertEqual(len({(source.payload["case"], source.payload["writing"]) for source in sources[:2]}), 1)
         for source, hit, passage, name in zip(sources, hits, passages, names, strict=True):
             lead = name or "Matter document"
             self.assertEqual(source.name, f"{lead} [{hit.number}]")
@@ -91,7 +92,7 @@ class SourceChips(unittest.TestCase):
             self.assertEqual(source.bare_citation, f"{lead} [matter]")
             self.assertEqual(source.document, passage.text)
             self.assertEqual(source.payload, hit.to_wire() | {
-                "case": hit.doc_id, "writing": passage.section_type, "section_type": passage.section_type,
+                "case": hit.doc_id, "writing": "document", "section_type": passage.section_type,
             })
             self.assertEqual(source.badge_keys, ())
             self.assertIsNone(source.risk_state)

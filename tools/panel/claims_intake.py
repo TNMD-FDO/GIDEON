@@ -3,7 +3,7 @@
 import argparse
 from datetime import date
 from pathlib import Path
-from typing import Final, TextIO
+from typing import BinaryIO, Final, TextIO
 from uuid import uuid4
 
 from gideon.evaluation import panel_claims, panel_record, span_grounding
@@ -11,13 +11,14 @@ from gideon.host.report import Problem
 from gideon.host.sysio import Host, PathLike
 from tools import kits
 from tools.panel import _intake, _packet, claims_manifest
-from tools.panel.manifest import ManifestError
 
 _VERDICTS_FIX: Final = "Use this packet's completed verdicts file with a valid date and one line per item, then retry."
 
 
-def _read_verdicts(path: Path, manifest: claims_manifest.Manifest) -> tuple[date, tuple[panel_claims.ClaimVerdict, ...]]:
-    lines = _intake.read_lines(path, stage="verdicts", fix=_VERDICTS_FIX)
+def _read_verdicts(
+    path: Path, manifest: claims_manifest.Manifest, *, stdin: BinaryIO | None,
+) -> tuple[date, tuple[panel_claims.ClaimVerdict, ...]]:
+    lines = _intake.read_lines(path, stage="verdicts", fix=_VERDICTS_FIX, stdin=stdin)
     findings: list[str] = []
     rows = ((number, line.split()) for number, line in enumerate(lines, 1) if line.strip())
     _, header = next(rows, (1, []))
@@ -107,19 +108,18 @@ def _summary(
         print(f"{label}rehearsal, no reading counts it", file=stdout)
 
 
-def run(host: Host, production_dir: PathLike, root: Path, options: argparse.Namespace, stdout: TextIO) -> None:
-    """Validate, record, and summarize a claims packet's verdicts."""
+def run(
+    host: Host, production_dir: PathLike, manifest: claims_manifest.Manifest, returned: Path, options: argparse.Namespace,
+    stdout: TextIO, *, stdin: BinaryIO | None,
+) -> None:
+    """Validate, record and summarize one claims sitting."""
 
-    try:
-        manifest = claims_manifest.load_manifest(root / options.manifest)
-    except ManifestError as error:
-        raise kits.IntakeError("manifest", error.problem, error.fix) from error
     rehearsal = manifest.kind == panel_record.REHEARSAL
     if options.rehearsal != rehearsal:
         fix = "Pass --rehearsal for this packet." if rehearsal else "Remove --rehearsal for this packet."
         raise kits.IntakeError("manifest", "--rehearsal does not match the packet kind", fix)
     print(f"manifest: ok → {manifest.kind}, {len(manifest.items)} items", file=stdout)
-    sat_on, verdicts = _read_verdicts(root / options.grades, manifest)
+    sat_on, verdicts = _read_verdicts(returned, manifest, stdin=stdin)
     print(f"verdicts: ok → {len(verdicts)} verdicts", file=stdout)
     _hold_record(host, production_dir, manifest)
     print("record: ok → run and judge verdicts match, packet is unrecorded", file=stdout)

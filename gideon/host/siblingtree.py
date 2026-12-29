@@ -2,7 +2,8 @@
 
 The session wrappers for up and smoke take exactly --worktree PATH or --tag
 TAG. Eval-run, turns and sample-build take the same source followed by their
-verb's checked words. Program takes the same source and one service word,
+verb's checked words, eval-run's among them the bare switch --keep.
+Program takes the same source and one service word,
 running its standard-input program inside that service without converging,
 and refuses a selected release whose tools.cistack lacks the verb. Down takes
 no words or --wipe. The effective account must be root and SUDO_UID must
@@ -29,7 +30,7 @@ registration and streams the one release tag ref into a bundle opened by root,
 with the caller's own home, emptied environment and GIT_CONFIG_NOSYSTEM=1.
 For a release tag matching the tag grammar, root fetches that bundle with
 object checking into a fresh bare repository in private staging, where root's
-Git runs. The bundle and the fetched pack are each held under the bundle
+Git runs with auto-maintenance off, so no detached child writes there. The bundle and the fetched pack are each held under the bundle
 ceiling, so a refused tag cannot fill the disk. The ref must be an annotated tag of a commit, and its SSH signature
 must verify against the installed release's signers. Only then does root
 export the commit through a private index, including paths omitted by archive.
@@ -101,6 +102,12 @@ TAG_RE: Final = re.compile(
 )
 COMMIT_RE: Final = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 CHILD_ENV: Final = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root", "LANG": "C.UTF-8"}
+# A fetch starts a detached `git maintenance run --auto`, which from git 2.56 still
+# holds objects/maintenance.lock after the fetch returns, so a walk or removal of
+# the fetched repository meets an entry that vanishes under it.
+NO_AUTO_MAINTENANCE: Final = {
+    "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "maintenance.auto", "GIT_CONFIG_VALUE_0": "false",
+}
 
 # exempt: guards against filling the disk, never tuned.
 MAX_ENTRIES: Final = 100_000
@@ -128,7 +135,7 @@ _CISTACK_PROGRAM: Final = Path("tools/cistack/program.py")
 _SKIP_DETAIL: Final = (
     "another sibling wrapper holds the lock; the sibling untouched, nothing evaluated, nothing recorded"
 )
-_RUN_ID: Final = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+_RUN_ID: Final = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,7 +150,7 @@ class Verb:
 
 VERBS: Final = {
     "eval-run": Verb(
-        switches=frozenset({"--force", "--decision", "--unsigned", "--tuning"}),
+        switches=frozenset({"--force", "--decision", "--unsigned", "--tuning", "--keep"}),
         valued_flags={
             "--slice": re.compile(r"[a-z0-9-]+"),
             "--kind": re.compile(r"manual|smoke|candidate"),
@@ -349,6 +356,9 @@ def _git(
     if owner != root:
         identity = {"user": owner.uid, "group": owner.gid, "extra_groups": ()}
         env["GIT_CONFIG_NOSYSTEM"] = "1"
+    else:
+        # Only this lock's holder writes in a repository root owns here.
+        env.update(NO_AUTO_MAINTENANCE)
     streams = {"capture_output": True} if output is None else {"stdout": output, "stderr": subprocess.PIPE}
     # Index paths are NUL-delimited filesystem bytes; text mode would translate
     # carriage returns in a tracked filename.

@@ -197,6 +197,15 @@ WHERE gen_id = :'v_name' AND collection = 'matters' AND state IN ('building', 'b
 RETURNING row_to_json(generation);
 """
 
+_FILL_BEGUN_SQL = """\\set QUIET on
+UPDATE public.index_generations AS generation
+SET counts = counts || jsonb_build_object('fill_begun',
+    CASE WHEN :'v_clear'::boolean THEN 0 ELSE coalesce((counts->>'fill_begun')::bigint, 0) + 1 END)
+WHERE gen_id = :'v_name' AND collection = 'matters'
+  AND (state IN ('building', 'built') OR (:'v_clear'::boolean AND state = 'live'))
+RETURNING row_to_json(generation);
+"""
+
 _HOLD_MATTERS_SQL = """WITH target AS (
     SELECT * FROM public.index_generations
     WHERE gen_id = :'v_name' AND collection = 'matters'
@@ -559,6 +568,20 @@ def write_fill(
         host, rendered_dir, name, sql, command_path,
         lambda row: row.state in ("building", "built") and "fill_checked_at" in row.counts
         and figures.items() <= row.counts.items(),
+    )
+
+
+def write_fill_begun(
+    host: Host, rendered_dir: PathLike, name: str, *, clear: bool, command_path: str = "apply",
+) -> GenerationRow | Problem:
+    """Count a pass begun on a candidate or clear the count after a finished pass."""
+
+    sql = worker.bind("v_clear", "true" if clear else "false") + "\n" + _FILL_BEGUN_SQL
+    states = ("building", "built", "live") if clear else ("building", "built")
+    return _write_candidate(
+        host, rendered_dir, name, sql, command_path,
+        lambda row: row.state in states and "fill_begun" in row.counts
+        and (row.counts["fill_begun"] == 0) == clear,
     )
 
 

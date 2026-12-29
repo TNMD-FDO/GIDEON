@@ -12,7 +12,6 @@ from pathlib import Path
 from typing import Final, Literal, cast
 
 from gideon.host import report
-from gideon.host.acceptancewrap import HARNESS_ROOT
 from gideon.host.gpus import GPU_RECORD_PATH
 from gideon.host.nogpu import BUILD_BOX_PATH, NO_GPU_PATH
 from gideon.host.sshtarget import BACKUP_KNOWN_HOSTS
@@ -239,8 +238,6 @@ class RootsWallStep(Step):
         )
         if findings.unreadable:
             fix += " Restore root's read of each directory it cannot inspect."
-        if HARNESS_ROOT in findings.counts:
-            fix += f" Under {HARNESS_ROOT}, wait for the acceptance run to end or clear its leftover directory."
         if findings.restores:
             fix += " Remove each open restore directory once its restore is verified, or close it."
         fix += f" Then re-run {report.command('host provision --only roots-wall')}."

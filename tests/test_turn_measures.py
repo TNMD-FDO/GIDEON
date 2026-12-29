@@ -231,14 +231,16 @@ class TurnMeasuresTests(unittest.TestCase):
     def test_buckets_include_the_appendix_b_bounds(self) -> None:
         _, _, appendix = (ROOT / SPEC).read_text(encoding="utf-8").partition("\n## Appendix B ")
         register = appendix.split("\n## ", 1)[0]
-        bounds = dict(re.findall(r"^\| (M[12]) \| [^|\n]*≤ ([\d.]+) s\b", register, re.MULTILINE))
+        bounds = dict(re.findall(r"^\| (M[1245]) \| [^|\n]*≤ ([\d.]+) s\b", register, re.MULTILINE))
         self.assertIn(float(bounds["M1"]), measures.RETRIEVAL_BUCKETS)
         self.assertIn(float(bounds["M2"]), measures.THROUGH_RERANK_BUCKETS)
+        self.assertIn(float(bounds["M4"]), measures.ANSWER_BUCKETS)
+        self.assertIn(float(bounds["M5"]), measures.ANSWER_BUCKETS)
 
     def test_answer_buckets_are_strictly_increasing_and_include_m4_and_m5_targets(self) -> None:
         self.assertTrue(all(lower < upper for lower, upper in pairwise(measures.ANSWER_BUCKETS)))
         self.assertIn(120.0, measures.ANSWER_BUCKETS)
-        self.assertIn(240.0, measures.ANSWER_BUCKETS)
+        self.assertIn(300.0, measures.ANSWER_BUCKETS)
 
     def test_loop_lag_buckets_are_strictly_increasing_and_include_the_deadlines(self) -> None:
         from gideon.turn import canonical, generation, objects, opinions, risk

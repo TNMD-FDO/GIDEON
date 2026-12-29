@@ -22,6 +22,7 @@ from gideon.host.report import Problem
 from gideon.host.sysio import RealHost
 
 from . import (
+    agreement,
     anchors,
     captionnames,
     chunker,
@@ -64,6 +65,7 @@ CASELAW_FAILURE_NAME: Final = "caselaw-failed.json"
 LOCK_SUFFIX: Final = ".caselaw.lock"
 CASELAW_FAILURE_REASONS: Final = frozenset({
     "invalid", "missing-stage", "stage-mismatch", "malformed", "store",
+    "missing-input", "input-mismatch",
     "database", "local", "busy", "segmenter", "anchors", "text-mismatch",
     "citations", "treatment", "tokenizer", "chunker", "pipeline",
 })
@@ -93,6 +95,7 @@ _CLUSTER_COLUMNS: Final = (
     "id", "date_filed", "date_filed_is_approximate", "precedential_status", "source", "docket_id",
     *_NAME_COLUMNS, "judges", "other_dates", "headmatter", "citation_count",
 )
+_CASE_FACT_COLUMNS: Final = ("id", "docket_id", "scdb_id", *_NAME_COLUMNS)
 _CITATION_COLUMNS: Final = ("cluster_id", "volume", "reporter", "page")
 _OPINION_COLUMNS: Final = ("id", "cluster_id", "type", "per_curiam", "author_str", *opiniontext.TEXT_SOURCES)
 _POSITIVE_INTEGER: Final = re.compile(r"[0-9]+")
@@ -172,6 +175,11 @@ READ_CITATIONS_SQL: Final = (
     "SELECT citation_id, doc_id, ordinal, char_start, char_end, section_id, "
     "section_type, cite_type, cite_form, raw_cite, reporter_cite, pincite, "
     "key, to_cluster, pattern_id FROM citations WHERE doc_id = %s AND pipeline = %s ORDER BY ordinal"
+)
+PICK_SQL: Final = (
+    "INSERT INTO citation_picks (citation_id, pipeline, doc_id, to_cluster, rule, picked_at) "
+    "VALUES (%s, %s, %s, %s, %s, %s) "
+    "ON CONFLICT (citation_id, pipeline, rule) DO NOTHING"
 )
 SIGNAL_SQL: Final = (
     "INSERT INTO citation_signals (signal_id, citation_id, doc_id, pipeline, signal_source, "
@@ -310,6 +318,7 @@ class IngestCounts:
     caption_family_names_none: int
     date_contradiction_rows_written: int
     date_contradicted_by_reporter: Mapping[volumedates.Reporter, int]
+    picked: int = 0
 
 
 class DocumentRecord(Protocol):
@@ -345,6 +354,7 @@ class DocumentRecord(Protocol):
         self, doc_id: str, pipeline: str, sha256: str, canonical_sha256: str, at: datetime,
         sections: tuple[NewSection, ...], anchors: tuple[NewAnchor, ...],
         citation_rows: tuple[citations.NewCitation, ...],
+        pick_rows: tuple[citations.NewPick, ...],
         signal_rows: tuple[treatment.NewSignal, ...],
         chunk_rows: tuple[chunker.NewChunk, ...],
     ) -> None: ...
@@ -352,6 +362,7 @@ class DocumentRecord(Protocol):
         self, doc_id: str, pipeline: str,
         sections: tuple[NewSection, ...], anchors: tuple[NewAnchor, ...],
         citation_rows: tuple[citations.NewCitation, ...],
+        pick_rows: tuple[citations.NewPick, ...],
         signal_rows: tuple[treatment.NewSignal, ...],
         chunk_rows: tuple[chunker.NewChunk, ...], at: datetime,
     ) -> None: ...
@@ -366,6 +377,7 @@ class DocumentRecord(Protocol):
     def read_citations(self, doc_id: str, pipeline: str) -> tuple[citations.NewCitation, ...]: ...
     def write_signals(
         self, doc_id: str, pipeline: str,
+        pick_rows: tuple[citations.NewPick, ...],
         signal_rows: tuple[treatment.NewSignal, ...], at: datetime,
     ) -> None: ...
     def write_chunks(self, doc_id: str, chunk_rows: tuple[chunker.NewChunk, ...]) -> None: ...
@@ -375,10 +387,15 @@ class DocumentRecord(Protocol):
     def close(self) -> None: ...
 
 
-def _signal_statements(
-    doc_id: str, pipeline: str, rows: tuple[treatment.NewSignal, ...], at: datetime,
+def _treatment_statements(
+    doc_id: str, pipeline: str, pick_rows: tuple[citations.NewPick, ...],
+    rows: tuple[treatment.NewSignal, ...], at: datetime,
 ) -> tuple[tuple[str, tuple[object, ...]], ...]:
-    return tuple(
+    picks = tuple(
+        (PICK_SQL, (row.citation_id, pipeline, row.doc_id, row.to_cluster, citations.PICK_RULE_ID, at))
+        for row in pick_rows
+    )
+    return picks + tuple(
         (SIGNAL_SQL, (
             row.signal_id, row.citation_id, doc_id, pipeline, row.signal_source,
             row.pattern_set, row.treatment_signal, row.qualifier,
@@ -556,6 +573,7 @@ class PsycopgRecord(documents.PsycopgDocumentRecord):
         self, doc_id: str, pipeline: str, sha256: str, canonical_sha256: str, at: datetime,
         sections: tuple[NewSection, ...], anchors: tuple[NewAnchor, ...],
         citation_rows: tuple[citations.NewCitation, ...],
+        pick_rows: tuple[citations.NewPick, ...],
         signal_rows: tuple[treatment.NewSignal, ...],
         chunk_rows: tuple[chunker.NewChunk, ...],
     ) -> None:
@@ -568,13 +586,14 @@ class PsycopgRecord(documents.PsycopgDocumentRecord):
                 sha256, canonical_sha256, at, at, at,
                 treatment.PATTERN_SET_ID, at, pipeline, doc_id,
             )),
-            extra_statements=_signal_statements(doc_id, pipeline, signal_rows, at),
+            extra_statements=_treatment_statements(doc_id, pipeline, pick_rows, signal_rows, at),
         )
 
     def write_walk(
         self, doc_id: str, pipeline: str,
         sections: tuple[NewSection, ...], anchors: tuple[NewAnchor, ...],
         citation_rows: tuple[citations.NewCitation, ...],
+        pick_rows: tuple[citations.NewPick, ...],
         signal_rows: tuple[treatment.NewSignal, ...],
         chunk_rows: tuple[chunker.NewChunk, ...], at: datetime,
     ) -> None:
@@ -583,7 +602,7 @@ class PsycopgRecord(documents.PsycopgDocumentRecord):
         self._run((*_section_statements(doc_id, pipeline, sections),
                    *_anchor_statements(doc_id, pipeline, anchors),
                    *_citation_statements(doc_id, pipeline, citation_rows),
-                   *_signal_statements(doc_id, pipeline, signal_rows, at),
+                   *_treatment_statements(doc_id, pipeline, pick_rows, signal_rows, at),
                    *_chunk_statements(doc_id, chunk_rows),
                    (ANCHORED_SQL, (at, doc_id)),
                    (MARK_CITED_SQL, (at, doc_id)),
@@ -620,11 +639,12 @@ class PsycopgRecord(documents.PsycopgDocumentRecord):
 
     def write_signals(
         self, doc_id: str, pipeline: str,
+        pick_rows: tuple[citations.NewPick, ...],
         signal_rows: tuple[treatment.NewSignal, ...], at: datetime,
     ) -> None:
         """Commit treatment findings and the pattern-set and pipeline mark together."""
 
-        self._run((*_signal_statements(doc_id, pipeline, signal_rows, at),
+        self._run((*_treatment_statements(doc_id, pipeline, pick_rows, signal_rows, at),
                    (MARK_TREATED_SQL, (treatment.PATTERN_SET_ID, at, pipeline, doc_id))))
 
     def write_chunks(self, doc_id: str, chunk_rows: tuple[chunker.NewChunk, ...]) -> None:
@@ -690,6 +710,7 @@ class _Progress:
     pgmap_disagreeing: int = 0
     cited: int = 0
     treated: int = 0
+    picked: int = 0
     signalled: int = 0
     chunked: int = 0
     named: int = 0
@@ -734,6 +755,7 @@ class _Progress:
             self.citation_count_zero, self.citation_count_blank,
             self.caption_family_names_backfilled, self.caption_family_names_read, self.caption_family_names_none,
             self.date_contradiction_rows_written, dict(self.date_contradicted_by_reporter),
+            picked=self.picked,
         )
 
 
@@ -751,7 +773,7 @@ def _log(progress: _Progress, action: str) -> None:
         "action=caselaw_%s job_id=%d label=%s court=%s seen=%d present=%d "
         "ready=%d failed=%d retried=%d interrupted=%d sectioned=%d anchored=%d "
         "pgmap_checked=%d pgmap_disagreeing=%d cited=%d treated=%d "
-        "signalled=%d chunked=%d named=%d flagged=%d authored=%d "
+        "picked=%d signalled=%d chunked=%d named=%d flagged=%d authored=%d "
         "en_banc_backfilled=%d section_authored=%d section_author_mismatched=%d "
         "section_formed=%d section_forms_kept=%d section_form_mismatched=%d form_rule=%d "
         "precedential_rewritten=%d en_banc_true=%d en_banc_by_rule=%s%s en_banc_rule=%d "
@@ -763,7 +785,7 @@ def _log(progress: _Progress, action: str) -> None:
         progress.present, progress.ready, progress.failed, progress.retried,
         progress.interrupted, progress.sectioned, progress.anchored,
         progress.pgmap_checked, progress.pgmap_disagreeing, progress.cited,
-        progress.treated, progress.signalled, progress.chunked, progress.named,
+        progress.treated, progress.picked, progress.signalled, progress.chunked, progress.named,
         progress.flagged, progress.authored, progress.en_banc_backfilled,
         progress.section_authored, progress.section_author_mismatched,
         progress.section_formed, progress.section_forms_kept, progress.section_form_mismatched, sectionforms.FORM_RULE,
@@ -789,6 +811,7 @@ def _log_progress(progress: _Progress) -> None:
 def validate_arguments(
     label: object, snapshot: object, court: object, limit: object,
     courts: Mapping[str, Mapping[str, object]] | None, pipeline: object,
+    map_input: object = None,
 ) -> dict[str, treatment.Geography]:
     """Refuse queue arguments outside the stage and geography grammars."""
 
@@ -797,6 +820,7 @@ def validate_arguments(
         or not staging.dated_name(snapshot, staging.SNAPSHOT_PATTERN)
         or not isinstance(court, str)
         or re.fullmatch(staging.COURT_PATTERN, court) is None
+        or (map_input is not None and not staging.valid_input(map_input))
         or limit is not None and (type(limit) is not int or not 1 <= limit <= LIMIT_MAX)
         or not isinstance(courts, Mapping)
         or not isinstance(pipeline, str)
@@ -885,6 +909,46 @@ def _load_dockets(court_dir: Path, progress: _Progress) -> dict[int, _Docket]:
     return dockets
 
 
+def _case_name(fields: list[str], columns: dict[str, int]) -> str:
+    for name in _NAME_COLUMNS:
+        parts = fields[columns[name]].split()
+        if parts:
+            return " ".join(parts)
+    return ""
+
+
+def _load_case_facts(
+    whole: Path, courts: list[str], candidates: set[int], progress: _Progress,
+) -> dict[int, citations.CaseFacts]:
+    """Read only the shared keys' clusters, in every staged court, for the one-case test."""
+
+    clusters: dict[int, tuple[str, int, str | None, frozenset[str]]] = {}
+    numbers: dict[int, str | None] = {}
+    for staged_court in courts:
+        court_dir = whole / staged_court
+        table = "opinion-clusters"
+        with _table_rows(court_dir, table, _CASE_FACT_COLUMNS, progress) as (columns, rows):
+            for fields, _ in rows:
+                cluster_id = _positive_integer(fields[columns["id"]], table)
+                if cluster_id in candidates:
+                    docket_id = _positive_integer(fields[columns["docket_id"]], table)
+                    clusters[cluster_id] = (
+                        staged_court, docket_id, fields[columns["scdb_id"]].strip() or None,
+                        citations.caption_words(_case_name(fields, columns)),
+                    )
+                    numbers.setdefault(docket_id, None)
+        table = "dockets"
+        with _table_rows(court_dir, table, _DOCKET_COLUMNS, progress) as (columns, rows):
+            for fields, _ in rows:
+                docket_id = _positive_integer(fields[columns["id"]], table)
+                if docket_id in numbers:
+                    numbers[docket_id] = citations.docket_number(fields[columns["docket_number"]])
+    return {
+        cluster_id: citations.CaseFacts(court, docket_id, scdb_id, numbers[docket_id], words)
+        for cluster_id, (court, docket_id, scdb_id, words) in clusters.items()
+    }
+
+
 def _load_clusters(court_dir: Path, court: str, level: str, progress: _Progress) -> dict[int, _Cluster]:
     clusters: dict[int, _Cluster] = {}
     table = "opinion-clusters"
@@ -894,12 +958,7 @@ def _load_clusters(court_dir: Path, court: str, level: str, progress: _Progress)
             approximate = fields[columns["date_filed_is_approximate"]]
             if approximate not in {"t", "f"}:
                 raise CaselawFailure("malformed", table=table, error="ValueError")
-            case_name = ""
-            for name in _NAME_COLUMNS:
-                parts = fields[columns[name]].split()
-                if parts:
-                    case_name = " ".join(parts)
-                    break
+            case_name = _case_name(fields, columns)
             rule = None
             if level == "circuit":
                 reading = enbanc.read_cluster(
@@ -933,7 +992,9 @@ def _load_cite_map(
     whole: Path, courts: list[str], court: str, progress: _Progress,
 ) -> tuple[
     dict[int, list[str]], dict[tuple[str, str, str], int | None], dict[int, str], frozenset[int],
+    dict[str, set[int]],
 ]:
+    shared: dict[str, set[int]] = {}
     citing_court: dict[int, list[str]] = {}
     by_key: dict[tuple[str, str, str], int | None] = {}
     cluster_court: dict[int, str] = {}
@@ -958,10 +1019,38 @@ def _load_cite_map(
                         federal_reporter_clusters.add(cluster_id)
                 if key not in by_key:
                     by_key[key] = cluster_id
-                elif by_key[key] is not None and by_key[key] != cluster_id:
-                    by_key[key] = None
-                    progress.ambiguous += 1
-    return citing_court, by_key, cluster_court, frozenset(appendix_clusters - federal_reporter_clusters)
+                else:
+                    previous = by_key[key]
+                    if previous is None:
+                        shared[" ".join(key)].add(cluster_id)
+                    elif previous != cluster_id:
+                        shared[" ".join(key)] = {previous, cluster_id}
+                        by_key[key] = None
+                        progress.ambiguous += 1
+    return citing_court, by_key, cluster_court, frozenset(appendix_clusters - federal_reporter_clusters), shared
+
+
+def _load_credits(
+    snapshots_root: Path, whole: Path, staged: staging.StageRecord, court: str,
+    map_input: dict[str, str], shared: dict[str, set[int]], progress: _Progress,
+    clock: Callable[[], datetime],
+) -> dict[int, set[int]]:
+    """Check the pin before indexing opinions so an unusable map fails early."""
+
+    started = progress.monotonic()
+    map_progress = staging.Progress(
+        progress.job, progress.label, progress.monotonic, started, {}, started,
+        fetch.LOG_INTERVAL_SECONDS, lambda _progress, _table: _log(progress, "progress"),
+    )
+    try:
+        snapshot_dir = staging.snapshot_path(snapshots_root, staged.snapshot)
+        staging.input_record(snapshot_dir, agreement.AGREEMENT_TABLE, map_input)
+        opinions = agreement.load_opinions(whole, staged, map_progress)
+        agreement.stage_map(snapshot_dir, whole, staged, map_input, opinions, map_progress, clock=clock)
+        candidates = {cluster for holders in shared.values() for cluster in holders}
+        return agreement.load_credited_clusters(whole, court, opinions, candidates, map_progress)
+    except (staging.StageFailure, agreement.AgreementFailure) as exc:
+        raise CaselawFailure(exc.reason, table=agreement.AGREEMENT_TABLE, error=exc.error) from exc
 
 
 def _document_id(opinion_id: int, snapshot_date: date) -> str:
@@ -1071,6 +1160,20 @@ def _signal_rows(
         raise CaselawFailure("treatment", error=type(exc).__name__) from exc
 
 
+def _treatment_rows(
+    doc_id: str, text: str, section_rows: tuple[NewSection, ...],
+    citation_rows: tuple[citations.NewCitation, ...],
+    shared: Mapping[str, set[int]], credited: set[int] | None,
+    citing: treatment.Geography, cluster_court: Mapping[int, str],
+    geography: Mapping[str, treatment.Geography],
+) -> tuple[tuple[citations.NewPick, ...], tuple[treatment.NewSignal, ...]]:
+    """Apply picks only to the treatment view so stored edges keep their original targets."""
+
+    pick_rows = citations.picks(citation_rows, shared, credited)
+    targets = citations.with_picks(citation_rows, pick_rows) if pick_rows else citation_rows
+    return pick_rows, _signal_rows(doc_id, text, section_rows, targets, citing, cluster_court, geography)
+
+
 def _chunk_rows(
     doc_id: str, pipeline: Pipeline, text: str,
     section_rows: tuple[NewSection, ...],
@@ -1087,6 +1190,7 @@ def _parse_opinion(
     clock: Callable[[], datetime],
     find: Callable[[str], tuple[FoundCitation, ...]],
     resolve: citations.Resolver,
+    shared: Mapping[str, set[int]], credited: set[int] | None,
     citing: treatment.Geography, cluster_court: Mapping[int, str],
     geography: Mapping[str, treatment.Geography],
     pipeline: Pipeline, count: Counter,
@@ -1115,9 +1219,9 @@ def _parse_opinion(
     )
     anchor_rows, checked, disagreeing = _anchor_rows(doc_id, pipeline.version, parsed, section_result)
     citation_rows = _citation_rows(doc_id, pipeline.version, parsed.text, section_rows, find, resolve)
-    signal_rows = _signal_rows(
+    pick_rows, signal_rows = _treatment_rows(
         doc_id, parsed.text, section_rows, citation_rows,
-        citing, cluster_court, geography,
+        shared, credited, citing, cluster_court, geography,
     )
     chunk_rows = _chunk_rows(
         doc_id, pipeline, parsed.text, section_rows, citation_rows, count,
@@ -1125,7 +1229,7 @@ def _parse_opinion(
     canonical = _put(host, store_root, parsed.text)
     record.finish_ready(
         doc_id, pipeline.version, original, canonical, clock(), section_rows, anchor_rows, citation_rows,
-        signal_rows, chunk_rows,
+        pick_rows, signal_rows, chunk_rows,
     )
     _queue_section_authors(section_author_queue, doc_id, section_rows, section_result, author)
     _queue_section_forms(section_form_queue, doc_id, section_rows, section_result)
@@ -1135,6 +1239,7 @@ def _parse_opinion(
     progress.pgmap_disagreeing += disagreeing
     progress.cited += 1
     progress.treated += 1
+    progress.picked += len(pick_rows)
     progress.signalled += len(signal_rows)
     progress.chunked += 1
 
@@ -1202,6 +1307,7 @@ def _backfill(
     clock: Callable[[], datetime],
     find: Callable[[str], tuple[FoundCitation, ...]],
     resolve: citations.Resolver,
+    shared: Mapping[str, set[int]], credited: set[int] | None,
     citing: treatment.Geography, cluster_court: Mapping[int, str],
     geography: Mapping[str, treatment.Geography],
     pipeline: Pipeline, count: Counter,
@@ -1222,16 +1328,16 @@ def _backfill(
         citation_rows = _citation_rows(
             present.doc_id, pipeline.version, parsed.text, section_rows, find, resolve,
         )
-        signal_rows = _signal_rows(
+        pick_rows, signal_rows = _treatment_rows(
             present.doc_id, parsed.text, section_rows, citation_rows,
-            citing, cluster_court, geography,
+            shared, credited, citing, cluster_court, geography,
         )
         chunk_rows = _chunk_rows(
             present.doc_id, pipeline, parsed.text, section_rows, citation_rows, count,
         )
         record.write_walk(
             present.doc_id, pipeline.version, section_rows, anchor_rows,
-            citation_rows, signal_rows, chunk_rows, clock(),
+            citation_rows, pick_rows, signal_rows, chunk_rows, clock(),
         )
         _queue_section_authors(section_author_queue, present.doc_id, section_rows, section_result, author)
         _queue_section_forms(section_form_queue, present.doc_id, section_rows, section_result)
@@ -1241,6 +1347,7 @@ def _backfill(
         progress.pgmap_disagreeing += disagreeing
         progress.cited += 1
         progress.treated += 1
+        progress.picked += len(pick_rows)
         progress.signalled += len(signal_rows)
         progress.chunked += 1
         return
@@ -1261,9 +1368,9 @@ def _backfill(
             record.read_citations(present.doc_id, pipeline.version) if present.cited else
             _citation_rows(present.doc_id, pipeline.version, text, section_rows, find, resolve)
         )
-        signal_rows = () if present.treated_at(pipeline.version) else _signal_rows(
+        pick_rows, signal_rows = ((), ()) if present.treated_at(pipeline.version) else _treatment_rows(
             present.doc_id, text, section_rows, citation_rows,
-            citing, cluster_court, geography,
+            shared, credited, citing, cluster_court, geography,
         )
         chunk_rows = () if present.chunked else _chunk_rows(
             present.doc_id, pipeline, text, section_rows, citation_rows, count,
@@ -1272,8 +1379,9 @@ def _backfill(
             record.write_citations(present.doc_id, pipeline.version, citation_rows, clock())
             progress.cited += 1
         if not present.treated_at(pipeline.version):
-            record.write_signals(present.doc_id, pipeline.version, signal_rows, clock())
+            record.write_signals(present.doc_id, pipeline.version, pick_rows, signal_rows, clock())
             progress.treated += 1
+            progress.picked += len(pick_rows)
             progress.signalled += len(signal_rows)
         if not present.chunked:
             record.write_chunks(present.doc_id, chunk_rows)
@@ -1292,9 +1400,9 @@ def _backfill(
         record.read_citations(present.doc_id, pipeline.version) if present.cited else
         _citation_rows(present.doc_id, pipeline.version, parsed.text, recorded_sections, find, resolve)
     )
-    signal_rows = () if present.treated_at(pipeline.version) else _signal_rows(
+    pick_rows, signal_rows = ((), ()) if present.treated_at(pipeline.version) else _treatment_rows(
         present.doc_id, parsed.text, recorded_sections, citation_rows,
-        citing, cluster_court, geography,
+        shared, credited, citing, cluster_court, geography,
     )
     chunk_rows = () if present.chunked else _chunk_rows(
         present.doc_id, pipeline, parsed.text, recorded_sections, citation_rows, count,
@@ -1308,8 +1416,9 @@ def _backfill(
         record.write_citations(present.doc_id, pipeline.version, citation_rows, clock())
         progress.cited += 1
     if not present.treated_at(pipeline.version):
-        record.write_signals(present.doc_id, pipeline.version, signal_rows, clock())
+        record.write_signals(present.doc_id, pipeline.version, pick_rows, signal_rows, clock())
         progress.treated += 1
+        progress.picked += len(pick_rows)
         progress.signalled += len(signal_rows)
     if not present.chunked:
         record.write_chunks(present.doc_id, chunk_rows)
@@ -1371,6 +1480,8 @@ def ingest(
     record: DocumentRecord,
     *, courts: Mapping[str, Mapping[str, object]] | None = None,
     pipeline: str,
+    map_input: dict[str, str] | None = None,
+    snapshots_root: Path = fetch.SNAPSHOTS_ROOT,
     clock: Callable[[], datetime] = _clock,
     monotonic: Callable[[], float] = time.monotonic,
     find: Callable[[str], tuple[FoundCitation, ...]] | None = None,
@@ -1381,7 +1492,11 @@ def ingest(
     started = monotonic()
     progress = _Progress(job, label, court, started, started, monotonic)
     try:
-        geography = validate_arguments(label, snapshot, court, limit, courts, pipeline)
+        geography = validate_arguments(label, snapshot, court, limit, courts, pipeline, map_input)
+        # The gate is the ingest's alone: the index jobs parse their scope through the
+        # grammar above with no map, and a gated court there is no refusal.
+        if map_input is None and court in citations.PICK_COURTS:
+            raise CaselawFailure("invalid")
         selected_pipeline = PIPELINES[pipeline]
         try:
             whole = staging.work_path(work_root, label, snapshot)
@@ -1407,9 +1522,18 @@ def ingest(
                 dockets = _load_dockets(court_dir, progress)
                 level = geography[court].level
                 clusters = _load_clusters(court_dir, court, level, progress)
-                reporter_cites, cite_map, cluster_court, appendix_only_clusters = _load_cite_map(
+                reporter_cites, cite_map, cluster_court, appendix_only_clusters, shared = _load_cite_map(
                     whole, staged.courts, court, progress,
                 )
+                credited: dict[int, set[int]] = {}
+                if court in citations.PICK_COURTS and map_input is not None:
+                    candidates = {cluster for holders in shared.values() for cluster in holders}
+                    shared = citations.one_case_keys(
+                        shared, _load_case_facts(whole, staged.courts, candidates, progress),
+                    )
+                    credited = _load_credits(
+                        snapshots_root, whole, staged, court, map_input, shared, progress, clock,
+                    )
                 if find is None:
                     try:
                         from gideon.casecite.adapter import find_citations
@@ -1490,7 +1614,7 @@ def ingest(
                                 record, host, store_root, previous,
                                 opinion_type=opinion_type, per_curiam=per_curiam, author=author,
                                 progress=progress, clock=clock, find=find,
-                                resolve=cite_map.get,
+                                resolve=cite_map.get, shared=shared, credited=credited.get(opinion_id),
                                 citing=geography[court], cluster_court=cluster_court,
                                 geography=geography,
                                 pipeline=selected_pipeline, count=count,
@@ -1549,7 +1673,7 @@ def ingest(
                             _parse_opinion(
                                 record, host, store_root, active_doc, chosen,
                                 opinion_type, per_curiam, progress, clock,
-                                find, cite_map.get,
+                                find, cite_map.get, shared, credited.get(opinion_id),
                                 geography[court], cluster_court, geography,
                                 selected_pipeline, count,
                                 author=author, section_author_queue=section_author_queue, section_form_queue=section_form_queue,

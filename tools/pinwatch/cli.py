@@ -33,6 +33,7 @@ from tools.pinwatch.pr import (
     title_for,
     withdraw,
 )
+from tools.pinwatch.toolchain import toolchain_row
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -310,4 +311,10 @@ def main(
         )
         print(row)
         failed = failed or row_failed
+    if not selected:
+        report = toolchain_row(io, checkout)
+        if report is not None:
+            row, row_failed = report
+            print(row)
+            failed = failed or row_failed
     return 1 if failed else 0

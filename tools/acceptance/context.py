@@ -15,14 +15,14 @@ from gideon.host import backupset, images
 from gideon.host.lock import HostLock
 from gideon.host.report import StageResult
 from gideon.host.site import SiteConfig
-from gideon.host.sysio import Host
+from gideon.host.sysio import LstatHost
 from tools.pinwatch.fetch import Fetcher
 
 # Every disk, seed, key, and mirror of a run lives under its own directory
 # here, on /data because the full restore writes about four copies of the
 # box's set (the registry's images) into the VM's data disk and the root
 # filesystem cannot hold them; the domain guard and the leftover sweep act on
-# nothing outside it.
+# nothing outside it. domain.py makes each run's directory root:kvm at 0710.
 HARNESS_ROOT: Final = Path("/data/acceptance")
 DEFAULT_VM_NAME: Final = "gideon-acceptance"
 DEFAULT_RESTORE_VM_NAME: Final = "gideon-acceptance-restore"
@@ -147,7 +147,7 @@ class Stage:
 class HarnessContext:
     """Mutable run state shared by the ordered stage callables."""
 
-    host: Host
+    host: LstatHost
     fetcher: Fetcher
     checkout: Path
     site_path: Path

@@ -33,6 +33,7 @@ from gideon.host.corpus import artifacts, coverage, record, snapshots
 from gideon.host.corpus.lockfile import (
     LABEL,
     Lockfile,
+    SourcePin,
     check_courts,
     check_egress_hosts,
 )
@@ -668,6 +669,14 @@ def _token_figure(value: int | float | None) -> str:
     return "-" if value is None else f"{value:g}"
 
 
+def _map_input(pin: SourcePin) -> dict[str, str] | None:
+    """Ingest and agreement share the pinned map so both read the same snapshot."""
+
+    path = data_file(AGREEMENT_TABLE, pin.snapshot_date)
+    entry = next((item for item in pin.entries if item.path == path), None)
+    return None if entry is None else {"path": path, "sha256": entry.sha256}
+
+
 def _ingest(
     host: CorpusHost, rendered_dir: PathLike, work_root: PathLike,
     lockfile: Lockfile, court_map: CourtMap, sleep: Callable[[float], None],
@@ -699,10 +708,14 @@ def _ingest(
         if isinstance(geography, Problem):
             return _refuse("ingest", f"{name}: {geography.problem}", geography.fix)
         snapshot = f"{name}-{pin.snapshot_date}"
+        map_input = _map_input(pin)
+        problem = caselaw.map_input_problem(pin.courts, snapshot, map_input, COMMAND_PATH)
+        if problem is not None:
+            return _refuse("ingest", f"{name}: {problem.problem}", problem.fix)
         for court in pin.courts:
             job = caselaw.defer_caselaw(
                 host, rendered_dir, label=lockfile.label, snapshot=snapshot,
-                court=court, courts=geography, pipeline=lockfile.pipeline,
+                court=court, courts=geography, pipeline=lockfile.pipeline, map_input=map_input,
                 command_path=COMMAND_PATH,
             )
             if isinstance(job, Problem):
@@ -1054,19 +1067,18 @@ def _agreement(
                 "agreement", f"{name}: stage record disagrees with the lockfile",
                 _stage_removal_fix(lockfile.label, name, work_root),
             )
-        path = data_file(AGREEMENT_TABLE, pin.snapshot_date)
-        entry = next((item for item in pin.entries if item.path == path), None)
-        if entry is None:
+        map_input = _map_input(pin)
+        if map_input is None:
+            path = data_file(AGREEMENT_TABLE, pin.snapshot_date)
             return _refuse(
                 "agreement", f"{name}: pinned agreement input {path} is missing",
-                f"Run {report.command('corpus cut')} to pin {path}, then run "
-                f"{report.command(COMMAND_PATH)} with the new label.",
+                caselaw.map_pin_fix(path, COMMAND_PATH),
             )
         snapshot = f"{name}-{pin.snapshot_date}"
         for court in pin.courts:
             job = agreement.defer_agreement(
                 host, rendered_dir, label=lockfile.label, snapshot=snapshot,
-                court=court, input={"path": path, "sha256": entry.sha256},
+                court=court, input=map_input,
                 pipeline=lockfile.pipeline, command_path=COMMAND_PATH,
             )
             if isinstance(job, Problem):
@@ -1107,6 +1119,7 @@ def _agreement(
             f"{figure.gideon_pairs} GIDEON pairs, {figure.map_pairs} map pairs, "
             f"{figure.map_outside} map rows beyond the label; agreed {figure.agreed} "
             f"({figure.gideon_share()} % of GIDEON's, {figure.map_share()} % of the map's); "
+            f"picked {figure.map_picked}; "
             f"map-only {figure.map_only_seen} seen unresolved, {figure.map_only_missed} missed", "",
         ))
     report.print_stage(StageResult(

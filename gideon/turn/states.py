@@ -11,6 +11,7 @@ from gideon.turn import notice
 
 class State(StrEnum):
     INVALID_REQUEST = "invalid_request"
+    FORM_REQUEST_TOO_LONG = "form_request_too_long"
     EVAL_ONLY_FIELD = "eval_only_field"
     CALLER_NOT_ADMITTED = "caller_not_admitted"
     SESSION_NOT_VERIFIED = "session_not_verified"
@@ -46,16 +47,17 @@ class State(StrEnum):
 
 StageWord = Literal[
     "admission", "record", "extraction", "embedding", "later_copies", "fusion", "rerank", "retrieve", "passages", "opinions",
-    "amendment_search", "carry", "treatment", "canonical", "citations", "generate",
+    "amendment_search", "carry", "treatment", "canonical", "citations", "generate", "attachments",
 ]
 LegWord = Literal["dense", "lexical", "objects", "controlling", "matter_dense", "matter_lexical"]
 ReasonWord = Literal["generation", "repository", "width", "listing"]
 RequestWord = Literal[
-    "message", "message_id", "parent_message_id", "history", "kb_ids", "session_token",
+    "message", "form_request", "message_id", "parent_message_id", "history", "kb_ids", "file_ids", "session_token",
     "stop_after", "evidence", "overrides", "generation",
     "thinking_budget", "repair_thinking", "analysis_repair", "release_unit", "sampling", "instruction",
     "leg_limit", "pool_cap", "reservations.exact_object", "reservations.controlling", "reservations.matter", "exact_object_cap",
     "rrf.k", "collapse", "dense.rescore", "dense.oversampling", "boilerplate_weight", "query_plan", "query_plan.message_legs", "amendment_search",
+    "case_name_search",
     "rerank.stage1", "rerank.stage2", "stage2_depth", "rerank.semaphore", "rerank.timeout_s", "final_k",
     "hierarchy.mode", "hierarchy.weights", "final_reserved_controlling", "final_reserved_matter", "final_reserved_exact_object",
     "per_document_cap", "per_hit_chunks",
@@ -67,6 +69,7 @@ _WORDS: Final = frozenset((*get_args(StageWord), *get_args(LegWord), *get_args(R
 CREDENTIAL_EMPTY: Final = "credential_empty"
 _ERRORS: Final[dict[State, tuple[HTTPStatus, str | None]]] = {
     State.INVALID_REQUEST: (HTTPStatus.BAD_REQUEST, "The turn request is invalid."),
+    State.FORM_REQUEST_TOO_LONG: (HTTPStatus.BAD_REQUEST, notice.FORM_REQUEST_TOO_LONG),
     State.EVAL_ONLY_FIELD: (HTTPStatus.FORBIDDEN, "This field is reserved for evaluation."),
     State.CALLER_NOT_ADMITTED: (HTTPStatus.FORBIDDEN, "The caller is not admitted to this turn."),
     State.SESSION_NOT_VERIFIED: (HTTPStatus.UNAUTHORIZED, "The session could not be verified."),

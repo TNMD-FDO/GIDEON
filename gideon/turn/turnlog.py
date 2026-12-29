@@ -206,6 +206,7 @@ class TurnLog:
     sent_count: int = 0
     snapshot_volumes_ms: float | None = field(default=None, repr=False)
     thread: "Thread | None" = None
+    has_form_request: bool = False
 
 
 def product_version() -> str:
@@ -547,6 +548,10 @@ def kept_values(turn: TurnLog, *, elapsed_ms: Callable[[], float]) -> dict[str, 
         timings["total"] = elapsed_ms()
 
     provenance = dict(turn.provenance) if turn.provenance is not None else None
+    if turn.has_form_request:
+        if provenance is None:
+            provenance = {}
+        provenance["form_request"] = True
     if turn.thread is not None:
         if provenance is None:
             provenance = {}
@@ -554,9 +559,11 @@ def kept_values(turn: TurnLog, *, elapsed_ms: Callable[[], float]) -> dict[str, 
         entry = dict(carry) if isinstance(carry, Mapping) else {
             "state": turn.thread.state, "thread_size": len(turn.thread.chunk_ids),
         }
-        entry["held_ids"] = [
+        held_ids = [
             identifier for chunk_id in turn.thread.chunk_ids if (identifier := guardrail.bounded_id(chunk_id)) is not None
         ]
+        entry["held_ids"] = held_ids
+        entry["held_matter_ids"] = [identifier for identifier in held_ids if identifier in turn.thread.matter_ids]
         provenance["carry"] = entry
     objects = _out_of_corpus(provenance.pop("out_of_corpus_objects", None)) if provenance is not None else None
     report = None if outcome in ("abstained", "reply") or turn.support_level == "none" else turn.gate_report

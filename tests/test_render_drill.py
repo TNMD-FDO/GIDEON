@@ -29,6 +29,7 @@ from gideon.host.render.drill import (
     DRILL_EMBED_RELAY_SERVICE_NAME,
     DRILL_ENGINE_RELAY_SERVICE_NAME,
     DRILL_PROJECT,
+    DRILL_PROTECTED_ROOT,
     DRILL_RERANK_RELAY_SERVICE_NAME,
     DRILL_ROOT,
     drill_compose_document,
@@ -76,6 +77,19 @@ def _production_secrets(services: Mapping[str, Mapping[str, object]]) -> dict[st
 
 
 class Compose(unittest.TestCase):
+    def test_repository_source_moves_only_the_host_half_of_the_read_only_mount(self) -> None:
+        base = inputs()
+        self.assertEqual(DRILL_PROTECTED_ROOT, f"{DRILL_ROOT}/protected")
+        source = f"{DRILL_PROTECTED_ROOT}/fictitious-repository"
+        default = dump(drill_compose_document(base))
+        self.assertEqual(default, dump(drill_compose_document(base, repository_source=REPOSITORY_PATH)))
+        mount = f"{REPOSITORY_PATH}:{REPOSITORY_PATH}:ro"
+        self.assertEqual(default.count(mount), 1)
+        self.assertEqual(
+            dump(drill_compose_document(base, repository_source=source)),
+            default.replace(mount, f"{source}:{REPOSITORY_PATH}:ro"),
+        )
+
     def test_postgres_inherits_env_file_and_mounts_repository_read_only(self) -> None:
         for fixture, site_path, no_gpu, build_box in FIXTURE_CASES:
             with self.subTest(fixture=fixture):

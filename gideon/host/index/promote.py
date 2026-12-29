@@ -14,10 +14,14 @@ from uuid import uuid4
 from gideon.host import backuplock, derivedstores, models, report, secrets, stack
 from gideon.host.index import (
     aliases,
+    bindingcheck,
     build,
     buildreport,
     guards,
+    inventory,
     lexical,
+    matters,
+    matterslayout,
     record,
     sample,
     serving,
@@ -27,6 +31,7 @@ from gideon.host.render.worker import (
     CLUSTER_BUDGET_SECONDS,
     GENERATION_PATTERN,
     MATTERS_GENERATION_PATTERN,
+    WORKER_SERVICE_NAME,
 )
 from gideon.host.report import Problem, StageResult
 from gideon.host.sysio import Host, LockingHost, PathLike, RealHost
@@ -134,8 +139,6 @@ def release_profile(
 ) -> tuple[models.HardwareProfile, str] | Problem:
     """Read the release's matters generation from the selected embedding space."""
 
-    from gideon.host.index import matters
-
     profile = build.selected_profile(host, checkout, site_path, command_path)
     if isinstance(profile, Problem):
         return profile
@@ -148,22 +151,35 @@ def release_profile(
         return Problem("invalid matters generation name", "Restore a valid embedding space id in models.lock.")
 
 
+def _matters_row(
+    host: Host, rendered_dir: PathLike, name: str, command_path: str, *, ci: bool,
+) -> record.GenerationRow | None:
+    row = record.read_generation(host, rendered_dir, name, command_path=command_path)
+    if isinstance(row, Problem):
+        refuse("candidate", row, command_path)
+        return None
+    if row is None or row.state in ("retired", "failed"):
+        reason = "is not recorded" if row is None else f"is {row.state}"
+        refuse("candidate", Problem(
+            f"{name}: generation {reason}", f"Run {setup_command(sibling=ci)} to check the release's stores.",
+        ), command_path, retry=False)
+        return None
+    return row
+
+
+def _matter_detail(row: record.GenerationRow) -> str:
+    detail = f"{row.gen_id}: state {row.state}"
+    if fill := inventory.fill_clause(row):
+        detail += f"; {fill}"
+    return detail
+
+
 def _matters(
     host: Host, rendered_dir: PathLike, checkout: Path, site_path: PathLike,
     name: str, command_path: str, lock_detail: str, *, ci: bool,
 ) -> int:
     """Retry the release's fill and serving switch under the selected stack's lock."""
 
-    from gideon.host import backupset
-    from gideon.host.index import inventory, matters
-
-    # The sibling runner's up and wipe fixes are private to tools.cistack.
-    repair = (
-        f"Run sudo python3 -m tools.cistack down --wipe, then {_CI_UP}. "
-        f"Run {report.command('index build caselaw --sample')}, then "
-        f"{report.command('index promote <generation> --stack ci')} with the generation the build names."
-    ) if ci else None
-    setup = setup_command(sibling=ci)
     selected_profile = release_profile(host, checkout, site_path, command_path)
     if isinstance(selected_profile, Problem):
         return refuse("preconditions", selected_profile, command_path)
@@ -178,24 +194,34 @@ def _matters(
 
     selected = CI_STACK if ci else PRODUCTION_STACK
     report.print_stage(StageResult("preconditions", True, f"{selected}; {lock_detail}", ""))
-    row = record.read_generation(host, rendered_dir, name, command_path=command_path)
-    if isinstance(row, Problem):
-        return refuse("candidate", row, command_path)
-    if row is None or row.state in ("retired", "failed"):
-        reason = "is not recorded" if row is None else f"is {row.state}"
-        report.print_stage(StageResult(
-            "candidate", False, f"{name}: generation {reason}", f"Run {setup} to check the release's stores.",
-        ))
+    row = _matters_row(host, rendered_dir, name, command_path, ci=ci)
+    if row is None:
         return 1
-    detail = f"{name}: state {row.state}"
-    if fill := inventory.fill_clause(row):
-        detail += f"; {fill}"
-    report.print_stage(StageResult("candidate", True, detail, ""))
+    report.print_stage(StageResult("candidate", True, _matter_detail(row), ""))
+    return _switch(host, rendered_dir, checkout, site_path, row, profile, command_path, ci=ci)
+
+
+def _switch(
+    host: Host, rendered_dir: PathLike, checkout: Path, site_path: PathLike,
+    row: record.GenerationRow, profile: models.HardwareProfile, command_path: str, *,
+    ci: bool, before_guard: matters.BeforeGuard | None = None,
+) -> int:
+    from gideon.host import backupset
+
+    name = row.gen_id
+    unattended = before_guard is not None
+    # The sibling runner's up and wipe fixes are private to tools.cistack.
+    repair = (
+        f"Run sudo python3 -m tools.cistack down --wipe, then {_CI_UP}. "
+        f"Run {report.command('index build caselaw --sample')}, then "
+        f"{report.command('index promote <generation> --stack ci')} with the generation the build names."
+    ) if ci else None
 
     try:
         result = matters.ensure_generation(
             host, rendered_dir, checkout, site_path, command_path=command_path, profile=profile,
             retry_command=_CI_UP if ci else None, repair_fix=repair, finish_switch=True,
+            unattended=unattended, before_guard=before_guard,
             # A restore's unchecked mark is production's; the check clears it after the asks.
             unchecked_marker=None if ci else backupset.UNCHECKED_MATTERS_MARKER,
         )
@@ -203,6 +229,15 @@ def _matters(
         return refuse("switch", Problem(
             f"{name}: switch interrupted", f"Run {report.command(command_path)} again to finish the switch.",
         ), command_path)
+    if unattended:
+        if result.outcome == "apply" or result.reason in ("jobs", "busy", "work", "corpus"):
+            return _wait(result.clause)
+        report.print_stage(StageResult("preconditions", True, CI_STACK if ci else PRODUCTION_STACK, ""))
+        report.print_stage(StageResult("candidate", True, _matter_detail(row), ""))
+        if result.reason in ("failed", "room"):
+            reason = "fill failed" if result.reason == "failed" else "room refused"
+            fix = _fill_fix(rendered_dir, name, reason, ci=ci)
+            return refuse("switch", Problem(f"{reason}; {result.clause}", fix), command_path, retry=False)
     if result.problem is not None:
         return refuse("switch", result.problem, command_path)
     if result.outcome not in ("switched", "made-live", "live"):
@@ -218,6 +253,153 @@ def _matters(
         report.print_stage(StageResult("next", True, f"{name}: a full backup run snapshots both stores after the switch", ""))
         print(report.next_step("backup run --full"))
     return 0
+
+
+def _wait(detail: str) -> int:
+    report.print_stage(StageResult("switch", True, detail, ""))
+    return 0
+
+
+def _nothing_owed(host: Host, rendered_dir: PathLike, name: str, command_path: str, *, ci: bool) -> bool:
+    """Only a complete read can settle the switch before claiming a lock."""
+
+    from gideon.host import backupset
+
+    # The mark is a local file, so it is read before any store is asked.
+    try:
+        if not ci and host.exists(backupset.UNCHECKED_MATTERS_MARKER):
+            return False
+    except OSError:
+        return False
+    rows = record.read_generations(host, rendered_dir, command_path=command_path)
+    if isinstance(rows, Problem):
+        return False
+    collection = matterslayout.COLLECTION_NAME
+    live = serving.select_serving((row for row in rows if row.state == "live"), collection)
+    if not isinstance(live, serving.ServingGeneration) or live.gen_id != name:
+        return False
+    targets = aliases.read_aliases(host, rendered_dir, collection, command_path=command_path)
+    if isinstance(targets, Problem) or targets.lexical != (name,) or targets.dense != (name,):
+        return False
+    return bindingcheck.switch_recorded(host, rendered_dir, name, command_path=command_path) is True
+
+
+def _fill_fix(rendered_dir: PathLike, name: str, reason: str, *, ci: bool) -> str:
+    if reason == "room refused":
+        check = report.command(f"index report {name}")
+    elif reason == "fill failed":
+        check = stack.logs_fix(rendered_dir, WORKER_SERVICE_NAME)
+    else:
+        check = report.command("logs matters-switch")
+    promote = report.command(f"index promote {name}" + (" --stack ci" if ci else ""))
+    return f"Run {check}, then run {promote} to check the fill again."
+
+
+def _claim_once(
+    host: LockingHost, cleanup: ExitStack, lock: backuplock.Lock, command_path: str, now: datetime,
+) -> matters.GuardWait | Problem | None:
+    """Distinguish contention from an inaccessible lock and release only our claim."""
+
+    claim = backuplock.claim(host, command=report.command_name(command_path), now=now, lock=lock)
+    if claim.held:
+        # A holder between its flock and its record's write is still a holder.
+        return matters.GuardWait(claim.holder.command if claim.holder else "another gideon command")
+    if claim.refusal is not None:
+        return Problem(claim.refusal.detail, claim.refusal.fix)
+    if claim.taken:
+        cleanup.callback(backuplock.release_claim, host, claim, lock=lock)
+    return None
+
+
+def _unattended(
+    host: LockingHost, rendered_dir: PathLike, checkout: Path, site_path: PathLike, name: str,
+    command_path: str, cleanup: ExitStack, clock: Callable[[], datetime], *, ci: bool,
+) -> int:
+    """Finish a live switch or check the release candidate once for the timer."""
+
+    from gideon.host import backupset
+
+    selected = release_profile(host, checkout, site_path, command_path)
+    if isinstance(selected, Problem):
+        return refuse("preconditions", selected, command_path)
+    profile, release = selected
+    if name != release:
+        return _wait(f"{name}: stale timer unit; the release's matters generation is {release}")
+    if _nothing_owed(host, rendered_dir, name, command_path, ci=ci):
+        return _wait(f"{name}: live, aliases converged and switch ask recorded; nothing owed")
+
+    # Hold the stack's lock from the generation read through the switch.
+    lock = backuplock.ENGINE_LOCK if ci else backuplock.MATTERS_LOCK
+    stack_claim = _claim_once(host, cleanup, lock, command_path, clock())
+    if isinstance(stack_claim, Problem):
+        return refuse("preconditions", stack_claim, command_path)
+    if isinstance(stack_claim, matters.GuardWait):
+        return _wait(f"{lock.noun} lock held by {stack_claim.holder}")
+    if ci:
+        job = lexical.live_index_job(host, rendered_dir, report.command(command_path))
+        if isinstance(job, Problem):
+            return refuse("preconditions", job, command_path)
+        if job is not None:
+            return _wait(f"a sibling index build is running (job {job})")
+
+    # A restored record may predate the release's row, so the mark is read before the row.
+    if not ci:
+        try:
+            if host.exists(backupset.UNCHECKED_MATTERS_MARKER):
+                return _wait(matters.EnsureResult(name, "apply").clause)
+        except OSError:
+            return refuse("candidate", Problem(
+                "the restore's unchecked mark could not be read", "Repair access to /etc/gideon.",
+            ), command_path)
+    row = _matters_row(host, rendered_dir, name, command_path, ci=ci)
+    if row is None:
+        return 1
+    if row.state == "building":
+        rows = record.read_generations(host, rendered_dir, command_path=command_path)
+        if isinstance(rows, Problem):
+            return refuse("candidate", rows, command_path)
+        if not any(
+            other.collection == matterslayout.COLLECTION_NAME and other.gen_id != name and other.state in ("building", "live")
+            for other in rows
+        ):
+            return _wait(matters.EnsureResult(name, "apply").clause)
+
+    def before_guard() -> Literal["proceed"] | matters.GuardWait | Problem:
+        if ci:
+            return "proceed"
+        claim = _claim_once(host, cleanup, backuplock.CORPUS_LOCK, command_path, clock())
+        if claim is not None:
+            return claim
+        return derivedstores.unfinished_reseed(host, command_path=command_path) or "proceed"
+
+    if row.state == "live":
+        decision = before_guard()
+        if isinstance(decision, Problem):
+            return refuse("preconditions", decision, command_path)
+        if isinstance(decision, matters.GuardWait):
+            return _wait(f"corpus lock held by {decision.holder}")
+    else:
+        reason = inventory.fill_reason(row)
+        if reason in ("check unfinished", "room refused", "fill failed"):
+            fix = _fill_fix(rendered_dir, name, reason, ci=ci)
+            detail = _matter_detail(row)
+            if reason == "check unfinished":
+                detail += f"; automatic retry limit {inventory.FILL_BEGUN_LIMIT}"
+            return refuse("candidate", Problem(detail, fix), command_path, retry=False)
+        if not ci:
+            try:
+                holding = backuplock.held_by(host, lock=backuplock.CORPUS_LOCK)
+            except OSError:
+                return refuse("preconditions", Problem(
+                    "the corpus lock could not be read", "Repair access to the corpus lock.",
+                ), command_path)
+            if holding.held:
+                holder = holding.record.command if holding.record else "another gideon command"
+                return _wait(f"corpus lock held by {holder}")
+            problem = derivedstores.unfinished_reseed(host, command_path=command_path)
+            if problem is not None:
+                return refuse("preconditions", problem, command_path)
+    return _switch(host, rendered_dir, checkout, site_path, row, profile, command_path, ci=ci, before_guard=before_guard)
 
 
 @dataclass(frozen=True, slots=True)
@@ -329,13 +511,15 @@ def run_index_promote(
     name = args.gen
     requested = getattr(args, "stack", None)
     command_path = f"{COMMAND_PATH} {name}" + (" --stack ci" if requested == CI_STACK else "")
+    unattended = getattr(args, "unattended", False)
     active_stage = "preconditions"
     cleanup = ExitStack()
     flipped = False
     is_matters = False
     try:
         if io.geteuid() != 0:
-            problem = Problem("root privileges are required.", report.root_fix(command_path))
+            retry_path = command_path + (" --unattended" if unattended else "")
+            problem = Problem("root privileges are required.", report.root_fix(retry_path))
             print(report.refusal(COMMAND_PATH, problem.problem, problem.fix), file=sys.stderr)
             return 2
         target = select_target(name, requested, COMMAND_PATH)
@@ -344,6 +528,14 @@ def run_index_promote(
         is_matters = target.is_matters
         is_sample = target.sample
         sibling = target.sibling
+        if unattended:
+            if not is_matters:
+                fix = f"Run {report.command(command_path)} without --unattended."
+                return refuse(active_stage, Problem("--unattended requires a matters generation", fix), command_path, retry=False)
+            return _unattended(
+                io, target.select_record(rendered_dir), root, site_path, name, command_path + " --unattended",
+                cleanup, clock, ci=sibling,
+            )
         if target.collection is not None:
             build_command = f"index build {target.collection}"
             if is_sample:
@@ -372,17 +564,21 @@ def run_index_promote(
             if not sibling:
                 # A restore holds the backup lock from its hold to its check; a check here
                 # between them would read the stores before their recovery.
-                backup = backuplock.claim(io, command=report.command_name(COMMAND_PATH), now=clock(),
-                                          lock=backuplock.BACKUP_LOCK)
-                cleanup.callback(backuplock.release_claim, io, backup, lock=backuplock.BACKUP_LOCK)
-                if backup.refusal is not None:
-                    return refuse(active_stage, Problem(backup.refusal.detail, backup.refusal.fix), command_path)
-                if not backup.taken:
-                    return refuse(active_stage, Problem(
-                        "a backup or restore is already running in this process",
-                        f"Wait, then run {report.command(command_path)} again.",
-                    ), command_path)
-                lock_detail = f"{lock_detail}; {backup.detail}"
+                for lock in (backuplock.BACKUP_LOCK, backuplock.MATTERS_LOCK):
+                    claim = backuplock.claim(io, command=report.command_name(COMMAND_PATH), now=clock(), lock=lock)
+                    cleanup.callback(backuplock.release_claim, io, claim, lock=lock)
+                    if claim.refusal is not None:
+                        fix = claim.refusal.fix
+                        if lock == backuplock.MATTERS_LOCK and claim.holder is not None:
+                            fix = f"Wait for {claim.holder.command} to finish, then run {report.command(command_path)} again."
+                        return refuse(active_stage, Problem(claim.refusal.detail, fix), command_path)
+                    if not claim.taken:
+                        subject = "a backup or restore" if lock == backuplock.BACKUP_LOCK else "a matters check"
+                        return refuse(active_stage, Problem(
+                            f"{subject} is already running in this process",
+                            f"Wait, then run {report.command(command_path)} again.",
+                        ), command_path)
+                    lock_detail = f"{lock_detail}; {claim.detail}"
             return _matters(io, rendered_dir, root, site_path, name, command_path, lock_detail, ci=sibling)
         stack_name = CI_STACK if sibling else PRODUCTION_STACK
         assert target.collection is not None

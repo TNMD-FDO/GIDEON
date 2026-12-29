@@ -34,6 +34,123 @@ def canned_grafana_connection(status: int, body: object) -> Mock:
     return connection
 
 
+class BrowserSessions(unittest.TestCase):
+    def setUp(self) -> None:
+        self.client = Mock(spec=Client)
+        self.factory = Mock(return_value=self.client)
+        self.admin = grafana.Administrator[Client]("example", "example-password", self.factory)
+
+    def test_cookie_identifies_the_callers_token_among_new_sessions(self) -> None:
+        login = canned_grafana_connection(200, {"message": "Logged in"})
+        login.getresponse.return_value.getheaders.return_value = [
+            ("Set-Cookie", "other=ignore; Path=/"),
+            ("Set-Cookie", "grafana_session=example-token; Path=/grafana/; Secure; HttpOnly"),
+        ]
+        listing = canned_grafana_connection(200, [
+            {"id": 35, "isActive": False}, {"id": 36, "isActive": True},
+            {"id": 37, "isActive": False},
+        ])
+        self.factory.return_value = Client("http://127.0.0.1/grafana")
+        with patch.object(Client, "_connection", side_effect=[login, listing]):
+            session = grafana.sign_in(self.admin)
+        self.factory.assert_called_once_with()
+        self.assertEqual(session.token_id, 36)
+        self.assertEqual(session.cookie, "example-token")
+        self.assertNotIn(session.cookie, repr(session))
+        self.assertEqual(login.request.call_args.args, ("POST", "/grafana/login"))
+        self.assertEqual(json.loads(login.request.call_args.kwargs["body"]),
+                         {"user": self.admin.user, "password": self.admin.password})
+        self.assertEqual(listing.request.call_args.args, ("GET", "/grafana/api/user/auth-tokens"))
+        self.assertEqual(listing.request.call_args.kwargs["headers"]["Cookie"], "grafana_session=example-token")
+        self.assertNotIn("Authorization", listing.request.call_args.kwargs["headers"])
+
+    def test_no_unique_active_id_logs_out_by_cookie(self) -> None:
+        active = {"id": 36, "isActive": True}
+        for listing in (Response(200, []), Response(200, [{"id": 37, "isActive": False}]),
+                        Response(200, [active, {**active, "id": 37}]),
+                        Response(500), Response(200, [{"isActive": True}])):
+            with self.subTest(listing=listing):
+                self.client.request.side_effect = [Response(200, {}, "example"), listing, Response(302)]
+                with self.assertRaises(GrafanaError):
+                    grafana.sign_in(self.admin)
+                self.client.request.assert_called_with("GET", "/logout", headers={"Cookie": "grafana_session=example"})
+
+    @patch("gideon.host.grafana.time.sleep")
+    def test_known_refusals_do_not_retry(self, sleep: Mock) -> None:
+        for reason, fix in (
+            ("password-auth.invalid", grafana.administrator_rotation_route()),
+            ("password-auth.failed", grafana.administrator_rotation_route()),
+            ("password-auth.empty", grafana.administrator_rotation_route()),
+            ("login-attempt.blocked", "five minutes"),
+        ):
+            with self.subTest(reason=reason):
+                self.client.request.reset_mock()
+                self.client.request.return_value = Response(401, {"messageId": reason})
+                with self.assertRaises(GrafanaError) as caught:
+                    grafana.sign_in(self.admin)
+                self.assertIn(fix, caught.exception.fix)
+                self.client.request.assert_called_once()
+                sleep.assert_not_called()
+
+    @patch("gideon.host.grafana.time.sleep")
+    def test_refused_sign_in_row_carries_no_password(self, sleep: Mock) -> None:
+        """The board check prints a refusal's problem and fix as its sign-in row."""
+
+        for replies in (
+            [Response(401, {"messageId": "password-auth.invalid"})],
+            [Response(401, {"message": "Invalid username or password"})],
+            [Response(401, {"messageId": "login-attempt.blocked"})],
+            [Response(500, {"message": "example-password"}), Response(503)],
+            [GrafanaError("offline"), GrafanaError("offline")],
+        ):
+            with self.subTest(replies=replies):
+                self.client.request.reset_mock()
+                self.client.request.side_effect = replies
+                with self.assertRaises(GrafanaError) as caught:
+                    grafana.sign_in(self.admin)
+                for text in (caught.exception.problem, caught.exception.fix,
+                             str(caught.exception), repr(caught.exception)):
+                    self.assertNotIn(self.admin.password, text)
+
+    @patch("gideon.host.grafana.time.sleep")
+    def test_unknown_reply_waits_once_then_succeeds_or_refuses(self, sleep: Mock) -> None:
+        self.client.request.side_effect = [
+            Response(503), Response(200, {}, "example"), Response(200, [{"id": 42, "isActive": True}]),
+        ]
+        self.assertEqual(grafana.sign_in(self.admin).attempts, 2)
+        sleep.assert_called_once()
+        sleep.reset_mock()
+        self.client.request.reset_mock()
+        self.client.request.side_effect = [GrafanaError("offline"), Response(200, {})]
+        with self.assertRaises(GrafanaError):
+            grafana.sign_in(self.admin)
+        self.assertEqual(self.client.request.call_count, 2)
+        sleep.assert_called_once()
+
+    def test_only_the_listing_decides_revocation(self) -> None:
+        for revoke, listing, gone in (
+            (Response(200), Response(200, [{"id": 37}]), True),
+            (Response(404), Response(200, []), True),
+            (GrafanaError("lost reply"), Response(200, []), True),
+            (Response(200), Response(200, [{"id": 36}]), False),
+            (Response(200), Response(500), False),
+            (Response(200), Response(200, [{}]), False),
+        ):
+            with self.subTest(revoke=revoke, listing=listing):
+                self.client.request.reset_mock()
+                self.client.request.side_effect = [Response(200, {"id": 7}), revoke, listing]
+                if gone:
+                    grafana.end_session(self.admin, 36)
+                else:
+                    with self.assertRaises(GrafanaError):
+                        grafana.end_session(self.admin, 36)
+                self.factory.assert_called_with(credential=(self.admin.user, self.admin.password))
+                self.assertEqual(self.client.request.call_args_list[1].args, (
+                    "POST", "/api/admin/users/7/revoke-auth-token", {"authTokenId": 36},
+                ))
+                self.client.request.assert_called_with("GET", "/api/admin/users/7/auth-tokens")
+
+
 class IngressClientFactory(unittest.TestCase):
     def test_client_timeout_default_and_override(self) -> None:
         hostname = "fictitious-grafana.example.org"

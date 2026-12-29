@@ -1,14 +1,16 @@
 """Shared panel intake validation, record publication, and share formatting."""
 
+import errno
 import re
+import stat
 from collections.abc import Callable, Collection
 from contextlib import suppress
 from dataclasses import replace
 from datetime import date
 from pathlib import Path
-from typing import Final, TextIO
+from typing import BinaryIO, Final, TextIO
 
-from gideon.evaluation import panel_claims, panel_record
+from gideon.evaluation import datafile, kepthome, panel_claims, panel_record
 from gideon.host import report
 from gideon.host.report import Problem
 from gideon.host.sysio import Host, PathLike
@@ -27,11 +29,81 @@ def _date(text: str) -> date | None:
         return None
 
 
-def read_lines(path: Path, *, stage: str, fix: str) -> list[str]:
+def read_lines(path: Path, *, stage: str, fix: str, stdin: BinaryIO | None = None) -> list[str]:
+    """Read a bounded returned file, with a bare dash selecting standard input."""
+    data = datafile.read(path, stdin=stdin)
+    if isinstance(data, str):
+        detail = f"{stage} file cannot be read as UTF-8" if data == "file cannot be read" else f"{stage} {data}"
+        raise kits.IntakeError(stage, detail, fix)
     try:
-        return path.read_text(encoding="utf-8-sig").splitlines()
-    except (OSError, ValueError) as error:
+        return data.decode("utf-8-sig").splitlines()
+    except UnicodeDecodeError as error:
         raise kits.IntakeError(stage, f"{stage} file cannot be read as UTF-8", fix) from error
+
+
+def home_manifest(home: kepthome.Home, digest: str) -> Path:
+    """Locate a private manifest before reading its format."""
+    packet = home.find_packet(digest)
+    if isinstance(packet, Problem):
+        raise kits.IntakeError("manifest", packet.problem, packet.fix)
+    path = packet / kepthome.MANIFEST
+    try:
+        info = path.lstat()
+    except OSError as error:
+        raise kits.IntakeError(
+            "manifest", "packet manifest unavailable", "Check the packet digest and the manifest's availability.",
+        ) from error
+    if (not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600
+            or (info.st_uid, info.st_gid) != (home.uid, home.gid)):
+        raise kits.IntakeError("manifest", "unsafe packet manifest", "Have an administrator check ownership and permissions.")
+    return path
+
+
+def _absent(path: Path) -> bool:
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return True
+    return False
+
+
+def cleanup(run: kepthome.Run, manifest: Path, stdout: TextIO) -> None:
+    """Retire a confirmed packet after close. Leave a busy run for the next close."""
+    remaining = "manifest"
+    try:
+        if not _absent(run.answers):
+            return
+        with run.lock() as lock:
+            if lock is kepthome.Lock.GONE:
+                return
+            if lock is kepthome.Lock.HELD:
+                print("cleanup: run lock held, manifest left for the next close", file=stdout)
+                return
+            if isinstance(lock, Problem):
+                raise OSError
+            if not _absent(run.answers):
+                return
+            packets = run.packet_directories()
+            if isinstance(packets, Problem):
+                raise OSError
+            if manifest.parent.name not in packets:
+                return
+            manifest.unlink()
+            for level, directory in (
+                ("packet directory", manifest.parent), ("packets directory", run.packets), ("run directory", run.directory),
+            ):
+                try:
+                    remaining = level
+                    directory.rmdir()
+                except OSError as error:
+                    if error.errno == errno.ENOTEMPTY:
+                        return
+                    raise
+    except FileNotFoundError:
+        return
+    except OSError:
+        close = report.command(f"eval cross-judge --close --run {run.directory.name}")
+        print(f"cleanup: {remaining} left. Fix: Repeat the close with {close}.", file=stdout)
 
 
 def header_date(fields: list[str], reader: str, digest: str, findings: list[str]) -> date | None:

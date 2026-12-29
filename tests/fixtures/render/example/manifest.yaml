@@ -1,10 +1,10 @@
 # Rendered by gideon render — never hand-edit. Re-run gideon apply after editing /etc/gideon/site.yaml.
 release: "fixture"
 inputs:
-  site_sha256: "4f3d9ef453c4b7fb9bcced3c8e72e26f71eb689e3827b0f0d7062fe6ce8b4707"
+  site_sha256: "de2d38a981ca6ced09b819a8768b836fe5fec1afc8d732048aeb95cc32dc42cf"
   host_lock_sha256: "1b6c3fa285f6fb12f872512d9ea48187ee6ffb9895a4d5536d6136ba3a947b13"
   models_lock_sha256: "46d99b0acc7dc4dc0282f18b17690e72d13c416d2c4fe85d24d87d8cfbbaad6f"
-  egress_sha256: "38e0120a7478c8e36af86a77a86a1f789efa4c1ebe9d505c3447b04f088f742b"
+  egress_sha256: "d486349c92f7d29e57e1a7648f6c27d508dac6d6aac5c3b7d9ea001a9e5a65d9"
   hardware_profile: "2x96v-256d"
   images_lock_version: 1
   source_digests:
@@ -17,7 +17,7 @@ inputs:
   build_box: true
 files:
   compose.yaml:
-    sha256: "95b7c1c1b23e45fe9ed84759303e8802e4dd95459069466d000185b661b601e6"
+    sha256: "d3548ec7d1e4abdb2dd0baf043c819b88092617051ff22ae6c383dd11d9138b6"
     mode: "0644"
     owners: []
   "prometheus/prometheus.yml":
@@ -61,7 +61,7 @@ files:
     owners:
       - "grafana"
   "grafana/provisioning/alerting/rules.yaml":
-    sha256: "105e61f13f6e164dba6d4478b7a3c6ace4b63dbc28116a7e1731a78250b9a7ae"
+    sha256: "8ed753087b99c5071b40edb4f1eb03637e718178bc8939e180dc9e99e17ae04d"
     mode: "0644"
     owners:
       - "grafana"
@@ -91,7 +91,7 @@ files:
     owners:
       - "grafana"
   "grafana/dashboards/generation.json":
-    sha256: "376aa40d6968257803f449c69e5dd86b76558b36da66d374ae80a27e5d7dcf91"
+    sha256: "a0c03c0ded6b4cec13e798ba4f8a7bce7b3032632e5af972f70d343a735ca09a"
     mode: "0644"
     owners:
       - "grafana"
@@ -126,7 +126,7 @@ files:
     owners:
       - "postgres"
   "caddy/Caddyfile":
-    sha256: "dc6492c15ccf955f9758120328c2795f33e4fa96a16a22606216eed375a68264"
+    sha256: "c2116a135587bdf71c06f0a82ebb1b787cba8838a066a622534e07aed6386247"
     mode: "0644"
     owners:
       - "caddy"
@@ -136,7 +136,7 @@ files:
     owners:
       - "open-webui"
   "open-webui/manifest.yaml":
-    sha256: "99dff6fcdaeaf034f8d1a8ad7681e9096fb15d596a1d0137971d59c70a30864e"
+    sha256: "681ca6b418feda7e355b217c8f9691f374ee0391172133d713c4c671a06cc4ff"
     mode: "0644"
     owners: []
   "gideon-api/instruction.txt":
@@ -228,7 +228,7 @@ files:
     mode: "0644"
     owners: []
   "systemd/gideon-backup-drill.service":
-    sha256: "69f9440d12be7dc0cfdf5076f85de1671607f62fb5e59041007ea7813abdd93d"
+    sha256: "71a9423835ade29e30995893caed1ab769f0cb72a25ded1fc27c1f68953e259f"
     mode: "0644"
     owners: []
   "systemd/gideon-backup-drill.timer":
@@ -252,7 +252,7 @@ files:
     mode: "0644"
     owners: []
   "systemd/gideon-eval-nightly.service":
-    sha256: "a36bacdb4197f2bfee28b2766b9327ffc9d521fbc084e8134a8e8368d72d9ac0"
+    sha256: "010cccf5d16030266459f212111f4d34de3ff3fa396eebaf9d92026f6f5c0463"
     mode: "0644"
     owners: []
   "systemd/gideon-eval-nightly.timer":
@@ -315,6 +315,14 @@ files:
     sha256: "52da38874835bd183612ecfac7381b33b57dbf58c07ba8dbec57304177c683a6"
     mode: "0644"
     owners: []
+  "systemd/gideon-matters-switch.service":
+    sha256: "fa0106e51236ff7c7ab043f57a296f7984a6d311d75ac83c1af8a59f4b349645"
+    mode: "0644"
+    owners: []
+  "systemd/gideon-matters-switch.timer":
+    sha256: "570123de7f5afa651962457e501013795ee1219f7afb0484bf63d0bd0e671e76"
+    mode: "0644"
+    owners: []
   "dcgm-exporter/counters.csv":
     sha256: "891c9519e8fe8aa8603d0cae763afc3bdfbf19832589d1c7019abf81afc9c4ac"
     mode: "0644"
@@ -328,7 +336,7 @@ services:
   postgres: "a4801d489cec30ac3e0c029dc8e258450edd0d671d26c759f9033b059b5b873b"
   qdrant: "d8503702fb8c8eaffbeaf8cca3aea5983afa8820eea5b9e8f01d7757c8d01f51"
   opensearch: "f8289290eadf7d85e98819a09d6bf39c4ae88538639c381f463ba1f212733a87"
-  open-webui: "2f9428784c3ba2e7b0df7a4dd788376eab95224481e6580a8b76b937645f37d4"
+  open-webui: "b00a6f3baf50fa65c1a0425bf00e1ec759deeb7bf81b6e2a77467883ca72c098"
   gideon-generator: "7db9b470b13101a65fbb471c85ab213a64ffa62e03ede70e5678a6e933c53ae6"
   gideon-embed: "b06e47346f8178be11a2a0b60d76e82a5c908e9bdb86c9d0ca875d032529c3fb"
   gideon-rerank-2: "e31c04e3c5cdaee681cd8ea984aa1e67f1fba124a751ccbce1369c24f0ac7aa8"

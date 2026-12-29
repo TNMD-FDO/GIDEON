@@ -16,6 +16,8 @@ from collections.abc import Mapping
 from dataclasses import asdict, replace
 from typing import Literal
 
+from derivedstores_fake import matters_generation
+
 from gideon.host import caselaw, report, stack, worker
 from gideon.host.corpus.record import database_fix
 from gideon.host.index import bindingcheck, matters
@@ -43,6 +45,7 @@ from gideon.host.index.record import (
     retire_generation,
     write_building,
     write_fill,
+    write_fill_begun,
     write_footprint,
     write_gold,
     write_matters_building,
@@ -190,6 +193,49 @@ class Writer(unittest.TestCase):
 
 
 class MattersWriter(unittest.TestCase):
+    """A pass's progress and completed figures persist independently on the matters row."""
+
+    def test_begun_pass_changes_only_its_counter_and_only_in_permitted_states(self) -> None:
+        row = matters_row()
+        for clear in (False, True):
+            for state in ("building", "built", "live", "failed", "retired"):
+                with self.subTest(clear=clear, state=state):
+                    updated = replace(matters_generation(row.embedding_space, state), counts={
+                        "fill_begun": 0 if clear else 3, "fill_checked_at": 42, "unrelated": 51,
+                    })
+                    host = FakeHost(stdout=json.dumps(asdict(updated)))
+                    result = write_fill_begun(host, RENDERED, row.gen_id, clear=clear)
+                    if state in ("building", "built") or (clear and state == "live"):
+                        self.assertEqual(result, updated)
+                    else:
+                        self.assertIsInstance(result, Problem)
+                    (argv, sql), = host.calls
+                    self.assertEqual(argv, worker.psql_argv(RENDERED))
+                    assert sql is not None
+                    self.assertEqual(sql.splitlines()[:2], [
+                        worker.bind("v_name", row.gen_id), worker.bind("v_clear", str(clear).lower()),
+                    ])
+                    self.assertIn("SET counts = counts || jsonb_build_object('fill_begun',", sql)
+                    self.assertIn(
+                        "CASE WHEN :'v_clear'::boolean THEN 0 ELSE coalesce((counts->>'fill_begun')::bigint, 0) + 1 END", sql,
+                    )
+                    self.assertIn("WHERE gen_id = :'v_name' AND collection = 'matters'", sql)
+                    self.assertIn("state IN ('building', 'built') OR (:'v_clear'::boolean AND state = 'live')", sql)
+                    self.assertNotIn("fill_checked_at", sql)
+                    self.assertEqual(sql.count("jsonb_build_object("), 1)
+            wrong = replace(row, counts={"fill_begun": 1 if clear else 0})
+            for host in (
+                FakeHost(), FakeHost(code=3, stdout=json.dumps(asdict(updated))), FakeHost(error=OSError()),
+                FakeHost(stdout=json.dumps(asdict(row))), FakeHost(stdout=json.dumps(asdict(wrong))),
+            ):
+                result = write_fill_begun(host, RENDERED, row.gen_id, clear=clear)
+                assert isinstance(result, Problem), result
+                self.assertTrue(result.problem)
+                self.assertTrue(result.fix)
+            host = FakeHost()
+            self.assertIsInstance(write_fill_begun(host, RENDERED, NAME, clear=clear), Problem)
+            self.assertFalse(host.calls)
+
     def test_insert_and_found_outcomes_bind_only_the_upload_identity(self) -> None:
         row = matters_row()
         cases: tuple[tuple[Literal["created", "found"], str], ...] = (
@@ -361,7 +407,7 @@ class MattersWriter(unittest.TestCase):
             "fill_unbound": counts.unbound, "fill_dense_unkeyed": counts.dense_unkeyed,
             "fill_lexical_unkeyed": counts.lexical_unkeyed, "fill_dense_deleted": counts.dense_deleted,
             "fill_lexical_deleted": counts.lexical_deleted, "fill_asked": candidate.fills, "fill_jobs": candidate.jobs,
-            "fill_room_refused": 0, "fill_build_busy": 0,
+            "fill_failed": candidate.failed, "fill_room_refused": 0, "fill_build_busy": 0,
         }
         built = replace(row, state="built", lexical_built_at=row.created_at, dense_built_at=row.created_at, built_at=row.created_at)
         for target, reading, refused, busy in (

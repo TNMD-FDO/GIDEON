@@ -7,6 +7,8 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
+from xml.etree import ElementTree
+from zipfile import ZipFile
 
 from tools import workbook
 
@@ -307,6 +309,105 @@ class Workbook(unittest.TestCase):
         for name in first.sheetnames:
             with self.subTest(tab=name):
                 self.assertEqual(tuple(first[name].values), tuple(second[name].values))
+
+    def test_literal_text_column_format_wrapping_and_import(self) -> None:
+        text = "000123\n  000456\n=Fictitious third line"
+        columns = (
+            workbook.Column("Number"),
+            workbook.Column("Literal", "text", wrap=True, width=60, literal_text=True),
+            workbook.Column("Ordinary", "text"),
+        )
+        tab = workbook.Tab("unit-a", columns, "Number", rows=(
+            (1, text, "ordinary"), (2, "", ""), (3, "=Fictitious literal", ""),
+            *((index, "", "") for index in range(4, 9)),
+        ))
+        index = replace(self.book.index, columns=tuple(
+            replace(column, literal_text=True) if column.name == "Notes" else column
+            for column in self.book.index.columns
+        ))
+        shape = replace(self.book, tabs=(tab,), index=index, chunk_size=8)
+        workbook.export(shape, self.path, checkout=self.checkout)
+        book = self.load()
+        read = book[tab.title]
+        self.assertEqual(read.column_dimensions["B"].number_format, "@")
+        self.assertEqual(book[shape.index.title].column_dimensions["D"].number_format, "@")
+        first = shape.header_row + 1
+        for row in range(first, first + len(tab.rows)):
+            self.assertEqual(read.cell(row, 2).number_format, "@")
+        self.assertEqual(read.cell(first, 2).value, text)
+        self.assertTrue(read.cell(first, 2).alignment.wrap_text)
+        self.assertGreaterEqual(read.row_dimensions[first].height, 47)
+        self.assertEqual(read.cell(first + 1, 1).value, 2)
+        self.assertEqual(read.cell(first + 2, 2).data_type, "s")
+        self.assertEqual(read.cell(first + 2, 2).value, "=Fictitious literal")
+
+        read.cell(first, 2).value = "  " + text + "  "
+        read.cell(first, 3).value = 123
+        read.cell(first + 3, 2).value = 123
+        read.cell(first + 4, 2).value = True
+        read.cell(first + 5, 2).value = f'="{SENTINEL}"'
+        read.cell(first + 6, 2).value = f'="{SENTINEL}"'
+        read.cell(first + 7, 2).value = "000001"
+        read.cell(first + len(tab.rows), 1).value = len(tab.rows) + 1
+        read.cell(first + len(tab.rows), 2).value = "000002"
+        book[shape.index.title]["D2"] = 123
+        book.save(self.path)
+        # Simulate a formula cache written by a spreadsheet application. Its
+        # value alone would look like ordinary text to data_only=True.
+        archive_path = self.root / "cached.xlsx"
+        sheet_name = f"xl/worksheets/sheet{book.sheetnames.index(tab.title) + 1}.xml"
+        with ZipFile(self.path) as original, ZipFile(archive_path, "w") as cached:
+            for entry in original.infolist():
+                data = original.read(entry)
+                if entry.filename == sheet_name:
+                    tree = ElementTree.fromstring(data)
+                    namespace = tree.tag.partition("}")[0] + "}"
+                    formula_cell = next(cell for cell in tree.iter(f"{namespace}c")
+                                        if cell.get("r") == f"B{first + 6}")
+                    formula_cell.set("t", "str")
+                    cache = formula_cell.find(f"{namespace}v")
+                    assert cache is not None
+                    cache.text = SENTINEL
+                    data = ElementTree.tostring(tree, encoding="utf-8")
+                cached.writestr(entry, data)
+        with_cache = workbook.openpyxl.load_workbook(archive_path, data_only=True)
+        self.addCleanup(with_cache.close)
+        self.assertIsNone(with_cache[tab.title].cell(first + 5, 2).value)
+        self.assertEqual(with_cache[tab.title].cell(first + 6, 2).value, SENTINEL)
+        before = archive_path.read_bytes()
+        result = workbook.import_(archive_path, _shape(shape))
+        self.assertEqual(result.findings, (
+            workbook.Finding(shape.index.title, 2, "Notes", workbook.NOT_LITERAL_TEXT),
+            *(workbook.Finding(tab.title, row, "Literal", workbook.NOT_LITERAL_TEXT)
+              for row in range(first + 3, first + 7)),
+        ))
+        values = result.tab_rows[tab.title]
+        self.assertEqual(values[first]["Literal"], text)
+        self.assertEqual(values[first]["Ordinary"], "123")
+        self.assertEqual(values[first + 1]["Literal"], "")
+        self.assertEqual(values[first + 2]["Literal"], "=Fictitious literal")
+        self.assertTrue(all("Literal" not in values[row] for row in range(first + 3, first + 7)))
+        self.assertEqual(values[first + 7]["Literal"], "000001")
+        self.assertEqual(values[first + 8]["Literal"], "000002")
+        self.assertNotIn(SENTINEL, repr(result))
+        self.assertEqual(archive_path.read_bytes(), before)
+
+    def test_literal_text_column_refuses_an_error_cell_and_keeps_its_code_typed_as_text(self) -> None:
+        columns = (workbook.Column("Number"), workbook.Column("Literal", "text", literal_text=True))
+        tab = workbook.Tab("unit-a", columns, "Number", rows=((1, "#REF!"), (2, "")))
+        shape = replace(self.book, tabs=(tab,))
+        workbook.export(shape, self.path, checkout=self.checkout)
+        book = self.load()
+        first = shape.header_row + 1
+        self.assertEqual(book[tab.title].cell(first, 2).data_type, "s")
+        book[tab.title].cell(first + 1, 2).value = "#N/A"
+        self.assertEqual(book[tab.title].cell(first + 1, 2).data_type, "e")
+        book.save(self.path)
+        result = workbook.import_(self.path, _shape(shape))
+        self.assertEqual(result.findings, (workbook.Finding(tab.title, first + 1, "Literal", workbook.NOT_LITERAL_TEXT),))
+        values = result.tab_rows[tab.title]
+        self.assertEqual(values[first]["Literal"], "#REF!")
+        self.assertNotIn("Literal", values[first + 1])
 
 
 class Imports(unittest.TestCase):

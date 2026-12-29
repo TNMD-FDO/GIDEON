@@ -183,26 +183,39 @@ def _courts_problem(courts: object, command_path: str) -> Problem | None:
     )
 
 
-def _inputs_valid(inputs: object, *, sizes: bool) -> bool:
+def _input_valid(item: object, *, sizes: bool) -> bool:
     keys = {"path", "sha256", "size"} if sizes else {"path", "sha256"}
-    if not isinstance(inputs, dict) or set(inputs) != set(STAGE_TABLES):
+    if not isinstance(item, dict) or set(item) != keys:
         return False
-    for item in inputs.values():
-        if not isinstance(item, dict) or set(item) != keys:
-            return False
-        path, digest = item["path"], item["sha256"]
-        if (
-            not isinstance(path, str)
-            or re.fullmatch(SEGMENT_PATTERN, path) is None
-            or path.endswith(RESERVED_SUFFIXES)
-            or not isinstance(digest, str)
-            or DIGEST_PATTERN.fullmatch(digest) is None
-        ):
-            return False
-        size = item.get("size")
-        if sizes and (not _is_int(size) or size < 0):
-            return False
-    return True
+    path, digest, size = item["path"], item["sha256"], item.get("size")
+    return (
+        isinstance(path, str)
+        and re.fullmatch(SEGMENT_PATTERN, path) is not None
+        and not path.endswith(RESERVED_SUFFIXES)
+        and isinstance(digest, str)
+        and DIGEST_PATTERN.fullmatch(digest) is not None
+        and (not sizes or (_is_int(size) and size >= 0))
+    )
+
+
+def input_problem(value: object, command_path: str, *, subject: str, kind: str) -> Problem | None:
+    """Check a single pin before its path and digest enter a worker job."""
+
+    if _input_valid(value, sizes=False):
+        return None
+    return Problem(
+        f"{subject} input is invalid",
+        f"Give one {kind} input with a one-segment path without a reserved suffix "
+        "and a 64-character lowercase sha256, then run "
+        f"{report.command(command_path)} again.",
+    )
+
+
+def _inputs_valid(inputs: object, *, sizes: bool) -> bool:
+    return (
+        isinstance(inputs, dict) and set(inputs) == set(STAGE_TABLES)
+        and all(_input_valid(item, sizes=sizes) for item in inputs.values())
+    )
 
 
 def _inputs_problem(inputs: object, command_path: str) -> Problem | None:

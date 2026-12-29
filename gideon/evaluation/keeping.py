@@ -2,14 +2,23 @@
 
 from __future__ import annotations
 
+import os
+import shutil
 import sys
 from collections.abc import Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
 from gideon import __version__
-from gideon.evaluation import kept_answers, pool_coordinates, sampling, span_grounding
+from gideon.evaluation import (
+    kept_answers,
+    kepthome,
+    pool_coordinates,
+    sampling,
+    span_grounding,
+)
 from gideon.host import backupset, report
 from gideon.host.sysio import Host, PathLike
 
@@ -17,6 +26,7 @@ if TYPE_CHECKING:
     from gideon.evaluation.research_door import Passage
     from gideon.evaluation.results import CaseResult
 
+KEEP_HOME: Final = "\0home"
 _KEPT_PATH_FIX: Final = "Name an absolute kept file outside backup roots, the install home, and every checkout, then retry."
 
 
@@ -81,9 +91,9 @@ class KeptTurn:
 
 @dataclass(slots=True)
 class Collector:
-    """Hold one graded turn per case for a run's resolved kept file path."""
+    """Hold one graded turn per case for publication to a file or the kept home."""
 
-    path: Path
+    path: Path | kepthome.Home
     turns: dict[str, KeptTurn] = field(default_factory=dict, init=False)
     duplicates: int = field(default=0, init=False)
 
@@ -130,19 +140,66 @@ def _kept_answer(
     )
 
 
+def _discard_run(directory: Path, created: os.stat_result) -> None:
+    """Roll back only the directory this keep created."""
+    try:
+        current = directory.lstat()
+    except FileNotFoundError:
+        return
+    if os.path.samestat(created, current):
+        shutil.rmtree(directory)
+
+
+def _publish_home(
+    home: kepthome.Home, header: kept_answers.KeptHeader, answers: Sequence[kept_answers.KeptAnswer],
+    set_root: Path, set_digest: str, retry: str,
+) -> kept_answers.KeptPin | report.Problem:
+    """Publish only after the copy matches the set used to grade the answers."""
+    run = home.run(header.run_id)
+    if isinstance(run, report.Problem):
+        return report.Problem("invalid kept run id (1)", retry)
+    if problem := run.create():
+        return report.Problem(f"{problem.problem} (1)", f"{problem.fix} {retry}")
+
+    try:
+        created = run.directory.lstat()
+        with ExitStack() as holder, ExitStack() as rollback:
+            rollback.callback(_discard_run, run.directory, created)
+            lock = holder.enter_context(run.lock())
+            if isinstance(lock, report.Problem):
+                return report.Problem(f"{lock.problem} (1)", f"{lock.fix} {retry}")
+            if lock is not kepthome.Lock.TAKEN:
+                return report.Problem(f"kept run lock {lock} (1)", retry)
+            if not os.path.samestat(created, run.directory.lstat()):
+                return report.Problem("kept run directory changed (1)", retry)
+            digest = run.copy_set(set_root)
+            if isinstance(digest, report.Problem):
+                return report.Problem(f"set copy refused (1): {digest.problem}", f"{digest.fix} {retry}")
+            if digest != set_digest:
+                return report.Problem("kept set digest changed (1)", retry)
+            pin = kept_answers.write(run.answers, header, answers, staging_prefix=kepthome.STAGING)
+            rollback.pop_all()
+            return pin
+    except kept_answers.KeptWriteError as exc:
+        # A count alone, so no finding of a run kept in the home reaches a stream.
+        return report.Problem(f"kept answers write refused ({len(exc.findings)} findings)", retry)
+    except OSError:
+        return report.Problem("kept run write or cleanup failed (1)", f"Have an administrator check the run. {retry}")
+
+
 def write(
     collector: Collector, rows: Sequence[CaseResult], *, run_id: str, slice_name: str,
     judge_prompt_id: str, generation: str, host: Host, production_dir: PathLike, turns_dir: PathLike,
-    checkout: Path, retry_command: str,
+    checkout: Path, retry_command: str, set_root: Path, set_digest: str,
 ) -> KeepOutcome | report.Problem:
     """Join the graded rows to their texts, resolve captions, and publish once.
 
-    ``retry_command`` is the run's own command with the path as a placeholder,
-    so a retry keeps the stack, generation, and arm the failed run used.
+    The retry keeps the run's stack, generation, arm and form of keep.
     """
 
     # The texts end with this process, so a failed keep is retried by a new run.
-    retry = f"The run's texts are gone; start a new run with {report.command(retry_command)} at a new path."
+    retry = f"The run's texts are gone; start a new run with {report.command(retry_command)}"
+    retry += "." if isinstance(collector.path, kepthome.Home) else " at a new path."
     judged = [row for row in rows if row.judge is not None]
     if not judged:
         return report.Problem("no judged rows (0)", retry)
@@ -197,6 +254,14 @@ def write(
         kept_answers.FORMAT, run_id, slice_name, judge_prompt_id, __version__, generator_repo, generator_revision,
     )
     answers = [_kept_answer(row, turn, captions, reading) for row, turn, reading in readings]
+    if isinstance(collector.path, kepthome.Home):
+        if problem := collector.path.prepare(host, checkout):
+            return report.Problem(f"{problem.problem} (1)", f"{problem.fix} {retry}")
+        published = _publish_home(collector.path, header, answers, set_root, set_digest, retry)
+        if isinstance(published, report.Problem):
+            return published
+        return KeepOutcome(published, generator_repo, generator_revision)
+
     # The directory was resolved and checked before the first turn; a run takes
     # hours, so it is held again to that resolution and the path rule before the link.
     try:

@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import cast
 from unittest.mock import patch
 
+from gideon.evaluation.discovery_marks import TRANSCRIPTIONS_PATH
+from gideon.evaluation.evalset import SET_ROOT
 from gideon.host.corpus.sources import SOURCES
 from gideon.host.egress import load_egress_allowlist
 from gideon.host.images import LIBVIRT_BRIDGE_CIDR
@@ -68,6 +70,7 @@ _CURATED_ALLOWLIST: tuple[str, ...] = (
     "apache.org",
     "apple.com",
     "archives.gov",
+    "archlinux.org",
     "armisteadinvestigators.org",
     "army.mil",
     "artificialanalysis.ai",
@@ -108,6 +111,7 @@ _CURATED_ALLOWLIST: tuple[str, ...] = (
     "curl.se",
     "damiencharlotin.com",
     "data.gov",
+    "defuse.ca",
     "dfir.science",
     "dhs.gov",
     "digital.gov",
@@ -173,6 +177,7 @@ _CURATED_ALLOWLIST: tuple[str, ...] = (
     "lexisnexis.co.uk",
     "lexisnexis.com",
     "libarchive.org",
+    "libreoffice.org",
     "linkedin.com",
     "loc.gov",
     "louisville.edu",
@@ -182,6 +187,7 @@ _CURATED_ALLOWLIST: tuple[str, ...] = (
     "medium.com",
     "miami.edu",
     "microsoft.com",
+    "mindee.com",
     "mitchellhamline.edu",
     "mobiledfir.com",
     "modelscope.ai",
@@ -200,19 +206,23 @@ _CURATED_ALLOWLIST: tuple[str, ...] = (
     "no-color.org",
     "northwestern.edu",
     "npmjs.org",
+    "nuetzlich.net",
     "nuix.com",
     "nvidia.github.io",
     "ny.gov",
     "oclc.org",
     "ontariocourts.ca",
     "openai.com",
+    "opencode.ai",
     "openmdw.ai",
     "openrouter.ai",
     "opensearch.org",
     "openssh.com",
     "openwebui.com",
     "openxmlformats.org",
+    "openxps.org",
     "oxygenforensics.com",
+    "paddlepaddle.org.cn",
     "perplexity.ai",
     "pkg.dev",
     "pkware.cachefly.net",
@@ -232,6 +242,7 @@ _CURATED_ALLOWLIST: tuple[str, ...] = (
     "qdrant.tech",
     "qut.edu.au",
     "qwant.com",
+    "rclone.org",
     "readthedocs.io",
     "reason.com",
     "redhat.com",
@@ -393,8 +404,17 @@ _CAPTURED_PAGES = frozenset(
 )
 
 
+# The discovery transcriptions are third parties' pages copied word for word, checked
+# by a person, and pinned by digest; the export omits them. A page's printed web or mail
+# domain is its author's, so the public domain rule is waived there as for a captured
+# page; every office-value rule still reads it.
+_TRANSCRIBED_PAGES = SET_ROOT / TRANSCRIPTIONS_PATH
+
+
 def _is_captured_page(relative: Path) -> bool:
     parts = relative.parts
+    if relative == _TRANSCRIBED_PAGES:
+        return True
     if parts[:2] == ("corpus", "captures"):
         return len(parts) == 3
     return len(parts) == 4 and parts[:2] == ("corpus", "lockfiles") and parts[3] in _CAPTURED_PAGES
@@ -968,6 +988,16 @@ class OfficeValueTripwireTests(unittest.TestCase):
                 f"public: {public_host}\n",
                 encoding="utf-8",
             )
+            (root / _TRANSCRIBED_PAGES).parent.mkdir(parents=True)
+            (root / _TRANSCRIBED_PAGES).write_text(
+                f"public: {public_host}\n"
+                f"private: {private_host}\n",
+                encoding="utf-8",
+            )
+            (root / _TRANSCRIBED_PAGES.with_name("discovery-50.marks.jsonl")).write_text(
+                f"public: {public_host}\n",
+                encoding="utf-8",
+            )
             seeded = findings(root)
         located = {
             (Path(match.group(1)).name, int(match.group(2)))
@@ -1008,6 +1038,11 @@ class OfficeValueTripwireTests(unittest.TestCase):
         self.assertNotIn((captured_name, 1), located)
         self.assertIn((captured_name, 2), located)
         self.assertIn(("other.html", 1), located)
+        # The transcribed pages' printed domains are their authors'; a private suffix in
+        # them is still a finding, and the marks file beside them is judged whole.
+        self.assertNotIn((_TRANSCRIBED_PAGES.name, 1), located)
+        self.assertIn((_TRANSCRIBED_PAGES.name, 2), located)
+        self.assertIn(("discovery-50.marks.jsonl", 1), located)
         self.assertIn("private-use suffix", text)
         self.assertIn("unallowlisted public domain", text)
         self.assertIn(f"hostname {unusual_host} appears in a hostname position", text)

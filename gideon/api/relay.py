@@ -3,6 +3,8 @@
 import json
 import logging
 from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass, field
+from typing import Literal
 
 import anyio
 import httpx
@@ -12,7 +14,7 @@ from starlette.types import Receive, Scope, Send
 
 from gideon import guardrail
 
-from . import judged, searchturn
+from . import contextwindow, judged, searchturn
 from .errors import error_body
 from .instruction import instruct_completion_body
 from .model import (
@@ -26,6 +28,7 @@ from .model import (
 )
 from .settings import Settings
 from .sse import DONE_EVENT, EventReassembler, is_event_stream
+from .upstream import EngineClient
 
 _RELAY_LOG = logging.getLogger("gideon.api.relay")
 UPSTREAM_ERROR = error_body(
@@ -69,11 +72,21 @@ async def run_with_disconnect(work: Callable[[], Awaitable[None]], receive: Rece
     return disconnected
 
 
+@dataclass(frozen=True, slots=True)
+class _Fit:
+    """Keep request text out of diagnostics while carrying the fitted bytes."""
+
+    body: bytes = field(repr=False)
+    history_left: bool
+    counted: bool
+    end: Literal["send", "refused", "unavailable"]
+
+
 class CompletionRelay:
     """Relay one judged completion response as a stream or after reading it in full.
 
     Model admission and then text admission precede the search-query task
-    call's row, instruction, and judging. The judged state reads the instructed
+    call's row, instruction, fit, and judging. The judged state reads the fitted
     body before its model is addressed to the engine, keeping the trip's branch
     on General's id while both see the same messages. After addressing, the
     engine client sets the request's priority from the caller's identity.
@@ -81,6 +94,49 @@ class CompletionRelay:
 
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
+
+    async def _fit(self, instructed: bytes, engine: EngineClient, *, force_count: bool = False) -> _Fit:
+        """Check the instructed request against the served window before judging."""
+
+        # The byte gate comes first, so an ordinary request is never parsed here.
+        if not force_count and contextwindow.fits_uncounted(instructed, engine.window):
+            return _Fit(instructed, history_left=False, counted=False, end="send")
+        if not contextwindow.has_messages(instructed):
+            # The engine's own validation answers a body that is not a chat; a
+            # second pass reads as counted so the window refusal is not retried.
+            return _Fit(instructed, history_left=False, counted=force_count, end="send")
+
+        candidate = instructed
+        history_left = False
+        estimated = False
+        for attempt in range(1, contextwindow.MAX_COUNTS + 1):
+            measured = await engine.count(contextwindow.count_body(candidate, self._settings.engine_model))
+            if not measured.over:
+                if measured.count is None or measured.window is None:
+                    return _Fit(candidate, history_left, counted=True, end="unavailable")
+                limit = contextwindow.budget(measured.window)
+                if measured.count <= limit:
+                    if history_left:
+                        _RELAY_LOG.warning(contextwindow.HISTORY_LEFT_LOG_TEXT)
+                    return _Fit(candidate, history_left, counted=True, end="send")
+
+            if attempt == contextwindow.MAX_COUNTS:
+                break
+            if attempt == contextwindow.MAX_COUNTS - 1:
+                cut = contextwindow.drop_all(candidate)
+            elif measured.over:
+                cut = contextwindow.halved(candidate)
+            elif not estimated:
+                assert measured.count is not None
+                cut = contextwindow.first_cut(candidate, measured.count, limit)
+                estimated = True
+            else:
+                cut = contextwindow.next_cut(candidate)
+            if not cut.history_left:
+                break
+            candidate = cut.body
+            history_left = True
+        return _Fit(candidate, history_left, counted=True, end="refused")
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         request = Request(scope, receive)
@@ -90,6 +146,12 @@ class CompletionRelay:
             # No response started, so the log's status stays absent.
             return
         content_type = request.headers.get("content-type")
+
+        async def refuse() -> None:
+            _RELAY_LOG.warning(contextwindow.REFUSED_LOG_TEXT)
+            await JSONResponse(contextwindow.REFUSAL_ERROR, status_code=contextwindow.REFUSAL_STATUS)(
+                scope, receive, send
+            )
 
         async def work() -> None:
             if not admits_model(body, self._settings.model_id):
@@ -110,45 +172,63 @@ class CompletionRelay:
             if searchturn.is_search_query_call(body):
                 searchturn.record_search_turn(user_id, chat_id, source)
             instructed = instruct_completion_body(body, self._settings.instruction)
-            state = judged.stream_state_from_body(instructed, source, chat_id)
-            addressed = address_completion_body(instructed, self._settings.engine_model)
             engine = request.app.state.engine.with_source(source)
-            upstream = await engine.completion(addressed, content_type)
-            if upstream is None:
-                await JSONResponse(UPSTREAM_ERROR, status_code=502)(scope, receive, send)
-                return
-
-            try:
-                upstream_type = upstream.headers.get("content-type")
-                if upstream.status_code == 200 and is_event_stream(upstream_type):
-                    await self._stream(upstream, upstream_type, state, send)
+            force_count = False
+            while True:
+                fit = await self._fit(instructed, engine, force_count=force_count)
+                if fit.end == "refused":
+                    await refuse()
                     return
-                try:
-                    content = await upstream.aread()
-                except httpx.HTTPError as exc:
-                    _RELAY_LOG.warning(
-                        "upstream completion failed: %s", type(exc).__name__
-                    )
+                if fit.end == "unavailable":
                     await JSONResponse(UPSTREAM_ERROR, status_code=502)(scope, receive, send)
                     return
-                if upstream.status_code == 200:
-                    judged_content, failure = judged.judge_completion(content, state)
-                    if failure is not None or judged_content is None:
-                        _RELAY_LOG.warning("completion unjudged: %s", failure)
-                        await JSONResponse(
-                            judged.UNJUDGED_ERROR, status_code=502
-                        )(scope, receive, send)
+                state = judged.stream_state_from_body(fit.body, source, chat_id)
+                addressed = address_completion_body(fit.body, self._settings.engine_model)
+                upstream = await engine.completion(addressed, content_type)
+                if upstream is None:
+                    await JSONResponse(UPSTREAM_ERROR, status_code=502)(scope, receive, send)
+                    return
+
+                try:
+                    upstream_type = upstream.headers.get("content-type")
+                    if upstream.status_code == 200 and is_event_stream(upstream_type):
+                        await self._stream(upstream, upstream_type, state, send, history_left=fit.history_left)
                         return
-                    content = judged_content
-                headers = {} if upstream_type is None else {"content-type": upstream_type}
-                await Response(
-                    content=content,
-                    status_code=upstream.status_code,
-                    headers=headers,
-                )(scope, receive, send)
-            finally:
-                with anyio.CancelScope(shield=True):
-                    await upstream.aclose()
+                    try:
+                        content = await upstream.aread()
+                    except httpx.HTTPError as exc:
+                        _RELAY_LOG.warning(
+                            "upstream completion failed: %s", type(exc).__name__
+                        )
+                        await JSONResponse(UPSTREAM_ERROR, status_code=502)(scope, receive, send)
+                        return
+                    if upstream.status_code == 200:
+                        judged_content, failure = judged.judge_completion(
+                            content, state, history_left=fit.history_left
+                        )
+                        if failure is not None or judged_content is None:
+                            _RELAY_LOG.warning("completion unjudged: %s", failure)
+                            await JSONResponse(
+                                judged.UNJUDGED_ERROR, status_code=502
+                            )(scope, receive, send)
+                            return
+                        content = judged_content
+                    elif contextwindow.is_window_refusal(upstream.status_code, content):
+                        if fit.counted:
+                            await refuse()
+                            return
+                        # A stale or unknown window permits one retry with an exact count.
+                        force_count = True
+                        continue
+                    headers = {} if upstream_type is None else {"content-type": upstream_type}
+                    await Response(
+                        content=content,
+                        status_code=upstream.status_code,
+                        headers=headers,
+                    )(scope, receive, send)
+                    return
+                finally:
+                    await self._close_upstream(upstream)
 
         if await run_with_disconnect(work, receive):
             # The work was cancelled where it stood; nothing further is sent.
@@ -160,6 +240,8 @@ class CompletionRelay:
         content_type: str | None,
         state: guardrail.StreamState,
         send: Send,
+        *,
+        history_left: bool,
     ) -> None:
         """Judge and send an event-stream response one event at a time."""
 
@@ -172,7 +254,7 @@ class CompletionRelay:
             }
         )
         reassembler = EventReassembler()
-        mechanics = judged.StreamMechanics(state)
+        mechanics = judged.StreamMechanics(state, history_left=history_left)
         try:
             async for chunk in upstream.aiter_raw():
                 # The reassembler's overrun and any failure of the mechanics

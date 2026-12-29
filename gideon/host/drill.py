@@ -12,16 +12,17 @@ import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Final, Protocol
+from typing import Final, Literal, Protocol
 from zoneinfo import ZoneInfo
 
 import gideon
 from gideon.host import (
     apply,
     audit,
+    backup,
     backuplock,
     backuproots,
     backupset,
@@ -32,16 +33,18 @@ from gideon.host import (
     nogpu,
     owui,
     pgbackrest,
+    protectedcopy,
     report,
     secrets,
     site,
+    sshtarget,
     stack,
     stores,
     turndoor,
     unitstate,
 )
 from gideon.host.images import load_image_lock
-from gideon.host.index import bindingcheck, level, matterslayout
+from gideon.host.index import bindingcheck, level, matterslayout, reserve
 from gideon.host.lock import load_host_lock
 from gideon.host.models import load_models_lock, select_profile
 from gideon.host.render import RenderInputs
@@ -51,6 +54,7 @@ from gideon.host.render.drill import (
     DRILL_OPENSEARCH_DATA_ROOT,
     DRILL_OPENSEARCH_SNAPSHOTS_ROOT,
     DRILL_PORT,
+    DRILL_PROTECTED_ROOT,
     DRILL_QDRANT_DATA_ROOT,
     DRILL_QDRANT_SNAPSHOTS_ROOT,
     DRILL_ROOT,
@@ -86,11 +90,18 @@ from gideon.host.report import (
 from gideon.host.site import SiteConfig
 from gideon.host.stages import IDENTIFIER, aware_now, psql_argv, run_stage, table_parts
 from gideon.host.steps.disk import data_directory_permissions
-from gideon.host.sysio import Host, LockingHost, PathLike, ReadBytesHost, RealHost
+from gideon.host.sysio import (
+    Host,
+    LchownHost,
+    LockingHost,
+    PathLike,
+    ReadBytesHost,
+    RealHost,
+)
 
 STAGES: Final = (
     "teardown-before", "prepare", "tarball", "verify", "postgres", "counts", "frontend",
-    "cas-walk", "retrieval-read", "put-back", "served-turn", "teardown", "audit",
+    "cas-walk", "retrieval-read", "put-back", "served-turn", "teardown", "protected", "audit",
 )
 
 _SITE_PATH: Final = "/etc/gideon/site.yaml"
@@ -104,7 +115,7 @@ _DRILL_TIMEOUT: Final = 18000.0
 _ENGINE_POLL_SECONDS: Final = 30
 _AGE_MAGIC: Final = b"age-encryption.org/v1"
 _CLEANUP_NAMES: Final = (
-    "postgres", "openwebui", "compose.yaml", "walk",
+    "postgres", "openwebui", "compose.yaml", "walk", os.path.basename(DRILL_PROTECTED_ROOT),
     os.path.basename(DRILL_QDRANT_DATA_ROOT),
     os.path.basename(DRILL_QDRANT_SNAPSHOTS_ROOT),
     os.path.basename(DRILL_OPENSEARCH_DATA_ROOT),
@@ -116,7 +127,7 @@ REFUSED_LOCK_KEY: Final = "refused_lock"
 ENGINE_LOCK_CODE: Final = "engine"
 
 
-class DrillHost(ReadBytesHost, LockingHost, Protocol):
+class DrillHost(ReadBytesHost, LockingHost, LchownHost, Protocol):
     """The drill's host with byte reads and the shared advisory lock pair."""
 
 
@@ -169,14 +180,30 @@ def _turn_fix() -> str:
 class _DrillContext:
     config: SiteConfig
     checkout: str
-    local_set: backupset.SetRef
+    drilled_set: backupset.SetRef
     inputs: RenderInputs
     no_gpu: bool
 
 
-def _refuse(problem: str, fix: str) -> int:
+type _ProtectedState = Literal["unset", "unreadable", "no-copy", "stale", "failed", "ok", "not-run"]
+_PROTECTED_PASS_STATES: Final = frozenset({"unset", "ok"})
+
+
+@dataclass(frozen=True, slots=True)
+class DrillOutcome:
+    """The local drill including its audit write, and the protected pass's state."""
+
+    local_ok: bool
+    protected_state: _ProtectedState
+
+    @property
+    def ok(self) -> bool:
+        return self.local_ok and self.protected_state in _PROTECTED_PASS_STATES
+
+
+def _refuse(problem: str, fix: str) -> DrillOutcome:
     print(refusal("backup drill", problem, fix), file=sys.stderr)
-    return 1
+    return DrillOutcome(False, "not-run")
 
 
 def _load_error_rows(errors: Sequence[object]) -> None:
@@ -334,6 +361,11 @@ def _cleanup(
     first_failure: StageResult | None = None
     for name in _CLEANUP_NAMES:
         path = _drill_path(name)
+        if path == DRILL_PROTECTED_ROOT:
+            problem = _remove_protected(io)
+            if problem is not None and first_failure is None:
+                first_failure = StageResult(stage, False, problem.problem, problem.fix)
+            continue
         result = run_stage(
             io,
             stage,
@@ -346,13 +378,13 @@ def _cleanup(
     return first_failure
 
 
-def _teardown_before(io: Host) -> StageResult:
+def _teardown_existing(io: Host, stage: str) -> StageResult:
     compose_path = _drill_path("compose.yaml")
     try:
         has_compose = io.exists(compose_path)
     except OSError as exc:
         return StageResult(
-            "teardown-before",
+            stage,
             False,
             f"cannot inspect the previous drill: {exc}",
             _PREPARE_FIX,
@@ -362,7 +394,7 @@ def _teardown_before(io: Host) -> StageResult:
     if has_compose:
         down = run_stage(
             io,
-            "teardown-before",
+            stage,
             stack.compose_argv(DRILL_ROOT, "down", "-v", "--remove-orphans"),
             "tore down the previous drill project",
             _PREPARE_FIX,
@@ -371,7 +403,7 @@ def _teardown_before(io: Host) -> StageResult:
             first_failure = down
     cleanup_failure = _cleanup(
         io,
-        stage="teardown-before",
+        stage=stage,
         fix=_PREPARE_FIX,
     )
     if first_failure is not None:
@@ -379,15 +411,20 @@ def _teardown_before(io: Host) -> StageResult:
     if cleanup_failure is not None:
         return cleanup_failure
     detail = "removed the previous drill project" if has_compose else "no previous drill project"
-    return StageResult("teardown-before", True, detail, "")
+    return StageResult(stage, True, detail, "")
 
 
-def _prepare_stage(io: Host, context: _DrillContext, *, rendered_dir: PathLike) -> StageResult:
+def _prepare_postgres(
+    io: Host, context: _DrillContext, *, rendered_dir: PathLike, repository_source: str | None = None,
+) -> StageResult | None:
     compose_path = _drill_path("compose.yaml")
     postgres_path = _drill_path("postgres")
-    openwebui_path = _drill_path("openwebui")
     try:
-        document = dump(drill_compose_document(context.inputs))
+        compose = (
+            drill_compose_document(context.inputs) if repository_source is None
+            else drill_compose_document(context.inputs, repository_source=repository_source)
+        )
+        document = dump(compose)
         io.write_text(compose_path, document, mode=0o644)
     except (OSError, TypeError, ValueError) as exc:
         return StageResult(
@@ -412,10 +449,23 @@ def _prepare_stage(io: Host, context: _DrillContext, *, rendered_dir: PathLike) 
             (failure.fix if failure is not None and failure.fix else _PREPARE_FIX),
         )
     uid, gid = identity
-    frontend_uid, frontend_gid, frontend_mode = data_directory_permissions(OWUI_DATA_DIR)
     try:
         io.mkdir(postgres_path, mode=0o750, parents=True, exist_ok=True)
         io.chown(postgres_path, uid, gid)
+    except OSError as exc:
+        return StageResult(
+            "prepare", False, f"drill data directories could not be prepared: {exc}", _PREPARE_FIX,
+        )
+    return None
+
+
+def _prepare_stage(io: Host, context: _DrillContext, *, rendered_dir: PathLike) -> StageResult:
+    failure = _prepare_postgres(io, context, rendered_dir=rendered_dir)
+    if failure is not None:
+        return failure
+    openwebui_path = _drill_path("openwebui")
+    frontend_uid, frontend_gid, frontend_mode = data_directory_permissions(OWUI_DATA_DIR)
+    try:
         io.mkdir(openwebui_path, mode=frontend_mode, parents=True, exist_ok=True)
     except OSError as exc:
         return StageResult(
@@ -425,12 +475,12 @@ def _prepare_stage(io: Host, context: _DrillContext, *, rendered_dir: PathLike) 
             _PREPARE_FIX,
         )
 
-    assert context.local_set.manifest is not None
+    assert context.drilled_set.manifest is not None
     source = backuproots.carrying(
         backuproots.held(
             io,
-            backupset.inventory_roots(context.local_set.manifest.checkout),
-            context.local_set,
+            backupset.inventory_roots(context.drilled_set.manifest.checkout),
+            context.drilled_set,
         ),
         backupset.FRONTEND_UPLOADS,
     ).copy
@@ -484,8 +534,8 @@ def _tarball_stage(
     io: Host,
     context: _DrillContext,
 ) -> StageResult:
-    assert context.local_set.manifest is not None
-    tarball = os.path.join(context.local_set.path, backupset.TARBALL_NAME)
+    assert context.drilled_set.manifest is not None
+    tarball = os.path.join(context.drilled_set.path, backupset.TARBALL_NAME)
     try:
         hashed = io.run(["sha256sum", tarball])
     except (OSError, subprocess.SubprocessError) as exc:
@@ -501,7 +551,7 @@ def _tarball_stage(
         hashes = backupset.parse_sha256sum(hashed.stdout)
     except ValueError as exc:
         return StageResult("tarball", False, f"tarball hash was malformed: {exc}", _TARBALL_FIX)
-    if hashes.get(tarball, "").casefold() != context.local_set.manifest.tarball_sha256.casefold():
+    if hashes.get(tarball, "").casefold() != context.drilled_set.manifest.tarball_sha256.casefold():
         return StageResult("tarball", False, "tarball hash does not match the manifest", _TARBALL_FIX)
 
     script = (
@@ -524,7 +574,7 @@ def _tarball_stage(
         decoded = base64.b64decode(inspected.stdout, validate=True)
     except (ValueError, binascii.Error) as exc:
         return StageResult("tarball", False, f"age header was not base64: {exc}", _TARBALL_FIX)
-    recipient_count = len(context.local_set.manifest.recipients)
+    recipient_count = len(context.drilled_set.manifest.recipients)
     problem = parse_age_header(decoded, recipient_count)
     if problem is not None:
         return StageResult("tarball", False, problem.problem, problem.fix)
@@ -728,10 +778,10 @@ def _frontend_stage(
 def _store_root(io: Host, context: _DrillContext) -> backuproots.HeldRoot:
     """Bind the set's copy of the content-addressed store."""
 
-    assert context.local_set.manifest is not None
+    assert context.drilled_set.manifest is not None
     return backuproots.carrying(
         backuproots.held(
-            io, backupset.inventory_roots(context.local_set.manifest.checkout), context.local_set
+            io, backupset.inventory_roots(context.drilled_set.manifest.checkout), context.drilled_set
         ),
         os.fspath(cas.ROOT),
     )
@@ -742,6 +792,8 @@ def _cas_walk_stage(
     context: _DrillContext,
     measured: bool,
     clock: Callable[[], float],
+    *,
+    verified_store: backuproots.HeldRoot | None = None,
 ) -> tuple[StageResult, int | None, float]:
     """Hash the set's store copy and check the restored documents' object references."""
 
@@ -754,10 +806,12 @@ def _cas_walk_stage(
             detail += f"; {seconds:.1f} s"
         return StageResult("cas-walk", ok, detail, "" if ok else fix or _walk_fix()), objects, seconds
 
-    root = _store_root(io, context)
-    problem = root.verify()
-    if problem is not None:
-        return result(False, problem.problem)
+    root = verified_store
+    if root is None:
+        root = _store_root(io, context)
+        problem = root.verify()
+        if problem is not None:
+            return result(False, problem.problem)
     scratch_dir = _drill_path("walk")
     try:
         io.mkdir(scratch_dir, mode=0o700, parents=True, exist_ok=True)
@@ -904,19 +958,26 @@ def _live_generation(io: Host) -> str | None | Problem:
     return names[0]
 
 
-def _prepare_store_roots(io: Host, context: _DrillContext) -> set[str] | Problem:
-    """Prepare the store mounts and return the drill paths of the copied snapshots."""
-
-    assert context.local_set.manifest is not None
-    held = backuproots.held(
-        io, backupset.inventory_roots(context.local_set.manifest.checkout), context.local_set,
-    )
+def _service_account(io: Host) -> backupset.AccountIds | Problem:
     try:
         account = backupset.gideon_account_ids(io)
     except (OSError, subprocess.SubprocessError) as exc:
         return Problem(f"cannot read the gideon service account: {exc}", _service_user_fix())
     if account is None:
         return Problem("the gideon service account is missing or invalid", _service_user_fix())
+    return account
+
+
+def _prepare_store_roots(io: Host, context: _DrillContext) -> set[str] | Problem:
+    """Prepare the store mounts and return the drill paths of the copied snapshots."""
+
+    assert context.drilled_set.manifest is not None
+    held = backuproots.held(
+        io, backupset.inventory_roots(context.drilled_set.manifest.checkout), context.drilled_set,
+    )
+    account = _service_account(io)
+    if isinstance(account, Problem):
+        return account
 
     copied: set[str] = set()
     for source, destination, snapshots in (
@@ -1224,6 +1285,305 @@ def next_drill_retry(finished: datetime, zone: ZoneInfo) -> datetime:
         day += timedelta(days=1)
 
 
+def _unmeasured_clock() -> float:
+    return 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class _ProtectedPass:
+    """The drill's protected checks and measurements, safe for the audit row."""
+
+    state: _ProtectedState
+    snapshot_label: str | None = None
+    snapshot_age_hours: float | None = None
+    set_label: str | None = None
+    checks: Mapping[str, str] = field(default_factory=dict)
+    seconds: float | None = None
+    fetch_seconds: float | None = None
+    fetched_bytes: int | None = None
+
+    @property
+    def passed(self) -> bool:
+        return self.state in _PROTECTED_PASS_STATES
+
+    def audit_detail(self) -> dict[str, object]:
+        return {
+            "state": self.state,
+            "snapshot_label": self.snapshot_label,
+            "snapshot_age_hours": self.snapshot_age_hours,
+            "set_label": self.set_label,
+            "checks": dict(self.checks),
+            "seconds": {"fetch": self.fetch_seconds, "total": self.seconds},
+            "fetched_bytes": self.fetched_bytes,
+        }
+
+
+def _protected_pass_fix() -> str:
+    return (
+        f"Run {report.command('backup push')}, wait for the target's next protected copy, "
+        f"then run {report.command('backup drill')} (docs/runbooks/backup-restore.md §3)."
+    )
+
+
+def _protected_rsync(io: Host, source: str, *, dry_run: bool) -> backup.PushStats | Problem:
+    """Keep the target's address and both child streams out of the stage row."""
+
+    options = ("--dry-run",) if dry_run else ("--delete", "--checksum")
+    argv = [
+        "rsync", "-aH", *options, "--stats", f"--timeout={protectedcopy.REMOTE_TIMEOUT_SECONDS}",
+        "-e", sshtarget.rsync_ssh_option(),
+        source, f"{DRILL_PROTECTED_ROOT}/",
+    ]
+    try:
+        result = io.run(argv)
+    except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+        return Problem(f"rsync could not run ({type(exc).__name__})", _tools_fix())
+    if result.returncode != 0:
+        return Problem(f"rsync exited with status {result.returncode}", _protected_pass_fix())
+    stats = backup.parse_rsync_stats(result.stdout)
+    if stats is None:
+        return Problem("rsync did not report total and transferred bytes", _protected_pass_fix())
+    return stats
+
+
+def _protected_space(io: Host, source: str) -> Problem | None:
+    stats = _protected_rsync(io, source, dry_run=True)
+    if isinstance(stats, Problem):
+        return stats
+    reading = reserve.read_free_bytes(io, path=DRILL_ROOT)
+    if isinstance(reading, Problem):
+        return reading
+    _, free = reading
+    # exempt: a starting value, corrected by a refusal on a night the volume had room in fact.
+    required = 2 * stats.total_bytes
+    if free < required:
+        return Problem(
+            f"{free} bytes free, {required} bytes required",
+            f"Free space on the drill volume, then run {report.command('backup drill')} again.",
+        )
+    return None
+
+
+def _remove_protected(io: Host) -> Problem | None:
+    try:
+        result = io.run(["rm", "-rf", DRILL_PROTECTED_ROOT])
+    except (OSError, subprocess.SubprocessError) as exc:
+        return Problem(f"protected cleanup could not run ({type(exc).__name__})", _PREPARE_FIX)
+    if result.returncode != 0:
+        return Problem(f"protected cleanup exited with status {result.returncode}", _PREPARE_FIX)
+    return None
+
+
+def _protected_set(
+    io: Host, snapshot_label: str,
+) -> tuple[backupset.SetRef, tuple[backupset.SetRef, ...]] | Problem:
+    """Bind the newest complete set to both labels in the fetched push record."""
+
+    side = DRILL_PROTECTED_ROOT
+    try:
+        push = backupset.parse_push_record(io.read_text(os.path.join(side, backupset.PUSH_RECORD_NAME)))
+        if isinstance(push, Problem):
+            return Problem("invalid push record", _protected_pass_fix())
+        if push.label != snapshot_label:
+            return Problem(f"push snapshot {push.label} differs from {snapshot_label}", _protected_pass_fix())
+        sets = backupset.list_sets(io, staging=side)
+    except (OSError, UnicodeError):
+        return Problem("cannot read the push record or fetched sets", _protected_pass_fix())
+
+    chosen = next((ref for ref in sets if ref.complete and ref.manifest is not None), None)
+    if chosen is None:
+        return Problem("no complete fetched set", _protected_pass_fix())
+    if backupset.validate_label(chosen.label) is not None or backupset.validate_label(push.newest_set) is not None:
+        return Problem("invalid fetched set label", _protected_pass_fix())
+    if push.newest_set != chosen.label:
+        return Problem(f"push set {push.newest_set} differs from {chosen.label}", _protected_pass_fix())
+    assert chosen.manifest is not None
+    if chosen.manifest.label != chosen.label:
+        return Problem(f"manifest set {chosen.manifest.label} differs from {chosen.label}", _protected_pass_fix())
+    return chosen, sets
+
+
+def _protected_settle(
+    io: DrillHost, context: _DrillContext, sets: Sequence[backupset.SetRef], rendered_dir: PathLike,
+) -> Problem | None:
+    manifest = context.drilled_set.manifest
+    assert manifest is not None
+    account = _service_account(io)
+    if isinstance(account, Problem):
+        return account
+    settled = backuproots.settle(
+        io, backupset.inventory_roots(manifest.checkout), DRILL_PROTECTED_ROOT, sets, account, rendered_dir,
+    )
+    if isinstance(settled, Problem):
+        # A re-own problem can quote a fetched path, under the uploads root a user's file name.
+        return Problem(
+            "the fetched tree could not be re-owned to its manifest",
+            _protected_pass_fix(),
+        )
+    return None
+
+
+def _protected_restore_checks(
+    io: DrillHost,
+    context: _DrillContext,
+    checks: dict[str, str],
+    rendered_dir: PathLike,
+    clock: Callable[[], float],
+    sleep: Callable[[float], None],
+) -> Problem | None:
+    """Verify the fetched set and restore only its database for counts and the store walk."""
+
+    def check(stage: StageResult, *, failure_detail: str | None = None) -> Problem | None:
+        checks[stage.name.replace("-", "_")] = "pass" if stage.ok else "failed"
+        if stage.ok:
+            return None
+        return Problem(failure_detail or stage.detail, _protected_pass_fix())
+
+    problem = check(_tarball_stage(io, context))
+    if problem is not None:
+        return problem
+
+    manifest = context.drilled_set.manifest
+    assert manifest is not None
+    roots = backuproots.held(io, backupset.inventory_roots(manifest.checkout), context.drilled_set)
+    for root in roots:
+        if root.present and root.verify() is not None:
+            checks["manifest"] = "failed"
+            return Problem(f"{root.name} does not match the manifest", _protected_pass_fix())
+    checks["manifest"] = "pass"
+
+    preparation = _prepare_postgres(
+        io, context, rendered_dir=rendered_dir, repository_source=backuproots.repository_copy(roots),
+    )
+    if preparation is not None:
+        checks["verify"] = "failed"
+        return Problem(preparation.detail, preparation.fix)
+    problem = check(_verify_stage(io))
+    if problem is not None:
+        return problem
+    problem = check(_postgres_stage(io, sleep=sleep, manifest=manifest, no_gpu=context.no_gpu))
+    if problem is not None:
+        return problem
+    problem = check(_counts_stage(io, manifest=manifest))
+    if problem is not None:
+        return problem
+    walk, _, _ = _cas_walk_stage(
+        io, context, measured=True, clock=clock, verified_store=backuproots.carrying(roots, os.fspath(cas.ROOT)),
+    )
+    return check(walk, failure_detail="the fetched store copy does not match its listing or the restored documents")
+
+
+def _protected_fetch_checks(
+    io: DrillHost,
+    context: _DrillContext,
+    record: _ProtectedPass,
+    checks: dict[str, str],
+    source: str,
+    rendered_dir: PathLike,
+    clock: Callable[[], float],
+    sleep: Callable[[float], None],
+) -> tuple[_ProtectedPass, Problem | None]:
+    """Fetch and bind the protected set before checking its contents."""
+
+    checks["fetch"] = "failed"
+    problem = _remove_protected(io)
+    if problem is not None:
+        return record, problem
+    started = clock()
+    stats = _protected_rsync(io, source, dry_run=False)
+    record = replace(record, fetch_seconds=max(0.0, clock() - started))
+    if isinstance(stats, Problem):
+        return record, stats
+    checks["fetch"] = "pass"
+    record = replace(record, fetched_bytes=stats.transferred_bytes)
+
+    checks["set"] = "failed"
+    assert record.snapshot_label is not None
+    selection = _protected_set(io, record.snapshot_label)
+    if isinstance(selection, Problem):
+        return record, selection
+    chosen, sets = selection
+    record = replace(record, set_label=chosen.label)
+    assert chosen.manifest is not None
+    if backupset.predates_cipher(chosen.manifest):
+        return record, Problem(backupset.predates_cipher_detail(chosen.manifest), _protected_pass_fix())
+    checks["set"] = "pass"
+
+    fetched = replace(context, drilled_set=chosen)
+    problem = _protected_settle(io, fetched, sets, rendered_dir)
+    checks["settle"] = "failed" if problem else "pass"
+    if problem is None:
+        problem = _protected_restore_checks(io, fetched, checks, rendered_dir, clock, sleep)
+    return record, problem
+
+
+def _protected_stage(
+    io: DrillHost,
+    context: _DrillContext,
+    *,
+    rendered_dir: PathLike,
+    now: datetime,
+    clock: Callable[[], float],
+    sleep: Callable[[float], None],
+) -> tuple[StageResult, _ProtectedPass]:
+    """Select and check the protected snapshot after the local teardown."""
+
+    if context.config.backup.target.protected_path is None:
+        return StageResult("protected", True, protectedcopy.protected_unset_sentence(), ""), _ProtectedPass("unset")
+
+    started = clock()
+    snapshot = protectedcopy.read_protected_snapshot(io, context.config, now=now)
+    checks = {"select": "pass" if snapshot.state == "found" else "failed"}
+    record = _ProtectedPass(
+        "failed" if snapshot.state == "found" else snapshot.state,
+        snapshot_label=snapshot.newest_label,
+        snapshot_age_hours=snapshot.newest_age_hours,
+    )
+    problem: Problem | None = None
+    if snapshot.state == "found":
+        assert snapshot.newest_label is not None
+        source = protectedcopy.protected_fetch_source(context.config, snapshot)
+        problem = _protected_space(io, source)
+        checks["space"] = "failed" if problem else "pass"
+        if problem is None:
+            try:
+                record, problem = _protected_fetch_checks(
+                    io, context, record, checks, source, rendered_dir, clock, sleep,
+                )
+            finally:
+                cleanup = _teardown_existing(io, "teardown")
+                checks["teardown"] = "pass" if cleanup.ok else "failed"
+                if problem is None and not cleanup.ok:
+                    problem = Problem(cleanup.detail, cleanup.fix)
+            if problem is None:
+                record = replace(record, state="ok")
+
+    seconds = max(0.0, clock() - started)
+    record = replace(record, checks=checks, seconds=seconds)
+    parts = [record.state, *(f"{name} {word}" for name, word in checks.items())]
+    if snapshot.copies is not None:
+        parts.append(f"protected copies: {snapshot.copies}")
+    if record.snapshot_label is not None:
+        parts.append(f"snapshot {record.snapshot_label}")
+    if record.snapshot_age_hours is not None:
+        parts.append(f"{record.snapshot_age_hours:.1f} h old")
+    if record.set_label is not None:
+        parts.append(f"set {record.set_label}")
+    if record.fetched_bytes is not None:
+        parts.append(f"{record.fetched_bytes} bytes fetched")
+    if record.fetch_seconds is not None:
+        parts.append(f"fetch {record.fetch_seconds:.1f} s")
+    parts.append(f"{seconds:.1f} s")
+    if problem is not None:
+        parts.append(problem.problem)
+        fix = problem.fix
+    elif snapshot.state != "found":
+        fix = protectedcopy.protected_fix("backup drill")
+    else:
+        fix = ""
+    return StageResult("protected", record.passed, ", ".join(parts), fix), record
+
+
 def _audit_stage(
     io: Host,
     rendered_dir: PathLike,
@@ -1236,17 +1596,19 @@ def _audit_stage(
     seconds: Mapping[str, float],
     result: str,
     teardown_ok: bool,
+    protected: _ProtectedPass,
     put_back: _PutBackOutcome | None,
     served_turn: _ServedTurnOutcome | None,
 ) -> StageResult:
-    assert context.local_set.manifest is not None
+    assert context.drilled_set.manifest is not None
     detail: dict[str, object] = {
-        "set_label": context.local_set.label,
-        "pgbackrest_label": context.local_set.manifest.pgbackrest_label,
+        "set_label": context.drilled_set.label,
+        "pgbackrest_label": context.drilled_set.manifest.pgbackrest_label,
         "duration_s": max(0.0, (finished - started).total_seconds()),
         "checks": dict(checks),
         "seconds": dict(seconds),
         "result": result,
+        "protected": protected.audit_detail(),
     }
     summary = f"backup drill {result}"
     if teardown_ok and put_back is not None and put_back.engine_refused:
@@ -1304,6 +1666,27 @@ def run_backup_drill(
 ) -> int:
     """Restore, verify the record and stores, and tear down the drill."""
 
+    outcome = run_backup_drill_outcome(
+        args, host=host, rendered_dir=rendered_dir, site_path=site_path, root=root,
+        now=now, sleep=sleep, clock=clock, client_factory=client_factory,
+    )
+    return int(not outcome.ok)
+
+
+def run_backup_drill_outcome(
+    args: object,
+    *,
+    host: DrillHost | None = None,
+    rendered_dir: PathLike = _RENDERED_DIR,
+    site_path: PathLike = _SITE_PATH,
+    root: PathLike | None = None,
+    now: datetime | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+    client_factory: Callable[[], owui.Client] | None = None,
+) -> DrillOutcome:
+    """Run the drill and return the local and protected readings separately."""
+
     del args
     io = host or RealHost()
     if io.geteuid() != 0:
@@ -1340,7 +1723,7 @@ def _run_drill(
     sleep: Callable[[float], None],
     clock: Callable[[], float],
     client_factory: Callable[[], owui.Client] | None,
-) -> int:
+) -> DrillOutcome:
     context = _context(
         io,
         rendered_dir=rendered_dir,
@@ -1348,13 +1731,13 @@ def _run_drill(
         checkout=checkout,
     )
     if context is None:
-        return 1
+        return DrillOutcome(False, "not-run")
 
     report.start_stage("teardown-before")
-    before = _teardown_before(io)
+    before = _teardown_existing(io, "teardown-before")
     print_stage(before)
 
-    assert context.local_set.manifest is not None
+    assert context.drilled_set.manifest is not None
     checks: dict[str, str] = {
         "tarball": "skipped",
         "verify": "skipped",
@@ -1398,7 +1781,7 @@ def _run_drill(
             postgres = _postgres_stage(
                 io,
                 sleep=sleep,
-                manifest=context.local_set.manifest,
+                manifest=context.drilled_set.manifest,
                 no_gpu=context.no_gpu,
             )
             checks["postgres"] = "pass" if postgres.ok else "failed"
@@ -1407,7 +1790,7 @@ def _run_drill(
 
         if not failed:
             report.start_stage("counts")
-            counts = _counts_stage(io, manifest=context.local_set.manifest)
+            counts = _counts_stage(io, manifest=context.drilled_set.manifest)
             checks["counts"] = "pass" if counts.ok else "failed"
             print_stage(counts)
             failed = not counts.ok
@@ -1473,15 +1856,27 @@ def _run_drill(
             teardown = _teardown_after(io)
             print_stage(teardown)
 
-    report.start_stage("audit")
+    finished = datetime.now(UTC) if measured else started
     teardown_ok = teardown is not None and teardown.ok
     result = "pass" if not failed and teardown_ok else "failed"
+    if before.ok and teardown_ok:
+        report.start_stage("protected")
+        stage, protected = _protected_stage(
+            io, context, rendered_dir=rendered_dir, now=finished,
+            clock=clock if measured else _unmeasured_clock, sleep=sleep,
+        )
+        print_stage(stage)
+    else:
+        protected = _ProtectedPass("not-run")
+
+    report.start_stage("audit")
     audit_result = _audit_stage(
         io,
         rendered_dir,
         context=context,
         started=started,
-        finished=datetime.now(UTC) if measured else started,
+        finished=finished,
+        protected=protected,
         checks=checks,
         objects=objects,
         seconds=seconds,
@@ -1491,7 +1886,7 @@ def _run_drill(
         served_turn=served_turn,
     )
     print_stage(audit_result)
-    return int(result != "pass" or not audit_result.ok)
+    return DrillOutcome(result == "pass" and audit_result.ok, protected.state)
 
 
 def _teardown_after(io: Host) -> StageResult:

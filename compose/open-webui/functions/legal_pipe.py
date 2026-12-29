@@ -48,6 +48,9 @@ _IMPORTANT = "IMPORTANT"
 _PUBLISHED = "Published"
 _UNPUBLISHED = "Unpublished"
 _UNKNOWN_PUBLICATION = "Publication status unknown"
+_MATTER_DOCUMENT = "Matter document"
+_MATTER_PARTS = {"table": "table", "heading": "heading", "caption": "caption", "footnote": "footnote"}
+_UPLOAD_SECTION_TYPES = frozenset({"body", "unknown", *_MATTER_PARTS})
 _PERSUASIVE_NOTE = ", persuasive"
 _NO_PINCITE_NOTE = ", no pincite"
 _SINGLE_REMOVAL_MARK = "[1 sentence removed]"
@@ -79,6 +82,7 @@ _LINK_SITE = re.compile(
 
 _SETTINGS_ERROR = "The research service connection is unavailable."
 _USER_ERROR = "The signed-in user could not be identified."
+_KB_ERROR = "An attached knowledge base could not be identified."
 _MESSAGE_ERROR = "The turn requires a user message."
 _SIZE_ERROR = "The turn request is too large."
 _CONNECTION_ERROR = "The connection to the research service was interrupted."
@@ -103,6 +107,7 @@ class _Passage(NamedTuple):
     badges: tuple[str, ...]
     bare_citation: str
     writing_label: str | None
+    matter_section: str | None = None
 
 
 class _CheckedCitation(NamedTuple):
@@ -225,7 +230,6 @@ def _history_card(subject: str, lines: list[str]) -> str:
 def _strip_history(text: str) -> str:
     """Restore the Pipe's assistant text for a follow-up turn."""
 
-    text = _undo_link_escapes(text)
     original = text.splitlines(keepends=True)
     lines = [line.rstrip("\r\n") for line in original]
     table_header = _table_row(*_TABLE_HEADER)
@@ -238,7 +242,9 @@ def _strip_history(text: str) -> str:
             closer = _card_end(lines, index + 1)
             if closer is not None:
                 ending = original[closer][len(_CARD_CLOSE):]
-                kept.append(_history_card(opener[1], lines[index + 1:closer]) + ending)
+                # The card subject is stored verbatim. Only its body was escaped.
+                body = [_undo_link_escapes(part) for part in lines[index + 1:closer]]
+                kept.append(_history_card(opener[1], body) + ending)
                 in_quote = False
                 index = closer + 1
                 continue
@@ -252,11 +258,13 @@ def _strip_history(text: str) -> str:
                 end += 1
         else:
             # Ordinary quotes can continue on a line without a marker.
+            ending = original[index][len(line):]
+            line = _undo_link_escapes(line)
             quoted = line.lstrip(" \t").startswith(">")
             in_quote = bool(line.strip()) and (in_quote or quoted)
             cleaned = line if quoted else _REMOVAL_MARK.sub("", line)
             if cleaned == line or cleaned.strip():
-                kept.append(cleaned + original[index][len(line):])
+                kept.append(cleaned + ending)
                 index = end
                 continue
 
@@ -287,6 +295,29 @@ def _history(messages: list[object]) -> list[dict[str, str]]:
     return entries
 
 
+def _regenerated_question(
+    messages: list[object], index: int, message: str, metadata: Mapping[str, object],
+) -> int | None:
+    """Match the trailing request to the nearest earlier user turn, without message ids."""
+    if index != len(messages) - 1 or not message:
+        return None
+    assistant_id = metadata.get("assistant_message_id")
+    if isinstance(assistant_id, str) and assistant_id:
+        return None
+    user_message = metadata.get("user_message")
+    if not isinstance(user_message, Mapping):
+        return None
+    content = user_message.get("content")
+    question = _content(content)
+    if question == message or (not question and not isinstance(content, str)):
+        return None
+    for earlier in range(index - 1, -1, -1):
+        entry = messages[earlier]
+        if isinstance(entry, Mapping) and entry.get("role") == "user":
+            return earlier if _content(entry.get("content")) == question else None
+    return None
+
+
 def _request(
     body: Mapping[str, object], request: object, metadata: Mapping[str, object],
     user: Mapping[str, object] | None, key: str,
@@ -308,11 +339,19 @@ def _request(
             break
     else:
         raise _PipeError(_MESSAGE_ERROR)
+    question_index = _regenerated_question(messages, index, message, metadata)
+    form_request = None
+    if question_index is not None:
+        form_request = message
+        index = question_index
+        message = _content(messages[index].get("content"))
     if not message.strip():
         raise _PipeError(_MESSAGE_ERROR)
 
     history = _history(messages[:index])
     payload: dict[str, object] = {"message": message, "history": history}
+    if form_request is not None:
+        payload["form_request"] = form_request
     token = getattr(getattr(getattr(request, "state", None), "token", None), "credentials", None)
     if token is not None:
         payload["session_token"] = token
@@ -323,6 +362,18 @@ def _request(
         parent_id = user_message.get("parentId")
         if isinstance(parent_id, str) and parent_id:
             payload["parent_message_id"] = parent_id
+    files = metadata.get("files")
+    if isinstance(files, list):
+        kb_ids: dict[str, None] = {}
+        for attachment in files:
+            if not isinstance(attachment, Mapping) or attachment.get("type") != "collection":
+                continue
+            kb_id = attachment.get("id")
+            if not isinstance(kb_id, str) or not kb_id:
+                raise _PipeError(_KB_ERROR)
+            kb_ids[kb_id] = None
+        if kb_ids:
+            payload["kb_ids"] = list(kb_ids)
     while True:
         # The service bounds the UTF-8 bytes sent, so measure exactly those.
         encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode()
@@ -779,7 +830,12 @@ def _draw_cards_body(
     return _cards_body(text, spans, passages, names).strip("\r\n")
 
 
-def _source_notes(badges: tuple[str, ...], *, no_pincite: bool) -> str:
+def _source_notes(
+    badges: tuple[str, ...], matter_section: str | None, *, no_pincite: bool, risk_parenthetical: str | None = None,
+) -> str:
+    if matter_section is not None:
+        part = _MATTER_PARTS.get(matter_section)
+        return f"{_MATTER_DOCUMENT}, {part}" if part else _MATTER_DOCUMENT
     if "unpublished" in badges:
         notes = _UNPUBLISHED
     elif "unknown" in badges:
@@ -790,6 +846,8 @@ def _source_notes(badges: tuple[str, ...], *, no_pincite: bool) -> str:
         notes += _PERSUASIVE_NOTE
     if no_pincite:
         notes += _NO_PINCITE_NOTE
+    if risk_parenthetical is not None:
+        notes = _SOURCE_TREATMENT_NOTE % (notes, risk_parenthetical)
     return notes
 
 
@@ -815,7 +873,8 @@ def _sources_table(
         passage = passages[number]
         citation = entry.full_bare_text or passage.bare_citation or names[_source_key(passage)]
         no_pincite = entry.pincite != "found" and number in unavailable
-        rows.append(_table_row(_pill(number), citation, _source_notes(passage.badges, no_pincite=no_pincite)))
+        notes = _source_notes(passage.badges, passage.matter_section, no_pincite=no_pincite)
+        rows.append(_table_row(_pill(number), _escape_links(citation), notes))
     return "\n".join(rows)
 
 
@@ -867,9 +926,12 @@ def _read_passage(payload: dict[str, Any], *, keep: bool) -> tuple[dict[str, Any
     document = _text_field(payload, "document")
     chunk_id = _text_field(payload, "chunk_id")
     badge_keys = tuple(badge for badge in badges if badge in ("persuasive", "unpublished", "unknown"))
-    notes = _source_notes(badge_keys, no_pincite=False)
-    if risk_parenthetical is not None:
-        notes = _SOURCE_TREATMENT_NOTE % (notes, risk_parenthetical)
+    matter_section = None
+    if metadata.get("authority_tier") == "matter":
+        matter_section = _text_field(metadata, "section_type")
+        if matter_section not in _UPLOAD_SECTION_TYPES:
+            raise _PipeError(_STREAM_ERROR)
+    notes = _source_notes(badge_keys, matter_section, no_pincite=False, risk_parenthetical=risk_parenthetical)
     # Each paragraph stays one line, as a table cell does, so a triple-click copies it whole.
     documents = [
         "\n\n".join((_CITATION_LABEL, _LINE_BREAK.sub(" ", citation_paragraph), f"*{_LINE_BREAK.sub(' ', notes)}*")),
@@ -910,7 +972,7 @@ def _read_passage(payload: dict[str, Any], *, keep: bool) -> tuple[dict[str, Any
         raise _PipeError(_STREAM_ERROR)
     return source, _Passage(
         number, case, writing, name, citation, risk_state, risk_parenthetical, badge_keys, bare_citation,
-        writing_label,
+        writing_label, matter_section,
     )
 
 

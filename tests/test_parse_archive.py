@@ -55,6 +55,12 @@ class ArchiveTests(unittest.TestCase):
             for position, (path, data) in enumerate(texts)
         ])
 
+    def test_word_member_typed_from_its_directory_under_a_lying_name(self) -> None:
+        data = _zip({"[Content_Types].xml": b"", "word/document.xml": _NOTE})
+        self.assertEqual(self.read(_zip({"letter.txt": data}), Closing(1, {}, 0)), [
+            (Member(0, "letter.txt", "word", len(data)), data),
+        ])
+
     def test_refused_member_and_path_keep_the_next_position(self) -> None:
         files = {"empty.txt": b"", "../outside.txt": _NOTE, "next.txt": _NOTE}
         self.assertEqual(self.read(_zip(files), Closing(1, {"empty": 1, "path": 1}, 0)), [

@@ -18,7 +18,10 @@ from test_index_matters import RENDERED, ROOT, SITE_PATH
 from gideon.host import backuplock, report, stack, worker
 from gideon.host.index import bindingcheck, build, levelcommand, matters
 from gideon.host.render.compose import STORE_SERVICES
+from gideon.host.render.systemd import MATTERS_LOCK_WAIT_SECONDS
 from gideon.host.sysio import Command, PathLike
+
+REPAIR_LOCKS = (backuplock.BACKUP_LOCK, backuplock.ENGINE_LOCK, backuplock.MATTERS_LOCK)
 
 
 class LevelHost(CensusHost):
@@ -26,6 +29,8 @@ class LevelHost(CensusHost):
         super().__init__()
         self.blocked = ""
         self.uid = 0
+        self.waited = 0.0
+        self.matters_busy = False
         self.health_exit = 0
         self.down = ""
         self.recorded = True
@@ -43,7 +48,17 @@ class LevelHost(CensusHost):
 
     def take_lock(self, path: PathLike, record: str) -> str | None:
         self.stores.events.append(f"take {path}")
+        if path == backuplock.MATTERS_LOCK.path and self.matters_busy:
+            return ""
         return "" if path == self.blocked else None
+
+    def sleep(self, seconds: float) -> None:
+        self.waited += seconds
+        if self.blocked == backuplock.MATTERS_LOCK.path:
+            return
+        assert self.matters_busy
+        self.stores.events.append("wait")
+        self.matters_busy = False
 
     def release_lock(self, path: PathLike) -> None:
         self.stores.events.append(f"release {path}")
@@ -98,6 +113,7 @@ class LevelCommand(unittest.TestCase):
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = levelcommand.run_index_level(
                 argparse.Namespace(repair=repair), host=self.host, rendered_dir=RENDERED, checkout=ROOT, site_path=SITE_PATH,
+                sleep=self.host.sleep,
             )
         self.assertEqual(code, expected, (out.getvalue(), err.getvalue()))
         self.assertEqual(err.getvalue(), "")
@@ -107,20 +123,30 @@ class LevelCommand(unittest.TestCase):
             self.assertFalse(any(event.startswith("take ") for event in self.host.stores.events))
         return out.getvalue()
 
-    def test_repair_holds_checks_promotes_and_asks_under_both_locks(self) -> None:
+    def test_repair_waits_before_reads_and_releases_all_locks_after_the_ask(self) -> None:
+        self.host.matters_busy = True
         self.host.rows_by_read["bindings"] = [[KB, DOC, "indexed", 1]]
         rows = self.invoke(0, repair=True).splitlines()
         self.assertEqual([line.split(" — ")[0] for line in rows], ["preconditions: ok", "hold: ok", "level: ok"])
         self.assertIn("building", rows[1])
         self.assertIn("made live", rows[2])
         events = self.host.stores.events
-        self.assertEqual(events[:3], [f"take {backuplock.BACKUP_LOCK.path}", f"take {backuplock.ENGINE_LOCK.path}", "ps"])
-        self.assertEqual(events[-3:], [
-            "ask", f"release {backuplock.ENGINE_LOCK.path}", f"release {backuplock.BACKUP_LOCK.path}",
+        self.assertEqual(events[:6], [
+            *(f"take {lock.path}" for lock in REPAIR_LOCKS), "wait", f"take {backuplock.MATTERS_LOCK.path}", "ps",
         ])
+        self.assertEqual(events[-4:], ["ask", *(f"release {lock.path}" for lock in reversed(REPAIR_LOCKS))])
         steps = ["hold", "bindings", "reopen", "record make live", "ask"]
         self.assertEqual([step for step in events if step in steps], steps)
         self.assertEqual(self.host.generation.state, "live")
+
+    def test_repair_refuses_at_the_wait_bound_and_releases_engine_and_backup_before_reads(self) -> None:
+        self.host.blocked = backuplock.MATTERS_LOCK.path
+        output = self.invoke(1, repair=True)
+        self.assertIn("preconditions: refuse", output)
+        self.assertIn(report.command("index level --repair"), output)
+        self.assertEqual(self.host.waited, MATTERS_LOCK_WAIT_SECONDS)
+        self.assertEqual(self.host.stores.events[-2:], [f"release {lock.path}" for lock in reversed(REPAIR_LOCKS[:-1])])
+        self.assertNotIn("ps", self.host.stores.events)
 
     def test_busy_lock_stops_before_reads_and_releases_only_our_locks(self) -> None:
         backup, engine = backuplock.BACKUP_LOCK.path, backuplock.ENGINE_LOCK.path
@@ -141,7 +167,7 @@ class LevelCommand(unittest.TestCase):
         rows = self.invoke(0, repair=True).splitlines()
         self.assertIn(report.command("apply"), rows[1])
         self.assertIn("level: ok", rows[2])
-        self.assertEqual(self.host.stores.events[2:-2], ["ps", "generation"])
+        self.assertEqual(self.host.stores.events[len(REPAIR_LOCKS):-len(REPAIR_LOCKS)], ["ps", "generation"])
 
     def test_failed_check_leaves_building_and_retry_converges(self) -> None:
         for installed in (True, False):
@@ -166,8 +192,8 @@ class LevelCommand(unittest.TestCase):
         self.assertIn("left building", output)
         self.assertIn(report.command("index level --repair"), output)
         self.assertEqual(self.host.generation.state, "building")
-        self.assertEqual(self.host.stores.events[-3:], [
-            "hold", f"release {backuplock.ENGINE_LOCK.path}", f"release {backuplock.BACKUP_LOCK.path}",
+        self.assertEqual(self.host.stores.events[-4:], [
+            "hold", *(f"release {lock.path}" for lock in reversed(REPAIR_LOCKS)),
         ])
         self.invoke(0, repair=True)
 

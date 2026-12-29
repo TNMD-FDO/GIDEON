@@ -2,7 +2,9 @@
 
 import ast
 import json
+import os
 import re
+import shutil
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import asdict, dataclass, fields, replace
@@ -10,16 +12,17 @@ from datetime import UTC, date, datetime, timedelta
 from functools import partial
 from hashlib import sha256
 from importlib.util import resolve_name
-from io import StringIO
+from io import BytesIO, StringIO
 from pathlib import Path
 from subprocess import CompletedProcess
 from tempfile import TemporaryDirectory
-from typing import Any, cast
+from typing import Any, BinaryIO, cast
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import UUID
 
 from forms_harness import COMMAND_PREFIXES
+from test_evaluation_cross_judge_command import EngineHost, invoke_cli
 from test_evaluation_record import PSQL, READER_PSQL, RENDERED, FakeHost, read_psql_set
 from test_evaluation_self_agreement import RecordedRegrade, regrade_rows
 from test_evaluation_set import (
@@ -32,9 +35,12 @@ from test_evaluation_set import (
 from test_judge import PREMISE_CORRECTION_PROMPT
 
 from gideon.evaluation import (
+    cross_judge,
+    datafile,
     evalset,
     judge,
     kept_answers,
+    kepthome,
     panel_claims,
     panel_record,
     record,
@@ -45,7 +51,7 @@ from gideon.host.index.sample import source_id
 from gideon.host.render.worker import PRECEDENTIAL_VALUES
 from gideon.host.sysio import Command, PathLike
 from tools import panel
-from tools.panel import intake, manifest, packets
+from tools.panel import _intake, intake, manifest, packets
 
 ROOT = Path(__file__).resolve().parents[1]
 RUN = "11111111-2222-4333-8444-555555555555"
@@ -209,6 +215,7 @@ class PanelFixture:
     """Temporary inputs and both in-process kit commands."""
 
     def __init__(self, case: TestCase, *, host: PanelHost | None = None) -> None:
+        self.case = case
         self.directory = Path(case.enterContext(TemporaryDirectory()))
         self.checkout = self.directory / "checkout"
         self.checkout.mkdir()
@@ -315,17 +322,31 @@ class PanelFixture:
             for (case_id, repeat), score in scores.items()
         ), started_at=START + timedelta(days=1), partial=partial))
 
+    def prepare_home(self) -> kepthome.Run:
+        home = kepthome.Home(self.directory / "state" / "private-home", os.getuid(), os.getgid())
+        with patch.object(self.host, "exists", return_value=False):
+            self.case.assertIsNone(home.prepare(self.host, self.checkout))
+        result = home.run(RUN)
+        assert isinstance(result, kepthome.Run)
+        self.case.assertIsNone(result.create())
+        shutil.copy2(self.kept, result.answers)
+        digest = result.copy_set(self.checkout / evalset.SET_ROOT)
+        self.case.assertIsInstance(digest, str)
+        return result
+
     def build(
         self, *flags: str, kept: Path | None = None, out: Path | None = None, run: str | None = RUN, reader: str = READER,
-        random: int = 2, enriched: int | None = 2, seed: int = SEED,
+        random: int = 2, enriched: int | None = 2, seed: int = SEED, home: kepthome.Home | None = None,
     ) -> RunResult:
+        input_args = [str(self.kept if kept is None else kept)] if home is None else ["--home"]
+        output_args = ["--out", str(self.output if out is None else out)] if home is None else []
         run_args = [] if run is None else ["--run", run]
         enriched_args = [] if enriched is None else ["--enriched", str(enriched)]
         stdout, stderr = StringIO(), StringIO()
         code = packets.main([
-            str(self.kept if kept is None else kept), *run_args, "--reader", reader, "--seed", str(seed),
-            "--random", str(random), *enriched_args, "--out", str(self.output if out is None else out), *flags,
-        ], root=self.checkout, host=self.host, stdout=stdout, stderr=stderr)
+            *input_args, *run_args, "--reader", reader, "--seed", str(seed),
+            "--random", str(random), *enriched_args, *output_args, *flags,
+        ], root=self.checkout, host=self.host, stdout=stdout, stderr=stderr, kept_home=home)
         return RunResult(code, stdout.getvalue(), stderr.getvalue())
 
     def build_second(
@@ -359,10 +380,14 @@ class PanelFixture:
         path.write_text("\n".join(lines) + "\n", encoding="utf-8")
         return path
 
-    def take(self, grades: Path, *flags: str, manifest: Path | None = None) -> RunResult:
+    def take(
+        self, grades: Path, *flags: str, manifest: Path | None = None, packet: str | None = None,
+        home: kepthome.Home | None = None, stdin: BinaryIO | None = None,
+    ) -> RunResult:
+        source = ["--packet", packet] if packet is not None else [str(self.manifest_path if manifest is None else manifest)]
         stdout, stderr = StringIO(), StringIO()
-        code = intake.main([str(self.manifest_path if manifest is None else manifest), str(grades), *flags],
-                           root=self.checkout, host=self.host, stdout=stdout, stderr=stderr)
+        code = intake.main([*source, str(grades), *flags],
+                           root=self.checkout, host=self.host, stdout=stdout, stderr=stderr, stdin=stdin, kept_home=home)
         return RunResult(code, stdout.getvalue(), stderr.getvalue())
 
 
@@ -389,6 +414,444 @@ class KitTestCase(TestCase):
     def build_second(self, *flags: str, random: int = 2) -> dict[str, Any]:
         self.assert_success(self.fixture.build_second(*flags, random=random))
         return self.fixture.manifest(self.fixture.second_output)
+
+    def assert_home_bytes(self, run: kepthome.Run, path_result: RunResult, built: RunResult, out: Path) -> Path:
+        self.assert_success(built)
+        self.assertNotIn(str(run.directory), built.streams)
+        payload = (out / kepthome.MANIFEST).read_bytes()
+        self.assertEqual(built.stdout.encode(), path_result.stdout.encode() + payload)
+        packet = run.packets / json.loads(payload)["digest"]
+        self.assertEqual(set(packet.iterdir()), {packet / kepthome.PAGE, packet / kepthome.MANIFEST})
+        for path in (run.packets, packet, packet / kepthome.PAGE, packet / kepthome.MANIFEST):
+            info = path.lstat()
+            self.assertEqual((info.st_uid, info.st_gid), (run.home.uid, run.home.gid))
+            self.assertEqual(info.st_mode & 0o7777, 0o700 if path.is_dir() else 0o600)
+            if path.is_file():
+                self.assertEqual(path.read_bytes(), (out / path.name).read_bytes())
+        return packet
+
+    def home_contents(self, run: kepthome.Run) -> dict[Path, bytes | None]:
+        return {p: p.read_bytes() if p.is_file() and not p.is_symlink() else None for p in run.home.path.rglob("*")}
+
+    def assert_home_refusal(
+        self, paths: kepthome.Run, problem: str, *flags: str, **options: Any,
+    ) -> RunResult:
+        before = self.home_contents(paths)
+        result = self.fixture.build(*flags, home=paths.home, **options)
+        self.assertEqual(result.code, 1, result.streams)
+        self.assertIn(problem, result.streams)
+        self.assertIn("Fix:", result.streams)
+        for private in (SENTINEL, str(paths.home.path), paths.home.path.name, "internal error"):
+            self.assertNotIn(private, result.streams)
+        self.assertEqual(self.home_contents(paths), before)
+        return result
+
+    def close_home(self, paths: kepthome.Run) -> RunResult:
+        host = self.fixture.host
+        digests = {str(row["packet_digest"]) for row in host.rows}
+        grades = {key: panel_record.read_sitting(host, RENDERED, key) for key in digests if host.table == "panel_grades"}
+        claims = {key: panel_claims.read_sitting(host, RENDERED, key) for key in digests if host.table == "panel_claims"}
+        with (
+            patch.object(cross_judge, "read_source_run", return_value=None),
+            patch.object(panel_record, "read_sitting", side_effect=lambda _io, _dir, key: grades.get(key)),
+            patch.object(panel_claims, "read_sitting", side_effect=lambda _io, _dir, key: claims.get(key)),
+        ):
+            return RunResult(*invoke_cli(
+                EngineHost(), self.fixture.checkout, None, ("--close", "--rehearsal"),
+                conditions=Mock(), run_id=RUN, kept_home=paths.home,
+            ))
+
+    def assert_bounded_intake(self, paths: kepthome.Run, digest: str, returned: Path, stage: str) -> None:
+        fixture = self.fixture
+        before = self.home_contents(paths)
+        original = returned.read_bytes()
+        full = original.ljust(datafile.MAX_BYTES, b" ")
+        self.assertEqual(len(full), datafile.MAX_BYTES)
+        oversized = full + b"!"
+        returned.write_bytes(oversized)
+        events = fixture.host.events.copy()
+        for home in (True, False):
+            for piped in (False, True):
+                with self.subTest(home=home, piped=piped):
+                    response = fixture.take(
+                        Path("-") if piped else returned, stdin=BytesIO(oversized) if piped else None,
+                        home=paths.home if home else None, packet=digest if home else None,
+                    )
+                    self.assertEqual(response.code, 1, response.streams)
+                    self.assertIn(f"{stage}: refused", response.stdout)
+                    self.assertIn(f"{datafile.MAX_BYTES}-byte bound", response.stdout)
+                    self.assertEqual(response.stderr, "")
+                    self.assertNotIn(SENTINEL, response.streams)
+                    self.assertNotIn(str(paths.home.path), response.streams)
+                    self.assertEqual(fixture.host.events, events)
+                    self.assertEqual(fixture.host.rows, [])
+                    self.assertEqual(self.home_contents(paths), before)
+        returned.write_bytes(original)
+        self.assert_success(fixture.take(Path("-"), "--dry-run", stdin=BytesIO(full)))
+        self.assertEqual(fixture.host.rows, [])
+        self.assertEqual(self.home_contents(paths), before)
+
+
+class HomeIntake(KitTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.paths = self.fixture.prepare_home()
+
+        built = self.fixture.build(home=self.paths.home)
+        self.assert_success(built)
+        self.document = json.loads(built.stdout.splitlines()[-1])
+        self.digest = self.document["digest"]
+        self.manifest_path = self.paths.packets / self.digest / kepthome.MANIFEST
+        self.grades = self.fixture.grades_file(self.document)
+
+    def take_home(self, *flags: str, content: bytes | None = None, digest: str | None = None) -> RunResult:
+        data = self.grades.read_bytes() if content is None else content
+        result = self.fixture.take(
+            Path("-"), *flags, packet=self.digest if digest is None else digest,
+            home=self.paths.home, stdin=BytesIO(data),
+        )
+        for private in (SENTINEL, str(self.paths.home.path), self.paths.home.path.name, "internal error"):
+            self.assertNotIn(private, result.streams)
+        return result
+
+    def test_standard_input_round_trip_leaves_an_open_runs_manifest_for_the_close(self) -> None:
+        before = self.home_contents(self.paths)
+        dry = self.take_home("--dry-run")
+        self.assert_success(dry)
+        self.assertIn("summary:", dry.stdout)
+        self.assertEqual(self.fixture.host.rows, [])
+        recorded = self.take_home(content=b"\xef\xbb\xbf" + self.grades.read_bytes())
+        self.assert_success(recorded)
+        self.assertIn("read-back: ok", recorded.stdout)
+        self.assertIn("summary:", recorded.stdout)
+        self.assertNotIn("cleanup:", recorded.stdout)
+        self.assertEqual({row["packet_digest"] for row in self.fixture.host.rows}, {self.digest})
+        self.assertEqual(len(self.fixture.host.rows), len(self.document["items"]))
+        self.assertEqual(self.home_contents(self.paths), before)
+        self.assertNotIn(SENTINEL, repr(self.fixture.host.rows))
+        self.assert_success(self.close_home(self.paths))
+        self.assertFalse(self.paths.directory.exists())
+
+    def test_grades_stop_at_the_byte_bound_in_both_forms_before_the_record(self) -> None:
+        self.assert_success(self.fixture.build())
+        self.assert_bounded_intake(self.paths, self.digest, self.grades, "grades")
+
+    def test_bad_or_missing_digest_does_not_touch_the_return_or_the_record(self) -> None:
+        before = self.home_contents(self.paths)
+        events = self.fixture.host.events.copy()
+        for digest in (SENTINEL, "../" + SENTINEL, self.digest[:-1], self.digest.upper(), sha256(SENTINEL.encode()).hexdigest()):
+            with self.subTest(digest=digest), patch.object(datafile, "read") as read:
+                refused = self.take_home(digest=digest)
+                self.assertEqual(refused.code, 1)
+                self.assertIn("manifest:", refused.stdout)
+                self.assertIn("packet", refused.stdout)
+                self.assertNotIn(digest, refused.streams)
+                read.assert_not_called()
+        self.assertEqual(self.fixture.host.events, events)
+        self.assertEqual(self.home_contents(self.paths), before)
+
+    def test_home_manifest_is_held_to_its_owner_run_and_packet_directory(self) -> None:
+        content = self.manifest_path.read_bytes()
+        for key, value in (("run_id", str(UUID(int=27))), ("seed", self.document["seed"] + 1)):
+            document = {**self.document, key: value}
+            document["digest"] = panel.packet_digest(document)
+            self.manifest_path.write_text(json.dumps(document))
+            with self.subTest(field=key), patch.object(datafile, "read") as read:
+                result = self.take_home()
+                self.assertEqual(result.code, 1)
+                self.assertIn("manifest:", result.stdout)
+                self.assertIn("selected packet", result.stdout)
+                read.assert_not_called()
+        self.manifest_path.write_bytes(content)
+        self.manifest_path.chmod(0o640)
+        self.assertIn("unsafe packet manifest", self.take_home().stdout)
+        self.manifest_path.unlink()
+        self.manifest_path.symlink_to(self.fixture.manifest_path)
+        self.assertIn("unsafe packet manifest", self.take_home().stdout)
+        self.assertEqual(self.fixture.host.rows, [])
+
+    def test_only_a_confirmed_write_cleans_a_closed_packet(self) -> None:
+        self.assert_success(self.close_home(self.paths))
+        before = self.home_contents(self.paths)
+        self.assert_success(self.take_home("--dry-run"))
+        self.assertEqual(self.home_contents(self.paths), before)
+        for data in (SENTINEL.encode(), b"\xff" + SENTINEL.encode(), self.grades.read_bytes() + SENTINEL.encode()):
+            with self.subTest(data_size=len(data)):
+                result = self.take_home(content=data)
+                self.assertIn("grades:", result.stdout)
+                self.assertEqual(result.code, 1)
+                self.assertEqual(self.home_contents(self.paths), before)
+        self.fixture.host.fail_write = True
+        self.assertIn("write: refus", self.take_home().stdout)
+        self.assertEqual(self.home_contents(self.paths), before)
+        self.fixture.host.fail_write = False
+        with patch.object(panel_record, "read_sitting", return_value=None):
+            refusal = self.take_home()
+        self.assertIn("read-back: refus", refusal.stdout)
+        self.assertEqual(refusal.code, 1)
+        self.assertTrue(self.fixture.host.rows)
+        self.assertEqual(self.home_contents(self.paths), before)
+
+    def test_lock_held_after_record_leaves_the_manifest_for_the_second_close(self) -> None:
+        self.assert_success(self.close_home(self.paths))
+        with self.paths.lock() as lock:
+            self.assertEqual(lock, kepthome.Lock.TAKEN)
+            recorded = self.take_home()
+        self.assert_success(recorded)
+        self.assertIn("summary:", recorded.stdout)
+        row, = (line for line in recorded.stdout.splitlines() if line.startswith("cleanup:"))
+        self.assertIn("lock held", row)
+        self.assertIn("manifest", row)
+        self.assertTrue(self.manifest_path.exists())
+        self.assertTrue(self.fixture.host.rows)
+        self.assert_success(self.close_home(self.paths))
+        self.assertFalse(self.paths.directory.exists())
+
+    def test_close_finishing_between_record_confirmation_and_cleanup_is_done(self) -> None:
+        confirm = _intake.write_and_check
+        closes = []
+
+        def finish_close(*args: Any, **kwargs: Any) -> panel_record.Sitting:
+            sitting = confirm(*args, **kwargs)
+            assert isinstance(sitting, panel_record.Sitting)
+            self.assertEqual(sitting.packet_digest, self.digest)
+            closes.append(self.close_home(self.paths))
+            self.assertFalse(self.paths.directory.exists())
+            return sitting
+
+        with patch.object(_intake, "write_and_check", side_effect=finish_close):
+            recorded = self.take_home()
+        closed, = closes
+        self.assert_success(closed)
+        self.assert_success(recorded)
+        self.assertIn("summary:", recorded.stdout)
+        self.assertNotIn("cleanup:", recorded.stdout)
+        self.assertFalse(self.paths.directory.exists())
+
+    def test_after_close_only_the_returned_packet_is_retired_then_empty_parents(self) -> None:
+        earlier = self.paths.packets / self.digest
+        built = self.fixture.build(
+            "--first-packet", self.digest, reader=SECOND_READER, enriched=None, home=self.paths.home,
+        )
+        self.assert_success(built)
+        second = json.loads(built.stdout.splitlines()[-1])
+        self.assert_success(self.close_home(self.paths))
+        recorded = self.take_home()
+        self.assert_success(recorded)
+        self.assertFalse(earlier.exists())
+        self.assertTrue((self.paths.packets / second["digest"] / kepthome.MANIFEST).exists())
+        self.assertTrue(self.paths.packets.exists())
+        paired = self.fixture.take(
+            self.fixture.grades_file(second), packet=second["digest"], home=self.paths.home,
+        )
+        self.assert_success(paired)
+        self.assertIn("agreement:", paired.stdout)
+        self.assertFalse(self.paths.directory.exists())
+
+    def test_cleanup_failures_leave_one_private_retry_after_the_summary(self) -> None:
+        self.assert_success(self.close_home(self.paths))
+        with patch.object(Path, "unlink", side_effect=PermissionError(SENTINEL)):
+            result = self.take_home()
+        self.assert_success(result)
+        self.assertTrue(self.manifest_path.exists())
+        self.assertTrue(self.fixture.host.rows)
+        self.assertIn("summary:", result.stdout)
+        cleanup, = (line for line in result.stdout.splitlines() if line.startswith("cleanup:"))
+        self.assertIn("manifest", cleanup)
+        self.assertIn(f"eval cross-judge --close --run {RUN}", cleanup)
+        self.assertEqual(result.stdout.splitlines()[-1], cleanup)
+
+
+class HomePackets(KitTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.paths = self.fixture.prepare_home()
+
+    def test_answer_and_second_reader_match_the_path_bytes_after_the_checkout_moves(self) -> None:
+        fixture = self.fixture
+        original = fixture.build()
+        self.assert_success(original)
+        second = fixture.build_second()
+        self.assert_success(second)
+        shutil.rmtree(fixture.checkout / evalset.SET_ROOT)
+        home = fixture.build(home=self.paths.home)
+        packet = self.assert_home_bytes(self.paths, original, home, fixture.output)
+        self.assertIn(SENTINEL, (packet / kepthome.PAGE).read_text())
+        self.assert_home_refusal(self.paths, "occupied")
+        followup = fixture.build(
+            "--first-packet", packet.name, reader=SECOND_READER, enriched=None, home=self.paths.home,
+        )
+        self.assert_home_bytes(self.paths, second, followup, fixture.second_output)
+
+    def test_forms_and_bad_run_ids_stop_before_files_or_record_reads(self) -> None:
+        absent = self.fixture.directory / SENTINEL
+        with patch.object(kepthome.Run, "lock") as lock, patch.object(kept_answers, "read") as read:
+            cases: tuple[tuple[tuple[str, ...], dict[str, Any], str], ...] = (
+                ((str(absent),), {}, "--home"),
+                (("--out", str(absent)), {}, "--home"),
+                (("--first", str(absent)), {}, "--home"),
+                ((), {"run": None}, "--run"),
+                ((), {"run": "../" + SENTINEL}, "run id"),
+                (("--first-packet", "a" * 64), {}, "--enriched"),
+                (("--claims", "--first-packet", "a" * 64), {"enriched": None}, "--claims"),
+            )
+            for words, options, problem in cases:
+                with self.subTest(words=words):
+                    self.assert_home_refusal(self.paths, problem, *words, **options)
+            self.assertNotEqual(self.fixture.build("--first-packet", "a" * 64).code, 0)
+            read.assert_not_called()
+            lock.assert_not_called()
+        self.assertEqual(self.fixture.host.events, [])
+        self.assertFalse(self.fixture.output.exists())
+
+    def test_first_packet_holds_the_directory_the_run_and_the_manifest_digest(self) -> None:
+        fixture = self.fixture
+        original = fixture.build()
+        packet = self.assert_home_bytes(self.paths, original, fixture.build(home=self.paths.home), fixture.output)
+        other = self.paths.home.run(str(UUID(int=37)))
+        assert isinstance(other, kepthome.Run)
+        self.assertIsNone(other.create())
+        shutil.copy2(self.paths.answers, other.answers)
+
+        def refuse(digest: str, problem: str, run: kepthome.Run = self.paths) -> None:
+            self.assert_home_refusal(
+                run, problem, "--first-packet", digest, run=run.directory.name, reader=SECOND_READER, enriched=None,
+            )
+
+        with patch.object(kept_answers, "read") as read:
+            refuse(packet.name, "another run", other)
+            for bad in (SENTINEL, "a" * 63, "../" + packet.name, "a" * 64):
+                with self.subTest(digest=bad):
+                    refuse(bad, "digest" if len(bad) != 64 else "packet")
+                    self.assertNotIn(bad, fixture.host.events)
+            manifest = packet / kepthome.MANIFEST
+            document = fixture.manifest()
+            document["run_id"] = other.directory.name
+            document["digest"] = panel.packet_digest(document)
+            manifest.write_text(json.dumps(document))
+            refuse(packet.name, "another run")
+            shutil.copyfile(fixture.manifest_path, manifest)
+            packet.rename(packet.with_name("d" * 64))
+            refuse("d" * 64, "digest")
+            read.assert_not_called()
+
+    def test_first_packet_reader_kind_pins_and_item_hashes_are_held_before_publication(self) -> None:
+        fixture = self.fixture
+        first = fixture.build()
+        packet = self.assert_home_bytes(self.paths, first, fixture.build(home=self.paths.home), fixture.output)
+        manifest = packet / kepthome.MANIFEST
+
+        def reject(problem: str, *flags: str, reader: str = SECOND_READER) -> None:
+            self.assert_home_refusal(
+                self.paths, problem, "--first-packet", packet.name, *flags, reader=reader, enriched=None,
+            )
+
+        reject("reader", reader=READER)
+        reject("--rehearsal", "--rehearsal")
+        manifest.chmod(0o644)
+        reject("unsafe")
+        manifest.chmod(0o600)
+        manifest.write_text(SENTINEL)
+        reject("JSON")
+        shutil.copyfile(fixture.manifest_path, manifest)
+        with patch.dict(fixture.host.run_row, product_version=VERSION + "-changed"):
+            reject("run identity")
+        mutated = fixture.manifest()
+        for item in mutated["items"]:
+            item["content_hash"] = sha256(SENTINEL.encode()).hexdigest()
+        mutated["digest"] = panel.packet_digest(mutated)
+        manifest.write_text(json.dumps(mutated))
+        packet = packet.rename(packet.with_name(mutated["digest"]))
+        reject("items differ")
+
+    def test_unsafe_run_and_packet_levels_refuse_without_following_links(self) -> None:
+        run = self.paths
+        before = self.fixture.host.events.copy()
+        run.directory.chmod(0o710)
+        self.assert_home_refusal(run, "kept:")
+        run.directory.chmod(0o700)
+        self.assertEqual(self.fixture.host.events, before)
+        run.packets.symlink_to(self.fixture.checkout, target_is_directory=True)
+        self.assert_home_refusal(run, "write:")
+        run.packets.unlink()
+        run.packets.mkdir(mode=0o700)
+        run.packets.chmod(0o750)
+        self.assert_home_refusal(run, "write:")
+
+    def test_set_and_file_refusals_leave_the_home_intact(self) -> None:
+        run = self.paths
+        source = run.set_root()
+        assert isinstance(source, Path)
+        shutil.rmtree(source)
+        self.assert_home_refusal(run, "gold: refused")
+        case = next(iter(self.fixture.cases))
+        self.fixture.write_set({
+            **self.fixture.cases, case: {**self.fixture.cases[case], "notes": "Fictional changed packet input."},
+        })
+        shutil.copytree(self.fixture.checkout / evalset.SET_ROOT, source)
+        source.chmod(0o700)
+        self.assert_home_refusal(run, "differs from the recorded run")
+        run.answers.write_text(SENTINEL + "\n")
+        refusal = self.assert_home_refusal(run, "findings: 1")
+        self.assertNotIn("line 1", refusal.streams)
+        run.answers.unlink()
+        run.answers.symlink_to(self.fixture.kept)
+        self.assert_home_refusal(run, "unsafe")
+        run.answers.unlink()
+        refusal = self.assert_home_refusal(run, "kept: refused")
+        self.assertIn("eval run --slice", refusal.stdout)
+        self.assertIn("--keep", refusal.stdout)
+        self.assertFalse(run.packets.exists())
+
+    def test_failed_rename_cleans_the_staging_directory_and_only_new_parents(self) -> None:
+        for existing in (False, True):
+            if existing:
+                self.paths.packets.mkdir(mode=0o700)
+            with self.subTest(existing=existing), patch.object(Path, "replace", side_effect=OSError(SENTINEL)):
+                self.assert_home_refusal(self.paths, "write: refused")
+
+    def test_close_during_publication_refuses_then_the_builder_publishes(self) -> None:
+        replace_directory = Path.replace
+        closes: list[RunResult] = []
+        observations = []
+
+        def pause(staging: Path, destination: Path) -> Path:
+            self.assertEqual(staging.parent, self.paths.packets)
+            self.assertEqual(destination.parent, self.paths.packets)
+            before = self.home_contents(self.paths)
+            closed = self.close_home(self.paths)
+            closes.append(closed)
+            after = self.home_contents(self.paths)
+            observations.append((before, after))
+            return replace_directory(staging, destination)
+
+        with patch.object(Path, "replace", pause):
+            built = self.fixture.build(home=self.paths.home)
+        self.assert_success(built)
+        closed, = closes
+        (before, after), = observations
+        self.assertIn("kept: refus", closed.stdout)
+        self.assertIn("lock is held", closed.stdout)
+        self.assertNotIn(str(self.paths.directory), closed.streams)
+        self.assertEqual(before, after)
+        self.assertEqual(closed.code, 1)
+        self.assertTrue(self.paths.answers.exists())
+        self.assertTrue(self.paths.set_copy.exists())
+        packet, = self.paths.packets.iterdir()
+        self.assertTrue((packet / kepthome.PAGE).is_file())
+
+    def test_close_before_build_leaves_no_place_to_publish(self) -> None:
+        with self.paths.lock() as held:
+            self.assertEqual(held, kepthome.Lock.TAKEN)
+            self.assert_home_refusal(self.paths, "lock is held")
+        closed = self.close_home(self.paths)
+        self.assertEqual(closed.code, 0, closed.streams)
+        self.assertFalse(self.paths.directory.exists())
+        refused = self.assert_home_refusal(self.paths, "kept: refused")
+        self.assertIn("eval run --slice", refused.stdout)
+        self.assertFalse(self.paths.directory.exists())
+        self.assertEqual(self.fixture.host.events, [])
+
 
 
 class DrawAndBlindness(KitTestCase):

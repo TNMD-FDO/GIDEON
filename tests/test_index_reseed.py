@@ -56,12 +56,13 @@ from gideon.host.render.opensearch import (
     OPENSEARCH_USER,
 )
 from gideon.host.render.stackroots import PRODUCTION_STACK
-from gideon.host.render.worker import LEXICAL_QUEUE
+from gideon.host.render.systemd import MATTERS_LOCK_WAIT_SECONDS
+from gideon.host.render.worker import BINDING_QUEUE, FILL_TASK, LEXICAL_QUEUE
 from gideon.host.steps.disk import opensearch_data_root_permissions
 from gideon.host.sysio import Command, PathLike
 
 NOW = datetime(2099, 3, 4, 5, 6, 7, tzinfo=UTC)
-LOCKS = (backuplock.CORPUS_LOCK, backuplock.BACKUP_LOCK, backuplock.ENGINE_LOCK)
+LOCKS = (backuplock.CORPUS_LOCK, backuplock.BACKUP_LOCK, backuplock.ENGINE_LOCK, backuplock.MATTERS_LOCK)
 ANNOUNCEMENT_LOCKS = (
     backuplock.UNAVAILABLE_LOCK.path, backuplock.UNAVAILABLE_NESTED_LOCK.path, backuplock.ANNOUNCEMENTS_SYNC_LOCK.path,
 )
@@ -136,6 +137,8 @@ class FakeHost:
         self.active_inode = self.original.inode
         self.started_roots: list[Directory] = []
         self.job: int | None = None
+        self.binding_jobs = 0
+        self.switch_running = False
         self.target_appears = False
         self.reader_authorized = True
         self.reader_refused: set[str] = set()
@@ -153,6 +156,7 @@ class FakeHost:
         self.free_bytes = [1000, 1000]
         self.locks: dict[str, str] = {}
         self.lock_attempts: list[str] = []
+        self.acquired: list[str] = []
         self.releases: list[str] = []
         self.reads: list[Path] = []
         self.calls: list[tuple[list[str], str | None]] = []
@@ -243,8 +247,11 @@ class FakeHost:
     def take_lock(self, path: PathLike, text: str) -> str | None:
         key = os.fspath(path)
         self.lock_attempts.append(key)
+        if key == backuplock.MATTERS_LOCK.path and self.switch_running:
+            return backuplock.Record("index promote fixture --unattended", os.getpid() + 1, NOW).to_json()
         if key in self.locks:
             return self.locks[key]
+        self.acquired.append(key)
         self.locks[key] = text
         return None
 
@@ -254,6 +261,10 @@ class FakeHost:
             self.releases.append(key)
 
     def sleep(self, seconds: float) -> None:
+        if self.switch_running:
+            assert not self.calls
+            assert set(self.locks) == {lock.path for lock in LOCKS[:-1]}
+            self.switch_running = False
         self.sleeps.append(seconds)
         self.elapsed += seconds
 
@@ -291,6 +302,10 @@ class FakeHost:
                     command, "generation-record",
                     "".join(json.dumps(asdict(row)) + "\n" for row in self.generation_rows),
                 )
+            if "SELECT count(*) FROM (" in input:
+                assert BINDING_QUEUE in input and FILL_TASK in input
+                assert "status IN ('todo', 'doing')" in input
+                return self.reply(command, "binding-jobs", f"{self.binding_jobs}\n")
             binding, sql = input.split("\n", 1)
             assert binding == worker.bind("v_queue", LEXICAL_QUEUE)
             assert sql.startswith("SELECT id FROM procrastinate_jobs WHERE")
@@ -491,6 +506,7 @@ class ReseedTestCase(unittest.TestCase):
     ) -> tuple[int, str, str]:
         host = self.host
         locks_before = dict(host.locks)
+        acquired_before = len(host.acquired)
         attempts_before, releases_before = len(host.lock_attempts), len(host.releases)
         out, err = io.StringIO(), io.StringIO()
         args = build_parser().parse_args(["index", "reseed", *(["--rollback"] if rollback else [])])
@@ -505,10 +521,12 @@ class ReseedTestCase(unittest.TestCase):
         sync_path = backuplock.ANNOUNCEMENTS_SYNC_LOCK.path
         releases = host.releases[releases_before:]
         self.assertEqual(releases.count(sync_path), attempts.count(sync_path))
-        acquired = [path for path in attempts if path not in locks_before and path != sync_path]
+        acquired = [path for path in host.acquired[acquired_before:] if path != sync_path]
         self.assertEqual([path for path in releases if path != sync_path], acquired[::-1])
         self.assertEqual(attempts[:len(LOCKS)], [lock.path for lock in LOCKS[:len(attempts)]])
-        self.assertTrue(all(path in ANNOUNCEMENT_LOCKS for path in attempts[len(LOCKS):]))
+        self.assertTrue(all(
+            path in ANNOUNCEMENT_LOCKS or path == backuplock.MATTERS_LOCK.path for path in attempts[len(LOCKS):]
+        ))
         for seen in host.event_locks:
             self.assertEqual(seen - set(ANNOUNCEMENT_LOCKS), {lock.path for lock in LOCKS})
         self.assertEqual(host.frontend.banners, [{"title": None, **banner_row(item)} for item in expected_banners])
@@ -664,9 +682,9 @@ class ForwardReseed(ReseedTestCase):
                 self.assertEqual(self.host.calls, [])
                 self.assertIn("config/site.example.yaml", fix)
 
-    def test_each_contended_lock_refuses_and_releases_the_ones_already_taken(self) -> None:
+    def test_each_contended_nonwaiting_lock_refuses_and_releases_the_ones_already_taken(self) -> None:
         holder = backuplock.Record("fictitious lock holder", os.getpid() + 1000, NOW).to_json()
-        for index, lock in enumerate(LOCKS):
+        for index, lock in enumerate(LOCKS[:-1]):
             with self.subTest(lock=lock.noun):
                 self.host = FakeHost(self.root)
                 self.host.locks[lock.path] = holder
@@ -674,6 +692,35 @@ class ForwardReseed(ReseedTestCase):
                 self.assertEqual(self.host.lock_attempts, [item.path for item in LOCKS[:index + 1]])
                 self.assertEqual(self.host.releases, [item.path for item in reversed(LOCKS[:index])])
                 self.assertEqual(self.host.calls, [])
+
+    def test_matters_wait_expires_before_reads_and_releases_the_other_locks(self) -> None:
+        for rollback in (False, True):
+            with self.subTest(rollback=rollback):
+                self.host = FakeHost(self.root)
+                self.host.locks[backuplock.MATTERS_LOCK.path] = backuplock.Record(
+                    "fixture switch", os.getpid() + 1, NOW,
+                ).to_json()
+                code, out, err = self.run_reseed(rollback=rollback)
+                self.assertEqual((code, err), (1, ""), out)
+                self.assertIn("preconditions: refuse", out)
+                self.assertIn("Wait for fixture switch", out)
+                command = "index reseed --rollback" if rollback else "index reseed"
+                self.assertIn(f"run {report.command(command)} again", out)
+                self.assertEqual(sum(self.host.sleeps), MATTERS_LOCK_WAIT_SECONDS)
+                self.assertEqual(self.host.calls, [])
+
+    def test_reseed_waits_for_the_switch_before_counting_and_completes(self) -> None:
+        self.host.switch_running = True
+        code, out, err = self.run_reseed()
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertFalse(self.host.switch_running)
+        self.assertIn("indices-old", self.host.events)
+
+    def test_outstanding_binding_jobs_refuse_before_the_first_count(self) -> None:
+        self.host.binding_jobs = 1
+        _, fix = self.refuse_without_stopping("preconditions", "binding jobs are queued or running")
+        self.assertIn("Wait for the binding jobs", fix)
+        self.assertEqual(self.host.events, ["job", "binding-jobs"])
 
     def test_queued_job_refuses_before_store_requests(self) -> None:
         self.host.job = 73
@@ -1164,6 +1211,15 @@ class RollbackReseed(ReseedTestCase):
             host.active_inode = host.directories[host.paths.data].inode
         if discard:
             host.directories[host.paths.discard] = replace(original, inode=43)
+
+    def test_rollback_waits_for_the_switch_before_store_reads_and_completes(self) -> None:
+        self.seed()
+        self.host.switch_running = True
+        self.host.binding_jobs = 1
+        code, out, err = self.run_reseed(rollback=True)
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertFalse(self.host.switch_running)
+        self.assertNotIn("binding-jobs", self.host.events)
 
     def assert_completed(self, stages: tuple[str, ...], inventory: Inventory, *, since: int = 0) -> None:
         host = self.host

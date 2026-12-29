@@ -14,7 +14,8 @@ from collections.abc import Callable
 from contextlib import redirect_stderr, redirect_stdout
 from functools import partial
 from pathlib import Path, PurePosixPath
-from typing import cast
+from types import SimpleNamespace
+from typing import NamedTuple, cast
 from unittest.mock import Mock, patch
 
 from test_render_ci import inputs as ci_inputs
@@ -141,6 +142,10 @@ def command(text: str, cwd: str = CWD, *, tool: str = "Bash") -> dict[str, objec
     return call(tool, {"command": text}, cwd)
 
 
+def escaped(word: str) -> str:
+    return rf"{word[0]}\{word[1:]}"
+
+
 def read(path: str, cwd: str = CWD) -> dict[str, object]:
     return call("Read", {"file_path": path}, cwd)
 
@@ -153,6 +158,13 @@ def resolve(path: str) -> str:
     if path == alias or path.startswith(alias + "/"):
         return backupset.FRONTEND_UPLOADS + path.removeprefix(alias)
     return path
+
+
+def frontend_secret() -> str:
+    return next(
+        posixpath.basename(path) for path in sessionhook.RENDERED_SECRETS
+        if posixpath.dirname(path) == f"{_RENDERED_DIR}/{FRONTEND}"
+    )
 
 
 class DecisionTests(unittest.TestCase):
@@ -174,14 +186,21 @@ class DecisionTests(unittest.TestCase):
             call("mcp____lookup", {}),
             call("mcp__fictitious", {}),
             call("FutureMCPTool", {}),
-        ], allowed=[call("FictitiousTool", {"server": "fictitious"})])
+            call("mcp__context7-extra__lookup", {}),
+            call("mcp__Exa__web_search_exa", {}),
+        ], allowed=[
+            call("FictitiousTool", {"server": "fictitious"}),
+            call("mcp__claude-artifacts__publish", {}),
+            call("mcp__context7__resolve-library-id", {"libraryName": "fictitious"}),
+            call("mcp__exa__agent_run", {}),
+        ])
         for tool in ("ListMcpResourcesTool", "ReadMcpResourceTool", "ReadMcpResourceDirTool", "McpTaskCheck"):
             self.check_rule("mcp-server", refused=[
                 call(tool, {"server": "fictitious"}),
                 call(tool, {}),
                 call(tool, {"server": ""}),
                 call(tool, {"server": ["fictitious"]}),
-            ], allowed=[])
+            ], allowed=[call(tool, {"server": "context7"})])
         self.assertEqual(self.decision(call("FictitiousTool", {"path": sessionhook.DRILL_ROOT})), "data-path")
 
     def test_search_patterns_and_glob_tails(self) -> None:
@@ -317,7 +336,11 @@ class DecisionTests(unittest.TestCase):
         pattern_prefix = f"../{drill_name}/."
         arity_cases = ("grep -r -T x", "grep -r -j x", "rg -T rust x", "rg -j 2 x")
         cases: list[tuple[object, str, str | None, str | None]] = [
+            (command(rf"echo $'\cA'; stat {raw_path}"), "data-path", raw_path, None),
+            (command(rf"""bash -c "echo $'\cA'"; stat {raw_path}"""), "data-path", raw_path, None),
             (command(f"stat {raw_path}"), "data-path", raw_path, None),
+            (command(f"stat {raw_path}\necho 'x"), "data-path", raw_path, None),
+            (command(f"stat {raw_path}; echo $(case a in a) echo q;; esac)"), "data-path", raw_path, None),
             (command(f"grep -ne{raw_path} fictitious.txt"), "data-path", raw_path, None),
             (command(f"tar -xOf{raw_path}"), "data-path", raw_path, None),
             (command(f"find {search_root}"), "data-path", search_root, None),
@@ -384,6 +407,11 @@ class DecisionTests(unittest.TestCase):
         ])
 
     def test_data_paths_and_tool_input_shapes(self) -> None:
+        postgres = next(path for path in sessionhook.DATA_PATHS if posixpath.basename(path) == POSTGRES)
+        pg_parent, pg_name = posixpath.split(postgres)
+        pg_base, pg_directory = posixpath.split(pg_parent)
+        secret_parent = secrets.SECRETS_DIR.parent
+        escaped_root = postgres.replace("/", r"\x2f")
         uploads = backupset.FRONTEND_UPLOADS
         uploads_parent, uploads_name = posixpath.split(uploads)
         data_root = posixpath.dirname(sessionhook.DRILL_ROOT)
@@ -413,6 +441,12 @@ class DecisionTests(unittest.TestCase):
         )
         bind_source = f"./{uploads_name}"
         self.check_rule("data-path", refused=[
+            command(f"stat {escaped(pg_name)} # don't", pg_parent),
+            command(f"cat $'{pg_name}/fictitious'", pg_parent),
+            command(f"stat $'{escaped_root}'"),
+            command(f"cd $'{pg_directory}' && grep -r fictitious", pg_base),
+            command(f"cd $'{secret_parent.name}' && grep -r fictitious", str(secret_parent.parent)),
+            command(f"cd $'{pg_name}' && cat fictitious", pg_parent),
             *(read(path) for path in sessionhook.DATA_PATHS),
             *(command(f"stat {path}") for path in sessionhook.DATA_PATHS),
             command(f"stat {backupset.STAGING}-fictitious/state"),
@@ -490,6 +524,12 @@ class DecisionTests(unittest.TestCase):
             command(r"find . -exec sh -c 'cat {} | cut -d / -f1' \;"),
             command(f"env -C {uploads_parent} cat ')' | cat {relative}"),
         ], allowed=[
+            command(f"stat {escaped(pg_name)}-fictitious # don't", pg_parent),
+            command(f"cat $'{pg_name}-fictitious/fictitious'", pg_parent),
+            command(f"stat $'{escaped_root}-fictitious'"),
+            command(f"cd $'{pg_directory}-fictitious' && grep -r fictitious", pg_base),
+            command(f"cd $'{secret_parent.name}-fictitious' && grep -r fictitious", str(secret_parent.parent)),
+            command(f"cd $'{pg_name}-fictitious' && cat fictitious", pg_parent),
             read(f"{uploads}-fictitious/report"),
             command("stat /data/{fictitious,ci}/state"),
             command(f"cat <<EOF\nit's\nEOF\nstat {ci.CI_ROOT[:-1]}\\\n{ci.CI_ROOT[-1:]}"),
@@ -555,7 +595,59 @@ class DecisionTests(unittest.TestCase):
     def test_rendered_secrets_and_relative_shell_operands(self) -> None:
         directory = f"{_RENDERED_DIR}/{FRONTEND}"
         rendered_parent, rendered_name = posixpath.split(_RENDERED_DIR)
+        name = frontend_secret()
+        open_file = "manifest.yaml"
+        search = escaped("rg") + " fictitious"
+        # A mistaken here-document would swallow the next command through the EOF line.
+        shapes = ("echo $((1<<EOF))", "(( 1 << EOF ))", "echo $[1<<EOF]", "a[1<<EOF]=5", "echo ${x:- # }")
+
+        def spellings(filename: str) -> list[dict[str, object]]:
+            operand = escaped(filename)
+            return [
+                command(f"stat {operand} # don't", directory),
+                command(f"stat {filename[0]}''{filename[1:]} # don't", directory),
+                command(f"cat <<'EOF'\nit's prose\nEOF\nstat {operand}", directory),
+                command(f"cat <<EOF\nit's prose\nEOF\nstat {operand}", directory),
+                command(f"cat <<EOF\nit's prose\nEOF\nstat $'\\x{ord(filename[0]):02x}{filename[1:]}'", directory),
+                command(f"cat <<EOF\nit's $(stat {operand})\nEOF", directory),
+                command(f'''stat {operand} "$(echo "it's")"''', directory),
+                command(f'''echo "it's $(stat {operand})"''', directory),
+                command(f'''echo "it's `stat {operand}`"''', directory),
+                command(f'''echo "it's ${{x:-$(stat {operand})}}"''', directory),
+                command(f"cat <<EOF\nit's \\\\$(stat {operand})\nEOF", directory),
+                command(f"cat <<EOF\nit's prose\\\\\nEOF\nstat {operand}", directory),
+                command(f'''bash -c "stat {operand} # don't"''', directory),
+                command(f"echo $(cat <<EOF\nit's prose\nEOF\n)\nstat {operand}", directory),
+                *(command(f"{shape}\nstat {operand} # don't\nEOF", directory) for shape in shapes),
+                command(f'''bash -c "stat {operand}\necho 'x"''', directory),
+                command(f"stat {directory}/{operand} # don't"),
+                command(f"""stat $'{filename[0]}'$"{filename[1]}"{filename[2:]}""", directory),
+                command(rf"stat $'\u{ord(filename[0]):04x}{filename[1:]}'", directory),
+                command(rf"stat $'\{ord(filename[0]):03o}{filename[1:]}'", directory),
+                command(f'''bash -c "stat $'{filename}'"''', directory),
+                command(f"bash -c $'stat {filename}'", directory),
+                command(f'''echo $"$(stat $'{filename}')"''', directory),
+                command(rf"stat $'{filename}\0fictitious'", directory),
+                command(f'''echo "$( echo "$( (true); stat $'{filename}' )" )"''', directory),
+                command(rf'''sh -c "stat \$'/../{filename}'"''', directory),
+                command(rf"stat $$'a\x2f../../{filename}'", directory),
+            ]
+
         self.check_rule("rendered-secret", refused=[
+            *spellings(name),
+            command(f"stat {escaped(name)}\necho 'x", directory),
+            command(f'''echo "it's $({search})"; cd docs''', _RENDERED_DIR),
+            # The body's apostrophe leaves the lexer unbalanced, so only the bash reading sees the
+            # search, and the substitution's own cd must not move it.
+            command(f'''cat <<EOF\nit's prose\nEOF\necho "it's $(cd docs)"; {search} # don't''', _RENDERED_DIR),
+            command(f"cd {escaped(FRONTEND)} && stat {name} # don't", _RENDERED_DIR),
+            # A body's substitution runs after the cd its group made before the operator's command.
+            command(f"(cd {FRONTEND} && cat <<EOF)\n$(stat {escaped(name)})\nEOF", _RENDERED_DIR),
+            command(f"(printf '%s\\n' \"$(cd {FRONTEND} && cat <<EOF)\")\n$(stat {escaped(name)})\nEOF", _RENDERED_DIR),
+            command(f"stat $'{name}'", directory),
+            command(f'stat $"{name}"', directory),
+            command(f"stat {name[0]}$'{name[1:]}'", directory),
+            command(rf"stat $'\x{ord(name[0]):02x}{name[1:]}'", directory),
             *(read(path) for path in sessionhook.RENDERED_SECRETS),
             *(command(f"stat {path}") for path in sessionhook.RENDERED_SECRETS),
             command("stat env", directory),
@@ -577,6 +669,42 @@ class DecisionTests(unittest.TestCase):
             command(f"stat {_RENDERED_DIR}/**"),
             call("FutureTool", {"env_file": "env"}, directory),
         ], allowed=[
+            *spellings(open_file),
+            command(f"stat {escaped(open_file)}\necho 'x'", directory),
+            command(f'''cd docs; echo "it's $({search})"''', _RENDERED_DIR),
+            command(
+                f'''cat <<EOF\nit's prose\nEOF\necho "it's $(cd docs)"; {search} compose.yaml # don't''',
+                _RENDERED_DIR,
+            ),
+            command(f"cat <<EOF\nit's prose\nEOF\ncd docs; {search} # don't", _RENDERED_DIR),
+            command(f"cat <<EOF\nit's \\\\\\$(stat {escaped(name)})\nEOF", directory),
+            command(f"cd {escaped(FRONTEND)} && stat {open_file} # don't", _RENDERED_DIR),
+            command(f"(cd {FRONTEND} && cat <<EOF)\n$(stat {escaped(open_file)})\nEOF", _RENDERED_DIR),
+            command(
+                f"(printf '%s\\n' \"$(cd {FRONTEND} && cat <<EOF)\")\n$(stat {escaped(open_file)})\nEOF",
+                _RENDERED_DIR,
+            ),
+            command("printf '%s\\n' \"$(cat <<'EOF')\"\nit's prose\nEOF", directory),
+            command("stat README # don't", directory),
+            command("cat <<'EOF' > fictitious.txt\nit's prose\nEOF", directory),
+            command(r"printf $'it\'s\n'"),
+            command("git commit -m \"$(cat <<'EOF'\nit's prose\nEOF\n)\""),
+            command("git commit -m \"$(cat <<EOF\nit's prose\nEOF\n)\""),
+            command("case a in a) echo q;; esac"),
+            command("echo $(echo case)"),
+            command('git commit -m "don\'t"'),
+            command('git commit -m "Describe the shell syntax (case a in a) echo q;; esac) in prose"'),
+            command(f"stat $'{open_file}'", directory),
+            command(f'stat $"{open_file}"', directory),
+            command(f"stat {open_file[0]}$'{open_file[1:]}'", directory),
+            command(rf"stat $'\x{ord(open_file[0]):02x}{open_file[1:]}'", directory),
+            command(f"stat \"$'{name}'\"", directory),
+            command('echo $"text"', directory),
+            command(f"grep '^fictitious$' {open_file}", directory),
+            command(f'grep "^fictitious$" {open_file}', directory),
+            command(r"read -r -d $'\0' fictitious", directory),
+            command(rf"sed $'s/\(fictitious\)/\1/' {open_file}", directory),
+            command(r"echo fictitious # $'\cA'", directory),
             read(f"{directory}/manifest.yaml"),
             command("tar -xOfmanifest.yaml", directory),
             command(f"stat {_RENDERED_DIR}/*/manifest.yaml"),
@@ -607,7 +735,10 @@ class DecisionTests(unittest.TestCase):
         fenced_mount = f"{mount}/{ci.CI_CORPUS_SECRET_NAME}"
         lookalike = f"fictitious{fenced_mount}"
         directory = secrets.SECRETS_DIR
+        fenced_key = min(sessionhook.FENCED_SECRETS)
         open_key = ci.ENGINE_SECRET_NAME
+        fenced_path = str(directory / fenced_key).replace("/", r"\x2f")
+        open_path = str(directory / open_key).replace("/", r"\x2f")
         workdir, mount_name = posixpath.split(mount)
         relative_mount = posixpath.relpath(fenced_mount, workdir)
         root_mount = fenced_mount.lstrip("/")
@@ -640,6 +771,10 @@ class DecisionTests(unittest.TestCase):
             ("docker compose -p fictitious run", ci.WorkerService.name),
         )
         self.check_rule("secret", refused=[
+            command(f"cat $'{directory.name}/{fenced_key}'", str(directory.parent)),
+            command(f"cat $'{fenced_path}'"),
+            command(f"cd $'{directory.name}' && grep -r fictitious", str(directory.parent)),
+            command(f"cd $'{directory.name}' && cat {fenced_key}", str(directory.parent)),
             read(str(directory)),
             *(read(str(directory / name)) for name in sorted(sessionhook.FENCED_SECRETS)),
             command(f"sudo stat {directory}/fictitious_key"),
@@ -712,6 +847,10 @@ class DecisionTests(unittest.TestCase):
             *(command(f"docker compose exec {ci.API_SERVICE_NAME} stat {mount}/{name}", ci.CI_ROOT)
               for name in (EXTRACTION_SECRET_NAME, UPLOAD_SECRET_NAME)),
             *(read(str(directory / name)) for name in sorted(sessionhook.OPEN_SECRETS)),
+            command(f"cat $'{directory.name}/{open_key}'", str(directory.parent)),
+            command(f"cat $'{open_path}'"),
+            command(f"cd $'{directory.name}-fictitious' && grep -r fictitious", str(directory.parent)),
+            command(f"cd $'{directory.name}-fictitious' && cat {fenced_key}", str(directory.parent)),
             command(f"test -f {directory}/{open_key}"),
             command(f"sudo tar -xOf{directory}/{open_key}"),
             command(f"test -f {directory.parent}/sec*/{open_key}"),
@@ -804,6 +943,11 @@ class DecisionTests(unittest.TestCase):
         first, second = path.split()
         candidates = candidatesfile.CANDIDATES_PATH
         self.check_rule("review", refused=[
+            command(f"gideon {first} {escaped(second)} # don't"),
+            command(f"gideon $'{first}' {second}"),
+            command(rf"gideon $'\x{ord(first[0]):02x}{first[1:]}' {second}"),
+            command(f'gideon $"{first}" {second}'),
+            command(f"gideon {first} $'{second}'"),
             command(f"gideon {path}"),
             command(f"sudo gideon {path} --reviewer CSA-17"),
             command(f"python3 -m gideon {path} --reviewer CSA-17"),
@@ -835,6 +979,11 @@ class DecisionTests(unittest.TestCase):
             command(f"docker compose exec fictitious-service gideon {path}"),
             command(f"tmux send-keys 'gideon {path}' Enter"),
         ], allowed=[
+            command(f"gideon {first} {escaped('fictitious')} # don't"),
+            command(f"gideon $'{first}' --help"),
+            command(rf"gideon $'\x{ord(first[0]):02x}{first[1:]}' --help"),
+            command(f'gideon $"{first}" --help'),
+            command(f"gideon fictitious $'{second}'"),
             command(f"gideon {first} --help"),
             command(f"printf '%s' {second}"),
             command(f"printf '%s' {first} fictitious {second}"),
@@ -871,6 +1020,10 @@ class DecisionTests(unittest.TestCase):
             nested_refused.append(command(f"echo {table}; {access}"))
             nested_allowed.append(command(f"echo {table}; {no_access}"))
         self.check_rule("kept-turns", refused=[
+            command(f"echo {sessionhook.KEPT_TURNS_TABLE}; bash -c \"gideon tables r\\ead # don't\""),
+            command(rf"gideon tables r\ead {sessionhook.KEPT_TURNS_TABLE} # don't"),
+            command(f"gideon $'tables' read {sessionhook.KEPT_TURNS_TABLE}"),
+            command(f'''echo {sessionhook.KEPT_TURNS_TABLE}; bash -c "gideon $'tables' read"'''),
             command(f"psql -d fictitious -c 'SELECT id FROM {table}'"),
             command(f"printf '%s\\n' 'SELECT id FROM {table}' | /usr/bin/psql -d fictitious"),
             command(f"sudo gideon tables read <<< 'SELECT id FROM {table}'"),
@@ -881,6 +1034,8 @@ class DecisionTests(unittest.TestCase):
             command(f"printf '%s\\n' {table} | sh -c 'docker cp fictitious-container:/fictitious ./'"),
             *nested_refused,
         ], allowed=[
+            command("echo fictitious; bash -c \"gideon tables r\\ead # don't\""),
+            command(r"gideon tables r\ead fictitious # don't"),
             command(f"grep -n '{table}' migrations"),
             command(f"python3 -m pytest -k {table} tests/test_keptturns.py"),
             command(f"psql -d fictitious -f migrations/0045_{table}.sql"),
@@ -888,6 +1043,8 @@ class DecisionTests(unittest.TestCase):
             command(f"docker logs fictitious-postgres-1 | grep '{table}'"),
             command("sudo python3 -m gideon retention sweep"),
             *nested_allowed,
+            command("gideon $'tables' read fictitious"),
+            command('''echo fictitious; bash -c "gideon $'tables' read"'''),
             read(f"migrations/0045_{table}.sql"),
             call("Write", {"file_path": f"{table}.sql", "content": f"psql -c 'SELECT id FROM {table}'"}),
         ])
@@ -960,6 +1117,7 @@ class DecisionTests(unittest.TestCase):
             )
         ]
         self.check_rule("container", refused=[
+            command(rf"docker e\xec {pg} true # don't"),
             command(f"docker exec {pg} true"),
             command(f"docker cp {frontend}:/fictitious ./"),
             *(command(f"docker {verb} {pg}") for verb in ("attach", "export", "commit")),
@@ -1094,6 +1252,7 @@ class DecisionTests(unittest.TestCase):
             command(f"docker export -o{backupset.FRONTEND_UPLOADS}/fictitious.tar {pg}"),
             command(f"{production} export {POSTGRES} -o{backupset.FRONTEND_UPLOADS}/fictitious.tar"),
         ], allowed=[
+            command(rf"docker e\xec {ci_pg} true # don't"),
             command(f"docker exec {ci_pg} true"),
             command(f"docker container exec {ci_pg} true"),
             command(f"docker container attach {ci_pg}"),
@@ -1294,6 +1453,7 @@ class DecisionTests(unittest.TestCase):
         ci_network = f"{ci.CI_PROJECT}_{compose.NETWORK_NAME}"
         database = keptturns.FRONTEND_DATABASE
         self.check_rule("database-client", refused=[
+            command(rf"p\sql -d {database} # don't"),
             command(f"psql -d {database}"),
             command(f"psql -d{database}"),
             command(f"psql --dbname={database}"),
@@ -1338,6 +1498,7 @@ class DecisionTests(unittest.TestCase):
             command(f"pg_dump -wd{database}"),
             command(f"pg_dump -wh{production_pg}"),
         ], allowed=[
+            command(r"p\sql -d fictitious # don't"),
             command(f"docker exec {ci_pg} psql -h {POSTGRES} -d {database}"),
             command(f"docker compose exec {POSTGRES} psql -d {database}", ci.CI_ROOT),
             command(f"docker exec fictitious-postgres-1 psql -d {database}"),
@@ -1465,8 +1626,8 @@ class DecisionTests(unittest.TestCase):
             command("ag fictitious docs", _RENDERED_DIR),
             command("ack fictitious docs", _RENDERED_DIR),
             command("find docs '(fictitious' -name fictitious", _RENDERED_DIR),
-            command("'\nrg fictitious compose.yaml # note", _RENDERED_DIR),
-            command("cat <<< 'it; rg fictitious compose.yaml # note", _RENDERED_DIR),
+            command("':'\nrg fictitious compose.yaml # note", _RENDERED_DIR),
+            command("cat <<< 'it'; rg fictitious compose.yaml # note", _RENDERED_DIR),
             command("cat <<EOF\nit's prose\nEOF\necho 'a #1'; rg fictitious compose.yaml # note", _RENDERED_DIR),
         ])
 
@@ -1705,11 +1866,13 @@ class DecisionTests(unittest.TestCase):
 
     def test_nested_harness(self) -> None:
         self.check_rule("harness", refused=[
+            command(f"{escaped(sessionhook.CLAUDE_HARNESS)} --bare # don't"),
             command("claude --bare -p 'fictitious'"),
             command("env CLAUDE_CODE_SIMPLE=1 claude -p fictitious"),
             command("CLAUDE_CODE_SIMPLE=1=x claude -p fictitious"),
             command("export CLAUDE_CODE_SIMPLE=1; claude -p fictitious"),
         ], allowed=[
+            command(f"{escaped('fictitious')} --bare # don't"),
             command("claude -p 'fictitious'"),
             command("CLAUDE_CODE_SAFE_MODE=1 claude -p fictitious"),
             command("CLAUDE_CODE_SAFE_MODE=1=x claude -p fictitious"),
@@ -1739,12 +1902,57 @@ class DecisionTests(unittest.TestCase):
         steps = [f"cd fictitious-{index}" for index in range(sessionhook._CONTAINER_DIRECTORY_LIMIT.bit_length())]
         # Eight relative cds hold 256 directories with /, and an absolute one adds the 257th.
         bound = "; ".join(f"cd fictitious-{index}" for index in range(8))
+
+        def nested(text: str, depth: int) -> dict[str, object]:
+            for _ in range(depth):
+                text = f"sh -c {shlex.quote(text)}"
+            return command(text, f"{_RENDERED_DIR}/{FRONTEND}")
+
+        substitution = f'''echo "it's $(stat {escaped(frontend_secret())})"'''
+        depth = sessionhook._INNER_DEPTH
+        self.check_rule("rendered-secret", refused=[
+            nested(substitution, depth - 1),
+        ], allowed=[
+            nested(f'''echo "it's $(stat {escaped('manifest.yaml')})"''', depth - 1),
+        ])
         self.check_rule("unreadable", refused=[
+            command("ls\necho 'x"),
+            command('ls\necho "x'),
+            command("ls\necho $(echo x"),
+            command("ls\necho `echo x"),
+            command("ls\necho ${x"),
+            command("'\nrg fictitious compose.yaml # note", _RENDERED_DIR),
+            command("cat <<< 'it; rg fictitious compose.yaml # note", _RENDERED_DIR),
+            command("cat <<EOF\nit's prose"),
+            command("echo $(case a in a) echo q;; esac)"),
+            nested(substitution, depth),
+            command(r"echo $'\cA'"),
+            command(r"echo $'\x{65}'"),
+            command(r"echo $'\xc3\xa9'"),
+            command(r"echo $'\351'"),
+            command(r"echo $'\u00e9'"),
+            command(r"echo $'\U0001F600'"),
+            command(r"echo $'a\0\cA'"),
             command(f"docker exec {worker} sh -c '{'; '.join(steps)}; true'"),
             command(f"docker exec {worker} sh -c '{bound}; cd /fictitious; true'"),
         ], allowed=[
+            command("ls\necho 'x'"),
+            command('ls\necho "x"'),
+            command("ls\necho $(echo x)"),
+            command("ls\necho `echo x`"),
+            command("ls\necho ${x}"),
+            command("cat <<EOF\nit's prose\nEOF"),
+            command("(cat <<'EOF')\nit's prose\nEOF"),
+            command(r"grep -F 'C:\Program Files\' README.md"),
+            command("case a in a) echo q;; esac"),
+            nested('''echo "it's prose"''', depth),
             command(f"docker exec {worker} sh -c '{'; '.join(steps[:-1])}; true'"),
             command(f"docker exec {worker} sh -c '{bound}; true'"),
+            command(r"echo $'\x41'"),
+            command(r"echo $'\101'"),
+            command(r"echo $'\u0041'"),
+            command(r"echo $'\U00000041'"),
+            command(r"echo $'a\0\x41'"),
         ])
 
         def broken_resolver(_path: str) -> str:
@@ -1757,6 +1965,175 @@ class DecisionTests(unittest.TestCase):
         self.assertIsNone(sessionhook.decide({"tool_name": "Read", "cwd": CWD, "tool_input": {}}, resolve=resolve))
         self.assertIsNone(sessionhook.decide(call("Grep", {"path": "docs", "pattern": "fictitious"}), resolve=resolve))
         self.assertIsNone(sessionhook.decide(command(f"stat fictitious-{{{allowed_choices}}}"), resolve=resolve))
+
+
+class AgreementTests(unittest.TestCase):
+    shell_word = "fictitious-mark"
+
+    class Shape(NamedTuple):
+        text: str
+        runs: bool
+        holds: bool
+        rule: str | None
+        # Why the form holds a command bash does not run: a shape the reading leaves as command text.
+        by_design: str = ""
+        open_quote: bool = False
+
+    def holds_mark(self, form: str, carries: bool, depth: int = 0) -> bool:
+        for words in sessionhook._segments(form):
+            if words[0] == self.shell_word:
+                return True
+            if not carries or depth >= sessionhook._INNER_DEPTH or len(words) != 1:
+                continue
+            if words[0].startswith(("$(", "`")) and self.holds_mark(*sessionhook._bash_form(words[0]), depth + 1):
+                return True
+        return False
+
+    def test_commands_agree_with_bash(self) -> None:
+        directory = f"{_RENDERED_DIR}/{FRONTEND}"
+        stat = f"stat {escaped(frontend_secret())}"
+        printf = r'''printf '%s %s\n' $(date +%F) "it's $(@)"'''
+        secret = "rendered-secret"
+        rows = [
+            # A comment ends at the newline even when its last character is a backslash.
+            self.Shape("# don't; @", False, False, None),
+            self.Shape("# don't\\\n@", True, True, secret),
+            *(self.Shape(f"{prefix}# don't\n@", True, True, secret) for prefix in (
+                "echo ", "echo\t", "echo\n", ":;", ":&", ":&&", "false||", ":|", ":|&",
+                "(true)", "echo \\\n",
+            )),
+            self.Shape("(# don't\n@)", True, True, secret),
+            self.Shape("echo $(# don't\n@)", True, True, secret),
+            self.Shape("echo `# don't\n@`", True, True, secret),
+            *(self.Shape(f"{prefix}; @ # don't", True, True, secret) for prefix in (
+                "echo word#tail", r"echo \#", r"echo a\ #b", "echo '#'", 'echo "#"',
+                "echo $'#'", 'echo $"#"', "echo $(true)#tail", "echo $#", "echo ''#tail", "echo ${word:- # }",
+                "echo $((2#1))", "echo $[2#1]", "a[2#1]=5", "(( 2#1 ))",
+                "echo '<<EOF'", 'echo "<<EOF"', "echo ${word:-<<EOF}",
+                "cat <<<EOF",
+            )),
+            self.Shape("cat <(# don't\n:; @)", True, True, secret),
+            self.Shape("echo >(# don't\n:; @)", True, True, secret),
+            self.Shape("echo $(echo x # don't\n@)", True, True, secret),
+            self.Shape('''echo "it's `@`"''', True, True, secret),
+            self.Shape('''echo "it's ${x:-$(@)}"''', True, True, secret),
+            self.Shape("echo \"it's $(@)\"", True, True, secret),
+            self.Shape(printf, True, True, secret),
+
+            # Quote removal makes the delimiter. Quoting even one letter stops expansion.
+            *(self.Shape(f"cat <<{delimiter}\nit's prose\nEOF\n@", True, True, secret)
+              for delimiter in ("EOF", "'EOF'", '"EOF"', "E'O'F", 'E"O"F', r"\EOF", r"E\OF")),
+            # The first judgment sees visible words even when a quoted body never expands.
+            *(self.Shape(f"cat <<{delimiter}\n$(@)\nEOF", False, False, secret)
+              for delimiter in ("'EOF'", '"EOF"', "E'O'F", 'E"O"F', r"\EOF", r"E\OF")),
+            self.Shape("cat <<'EOF'\nit's $(@)\nEOF", False, False, None),
+            self.Shape("cat <<''\n@\n\n", False, False, secret),
+            self.Shape("cat <<-true\n\ttrue\n@ # don't\ntrue", True, True, secret),
+            self.Shape("cat <<-true\n true\n@\ntrue", False, False, secret),
+            self.Shape("cat <<true\n\ttrue\n@\ntrue", False, False, secret),
+            self.Shape("cat <<true\nit's text\\\ntrue\n@\ntrue", False, False, None),
+            self.Shape("cat <<true\nit's text\\\\\ntrue\n@ # note\ntrue", True, True, secret),
+            self.Shape("cat <<true\nit's text\\\\\\\ntrue\n@\ntrue", False, False, None),
+            self.Shape("cat <<'true'\nit's text\\\ntrue\n@ # note\ntrue", True, True, secret),
+
+            self.Shape("cat <<EOF\nit's $(@)\nEOF", True, True, secret),
+            self.Shape("cat <<EOF\nit's \\$(@)\nEOF", False, False, None),
+            self.Shape("cat <<EOF\nit's \\\\$(@)\nEOF", True, True, secret),
+            self.Shape("cat <<EOF\nit's \\\\\\$(@)\nEOF", False, False, None),
+            self.Shape("cat <<EOF\nit's $((1+$(@)0))\nEOF", True, True, secret),
+            self.Shape("cat <<EOF\nit's `@`\nEOF", True, True, secret),
+            self.Shape("cat <<EOF\nit's ${x:-$(@)}\nEOF", True, True, secret),
+            self.Shape("cat <<EOF\n# it's $(@)\nEOF", True, True, secret),
+            self.Shape("cat <<A <<B\nit's $(@)\nA\ntext\nB", True, True, secret),
+            self.Shape("cat <<A <<B\ntext\nA\nit's $(@)\nB", True, True, secret),
+            self.Shape("cat <<A <<'B'\ntext\nA\n$(@)\nB", False, False, secret),
+            self.Shape("echo $(cat <<EOF\nit's $(@)\nEOF\n)", True, True, secret),
+            self.Shape("echo $(cat <<EOF\nit's prose\nEOF\n@)", True, True, secret),
+
+            # Unsure bodies stay visible so a command line cannot disappear.
+            # A backslash-newline inside the delimiter is removed before the word is read.
+            self.Shape("cat << E\\\nOF\nit's prose\nEOF\n@", True, True, secret),
+            # An operator inside a group or substitution closed on its line takes the next lines.
+            self.Shape("(cat <<'EOF')\nit's prose\nEOF\n@", True, True, secret),
+            self.Shape("(cat <<EOF)\nit's $(@)\nEOF", True, True, secret),
+            self.Shape("echo $(cat <<EOF)\nit's prose\nEOF\n@", True, True, secret),
+            self.Shape("(cd . && cat <<EOF)\nit's $(@)\nEOF", True, True, secret),
+            self.Shape("printf '%s\\n' \"$(cat <<'EOF')\"\nit's prose\nEOF\n@", True, True, secret),
+            # A backslash ending a quoted inner text is literal, and the text is read on past it.
+            self.Shape("echo 'a b\\'; @ # don't", True, True, secret),
+            self.Shape("cat <<EOF\n@ # don't", False, True, secret, "missing end line"),
+            *(self.Shape(f"cat <<{word}\n@ # don't\n{end}", False, True, secret, "unread delimiter")
+              for word, end in (("$'EOF'", "EOF"), ('$"EOF"', "EOF"), ("$EOF", "$EOF"), ("$(true)", "$(true)"),
+                                ("`true`", "`true`"), ("'(EOF)'", "(EOF)"))),
+            self.Shape("cat <<$A <<B\ntext\n$A\n@ # don't\nB", False, True, secret, "unread queue"),
+            self.Shape("cat <<A <<$B\n@ # don't\nA\ntext\n$B", False, True, secret, "unread queue"),
+            self.Shape("cat <<A <<B\n@ # don't\nA\ntext", False, True, secret, "missing end line"),
+
+            *(self.Shape(f"{shape}\n@ # don't\ntrue", True, True, secret) for shape in (
+                "echo $((1<<true))", "(( 1 << true ))", "echo $[1<<true]", "a[1<<true]=5", "echo ${x:- # }",
+            )),
+            self.Shape("echo $((cat <<EOF\n@\nEOF\n) ) # don't", False, True, secret, "arithmetic group"),
+            self.Shape("echo 'x\n@", False, False, "unreadable", open_quote=True),
+            self.Shape("@\necho 'x", True, True, secret, open_quote=True),
+        ]
+        for row in rows:
+            with self.subTest(row=row):
+                self.assertEqual(row.text.count("@"), 1)
+                self.assertFalse(row.runs and not row.holds)
+                self.assertEqual(row.runs != row.holds, bool(row.by_design))
+                with tempfile.TemporaryDirectory() as cwd:
+                    result = subprocess.run(
+                        ["bash", "-c", row.text.replace("@", "echo marked >&2")],
+                        cwd=cwd, env={"LC_ALL": "C"}, stdin=subprocess.DEVNULL,
+                        capture_output=True, timeout=5, check=False,
+                    )
+                self.assertEqual(result.returncode, 2 if row.open_quote else 0, result.stderr)
+                self.assertEqual(b"marked" in result.stderr.splitlines(), row.runs)
+                text = row.text.replace("@", self.shell_word)
+                if row.open_quote:
+                    with self.assertRaises(sessionhook._OpenQuote) as raised:
+                        sessionhook._bash_form(text)
+                    form, carries = raised.exception.form, raised.exception.carries_substitution
+                else:
+                    form, carries = sessionhook._bash_form(text)
+                self.assertEqual(self.holds_mark(form, carries), row.holds)
+                if row.text == printf:
+                    segments = list(sessionhook._segments(form))
+                    index = next(i for i, words in enumerate(segments) if words[0] == "printf")
+                    self.assertGreater(index, 0)
+                    self.assertEqual(segments.pop(index - 1), [f"$({self.shell_word})"])
+                    self.assertEqual(segments, list(sessionhook._segments(text)))
+                call_text = row.text.replace("@", stat)
+                # A refusal meant to exercise the third reading must reach it.
+                if row.holds:
+                    for quotes in (False, True):
+                        earlier = sessionhook._command_rule(call_text, directory, resolve, read_quotes=quotes)
+                        self.assertIsNone(earlier)
+                refusal = sessionhook.judge(command(call_text, directory), resolve=resolve)
+                self.assertEqual(refusal.rule if refusal else None, row.rule)
+
+
+class DollarQuoteTests(unittest.TestCase):
+    def test_decoded_words_agree_with_bash(self) -> None:
+        forms = (
+            r"$'\a'", r"$'\b'", r"$'\e'", r"$'\E'", r"$'\f'", r"$'\n'", r"$'\r'", r"$'\t'", r"$'\v'",
+            r"$'\\'", r"$'\''", r"$'\"'", r"$'\?'",
+            r"$'\7'", r"$'\41'", r"$'\101'", r"$'\501'", r"$'\x7'", r"$'\x41'",
+            r"$'\u7'", r"$'\u41'", r"$'\u041'", r"$'\u0041'",
+            r"$'\U7'", r"$'\U41'", r"$'\U041'", r"$'\U0041'",
+            r"$'\U00041'", r"$'\U000041'", r"$'\U0000041'", r"$'\U00000041'",
+            r"$'\0'", r"$'left\0dropped'right", r"""$'a'$"b"c""",
+            r"$'\('", r"$'\8'", r"$'\x'", r"$'\u'", r"$'\U'", r"$'ab\c'", "$'a\\\nb'",
+        )
+        for locale in ("C", "C.UTF-8"):
+            for form in forms:
+                with self.subTest(locale=locale, form=form):
+                    result = subprocess.run(
+                        ["bash", "-c", rf"printf '%s\0' {form}"], env={"LC_ALL": locale},
+                        stdin=subprocess.DEVNULL, capture_output=True, timeout=5, check=True,
+                    )
+                    (word,) = shlex.split(sessionhook._dollar_quotes(form), posix=True)
+                    self.assertEqual(word.encode() + b"\0", result.stdout)
 
 
 class ListedServerTests(unittest.TestCase):
@@ -1773,6 +2150,18 @@ class ListedServerTests(unittest.TestCase):
         self.check_call("mcp__fictitious__lookup", {"path": sessionhook.DRILL_ROOT}, "data-path")
         self.check_call("ReadMcpResourceTool", {"server": "fictitious", "path": sessionhook.DRILL_ROOT}, "data-path")
 
+    def test_release_servers_pass_and_still_meet_the_path_rules(self) -> None:
+        for server in sorted(sessionhook.MCP_SERVERS):
+            self.check_call(f"mcp__{server}__lookup", {}, None)
+            self.check_call("ReadMcpResourceTool", {"server": server}, None)
+            self.check_call(f"mcp__{server}__lookup", {"path": sessionhook.DRILL_ROOT}, "data-path")
+            self.check_call("ReadMcpResourceTool", {"server": server, "path": sessionhook.DRILL_ROOT}, "data-path")
+            self.check_call(f"mcp__{server}__lookup", {"command": "pwd"}, None)
+            self.check_call(f"mcp__{server}__lookup", {"command": "pwd", "path": sessionhook.DRILL_ROOT}, "data-path")
+            self.check_call(f"mcp__{server}__lookup", {"command": f"stat {sessionhook.DRILL_ROOT}"}, "data-path")
+        self.check_call("mcp__fictitious__lookup", {}, "mcp-server")
+        self.check_call("ReadMcpResourceTool", {}, "mcp-server")
+
     def check_call(self, tool: str, inputs: dict[str, object], expected: str | None) -> None:
         payload = call(tool, inputs)
         event = {"tool": tool, "input": inputs, "sessionID": SESSION_ID, "directory": CWD}
@@ -1787,7 +2176,7 @@ class ListedServerTests(unittest.TestCase):
 
 class OwnerTests(unittest.TestCase):
     def test_release_mcp_list_starts_empty(self) -> None:
-        self.assertEqual(sessionhook.MCP_SERVERS, frozenset())
+        self.assertEqual(sessionhook.MCP_SERVERS, frozenset({"claude-artifacts", "context7", "exa"}))
 
     def test_proof_server_stays_unlisted(self) -> None:
         self.assertNotIn(session._PROOF_SERVER, sessionhook.MCP_SERVERS)
@@ -2026,10 +2415,15 @@ def rule_text_findings(source: str) -> list[str]:
     return findings
 
 
+def cotenant_groups() -> dict[int, str]:
+    return {gid: f"fictitious-{gid}" for gid in (5101, 5102, 5103, 5104, 5201, 5202, 5203)}
+
+
 class EntrypointTests(unittest.TestCase):
     def test_sibling_program_wrapper_forms_pass_for_each_fenced_caller(self) -> None:
         spec, = (spec for spec in devwrappers.WRAPPERS if spec.grammar == "ci-program")
         fence = partial(sessionhook.fenced_caller, owner=lambda: 4242,
+                        process_groups=set, database_groups=lambda _uid: set(), group_name=lambda gid: "fictitious-group",
                         caller_name=lambda uid: {4343: sessionhook.SESSIONS_ACCOUNT}[uid])
         with tempfile.TemporaryDirectory() as directory:
             journal = Path(directory) / "missing-log"
@@ -2297,25 +2691,124 @@ class EntrypointTests(unittest.TestCase):
         def unexpected_name(uid: int) -> str:
             self.fail(f"the owner comparison must precede the name lookup for {uid}")
 
-        self.assertTrue(sessionhook.fenced_caller(0, owner=unexpected_owner, caller_name=unexpected_name))
-        self.assertTrue(sessionhook.fenced_caller(4242, owner=lambda: 4242, caller_name=unexpected_name))
-        self.assertTrue(sessionhook.fenced_caller(4343, owner=lambda: 4242, caller_name=names))
-        self.assertFalse(sessionhook.fenced_caller(4444, owner=lambda: 4242, caller_name=names))
+        process = Mock(return_value={5101})
+        database = Mock(return_value={5102})
+        name = Mock(return_value="fictitious-group")
+        fence = partial(sessionhook.fenced_caller, process_groups=process,
+                        database_groups=database, group_name=name)
+        self.assertTrue(fence(0, owner=unexpected_owner, caller_name=unexpected_name))
+        self.assertTrue(fence(4242, owner=lambda: 4242, caller_name=unexpected_name))
+        self.assertTrue(fence(4343, owner=lambda: 4242, caller_name=names))
+        process.assert_not_called()
+        database.assert_not_called()
+        name.assert_not_called()
+        self.assertFalse(fence(4444, owner=lambda: 4242, caller_name=names))
         # An absent sessions account leaves a co-tenant's own record readable, and it passes.
-        self.assertFalse(sessionhook.fenced_caller(4444, owner=lambda: 4242, caller_name=lambda _uid: "fictitious-cotenant"))
-        self.assertTrue(sessionhook.fenced_caller(4444, owner=lambda: 4242, caller_name=missing_record))
-        self.assertTrue(sessionhook.fenced_caller(4444, owner=lambda: 4242, caller_name=failed_lookup))
-        self.assertTrue(sessionhook.fenced_caller(4343, owner=unreadable, caller_name=unexpected_name))
+        self.assertFalse(fence(4444, owner=lambda: 4242, caller_name=lambda _uid: "fictitious-cotenant"))
+        self.assertTrue(fence(4444, owner=lambda: 4242, caller_name=missing_record))
+        self.assertTrue(fence(4444, owner=lambda: 4242, caller_name=failed_lookup))
+        self.assertTrue(fence(4343, owner=unreadable, caller_name=unexpected_name))
+
+    def test_fenced_groups_are_exactly_the_four_group_names(self) -> None:
+        self.assertEqual(sessionhook.FENCED_GROUPS, {"sudo", "docker", "lxd", "libvirt"})
+        self.assertNotIn(sessionhook.SESSIONS_ACCOUNT, sessionhook.FENCED_GROUPS)
+        for key, value in vars(sessionhook).items():
+            if key.endswith("_ACCOUNT"):
+                self.assertNotIn(value, sessionhook.FENCED_GROUPS, key)
+
+    def cotenant(self, names: dict[int, str]) -> None:
+        """Give the hook fictitious kernel and database records for one co-tenant."""
+        record = SimpleNamespace(pw_name="fictitious-cotenant", pw_gid=5201)
+        kernel = self.enterContext(patch.object(sessionhook, "os", wraps=sessionhook.os))
+        kernel.getuid.return_value = 4444
+        kernel.stat.return_value = SimpleNamespace(st_uid=4242)
+        kernel.getgid.return_value = 5101
+        kernel.getegid.return_value = 5102
+        kernel.getgroups.return_value = [5103, 5104]
+        memberships = {(record.pw_name, record.pw_gid): [5202, 5203]}
+        kernel.getgrouplist.side_effect = lambda name, primary: memberships[name, primary]
+        self.enterContext(patch.object(sessionhook.pwd, "getpwuid", side_effect={4444: record}.__getitem__))
+        self.enterContext(patch.object(sessionhook.grp, "getgrgid",
+                                       side_effect=lambda gid: SimpleNamespace(gr_name=names[gid])))
+
+    def test_default_readers_include_every_held_group(self) -> None:
+        self.cotenant({5203: "fictitious-group"})
+        self.assertEqual(sessionhook._process_groups(), {5101, 5102, 5103, 5104})
+        self.assertEqual(sessionhook._database_groups(4444), {5201, 5202, 5203})
+        self.assertEqual(sessionhook._group_name(5203), "fictitious-group")
+
+    def test_each_group_fences_by_either_source_alone(self) -> None:
+        names = cotenant_groups()
+        self.cotenant(names)
+        self.assertFalse(sessionhook.fenced_caller(4444))
+        for group in sessionhook.FENCED_GROUPS:
+            for gid in names:
+                with self.subTest(group=group, gid=gid), patch.dict(names, {gid: group}):
+                    self.assertTrue(sessionhook.fenced_caller(4444))
+
+    def test_missing_group_does_not_fence_other_groups_holders(self) -> None:
+        for absent in sessionhook.FENCED_GROUPS:
+            names = dict(enumerate(sorted(sessionhook.FENCED_GROUPS - {absent}), start=5301))
+            names[5401] = "fictitious-other"
+            # A lookup of the absent group by name fails, so a hook reading the four
+            # groups' records instead of the held ids' names would fence this caller.
+            records = {name: SimpleNamespace(gr_gid=gid) for gid, name in names.items()}
+            with (
+                self.subTest(absent=absent),
+                patch.object(sessionhook.grp, "getgrnam", side_effect=records.__getitem__),
+            ):
+                self.assertFalse(sessionhook.fenced_caller(
+                    4444, owner=lambda: 4242, caller_name=lambda uid: "fictitious-cotenant",
+                    process_groups=lambda: {5401}, database_groups=lambda uid: {5401},
+                    group_name=names.__getitem__,
+                ))
+
+    def test_unreadable_groups_fence_the_caller(self) -> None:
+        for reader in ("process", "database", "name"):
+            with self.subTest(reader=reader):
+                process = Mock(return_value={5101})
+                database = Mock(return_value={5201})
+                name = Mock(return_value="fictitious-group")
+                failed = {"process": process, "database": database, "name": name}[reader]
+                failed.side_effect = KeyError(5101) if reader == "name" else OSError()
+                self.assertTrue(sessionhook.fenced_caller(
+                    4444, owner=lambda: 4242, caller_name=lambda uid: "fictitious-cotenant",
+                    process_groups=process, database_groups=database, group_name=name,
+                ))
+                failed.assert_called_once()
 
     def test_another_account_passes_a_fenced_call_silently(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
+        self.cotenant(cotenant_groups())
+        with tempfile.TemporaryDirectory() as directory, patch.object(sessionhook, "_journal") as journal_line:
             journal = Path(directory) / "missing-log"
             payload = command(f"stat {backupset.FRONTEND_UPLOADS}/fictitious-private")
             lookup = call("mcp__fictitious__lookup", {})
             resource = call("ReadMcpResourceTool", {"server": "fictitious", "uri": "fictitious://example"})
             for stdin in (json.dumps(payload), json.dumps(lookup), json.dumps(resource), "not json"):
                 with self.subTest(stdin=stdin):
-                    self.assertEqual(run_hook(stdin, journal, seat=False), (0, "", ""))
+                    self.assertEqual(run_hook(stdin, journal, seat=sessionhook.fenced_caller), (0, "", ""))
+                    journal_line.assert_not_called()
+
+    def test_database_group_holder_meets_each_rule_and_passes_a_public_call(self) -> None:
+        names = cotenant_groups()
+        names[5203] = min(sessionhook.FENCED_GROUPS)
+        self.cotenant(names)
+        postgres = compose.container_name(POSTGRES, project=sessionhook.PRODUCTION_PROJECT)
+        with tempfile.TemporaryDirectory() as directory:
+            run = partial(run_hook, journal=Path(directory) / "missing-log", seat=sessionhook.fenced_caller)
+            for rule, stdin in (
+                ("unreadable", "not json"),
+                ("data-path", json.dumps(read(f"{sessionhook.DRILL_ROOT}/fictitious-private"))),
+                ("container", json.dumps(command(f"docker exec {postgres} true"))),
+                ("own-files", json.dumps(command(f"stat {sessionhook.HOOK_PROGRAM}"))),
+                ("harness", json.dumps(command("claude --bare"))),
+            ):
+                with self.subTest(rule=rule):
+                    status, stdout, stderr = run(stdin)
+                    self.assertEqual(status, 2, stderr)
+                    self.assertEqual(stdout, "")
+                    self.assertIn(f"({rule})", stderr)
+            self.assertEqual(run(json.dumps(read("fictitious-public"))), (0, "", ""))
 
     def test_copied_program_runs_by_path(self) -> None:
         path = review.COMMAND_PATH
@@ -2340,7 +2833,7 @@ class EntrypointTests(unittest.TestCase):
             program.chmod(0o755)
             # A second copy lists one fictitious server, so the pass arm is held on the file too.
             prefix = "MCP_SERVERS: Final[frozenset[str]] = "
-            declaration = prefix + "frozenset()"
+            declaration = prefix + 'frozenset({"claude-artifacts", "context7", "exa"})'
             self.assertEqual(source.splitlines().count(declaration), 1)
             listed.write_text(source.replace(declaration, prefix + "frozenset({'fictitious'})"), encoding="utf-8")
             listed.chmod(0o755)
@@ -2349,6 +2842,7 @@ class EntrypointTests(unittest.TestCase):
                 (program, read(str(root / "fictitious-public"), str(root)), None, ""),
                 (program, command(f"gideon {path}", str(root)), "review", path),
                 (program, lookup, "mcp-server", "fictitious"),
+                (program, call("mcp__context7__resolve-library-id", {}, str(root)), None, ""),
                 (listed, lookup, None, ""),
                 (listed, call("mcp__another__lookup", {}, str(root)), "mcp-server", "another"),
             ):
@@ -2370,6 +2864,7 @@ class EntrypointTests(unittest.TestCase):
             # All three callers differ from root and the temporary install home's owner.
             sessions_uid = root.stat().st_uid + 1
             runner = """
+import grp
 import os
 import pwd
 import runpy
@@ -2377,26 +2872,42 @@ import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 
-program, account, sessions_uid, caller = sys.argv[1:]
+program, account, sessions_uid, caller, source, group = sys.argv[1:]
 def lookup(uid):
     if uid == int(sessions_uid):
-        return SimpleNamespace(pw_name=account)
+        return SimpleNamespace(pw_name=account, pw_gid=5101)
     if uid == int(sessions_uid) + 1:
-        return SimpleNamespace(pw_name="fictitious-cotenant")
+        return SimpleNamespace(pw_name="fictitious-cotenant", pw_gid=5101)
     raise KeyError(uid)
 
-with patch.object(os, "getuid", return_value=int(caller)), patch.object(pwd, "getpwuid", side_effect=lookup):
+def group_record(gid):
+    return SimpleNamespace(gr_name={5101: "fictitious-group", 5102: group}[gid])
+
+with (
+    patch.object(os, "getuid", return_value=int(caller)),
+    patch.object(pwd, "getpwuid", side_effect=lookup),
+    patch.object(os, "getgid", return_value=5101),
+    patch.object(os, "getegid", return_value=5101),
+    patch.object(os, "getgroups", return_value={"process": [5102], "unreadable": [5103]}.get(source, [])),
+    patch.object(os, "getgrouplist", return_value=[5102] if source == "database" else []),
+    patch.object(grp, "getgrgid", side_effect=group_record),
+):
     runpy.run_path(program, run_name="__main__")
 """
+            # The third caller's record cannot be read, so it is fenced.
             for payload, rule in (
                 (command(f"stat {backupset.FRONTEND_UPLOADS}/fictitious-private", str(root)), "data-path"),
                 (lookup, "mcp-server"),
             ):
-                # The third caller's record cannot be read, so it is fenced.
-                for caller, expected_status in ((sessions_uid, 2), (sessions_uid + 1, 0), (sessions_uid + 2, 2)):
-                    with self.subTest(caller=caller, rule=rule):
+                for caller, source_name, expected_status in (
+                    (sessions_uid, "none", 2), (sessions_uid + 1, "none", 0), (sessions_uid + 2, "none", 2),
+                    (sessions_uid + 1, "process", 2), (sessions_uid + 1, "database", 2),
+                    (sessions_uid + 1, "unreadable", 2),
+                ):
+                    with self.subTest(caller=caller, source=source_name, rule=rule):
                         result = subprocess.run(
-                            [sys.executable, "-I", "-c", runner, str(program), account, str(sessions_uid), str(caller)],
+                            [sys.executable, "-I", "-c", runner, str(program), account, str(sessions_uid),
+                             str(caller), source_name, min(sessionhook.FENCED_GROUPS)],
                             input=json.dumps(payload), cwd=root, capture_output=True, text=True, check=False,
                         )
                         self.assertEqual(result.returncode, expected_status, result.stderr)

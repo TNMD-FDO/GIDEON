@@ -70,7 +70,7 @@ def anchor_rows() -> dict[str, dict[str, Any]]:
 
 
 def figure() -> buildreport.CourtAgreement:
-    value = test_agreement_host.figure()
+    value = {**test_agreement_host.figure(), "map_picked": 0}
     return buildreport.CourtAgreement(**{field.name: value[field.name] for field in fields(buildreport.CourtAgreement)})  # type: ignore[arg-type]
 
 
@@ -278,6 +278,8 @@ class Parser(unittest.TestCase):
             for key in path:
                 target = target[key]
             for key in target:
+                if path == ("courts", "court1", "agreement") and key == "map_picked":
+                    continue
                 with self.subTest(path=path, missing=key):
                     replacement = {name: value for name, value in target.items() if name != key}
                     value = changed(self.payload, path, replacement) if path else replacement
@@ -373,6 +375,7 @@ class Parser(unittest.TestCase):
             (("courts", "court1", "agreement", "seconds"), float("nan")),
             (("courts", "court1", "agreement", "agreed"), 10),
             (("courts", "court1", "agreement", "gideon_only"), 0),
+            (("courts", "court1", "agreement", "map_picked"), 1),
             (("courts", "court1", "agreement", "map_only_seen"), 0),
             (("courts", "court1", "agreement", "map_outside"), 100),
             (("courts", "court1", "anchors", "anchored"), 10),
@@ -567,6 +570,9 @@ class Gather(unittest.TestCase):
         self.assertEqual(buildreport.BuildReport.from_json(observed.to_json()), observed)
 
     def test_gathered_payload_round_trips_with_agreement_present_and_absent(self) -> None:
+        self.host.files[self.host.figure_path] = json.dumps({
+            **test_agreement_host.figure(), "schema": 2, "map_picked": 1, "map_only_seen": 0,
+        })
         for present in (True, False):
             with self.subTest(present=present):
                 if not present:
@@ -576,6 +582,7 @@ class Gather(unittest.TestCase):
                 self.assertEqual(buildreport.BuildReport.from_json(json.loads(encoded)), observed)
                 payload = json.loads(encoded)
                 if present:
+                    self.assertEqual(payload["courts"]["court1"]["agreement"]["map_picked"], 1)
                     self.assertNotIn("schema", payload["courts"]["court1"]["agreement"])
                     self.assertNotIn("snapshot", payload["courts"]["court1"]["agreement"])
 
@@ -623,6 +630,17 @@ class Record(unittest.TestCase):
         self.assertEqual(sql.count("\\set "), 1)
         self.assertNotIn("UPDATE", sql)
         self.assertNotIn("DELETE", sql)
+
+    def test_picked_report_round_trip_and_legacy_read(self) -> None:
+        entry = self.row.courts["court1"]
+        picked = replace(figure(), map_picked=1, map_only_seen=0)
+        row = replace(self.row, courts={**self.row.courts, "court1": replace(entry, agreement=picked)})
+        host = ReportHost(stdout=json.dumps(row.to_json()))
+        self.assertEqual(buildreport.write_report(host, RENDERED, row), row)
+        self.assertEqual(buildreport.read_report(host, RENDERED, row.gen_id), row)
+        legacy = json.loads(json.dumps(self.row.to_json()))
+        legacy["courts"]["court1"]["agreement"].pop("map_picked")
+        self.assertEqual(buildreport.read_report(ReportHost(stdout=json.dumps(legacy)), RENDERED, row.gen_id), self.row)
 
     def test_writer_and_reader_round_trip_present_and_absent_treatment(self) -> None:
         current = test_index_treatment.treatment_for()

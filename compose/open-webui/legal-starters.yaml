@@ -1,0 +1,23 @@
+# Release text for Legal's new-chat cards. Each starter has two title lines
+# and a question. Keep at most three cards because a fourth falls outside
+# the visible area and the frontend hides the scrollbar.
+# Use only $office_name as a placeholder and $$ for a literal dollar sign.
+# Avoid double-brace variables because the frontend substitutes them at request time.
+# The developer approved this wording. Check that each starter's answer has
+# support level "ok" before shipping and repeat the check after wording changes.
+# The installed release reads only the templates it declares, so a separate
+# file lets older releases render a newer tree during an upgrade.
+# Regenerate the GPU fixtures after editing this file.
+suggestion_prompts:
+  - title: [Search and seizure, when the good-faith exception applies]
+    content: >-
+      Under Supreme Court and Sixth Circuit case law, when does the good-faith
+      exception admit evidence seized under a warrant that is later held invalid?
+  - title: [Ineffective assistance, prejudice from advice about a plea offer]
+    content: >-
+      How do the Supreme Court and the Sixth Circuit decide prejudice when
+      counsel's advice about a plea offer was deficient?
+  - title: [Miranda, when a suspect is in custody]
+    content: >-
+      Under Supreme Court and Sixth Circuit case law, when is a suspect in
+      custody for Miranda purposes?

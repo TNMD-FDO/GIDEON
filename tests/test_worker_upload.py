@@ -6,12 +6,13 @@ import io
 import json
 import logging
 import re
+import sys
 import tempfile
 import unittest
 import zipfile
 from collections import Counter
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import asdict, astuple, replace
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -19,17 +20,21 @@ from typing import Any, BinaryIO
 from unittest.mock import Mock, patch
 
 import openpyxl
-from parse_type_cases import TYPE_CASES, WORKBOOK_TYPE_CASES
+from parse_type_cases import TYPE_CASES, WORKBOOK_TYPE_CASES, zip_bytes
 from test_parse_service import TEST_LIMITS, running_server
+from test_parse_word import WordSentinel, _paragraph, _parts
+from test_worker_citations import found_at
 
+from gideon.casecite.found import FoundCitation
 from gideon.host import cas
 from gideon.host.report import Problem
 from gideon.host.sysio import RealHost
-from gideon.parse import allowlist, layoutwire, limits, pagewire, table
+from gideon.parse import allowlist, docwire, layoutwire, limits, pagewire, table, word
 from gideon.parse.client import ParseFailure
 from gideon.parse.limits import BOUND_REASONS, READER_REFUSAL_REASONS, REASON_CODES
 from gideon.parse.protocol import Usage
 from gideon.worker import (
+    assertions,
     dense,
     documents,
     logs,
@@ -49,6 +54,10 @@ JOB_ID = 17
 MARKER = "FICTITIOUS_UPLOAD_BODY_SENTINEL"
 ORIGINAL = codecs.BOM_UTF8 + f"Cafe\u0301\r\n{MARKER}\fEnd.".encode()
 CANONICAL = f"Caf\u00e9\n{MARKER}\nEnd."
+
+
+def find_nothing(text: str) -> tuple[()]:
+    return ()
 
 
 class FakeRecord(upload.PsycopgContainerRecord):
@@ -283,7 +292,9 @@ class UploadJob(unittest.TestCase):
         assert isinstance(digest, str)
         return digest, upload.document_id(digest)
 
-    def run_job(self, record: FakeRecord, *, original: bytes = ORIGINAL) -> None:
+    def run_job(
+        self, record: FakeRecord, *, original: bytes = ORIGINAL, finder: assertions.Finder | None = find_nothing,
+    ) -> None:
         sha256, doc_id = self.store(original)
         self.original = original
         try:
@@ -291,6 +302,7 @@ class UploadJob(unittest.TestCase):
                 self.root, self.sockets, self.client_directory, doc_id, sha256, JOB_ID, record,
                 parse_call=self.parse_call, counter_loader=self.counter, clock=lambda: NOW,
                 monotonic=self.monotonic, reading=self.reading,
+                finder=finder,
             )
         finally:
             self.assertTrue(record.closed)
@@ -320,6 +332,15 @@ class UploadJob(unittest.TestCase):
                 self.assertEqual(cell["type"], "text")
                 self.assertEqual(text[cell["start"]:cell["end"]], value)
 
+    def assert_chunk_ids(self, record: FakeRecord, spans: tuple[tuple[int, int], ...]) -> None:
+        """These short fixtures each fit one chunk per original section."""
+        actual = [args[0] for sql, args in record.transactions[-1] if sql == documents.CHUNK_SQL]
+        expected = [
+            hashlib.sha256(f"{self.doc_id}\n{pipeline.PIPELINE_VERSION}\n{left}\n{right}".encode()).hexdigest()
+            for left, right in spans
+        ]
+        self.assertEqual(actual, expected)
+
     def test_ready_uses_the_shared_writer_with_one_section_and_no_anchors_or_citations(self) -> None:
         record = FakeRecord()
         self.assertFalse(self.staging.exists())
@@ -334,6 +355,7 @@ class UploadJob(unittest.TestCase):
         )
         self.assertTrue(self.staging.is_dir())
         canonical = hashlib.sha256(CANONICAL.encode()).hexdigest()
+        self.assert_chunk_ids(record, ((0, len(CANONICAL)),))
         self.assertEqual(cas.get(RealHost(), self.sha256, root=self.root), ORIGINAL)
         self.assertEqual(cas.get(RealHost(), canonical, root=self.root), CANONICAL.encode())
         version = pipeline.PIPELINE_VERSION
@@ -346,19 +368,142 @@ class UploadJob(unittest.TestCase):
         self.assertEqual(finished[1], (documents.SECTION_SQL, (
             section_id, self.doc_id, version, 0, "unknown", "none", 0, len(CANONICAL), None, None, None,
         )))
-        self.assertTrue(finished[2:-1])
-        self.assertEqual(reserved, ((upload.RESERVE_SQL, (self.doc_id, JOB_ID, len(finished[2:-1]))),))
+        body = finished[2:-1]
+        for statement, _ in body:
+            self.assertIn(statement, (documents.CHUNK_SQL, assertions.INSERT_SQL, assertions.MARK_CITED_SQL))
+        self.assertEqual(body[0], (assertions.MARK_CITED_SQL, (NOW, self.doc_id)))
+        chunks = [row for statement, row in body if statement == documents.CHUNK_SQL]
+        self.assertTrue(chunks)
+        self.assertEqual(len(body), len(chunks) + 1)
+        self.assertEqual(reserved, ((upload.RESERVE_SQL, (self.doc_id, JOB_ID, len(chunks))),))
         self.assertEqual(finished[-1], (upload.SETTLE_SQL, (self.doc_id, JOB_ID)))
-        self.assertIn(f"reserve=reserved chars={len(CANONICAL)} sections=1 chunks={len(finished[2:-1])}", log)
+        self.assertIn(f"reserve=reserved chars={len(CANONICAL)} sections=1 chunks={len(chunks)}", log)
         self.reading.assert_not_called()
-        for ordinal, (statement, row) in enumerate(finished[2:-1]):
-            self.assertEqual(statement, documents.CHUNK_SQL)
+        for ordinal, row in enumerate(chunks):
             self.assertEqual(row[1:6], (self.doc_id, version, ordinal, section_id, "unknown"))
             start, end = row[6:8]
             assert isinstance(start, int) and isinstance(end, int)
             span = CANONICAL[start:end]
             self.assertEqual(row[8:], (hashlib.sha256(span.encode()).hexdigest(), len(span)))
         self.assertNotIn(MARKER, repr(record.transactions))
+
+    def test_asserted_rows_and_parse_time_follow_anchors_and_precede_chunks_in_the_guarded_finish(self) -> None:
+        self.pdf_wire()
+        record = FakeRecord()
+        record.seconds_result = [(limits.WALL_SECONDS,)]
+        self.run_job(record, finder=lambda text: (found_at(text, "Plum", "reference", "case"),))
+        finished = record.transactions[-1]
+        sql = [statement for statement, _ in finished]
+        self.assertEqual(sql[0], upload.FINISH_READY_SQL)
+        self.assertEqual(sql[-1], upload.SETTLE_SQL)
+        first = sql.index(assertions.INSERT_SQL)
+        self.assertEqual(sql[first - 1], documents.ANCHOR_SQL)
+        self.assertEqual(finished[first + 1], (assertions.MARK_CITED_SQL, (finished[0][1][-1], self.doc_id)))
+        self.assertEqual(sql[first + 2], documents.CHUNK_SQL)
+        self.assertEqual(finished[first][1][:3], (self.doc_id, pipeline.PIPELINE_VERSION, 0))
+
+    def test_an_overruling_in_a_brief_writes_only_the_uploads_assertions(self) -> None:
+        text = f"{MARKER}. We overruled 1 Example 2 in 7 Other 8."
+        self.parse_outputs[allowlist.ACCEPTED_TYPES["text"].reader_key] = text.encode()
+
+        def find(copy: str) -> tuple[FoundCitation, ...]:
+            return (
+                found_at(copy, "1 Example 2", "full", "case", 1, first_page="2", reporter_cite="1 Example 2"),
+                found_at(copy, "7 Other 8", "full", "case", 2, first_page="8", reporter_cite="7 Other 8"),
+            )
+
+        record = FakeRecord()
+        self.run_job(record, finder=find)
+        statements = [item for transaction in record.transactions for item in transaction]
+        self.assertEqual([args[7] for sql, args in statements if sql == assertions.INSERT_SQL],
+                         ["1 Example 2", "7 Other 8"])
+        for sql, _ in statements:
+            self.assertNotRegex(sql, r"(?i)\b(?:citations|citation_signals)\b")
+        self.assertNotIn(MARKER, repr(record.transactions))
+
+    def assert_citations_interrupted(self, finder: assertions.Finder | None) -> None:
+        record = FakeRecord()
+        with self.assertLogs(upload.__name__, level="INFO") as logged:
+            self.run_job(record, finder=finder)
+        self.assert_failed(record, self.doc_id, self.sha256, "interrupted")
+        self.assertNotIn(upload.RESERVE_SQL, [sql for tx in record.transactions for sql, _ in tx])
+        self.assertIn(f"upload job_id={JOB_ID} doc_id={self.doc_id} reason=citations",
+                      [entry.getMessage() for entry in logged.records])
+        self.assertNotIn(MARKER, repr(logged.output))
+
+    def test_a_finder_defect_interrupts_before_reserving_room(self) -> None:
+        def broken(text: str) -> tuple[FoundCitation, ...]:
+            raise RuntimeError(text)
+
+        self.assert_citations_interrupted(broken)
+
+    def test_an_unavailable_adapter_interrupts_before_reserving_room(self) -> None:
+        with patch.dict(sys.modules, {"gideon.casecite.adapter": None}):
+            self.assert_citations_interrupted(None)
+
+    def test_closing_a_container_leaves_even_a_citation_in_a_filename_unparsed(self) -> None:
+        record = ContainerRecord()
+        record.sealed[self.doc_id] = (self.sha256, JOB_ID)
+        _, child = self.store(b"Fictitious member.")
+        record.links[self.doc_id] = {0: (child, None)}
+        record.statuses[child] = "ready"
+        record.manifests[self.doc_id], _ = self.store("18 U.S.C. § 3553(a).txt\n".encode())
+
+        def unexpected(text: str) -> tuple[()]:
+            self.fail("the container listing reached the finder")
+
+        upload.ingest(
+            self.root, self.sockets, self.client_directory, self.doc_id, self.sha256, JOB_ID + 1, record,
+            attempt=JOB_ID, counter_loader=self.counter, clock=lambda: NOW, finder=unexpected,
+        )
+        self.assertEqual(record.ready, [self.doc_id])
+        self.assertEqual(record.transactions[-1][-1][0], members.MEMBER_CLOSE_FINISH_SQL)
+        for transaction in record.transactions:
+            for sql, _ in transaction:
+                self.assertNotIn(sql, (assertions.INSERT_SQL, assertions.MARK_CITED_SQL))
+
+    def test_a_citation_across_a_chunk_boundary_keeps_the_same_chunks(self) -> None:
+        maximum = pipeline.PIPELINES[pipeline.PIPELINE_VERSION].chunk_maximum
+        cite = "1 Example 2"
+        text = "x" * (maximum - len(" 1 ")) + " " + cite + " ends here."
+        self.parse_outputs[allowlist.ACCEPTED_TYPES["text"].reader_key] = text.encode()
+        plain, cited = FakeRecord(), FakeRecord()
+        self.run_job(plain)
+        self.run_job(cited, finder=lambda copy: (found_at(copy, cite, "full", "case"),))
+        baseline = [args for sql, args in plain.transactions[-1] if sql == documents.CHUNK_SQL]
+        chunks = [args for sql, args in cited.transactions[-1] if sql == documents.CHUNK_SQL]
+        self.assertEqual(chunks, baseline)
+        row, = [args for sql, args in cited.transactions[-1] if sql == assertions.INSERT_SQL]
+        start, end = row[3:5]
+        boundary = chunks[0][7]
+        assert isinstance(start, int) and isinstance(end, int) and isinstance(boundary, int)
+        self.assertEqual(text[start:end], cite)
+        self.assertLess(start, boundary)
+        self.assertLess(boundary, end)
+
+    def test_a_room_refusal_follows_the_content_free_citation_counts_and_elapsed_seconds(self) -> None:
+        text = f"{MARKER} 1 Example 2. Id. 18 U.S.C. § 3553(a)."
+        self.parse_outputs[allowlist.ACCEPTED_TYPES["text"].reader_key] = text.encode()
+
+        def find(copy: str) -> tuple[FoundCitation, ...]:
+            return (found_at(copy, "1 Example 2", "full", "case"), found_at(copy, "Id.", "id", "case"))
+
+        before_reserve: list[str] = []
+
+        class RefusingRecord(FakeRecord):
+            def reserve(self, doc_id: str, job_id: int, chunks: int) -> str:
+                before_reserve.extend(entry.getMessage() for entry in logged.records)
+                return super().reserve(doc_id, job_id, chunks)
+
+        record = RefusingRecord()
+        record.reserve_replies = [[(room.ROOM_REASON,)]]
+        with self.assertLogs(upload.__name__, level="INFO") as logged:
+            self.run_job(record, finder=find)
+        self.assert_failed(record, self.doc_id, self.sha256, room.ROOM_REASON)
+        line, = [entry for entry in before_reserve if "citations=" in entry]
+        self.assertRegex(line, rf"^upload job_id={JOB_ID} doc_id={self.doc_id} chars={len(text)} "
+                               r"citations=3 case_cite=2 statute=1 seconds=\d+\.\d+$")
+        self.assertNotIn(MARKER, repr(logged.output))
 
     def test_reserve_skip_and_room_do_not_store_canonical_text_or_finish_ready(self) -> None:
         canonical = cas.object_path(hashlib.sha256(CANONICAL.encode()).hexdigest(), self.root)
@@ -439,6 +584,7 @@ class UploadJob(unittest.TestCase):
                 self.root, self.sockets, self.client_directory, self.doc_id, self.sha256, JOB_ID, record,
                 parse_call=self.parse_call, counter_loader=self.counter, clock=lambda: NOW,
                 monotonic=self.monotonic,
+                finder=find_nothing,
             )
         store.assert_called_once_with(configuration)
         read.assert_called_once_with(configuration, record, store.return_value)
@@ -582,6 +728,7 @@ class UploadJob(unittest.TestCase):
                     self.root, self.sockets, self.client_directory, self.doc_id, self.sha256, JOB_ID, second,
                     parse_call=self.fake_parse, counter_loader=self.counter, clock=lambda: NOW,
                     monotonic=self.monotonic,
+                    finder=find_nothing,
                 )
                 self.assertEqual(destination.read_bytes(), self.parse_outputs[reader])
             return usage
@@ -631,6 +778,7 @@ class UploadJob(unittest.TestCase):
             doc_id, sha256, job_id, record,
             parse_call=self.observe_parse,
             counter_loader=self.counter, clock=lambda: NOW, depth=depth, attempt=attempt,
+            finder=find_nothing,
         )
 
     def read_archive(self, spool: Path, data: bytes) -> tuple[ContainerRecord, str]:
@@ -704,15 +852,15 @@ class UploadJob(unittest.TestCase):
         self.assertEqual([links[i] for i in range(len(accepted), len(files))], [(None, reason) for reason in reasons])
         self.assertEqual(Counter(reason for _, reason in links.values() if reason), Counter(reasons))
 
-    def test_real_server_word_package_alone_and_in_an_archive_stays_unlisted(self) -> None:
-        word = next(case.data for case in WORKBOOK_TYPE_CASES if case.name == "invented-word.txt")
-        digest, doc_id = self.store(word)
+    def test_real_server_presentation_alone_and_in_an_archive_stays_unlisted(self) -> None:
+        slides = next(case.data for case in WORKBOOK_TYPE_CASES if case.name == "invented-presentation.txt")
+        digest, doc_id = self.store(slides)
         with running_server() as spool:
             single = ContainerRecord()
             self.server_job(spool, single, doc_id, digest, JOB_ID)
             self.assert_failed(single, doc_id, digest, "unlisted")
             self.assertFalse(single.links)
-            record, container = self.read_archive(spool, _archive({"invented.docx": word}))
+            record, container = self.read_archive(spool, _archive({"invented.pptx": slides}))
         self.assertEqual(record.links, {container: {0: (None, "unlisted")}})
         self.assertEqual(record.jobs, [])
         self.assertEqual(record.ready, [container])
@@ -765,6 +913,47 @@ class UploadJob(unittest.TestCase):
             self.assertEqual(listing[start:end], path)
         self.assertEqual(list(self.staging.iterdir()), [])
 
+    def test_real_parse_server_word_named_as_text_finishes_with_paragraph_anchors(self) -> None:
+        title = "Invented harbor"
+        body = "An invented pier."
+        cells = ("West", "East")
+        styles = '<w:style w:type="paragraph" w:styleId="local"><w:name w:val="heading 1"/></w:style>'
+        row = "<w:tr>" + "".join(f"<w:tc>{_paragraph(cell)}</w:tc>" for cell in cells) + "</w:tr>"
+        source = self.root.parent / "invented-letter.txt"
+        source.write_bytes(zip_bytes(_parts(
+            _paragraph(title, '<w:pStyle w:val="local"/>') + _paragraph(body) + f"<w:tbl>{row}</w:tbl>",
+            styles=styles,
+        )))
+        digest, doc_id = self.store(source.read_bytes())
+        record = FakeRecord()
+        with running_server() as spool, self.assertLogs(upload.__name__, level="INFO") as logged:
+            upload.ingest(
+                self.root, (spool / "spool" / "parse.sock",), spool / "private",
+                doc_id, digest, JOB_ID, record, parse_call=self.observe_parse,
+                counter_loader=self.counter, clock=lambda: NOW, finder=find_nothing,
+            )
+            self.assertEqual(list((spool / "scratch").iterdir()), [])
+        blocks = (title, body, "\t".join(cells))
+        text = "\n\n".join(blocks)
+        canonical = hashlib.sha256(text.encode()).hexdigest()
+        finished = record.transactions[-1]
+        self.assertEqual(finished[0], (upload.FINISH_READY_SQL, (doc_id, JOB_ID, digest, canonical, NOW)))
+        self.assertEqual(cas.get(RealHost(), canonical, root=self.root), text.encode())
+        anchors = [params for sql, params in finished if sql == documents.ANCHOR_SQL]
+        for number, (anchor, block) in enumerate(zip(anchors, blocks, strict=True), 1):
+            self.assertEqual(anchor[3:5], ("paragraph", str(number)))
+            self.assertEqual(anchor[5:7], (text.index(block), text.index(block) + len(block)))
+        ready, = [line for line in logged.output if "state=ready" in line]
+        self.assertIn(f"type={allowlist.ACCEPTED_TYPES['word'].key}", ready)
+        self.assertIn(f"anchors={len(blocks)} ", ready)
+        counts = docwire.Closing(paragraphs=1, headings=1, tables=1, rows=1)
+        for name, value in asdict(counts).items():
+            self.assertIn(f" {name}={value} ", ready)
+        self.assertNotIn(title, ready)
+        self.assertNotIn(body, ready)
+        self.assertEqual(list(self.staging.iterdir()), [])
+        self.assertTrue(record.closed)
+
     def test_real_parse_server_produces_the_canonical_object(self) -> None:
         record = FakeRecord()
         with running_server() as spool:
@@ -773,6 +962,7 @@ class UploadJob(unittest.TestCase):
                 self.doc_id, self.sha256, JOB_ID, record,
                 parse_call=partial(parsing.parse_file, measures=self.measures),
                 counter_loader=self.counter, clock=lambda: NOW,
+                finder=find_nothing,
             )
             self.assertEqual(list((spool / "scratch").iterdir()), [])
         canonical = hashlib.sha256(CANONICAL.encode()).hexdigest()
@@ -799,6 +989,7 @@ class UploadJob(unittest.TestCase):
                         doc_id, sha256, JOB_ID, record,
                         parse_call=partial(parsing.parse_file, measures=self.measures),
                         counter_loader=self.counter, clock=lambda: NOW,
+                        finder=find_nothing,
                     )
                     self.assertTrue(record.closed)
                     self.assertEqual(list((spool / "scratch").iterdir()), [])
@@ -898,6 +1089,7 @@ class UploadJob(unittest.TestCase):
                 self.root, (spool / "spool" / "parse.sock",), spool / "private",
                 doc_id, sha256, JOB_ID, record, parse_call=corrupt_wire,
                 counter_loader=self.counter, clock=lambda: NOW,
+                finder=find_nothing,
             )
             self.assertEqual(list((spool / "scratch").iterdir()), [])
         self.assert_failed(record, doc_id, sha256, "interrupted")
@@ -920,6 +1112,7 @@ class UploadJob(unittest.TestCase):
                 self.root, (spool / "spool" / "parse.sock",), spool / "private",
                 self.doc_id, self.sha256, JOB_ID, record,
                 parse_call=partial(parsing.parse_file, measures=self.measures), counter_loader=self.counter,
+                finder=find_nothing,
             )
             self.assertEqual(list((spool / "scratch").iterdir()), [])
         self.assertEqual(len(record.transactions), 3)
@@ -983,22 +1176,33 @@ class UploadJob(unittest.TestCase):
         marked.write_bytes(media.data + MARKER.encode())
         marked_sha256, marked_doc_id = self.store(marked.read_bytes())
         ready, refused, marked_refused = FakeRecord(), FakeRecord(), FakeRecord()
+        letter = WordSentinel()
+        word_sha256, word_id = self.store(letter.payload())
+        damaged_sha256, damaged_id = self.store(letter.payload(damaged=True))
+        word_ready, damaged = FakeRecord(), FakeRecord()
+        raw_output = io.StringIO()
         worker_output = io.StringIO()
         server_logs: list[str] = []
         root_logger = logging.getLogger()
         handlers, level = root_logger.handlers[:], root_logger.level
         try:
             logs.install_handler(worker_output)
+            # Capture messages and tracebacks before the production handler filters them.
+            root_logger.handlers.insert(0, logging.StreamHandler(raw_output))
+            root_logger.setLevel(logging.DEBUG)
             with running_server(logs=server_logs) as spool:
                 for doc_id, sha256, record in (
                     (self.doc_id, self.sha256, ready),
                     (refused_doc_id, refused_sha256, refused),
                     (marked_doc_id, marked_sha256, marked_refused),
+                    (word_id, word_sha256, word_ready),
+                    (damaged_id, damaged_sha256, damaged),
                 ):
                     upload.ingest(
                         self.root, (spool / "spool" / "parse.sock",), spool / "private",
                         doc_id, sha256, JOB_ID, record, parse_call=self.observe_parse,
                         counter_loader=self.counter, clock=lambda: NOW,
+                        finder=find_nothing,
                     )
                     self.assertTrue(record.closed)
                     self.assertEqual(list((spool / "scratch").iterdir()), [])
@@ -1012,13 +1216,31 @@ class UploadJob(unittest.TestCase):
             upload.FINISH_READY_SQL, (self.doc_id, JOB_ID, self.sha256, canonical, NOW),
         ))
         self.assertEqual(cas.get(RealHost(), canonical, root=self.root), CANONICAL.encode())
+        word_text = letter.canonical().encode()
+        word_digest = hashlib.sha256(word_text).hexdigest()
+        finished = word_ready.transactions[-1]
+        self.assertEqual(finished[0], (
+            upload.FINISH_READY_SQL, (word_id, JOB_ID, word_sha256, word_digest, NOW),
+        ))
+        self.assertEqual(cas.get(RealHost(), word_digest, root=self.root), word_text)
+        anchors = [params for sql, params in finished if sql == documents.ANCHOR_SQL]
+        self.assertEqual([params[3] for params in anchors], ["paragraph", "paragraph"])
+        attrs = []
+        for params in anchors:
+            encoded = params[7]
+            assert isinstance(encoded, str)
+            attrs.append(json.loads(encoded))
+        self.assertEqual(attrs[0]["level"], 1)
+        self.assertEqual([mark["kind"] for mark in attrs[1]["marks"]], ["deleted", "comment"])
+        self.assert_failed(damaged, damaged_id, damaged_sha256, "unparseable")
+
         reason = allowlist.FORMAT_VERDICTS["windows-1252-text"]
         assert isinstance(reason, str)
         self.assert_failed(refused, refused_doc_id, refused_sha256, reason)
         self.assert_failed(marked_refused, marked_doc_id, marked_sha256, media.verdict)
         self.assertEqual(len(refused.transactions), 3)
         self.assertEqual(len(marked_refused.transactions), 3)
-        self.assertEqual([failure.reason for failure in self.parse_exceptions], [reason, media.verdict])
+        self.assertEqual([failure.reason for failure in self.parse_exceptions], [reason, media.verdict, "reader"])
         worker_log = worker_output.getvalue()
         server_log = "\n".join(server_logs)
         self.assertIn(f"doc_id={self.doc_id} state=ready", worker_log)
@@ -1028,13 +1250,19 @@ class UploadJob(unittest.TestCase):
         self.assertIn("reader=text reason=success", server_log)
         self.assertIn(f"reader=filetype reason={reason}", server_log)
         self.assertIn(f"reader=filetype reason={media.verdict}", server_log)
+        self.assertIn(f"doc_id={word_id} state=ready", worker_log)
+        self.assertIn(f"doc_id={damaged_id} state=failed requested_reason=unparseable", worker_log)
+        reader = allowlist.ACCEPTED_TYPES["word"].reader_key
+        self.assertIn(f"reader={reader} reason=success", server_log)
+        self.assertIn(f"reader={reader} reason=reader", server_log)
         for surface in (
-            worker_log, server_log,
+            raw_output.getvalue(), worker_log, server_log, json.dumps(attrs),
+            repr(word_ready.transactions), repr(damaged.transactions),
             *(surface for failure in self.parse_exceptions for surface in (failure.reason, str(failure), repr(failure))),
             repr(ready.transactions), repr(refused.transactions), repr(marked_refused.transactions),
         ):
-            self.assertNotIn(MARKER, surface)
-            self.assertNotIn(name_marker, surface)
+            for marker in (MARKER, name_marker, *astuple(letter)):
+                self.assertNotIn(marker, surface)
 
     def test_real_parse_server_uploads_shown_numbers_and_counts_unsupported_formats(self) -> None:
         workbook = openpyxl.Workbook()
@@ -1052,6 +1280,7 @@ class UploadJob(unittest.TestCase):
                 self.root, (spool / "spool" / "parse.sock",), spool / "private",
                 doc_id, sha256, JOB_ID, record, parse_call=self.observe_parse,
                 counter_loader=self.counter, clock=lambda: NOW,
+                finder=find_nothing,
             )
         expected = b"Invented amounts\n\n-1,234.507\t42"
         digest = hashlib.sha256(expected).hexdigest()
@@ -1116,6 +1345,7 @@ class UploadJob(unittest.TestCase):
                         self.root, (spool / "spool" / "parse.sock",), spool / "private",
                         identifier, digest, JOB_ID, record, parse_call=self.observe_parse,
                         counter_loader=self.counter, clock=lambda: NOW,
+                        finder=find_nothing,
                     )
                     self.assertTrue(record.closed)
                     self.assertEqual(list((spool / "scratch").iterdir()), [])
@@ -1188,6 +1418,7 @@ class UploadJob(unittest.TestCase):
                     upload.ingest(
                         self.root, self.sockets, self.client_directory, doc_id, sha256, job_id,
                         record, parse_call=self.parse_call, counter_loader=self.counter,
+                        finder=find_nothing,
                     )
                 self.assertEqual(str(raised.exception), "invalid")
                 self.assertNotIn(MARKER, repr(raised.exception))
@@ -1322,7 +1553,7 @@ class UploadJob(unittest.TestCase):
             payload = row[7]
             assert isinstance(payload, str)
             self.assertEqual(json.loads(payload)["layout"], state)
-        fallback, ready = logged.records
+        fallback, _, ready = logged.records
         self.assertEqual(fallback.getMessage(), f"upload job_id={JOB_ID} doc_id={self.doc_id} layout_fallback={reason}")
         self.assertIsNone(fallback.exc_info)
         self.assertIn("state=ready", ready.getMessage())
@@ -1396,8 +1627,13 @@ class UploadJob(unittest.TestCase):
         self.parse_outputs["layout"] += MARKER.encode()
         record = FakeRecord()
         record.seconds_result = [(limits.WALL_SECONDS,)]
-        with patch.object(upload.pdfpages, "build", wraps=upload.pdfpages.build) as build:
+        with (
+            patch.object(upload.pdfpages, "build", wraps=upload.pdfpages.build) as build,
+            patch.object(upload, "_rows", wraps=upload._rows) as rows,
+        ):
             self.assert_plain_pdf(record, "wire", "mismatch")
+        rows.assert_called_once()
+        self.assertEqual(rows.call_args.args[3][-1], ())
         first, retry = build.call_args_list
         self.assertIsNotNone(first.args[3])
         self.assertEqual(len(retry.args), 3)
@@ -1412,6 +1648,7 @@ class UploadJob(unittest.TestCase):
             self.run_job(record)
         body = MARKER + "\n\n"
         text = body + "Inventory\n\nPlum\t7\n\n\n"
+        self.assert_chunk_ids(record, ((0, len(body)), (len(body), len(text))))
         digest = hashlib.sha256(text.encode()).hexdigest()
         self.assertEqual(cas.get(RealHost(), digest, root=self.root), text.encode())
         finished = record.transactions[-1]
@@ -1474,6 +1711,92 @@ class UploadJob(unittest.TestCase):
                 self.assertEqual([path for path in self.root.rglob("*") if path.is_file()],
                                  [cas.object_path(self.sha256, self.root)])
 
+    def word_wire(self) -> bytes:
+        wire = io.BytesIO()
+        writer = docwire.DocumentWriter(wire, limits.WORD_OUTPUT_BYTES)
+        for record in (
+            docwire.Header(), docwire.Story("body"),
+            docwire.Block("paragraph", MARKER, marks=(docwire.Mark("deleted", "formerly", 0),)),
+            docwire.StoryEnd(),
+        ):
+            writer.write(record)
+        writer.write(writer.closing())
+        accepted = allowlist.ACCEPTED_TYPES["word"]
+        self.parse_outputs = {"filetype": accepted.key.encode("ascii"), accepted.reader_key: wire.getvalue()}
+        return wire.getvalue()
+
+    def test_word_wire_refusal_and_assembler_bound_interrupt_before_reserve(self) -> None:
+        data = self.word_wire()
+        key = allowlist.ACCEPTED_TYPES["word"].reader_key
+        for wire, bound in ((data[:-1], limits.WORD_OUTPUT_BYTES), (data, len(data) - 1)):
+            with self.subTest(bound=bound), patch.object(limits, "WORD_OUTPUT_BYTES", bound):
+                self.parse_outputs[key] = wire
+                record = FakeRecord()
+                with self.assertLogs(upload.__name__, level="INFO") as logged:
+                    self.run_job(record)
+                self.assert_failed(record, self.doc_id, self.sha256, "interrupted")
+                self.assertEqual(len(record.transactions), 3)
+                self.assertNotIn(MARKER, repr(logged.output))
+
+    def test_word_composition_bound_ends_written_before_reserve(self) -> None:
+        assembled = docwire.assemble(io.BytesIO(self.word_wire()), limits.WORD_OUTPUT_BYTES)
+        record = FakeRecord()
+        # Lower only the composed text allowance after the complete wire has passed.
+        with (
+            patch.object(docwire, "assemble", return_value=assembled),
+            patch.object(limits, "WORD_OUTPUT_BYTES", len(MARKER.encode())),
+            self.assertLogs(upload.__name__, level="INFO") as logged,
+        ):
+            self.run_job(record)
+        self.assert_failed(record, self.doc_id, self.sha256, "written")
+        self.assertEqual(len(record.transactions), 3)
+        self.assertNotIn(MARKER, repr(logged.output))
+
+    def test_picture_only_paragraph_counts_at_ready_without_taking_an_anchor_number(self) -> None:
+        first, last = "Invented pier", "Invented lighthouse"
+        picture = "<w:p><w:r><w:drawing/></w:r></w:p>"
+        original = zip_bytes(_parts(_paragraph(first) + picture + _paragraph(last)))
+        source, output = self.root.parent / "letter.docx", self.root.parent / "wire"
+        source.write_bytes(original)
+        word.read_path(source, output, limits.Limits())
+        wire = output.read_bytes()
+        document = docwire.assemble(io.BytesIO(wire), limits.WORD_OUTPUT_BYTES)
+        self.assertEqual(document.stories[0].end.pictures, 1)
+        self.assertEqual(document.counts.pictures, 1)
+
+        accepted = allowlist.ACCEPTED_TYPES["word"]
+        self.parse_outputs = {"filetype": accepted.key.encode("ascii"), accepted.reader_key: wire}
+        record = FakeRecord()
+        with self.assertLogs(upload.__name__, level="INFO") as logged:
+            self.run_job(record, original=original)
+        finished = record.transactions[-1]
+        self.assertEqual(finished[0][0], upload.FINISH_READY_SQL)
+        anchors = [params for sql, params in finished if sql == documents.ANCHOR_SQL]
+        text = first + "\n\n" + last
+        self.assertEqual([anchor[3:7] for anchor in anchors], [
+            ("paragraph", "1", 0, len(first)), ("paragraph", "2", text.index(last), len(text)),
+        ])
+        ready, = [line for line in logged.output if "state=ready" in line]
+        self.assertIn(" pictures=1 ", ready)
+
+    def test_word_mark_spans_reach_the_chunker_and_counts_reach_the_ready_log(self) -> None:
+        self.word_wire()
+        record = FakeRecord()
+        with (
+            patch.object(documents.chunker, "chunk", wraps=documents.chunker.chunk) as chunk,
+            self.assertLogs(upload.__name__, level="INFO") as logged,
+        ):
+            self.run_job(record)
+        self.assertEqual(record.transactions[-1][0][0], upload.FINISH_READY_SQL)
+        text, _, spans = chunk.call_args.args[2:5]
+        left, right = spans[0]
+        self.assertEqual(text[left:right], "[Deleted: formerly]")
+        ready, = [line for line in logged.output if "state=ready" in line]
+        self.assertIn(" paragraphs=1 ", ready)
+        self.assertIn(" deletions=1 ", ready)
+        self.assertNotIn(MARKER, ready)
+        self.assertNotIn("formerly", ready)
+
     def test_sheet_wire_refusals_end_the_attempt_and_remove_the_output(self) -> None:
         accepted = allowlist.ACCEPTED_TYPES["sheet"]
         self.parse_outputs["filetype"] = accepted.key.encode("ascii")
@@ -1499,13 +1822,14 @@ class UploadJob(unittest.TestCase):
     def test_sheet_ready_log_reports_wire_counts_without_values(self) -> None:
         accepted = allowlist.ACCEPTED_TYPES["sheet"]
         name = "FICTITIOUS_SHEET_NAME_SENTINEL"
+        chart = "Fictitious chart"
         wire = io.BytesIO()
         writer = table.TableWriter(wire, limits.SHEET_OUTPUT_BYTES)
         for item in (
             table.Header(), table.Sheet(1, name, "visible", True),
             table.Row(1, False, (table.Cell(1, MARKER, "text"), table.Cell(2, "41", "number"))),
             table.SheetEnd(formulas_without_cache=2, drawings_not_read=3, formats_not_rendered=1),
-            table.Sheet(2, "Fictitious chart", "visible", False), table.SheetEnd(),
+            table.Sheet(2, chart, "visible", False), table.SheetEnd(),
             table.Closing(2, 1, 2, 2, 1, 3, 1),
         ):
             writer.write(item)
@@ -1516,6 +1840,8 @@ class UploadJob(unittest.TestCase):
         self.assertEqual(record.transactions[-1][0][0], upload.FINISH_READY_SQL)
         row, = [params for statement, params in record.transactions[-1] if statement == documents.ANCHOR_SQL]
         start = len(name) + len("\n\n")
+        chart_start = start + len(MARKER + "\t41\n\n")
+        self.assert_chunk_ids(record, ((0, chart_start), (chart_start, chart_start + len(chart))))
         self.assertEqual(row[3:7], ("sheet_row", "1", start, start + len(MARKER + "\t41")))
         log = "\n".join(logged.output)
         self.assertIn(
@@ -1541,6 +1867,7 @@ class UploadJob(unittest.TestCase):
                 upload.ingest(
                     self.root, self.sockets, self.client_directory, doc_id, sha256, JOB_ID,
                     record, parse_call=self.parse_call, counter_loader=self.counter,
+                    finder=find_nothing,
                 )
                 self.assert_failed(record, doc_id, None, "interrupted")
                 self.assertTrue(record.closed)

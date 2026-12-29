@@ -3,6 +3,7 @@
 import argparse
 import signal
 import sys
+import tempfile
 import time
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
@@ -12,11 +13,19 @@ from zoneinfo import ZoneInfo
 
 from gideon import guardrail
 from gideon.evaluation import stacks, window
-from gideon.evaluation.turns import access, browser, cases, chromium
+from gideon.evaluation.turns import (
+    access,
+    browser,
+    browserseat,
+    cases,
+    chromium,
+    imageframes,
+)
 from gideon.evaluation.turns.run import (
     BROWSER_ENGINE_CALLS_PER_TURN,
     FRONTEND_SESSIONS_CEILING,
     LEGAL_ENGINE_CALLS_PER_TURN,
+    SEARCH_ADDED_ENGINE_CALLS,
     SIGNIN_WINDOW_SECONDS,
     SMOKE_TURNS,
     TURN_TIMEOUT_SECONDS,
@@ -58,10 +67,6 @@ _SERVICE_CONCURRENT_FIX: Final[str] = (
 )
 _FRONTEND_CONCURRENT_FIX: Final[str] = (
     f"Run with --concurrent {FRONTEND_SESSIONS_CEILING} or below, then retry."
-)
-_BROWSER_SEARCH_FIX: Final[str] = (
-    "Run the API mode over this file, or remove its search cases for a browser run, "
-    "then retry."
 )
 _UNFILTERED_BROWSER_FIX: Final[str] = (
     "Drop --browser when using --unfiltered, then retry."
@@ -106,10 +111,6 @@ _CI_RENDERED_FIX: Final[str] = (
 )
 _BROWSER_ONLY_FIX: Final[str] = "Pass --browser with this flag, then retry."
 _CI_UNFILTERED_FIX: Final[str] = "Use --stack production without --unfiltered, then retry."
-_LAUNCH_FIX: Final[str] = (
-    "Run .venv/bin/playwright install-deps chromium for the shared libraries and "
-    f"check {chromium.BROWSERS_DIR}, then retry."
-)
 # The directory account is a person-shaped users-group seat, not a product secret.
 TEST_ACCOUNT: Final[str] = "gideon-test-user"
 
@@ -146,6 +147,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--stream", action="store_true")
     parser.add_argument("--browser", action="store_true")
+    parser.add_argument("--images", action="store_true")
     parser.add_argument("--trust-ca", action="store_true")
     parser.add_argument("--out", type=Path, metavar="DIR")
     parser.add_argument("--answers", action="store_true", help="print each turn's answer after its case row")
@@ -268,7 +270,8 @@ def _case_mode_refusal(options: argparse.Namespace, selected: Sequence[cases.Cas
     """Refuse the first selected case whose inputs the run's mode cannot take."""
 
     for case in selected:
-        if case.follows is not None:
+        if case.follows or case.regenerates:
+            relation = "follows" if case.follows else "regenerates"
             for present, flag in (
                 (options.service, "--service"), (options.unfiltered, "--unfiltered"),
                 (options.browser, "--browser"), (options.stream, "--stream"),
@@ -276,8 +279,8 @@ def _case_mode_refusal(options: argparse.Namespace, selected: Sequence[cases.Cas
             ):
                 if present:
                     return StageResult(
-                        "preconditions", False, f"case {case.id!r} carries follows, which is unavailable with {flag}",
-                        "Run in the managed API mode with one session and without --stream, or select cases without follows, then retry.",
+                        "preconditions", False, f"case {case.id!r} carries {relation}, which is unavailable with {flag}",
+                        f"Run in the managed API mode with one session and without --stream, or select cases without {relation}, then retry.",
                     )
         if not (options.service and options.model == "legal"):
             for key, present in (("overrides", case.overrides is not None), ("stop_after", case.stop_after is not None)):
@@ -325,6 +328,48 @@ def main(
     """Parse the command, judge the preconditions as one row, then run the cases."""
 
     options = _parser().parse_args(argv)
+    if options.images and (not options.browser or options.out is not None or options.stack == CI_STACK):
+        print_stage(StageResult(
+            "preconditions", False, "--images requires --browser on production without --out",
+            "Use --browser --images on production, or drop --images and pass --out <dir>.",
+        ))
+        return 1
+
+    def execute() -> int:
+        return _execute(
+            options, host=host, client_factory=client_factory, page_factory=page_factory,
+            now=now, monotonic=monotonic, sleep=sleep, checkout=checkout, site_path=site_path, raise_signal=raise_signal,
+        )
+
+    if not options.images:
+        return execute()
+    with tempfile.TemporaryDirectory(prefix="gideon-turns-") as temporary:
+        options.out = Path(temporary)
+        code = execute()
+        sys.stdout.flush()
+        try:
+            imageframes.write_images(sorted(options.out.glob("*.png")), code, sys.stdout.buffer)
+        except (imageframes.FrameError, OSError):
+            print_stage(StageResult("images", False, "turn images could not be framed", "Check the screenshots, then retry."))
+            sys.stdout.flush()
+            imageframes.write_images((), 1, sys.stdout.buffer)
+            return 1
+        return code
+
+
+def _execute(
+    options: argparse.Namespace,
+    *,
+    host: LockingHost | None,
+    client_factory: Callable[..., owui.Client] | None,
+    page_factory: PageFactory | None,
+    now: Callable[[], datetime] | None,
+    monotonic: Callable[[], float],
+    sleep: Callable[[float], None],
+    checkout: Path | None,
+    site_path: PathLike,
+    raise_signal: Callable[[int], None],
+) -> int:
     if options.browser and options.answers:
         print_stage(
             StageResult("preconditions", False, "--answers is not available with --browser", _BROWSER_ANSWERS_FIX)
@@ -411,7 +456,7 @@ def main(
             )
         )
         return 1
-    if output is not None:
+    if output is not None and not options.images:
         refused = _out_refusal(io, output)
         if refused is not None:
             return refused
@@ -576,16 +621,6 @@ def main(
             )
         )
         return 1
-    if options.browser and loaded_cases.searched:
-        print_stage(
-            StageResult(
-                "preconditions",
-                False,
-                "search cases run in the API mode",
-                _BROWSER_SEARCH_FIX,
-            )
-        )
-        return 1
     if options.unfiltered and loaded_cases.searched:
         print_stage(
             StageResult(
@@ -631,7 +666,12 @@ def main(
     engine_call_fragment = ""
     if options.browser:
         engine_calls *= BROWSER_ENGINE_CALLS_PER_TURN
-        engine_call_fragment = f" ({BROWSER_ENGINE_CALLS_PER_TURN} per browser turn)"
+        rates = f"{BROWSER_ENGINE_CALLS_PER_TURN} per browser turn"
+        if loaded_cases.searched:
+            searched_turns = loaded_cases.searched * options.repeat * options.concurrent
+            engine_calls += searched_turns * SEARCH_ADDED_ENGINE_CALLS
+            rates += f", {BROWSER_ENGINE_CALLS_PER_TURN + SEARCH_ADDED_ENGINE_CALLS} per searched browser turn"
+        engine_call_fragment = f" ({rates})"
     elif legal:
         engine_calls *= LEGAL_ENGINE_CALLS_PER_TURN
         engine_call_fragment = f" ({LEGAL_ENGINE_CALLS_PER_TURN} per Legal turn)"
@@ -775,16 +815,20 @@ def main(
         if options.browser:
             request_log = chromium.RequestLog(monotonic)
             try:
-                page, close, detail = (page_factory or _launch_page)(
-                    loaded_site.config.hostname, request_log
-                )
+                if page_factory is None:
+                    page, close, detail = _launch_page(loaded_site.config.hostname, request_log, io)
+                else:
+                    page, close, detail = page_factory(loaded_site.config.hostname, request_log)
+            except browserseat.SeatFailure as exc:
+                print_stage(StageResult("browser", False, exc.problem.problem, exc.problem.fix))
+                return 1
             except Exception as exc:  # noqa: BLE001 - a launch that fails is a row, never a traceback.
                 print_stage(
                     StageResult(
                         "browser",
                         False,
                         f"the browser could not be launched: {type(exc).__name__}",
-                        _LAUNCH_FIX,
+                        chromium.browser_fix(),
                     )
                 )
                 return 1
@@ -816,6 +860,7 @@ def main(
             stack=options.stack,
             beside=options.beside,
             answers=options.answers,
+            images=options.images,
         )
         selected_now = now or _utc_now
 
@@ -839,7 +884,7 @@ def main(
             family=loaded_cases.family,
             window=window_detail,
             browser_setup=browser_setup,
-            hand_back=hand_back,
+            hand_back=None if options.images else hand_back,
             rendered_dir=rendered_dir,
             raise_signal=raise_signal,
         )
@@ -849,12 +894,13 @@ def main(
 
 
 def _launch_page(
-    hostname: str, request_log: chromium.RequestLog
+    hostname: str, request_log: chromium.RequestLog, host: Host
 ) -> tuple[browser.Page, Callable[[], None], str]:
     """The production page factory: the pinned headless shell in the footprint."""
 
     page, close = chromium.launch(
         hostname,
+        host=host,
         browsers_dir=chromium.BROWSERS_DIR,
         browser_home=chromium.BROWSER_HOME,
         request_log=request_log,

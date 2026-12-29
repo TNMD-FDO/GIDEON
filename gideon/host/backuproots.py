@@ -4,13 +4,15 @@ Each kind decides what it does at each moment of a backup or a restore; a
 command iterates the bound roots and never names one or reads its kind.
 """
 
+import errno
+import hashlib
 import os
 import re
 import stat
 import subprocess
-from collections.abc import Iterable, Mapping, Sequence
-from contextlib import suppress
-from dataclasses import dataclass, field
+from collections.abc import Mapping, Sequence
+from contextlib import closing, suppress
+from dataclasses import dataclass, field, replace
 from typing import Final
 
 from gideon.host import backupset, cas, pgbackrest, report, sshtarget
@@ -18,13 +20,22 @@ from gideon.host.render.pgbackrest import (
     CIPHER_REPOSITORY_ROOT,
     PLAIN_REPOSITORY_PATH,
     PLAIN_REPOSITORY_ROOT,
+    REPOSITORY_PATH,
 )
 from gideon.host.report import Problem, command_detail
 from gideon.host.stages import run_stage
-from gideon.host.sysio import CompletedText, Host, PathLike
+from gideon.host.steps.disk import data_directory_modes
+from gideon.host.sysio import (
+    CompletedText,
+    Host,
+    LchownHost,
+    PathLike,
+    StreamingReadBytesHost,
+)
 
-# Paths per chown, chmod, or sha256sum argv: far below the kernel's argument limit.
+# Paths per repository sha256sum argv: far below the kernel's argument limit.
 _CHUNK_SIZE: Final = 200
+REOWN_FIX: Final = "Repair ownership of the backup staging directory, then retry restore."
 LINK_FIX: Final = "Confirm /data/backup-staging is one filesystem, then re-run backup run"
 LINK_PROBLEM: Final = "no hard links to the previous set; a full copy would hide a retention overrun"
 _STORE_SHAPE_FIX: Final = "Move the named path out of the live content-addressed store, then re-run backup run."
@@ -276,16 +287,47 @@ def _find_entries(io: Host, directory: str) -> tuple[backupset.Entry, ...] | Pro
         return Problem(f"find listing was malformed for {directory}: {exc}", "")
 
 
+def _error_name(error: OSError | ValueError | OverflowError) -> str:
+    kind = type(error).__name__
+    if isinstance(error, OSError) and error.errno is not None and error.errno in errno.errorcode:
+        kind += f" ({errno.errorcode[error.errno]})"
+    return kind
+
+
+def _hash_snapshot(
+    io: StreamingReadBytesHost,
+    name: str,
+    directory: str,
+    entries: tuple[backupset.Entry, ...],
+) -> tuple[backupset.Entry, ...] | Problem:
+    """Hash the listed files in order, keeping their names out of argv and errors."""
+
+    total = sum(entry.kind == "f" for entry in entries)
+    hashes: dict[str, str] = {}
+    try:
+        for entry in entries:
+            if entry.kind != "f":
+                continue
+            path = os.path.join(directory, entry.path)
+            digest = hashlib.sha256()
+            with closing(io.read_pieces(path, cas.READ_PIECE_BYTES)) as pieces:
+                for piece in pieces:
+                    digest.update(piece)
+            hashes[entry.path] = digest.hexdigest()
+    except (OSError, ValueError, OverflowError) as error:
+        return Problem(f"hashing failed for {name} after {len(hashes)} of {total} file(s): {_error_name(error)}", "")
+    return backupset.merge_hashes(entries, hashes)
+
+
 def _hash_entries(
     io: Host,
     directory: str,
     entries: tuple[backupset.Entry, ...],
     *,
-    repository: bool,
     previous_entries: Mapping[str, backupset.Entry],
 ) -> tuple[backupset.Entry, ...] | Problem:
     carried = tuple(
-        backupset.carry_forward(previous_entries, entry) if repository else entry
+        backupset.carry_forward(previous_entries, entry)
         for entry in entries
     )
     paths = tuple(
@@ -298,18 +340,8 @@ def _hash_entries(
         for entry in carried
         if entry.kind == "f" and entry.sha256 is not None
     }
-    commands: Iterable[list[str]]
-    if repository:
-        all_paths = paths
-        commands = (
-            ["sha256sum", "--", *all_paths[start : start + _CHUNK_SIZE]]
-            for start in range(0, len(all_paths), _CHUNK_SIZE)
-        )
-    else:
-        commands = iter(
-            [["find", directory, "-type", "f", "-exec", "sha256sum", "{}", "+"]]
-        )
-    for argv in commands:
+    for start in range(0, len(paths), _CHUNK_SIZE):
+        argv = ["sha256sum", "--", *paths[start : start + _CHUNK_SIZE]]
         try:
             result = io.run(argv)
         except (OSError, subprocess.SubprocessError) as exc:
@@ -362,6 +394,7 @@ class TakingRoot:
 
 @dataclass(frozen=True, slots=True)
 class _TakingSnapshot(TakingRoot):
+    io: StreamingReadBytesHost
     user_written: bool = False
 
     def _copy_argv(self, *extra: str) -> list[str]:
@@ -402,9 +435,7 @@ class _TakingSnapshot(TakingRoot):
         entries = _find_entries(self.io, directory)
         if isinstance(entries, Problem):
             return entries
-        hashed = _hash_entries(
-            self.io, directory, entries, repository=False, previous_entries=self._previous_entries()
-        )
+        hashed = _hash_snapshot(self.io, self.name, directory, entries)
         if isinstance(hashed, Problem):
             return hashed
         return Inventoried(hashed, sum(entry.size for entry in hashed if entry.kind == "f"))
@@ -431,7 +462,7 @@ class _TakingRepository(TakingRoot):
         if isinstance(entries, Problem):
             return entries
         hashed = _hash_entries(
-            self.io, directory, entries, repository=True, previous_entries=self._previous_entries()
+            self.io, directory, entries, previous_entries=self._previous_entries()
         )
         if isinstance(hashed, Problem):
             return hashed
@@ -604,7 +635,7 @@ class _TakingStore(TakingRoot):
 
 
 def taking(
-    io: Host,
+    io: StreamingReadBytesHost,
     roots: Sequence[backupset.InventoryRoot],
     partial: str,
     previous: backupset.SetRef | None,
@@ -764,7 +795,7 @@ def pushed(
 
 
 # Owner groups are keyed by (uid, gid, is_link): a symlink is re-owned with
-# ``chown -h`` so its referent — possibly outside the tree — is never touched,
+# ``lchown`` so its referent — possibly outside the tree — is never touched,
 # and it is never chmod-ed (a link has no mode of its own).
 OwnerKey = tuple[int, int, bool]
 
@@ -790,7 +821,9 @@ def _validate_physical(
     except (OSError, subprocess.SubprocessError) as exc:
         return Problem(f"cannot list {base}: {exc}", _physical_fix())
     if listed.returncode != 0:
-        return Problem(f"cannot list {base}: {command_detail(listed)}", _physical_fix())
+        # find's output names the paths it could not read, a user's file name
+        # among them under the uploads root, so the refusal carries its status.
+        return Problem(f"cannot list {base}: find exited with status {listed.returncode}", _physical_fix())
     try:
         kinds = {entry.path: entry.kind for entry in backupset.parse_find_listing(listed.stdout)}
     except ValueError as exc:
@@ -813,8 +846,10 @@ def _validate_physical(
             path for path in kinds if path not in inventoried and path not in ("", backupset.ROOT_ENTRY)
         )
         if extraneous:
+            # A stray path under the uploads root is a user's file name, so the
+            # refusal counts the strays and names none of them.
             return Problem(
-                f"{len(extraneous)} path(s) under {base} are not in the manifest: {extraneous[0]}",
+                f"{len(extraneous)} path(s) under {base} are not in the manifest",
                 _physical_fix(),
             )
     return None
@@ -856,31 +891,28 @@ class Claims:
         self.entries_claimed += other.entries_claimed
         self.gideon_owned += other.gideon_owned
 
-    def apply(self, io: Host, stage: str) -> Problem | None:
-        for (uid, gid, is_link), paths in sorted(self.owners.items()):
-            for start in range(0, len(paths), _CHUNK_SIZE):
-                chunk = paths[start : start + _CHUNK_SIZE]
-                result = run_stage(
-                    io,
-                    stage,
-                    ["chown", *(("-h",) if is_link else ()), f"{uid}:{gid}", "--", *chunk],
-                    f"re-owned {len(chunk)} path(s)",
-                    "",
-                )
-                if not result.ok:
-                    return Problem(result.detail, "")
-        for mode, paths in sorted(self.modes.items()):
-            for start in range(0, len(paths), _CHUNK_SIZE):
-                chunk = paths[start : start + _CHUNK_SIZE]
-                result = run_stage(
-                    io,
-                    stage,
-                    ["chmod", f"{mode:04o}", "--", *chunk],
-                    f"applied mode {mode:04o} to {len(chunk)} path(s)",
-                    "",
-                )
-                if not result.ok:
-                    return Problem(result.detail, "")
+    def apply(self, io: LchownHost, stage: str) -> Problem | None:
+        operation = "owner"
+        completed = 0
+        total = self.owner_paths
+        try:
+            for (uid, gid, is_link), paths in sorted(self.owners.items()):
+                change_owner = io.lchown if is_link else io.chown
+                for path in paths:
+                    change_owner(path, uid, gid)
+                    completed += 1
+
+            operation = "mode"
+            completed = 0
+            total = sum(len(paths) for paths in self.modes.values())
+            for mode, paths in sorted(self.modes.items()):
+                for path in paths:
+                    io.chmod(path, mode)
+                    completed += 1
+        except (OSError, ValueError, OverflowError) as error:
+            return Problem(
+                f"{stage}: {operation} changes failed after {completed} of {total}: {_error_name(error)}", ""
+            )
         return None
 
 
@@ -949,7 +981,7 @@ def landed(io: Host, roots: Sequence[backupset.InventoryRoot], side: str) -> tup
 class FetchedRoot:
     """A root bound to a fetched set's inventory and copy."""
 
-    io: Host
+    io: LchownHost
     name: str
     entries: tuple[backupset.Entry, ...]
     base: str
@@ -1011,7 +1043,7 @@ class _FetchedStore(FetchedRoot):
 
 
 def fetched(
-    io: Host,
+    io: LchownHost,
     roots: Sequence[backupset.InventoryRoot],
     side: str,
     sets: Sequence[backupset.SetRef],
@@ -1077,6 +1109,135 @@ def fetched(
                     )
                 )
     return tuple(bound)
+
+
+@dataclass(frozen=True, slots=True)
+class Settled:
+    """Inventory claims and ownership readings for a fetched tree."""
+
+    entries_claimed: int
+    gideon_owned: int
+    no_record_sets: int
+
+
+_TYPE_WORDS: Final = {stat.S_IFDIR: "directory", stat.S_IFREG: "regular file", stat.S_IFLNK: "symbolic link"}
+
+
+def _hold_plain_tree(io: Host, *, directories: Sequence[str], files: Sequence[str]) -> Problem | None:
+    """Refuse a link or other file type where root will change an owner or mode.
+
+    ``stat`` without ``-L`` reports a link as itself, and ``chmod`` follows one, so a
+    fetched tree's link here could steer a re-own outside the tree. Every path named is
+    a set's skeleton, record, or root directory, never an inventoried file. The raw mode
+    is read, in hex, since ``%F``'s words follow the locale.
+    """
+
+    paths = (*directories, *files)
+    try:
+        result = io.run(["stat", "-c", "%f", "--", *paths])
+    except (OSError, subprocess.SubprocessError) as exc:
+        return Problem(f"cannot inspect the fetched tree ({type(exc).__name__})", "")
+    modes = result.stdout.splitlines()
+    if result.returncode != 0 or len(modes) != len(paths):
+        return Problem("the fetched tree lacks a set's record, manifest, tarball, or directory", "")
+    for index, (path, mode) in enumerate(zip(paths, modes, strict=True)):
+        try:
+            kind = stat.S_IFMT(int(mode, 16))
+        except ValueError:
+            return Problem("the fetched tree's file types could not be read", "")
+        wanted = stat.S_IFDIR if index < len(directories) else stat.S_IFREG
+        if kind != wanted:
+            return Problem(f"the fetched tree holds a {_TYPE_WORDS.get(kind, 'special file')} at {path}", "")
+    return None
+
+
+def settle(
+    io: LchownHost,
+    roots: Sequence[backupset.InventoryRoot],
+    side: str,
+    sets: Sequence[backupset.SetRef],
+    gideon_ids: backupset.AccountIds,
+    rendered_dir: PathLike,
+) -> Settled | Problem:
+    """Restore owners and modes across the fetched roots and their staging tree."""
+
+    no_record_sets = 0
+    root_owned: list[str] = [os.path.join(side, backupset.PUSH_RECORD_NAME)]
+    listings: list[str] = []
+    for ref in sets:
+        if not ref.complete or ref.manifest is None:
+            continue
+        owner_map = backupset.OwnerMap(ref.manifest.gideon_ids, gideon_ids)
+        if owner_map.is_identity:
+            no_record_sets += 1
+        root_owned.extend(
+            (
+                os.path.join(ref.path, backupset.MANIFEST_NAME),
+                os.path.join(ref.path, backupset.TARBALL_NAME),
+            )
+        )
+        listings.extend(os.path.join(ref.path, pin.file) for pin in ref.manifest.listings.values())
+
+    # The skeleton around the sets is nobody's inventory: the staging root is
+    # provision's (gideon), everything from sets/ down to each set's files/
+    # is root's, and each root directory's own owner is its manifest "." entry.
+    skeleton = [backupset.sets_dir(side)]
+    for ref in sets:
+        if ref.complete:
+            skeleton.extend((ref.path, backupset.files_dir(ref.path)))
+    bound = fetched(io, roots, side, sets)
+    # A store's objects are inventoried by its listing, so its root has no entries of its own.
+    bases = [root.base.rstrip("/") for root in bound if root.entries or isinstance(root, _FetchedStore)]
+    problem = _hold_plain_tree(io, directories=(side, *skeleton, *bases), files=(*root_owned, *listings))
+    if problem is not None:
+        return problem
+
+    for landed_root in landed(io, roots, side):
+        problem = landed_root.arrive(rendered_dir)
+        if problem is not None:
+            return problem
+
+    claims = Claims()
+    for fetched_root in bound:
+        outcome = fetched_root.reown(gideon_ids)
+        if isinstance(outcome, Problem):
+            return outcome
+        claims.merge(outcome)
+    problem = claims.apply(io, "fetch")
+    if problem is not None:
+        return problem
+
+    owner_claims = Claims()
+    for path in (*root_owned, *skeleton):
+        owner_claims.add_owner(path, 0, 0)
+    problem = owner_claims.apply(io, "fetch")
+    if problem is not None:
+        return problem
+    staging_root = run_stage(
+        io,
+        "fetch",
+        ["chown", "gideon:gideon", "--", side],
+        "re-owned the staging root",
+        "",
+    )
+    if not staging_root.ok:
+        return Problem(staging_root.detail, staging_root.fix)
+    # The side holds a production set, so it stands at staging's layout mode,
+    # closed to other accounts; the skeleton beneath stays traversable behind it.
+    directory_claims = Claims()
+    directory_claims.add_mode(side, staging_mode())
+    for path in skeleton:
+        directory_claims.add_mode(path, 0o755)
+    problem = directory_claims.apply(io, "fetch")
+    if problem is not None:
+        return problem
+    file_claims = Claims()
+    for path in root_owned:
+        file_claims.add_mode(path, 0o600 if path.endswith(backupset.TARBALL_NAME) else 0o644)
+    problem = file_claims.apply(io, "fetch")
+    if problem is not None:
+        return problem
+    return Settled(claims.entries_claimed, claims.gideon_owned, no_record_sets)
 
 
 def _verify_file_root(
@@ -1169,6 +1330,11 @@ class HeldRoot:
     def prove(self, rendered_dir: PathLike) -> Problem | None:
         raise NotImplementedError
 
+    def hold_mode(self) -> Problem | None:
+        """Restore the live directory's layout mode where one is bound."""
+
+        return None
+
     def put_back(self, host_ids: backupset.AccountIds) -> PutBack | Problem:
         raise NotImplementedError
 
@@ -1185,6 +1351,20 @@ class _HeldSnapshot(HeldRoot):
     user_written: bool
     later: tuple[backupset.SetRef, ...]
     absent: bool = False
+    layout_mode: int | None = None
+
+    def hold_mode(self) -> Problem | None:
+        if self.absent or self.layout_mode is None:
+            return None
+        return hold_directory_mode(self.io, self.name, self.source, self.layout_mode)
+
+    def _after_copy(self, failure: Problem | None) -> Problem | None:
+        """Hold the live mode even when rsync failed after changing it."""
+
+        problem = self.hold_mode()
+        if failure is not None and problem is not None:
+            return Problem(f"{failure.problem}; {problem.problem}", problem.fix)
+        return problem or failure
 
     @property
     def present(self) -> bool:
@@ -1236,7 +1416,8 @@ class _HeldSnapshot(HeldRoot):
         # rsync applies the source directory's own attributes to the live
         # directory; a set that records no "." entry for the root (one made
         # before the entry existed) must not hand the copy's owner to it, so
-        # the live directory's owner and mode are taken now and put back.
+        # the live directory's owner is taken now and put back, and its mode
+        # too where the layout declares none.
         keep: tuple[int, int, int] | None = None
         if not any(entry.path == backupset.ROOT_ENTRY for entry in self.entries):
             try:
@@ -1248,14 +1429,21 @@ class _HeldSnapshot(HeldRoot):
         argv.extend(f"--exclude={pattern}" for pattern in self.exclusions)
         argv.extend([self.copy.rstrip("/") + "/", self.source.rstrip("/") + "/"])
         result = run_stage(self.io, "files", argv, f"restored {self.name}", "")
-        if not result.ok:
-            return Problem(result.detail, "")
-        failure = _validate_physical(self.io, base=self.source, entries=self.entries)
+        failure = self._after_copy(None if result.ok else Problem(result.detail, ""))
+        if failure is not None:
+            return failure
+        # An older set inventories the archive credential the exclusions leave
+        # out, so the live file, present or absent, is neither required nor re-owned.
+        entries = self.entries
+        credential_root, credential_path = backupset.ARCHIVE_CREDENTIAL
+        if self.name == credential_root:
+            entries = tuple(entry for entry in entries if entry.path != credential_path)
+        failure = _validate_physical(self.io, base=self.source, entries=entries)
         if failure is not None:
             return failure
         owner_map = backupset.OwnerMap(self.manifest.gideon_ids, host_ids)
         final_claims: dict[str, tuple[backupset.Entry, backupset.OwnerMap]] = {}
-        for entry in self.entries:
+        for entry in entries:
             final_claims[entry.path] = (entry, owner_map)
         arrived = 0
         labels: list[str] = []
@@ -1264,18 +1452,25 @@ class _HeldSnapshot(HeldRoot):
             argv.extend(f"--exclude={pattern}" for pattern in self.exclusions)
             argv.extend([copy.rstrip("/") + "/", self.source.rstrip("/") + "/"])
             transferred = _transferred(self.io, argv, f"snapshot overlay for {self.name}")
-            if isinstance(transferred, Problem):
-                return transferred
+            failure = self._after_copy(transferred if isinstance(transferred, Problem) else None)
+            if failure is not None:
+                return failure
+            assert isinstance(transferred, int)
             arrived += transferred
             labels.append(label)
             owner_map = backupset.OwnerMap(manifest.gideon_ids, host_ids)
             for entry in manifest.inventory[self.name]:
                 final_claims[entry.path] = (entry, owner_map)
-        if keep is not None and backupset.ROOT_ENTRY not in final_claims:
-            uid, gid, mode = keep
-            claims.add_owner(self.source, uid, gid)
-            claims.add_mode(self.source, mode)
+        if backupset.ROOT_ENTRY not in final_claims:
+            if keep is not None:
+                claims.add_owner(self.source, keep[0], keep[1])
+            if self.layout_mode is not None:
+                claims.add_mode(self.source, self.layout_mode)
+            elif keep is not None:
+                claims.add_mode(self.source, keep[2])
         for path, (entry, owner_map) in final_claims.items():
+            if path == backupset.ROOT_ENTRY and self.layout_mode is not None:
+                entry = replace(entry, mode=self.layout_mode)
             claims.claim(os.path.join(self.source, path), entry, owner_map)
         clause = (
             (f"{self.name}: added or rewrote {arrived} file(s) (with {', '.join(labels)})",)
@@ -1500,6 +1695,30 @@ def registry_root(
     return next((root for root in roots if root.name == backupset.REGISTRY_ROOT), None)
 
 
+def layout_mode(directory: PathLike) -> int | None:
+    """Return the layout's mode for this exact directory, if declared."""
+
+    return next((mode for path, mode in data_directory_modes() if os.fspath(path) == os.fspath(directory)), None)
+
+
+def staging_mode() -> int:
+    """Return the staging directory's layout mode, which a fetch side also takes."""
+
+    mode = layout_mode(backupset.STAGING)
+    assert mode is not None
+    return mode
+
+
+def hold_directory_mode(io: Host, name: str, directory: PathLike, mode: int) -> Problem | None:
+    """Set a managed directory's mode as soon as its copy returns."""
+
+    try:
+        io.chmod(directory, mode)
+    except OSError as exc:
+        return Problem(f"cannot set {name} to mode {mode:04o}: {exc}", cas.provision_fix())
+    return None
+
+
 def held(
     io: Host,
     roots: Sequence[backupset.InventoryRoot],
@@ -1528,6 +1747,7 @@ def held(
                     row.user_written,
                     later,
                     row.set_may_predate and row.name not in set_ref.manifest.inventory,
+                    layout_mode(row.source) if row.restore_in_place else None,
                 )
             )
         elif row.kind is backupset.RootKind.STORE:
@@ -1562,6 +1782,12 @@ def held(
                 )
             )
     return tuple(bound)
+
+
+def repository_copy(held_roots: Sequence[HeldRoot]) -> str:
+    """Return the cipher repository's host directory in the held set."""
+
+    return carrying(held_roots, REPOSITORY_PATH).copy
 
 
 def carrying(held_roots: Sequence[HeldRoot], source: str) -> HeldRoot:

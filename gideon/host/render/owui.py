@@ -50,6 +50,10 @@ PERMISSIONS_TEMPLATE: Final = "open-webui/permissions.yaml"
 # nothing else.
 GENERAL_TEMPLATE: Final = "open-webui/general.yaml"
 LEGAL_TEMPLATE: Final = "open-webui/legal.yaml"
+LEGAL_STARTERS_TEMPLATE: Final = "open-webui/legal-starters.yaml"
+# exempt: the pinned frontend shows three cards and hides the scrollbar
+# needed to reach a fourth. Recheck the layout at each frontend pin bump.
+MAX_LEGAL_STARTERS: Final = 3
 LEGAL_PIPE_TEMPLATE: Final = "open-webui/functions/legal_pipe.py"
 # Stored Legal chats and the turn's guardrail record use this id.
 LEGAL_PIPE_ID: Final = "gideon-legal"
@@ -244,8 +248,14 @@ LEGAL_CAPABILITIES: Final[Mapping[str, bool]] = dict.fromkeys(GENERAL_CAPABILITI
 # has been watched under general.yaml's rules.
 GENERAL_SUGGESTION_PROMPTS: Final[tuple[Mapping[str, str], ...]] = ()
 
-# The composer's interface default (exempt: policy toggles).
-INTERFACE_DEFAULTS: Final[Mapping[str, bool]] = {"richTextInput": False}
+# The composer's interface defaults (exempt: policy toggles). At the pin a
+# card tap submits unless insertSuggestionPrompt is true. The frontend merges
+# these defaults under each user's saved settings, so their choice stands.
+# Only Legal shows cards because General supplies an empty list.
+INTERFACE_DEFAULTS: Final[Mapping[str, bool]] = {
+    "richTextInput": False,
+    "insertSuggestionPrompt": True,
+}
 
 # This is the request shape the engine can serve, not a sampling override.
 # The per-chat search toggle runs the non-tool path, using queries from the
@@ -292,6 +302,14 @@ class LegalTexts:
 
     name: str
     description: str
+
+
+@dataclass(frozen=True, slots=True)
+class LegalStarter:
+    """One new-chat card and the question it supplies."""
+
+    title: tuple[str, str]
+    content: str
 
 
 def permission_tree(inputs: RenderInputs) -> dict[str, dict[str, bool]]:
@@ -380,6 +398,73 @@ def legal_texts(inputs: RenderInputs) -> LegalTexts:
     """Load Legal's two release texts with the office name filled in."""
 
     return LegalTexts(**_release_texts(inputs, LEGAL_TEMPLATE, ("name", "description")))
+
+
+def legal_starters(inputs: RenderInputs) -> tuple[LegalStarter, ...]:
+    """Validate Legal's cards and substitute the office name after YAML parsing."""
+
+    template = LEGAL_STARTERS_TEMPLATE
+
+    def leaf_error(leaf: str, detail: str) -> ValueError:
+        return ValueError(f"Render template {template} leaf {leaf} {detail}.")
+
+    def starter_text(value: object, leaf: str) -> str:
+        if not isinstance(value, str) or not value:
+            raise leaf_error(leaf, "must be a non-empty string")
+        try:
+            return Template(value).substitute(office_name=inputs.site.office.name)
+        except (KeyError, ValueError) as exc:
+            raise leaf_error(
+                leaf,
+                "may carry only the $office_name placeholder; write a literal dollar sign as $$",
+            ) from exc
+
+    try:
+        source = inputs.templates[template]
+    except KeyError as exc:
+        raise ValueError(f"Render template {template} is missing.") from exc
+    try:
+        document = yaml.safe_load(source)
+    except yaml.YAMLError as exc:
+        raise ValueError(f"Render template {template} is invalid: {exc}") from exc
+    if not isinstance(document, Mapping):
+        raise ValueError(f"Render template {template} must be a mapping.")
+    field = "suggestion_prompts"
+    if field not in document:
+        raise leaf_error(field, "is missing")
+    for key in document:
+        if key != field:
+            raise leaf_error(str(key), f"is not one of {field}")
+    prompts = document[field]
+    if not isinstance(prompts, list) or not prompts:
+        raise leaf_error(field, "must be a non-empty list")
+    if len(prompts) > MAX_LEGAL_STARTERS:
+        raise leaf_error(field, f"must have at most {MAX_LEGAL_STARTERS} entries")
+
+    starters = []
+    for index, prompt in enumerate(prompts):
+        leaf = f"{field}[{index}]"
+        if not isinstance(prompt, Mapping):
+            raise leaf_error(leaf, "must be a mapping")
+        for name in ("title", "content"):
+            if name not in prompt:
+                raise leaf_error(f"{leaf}.{name}", "is missing")
+        for key in prompt:
+            if key not in ("title", "content"):
+                raise leaf_error(f"{leaf}.{key}", "is not one of title, content")
+        title = prompt["title"]
+        if not isinstance(title, list) or len(title) != 2:
+            raise leaf_error(f"{leaf}.title", "must be a list of two strings")
+        starters.append(
+            LegalStarter(
+                title=(
+                    starter_text(title[0], f"{leaf}.title[0]"),
+                    starter_text(title[1], f"{leaf}.title[1]"),
+                ),
+                content=starter_text(prompt["content"], f"{leaf}.content"),
+            )
+        )
+    return tuple(starters)
 
 
 def general_instruction_text(inputs: RenderInputs) -> str:
@@ -823,7 +908,10 @@ def legal_preset_record(inputs: RenderInputs) -> Mapping[str, object]:
         "meta": {
             "description": texts.description,
             "capabilities": dict(LEGAL_CAPABILITIES),
-            "suggestion_prompts": [],
+            "suggestion_prompts": [
+                {"title": list(starter.title), "content": starter.content}
+                for starter in legal_starters(inputs)
+            ],
             # An explicit empty list clears a live attachment even if sync merges meta.
             "filterIds": [],
             "actionIds": [LEGAL_COPY_ID],
@@ -1052,6 +1140,7 @@ class ApplyManifestArtifact(Artifact):
         PERMISSIONS_TEMPLATE,
         GENERAL_TEMPLATE,
         LEGAL_TEMPLATE,
+        LEGAL_STARTERS_TEMPLATE,
         LEGAL_PIPE_TEMPLATE,
         LEGAL_COPY_TEMPLATE,
     )

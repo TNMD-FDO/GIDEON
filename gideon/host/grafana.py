@@ -6,13 +6,16 @@ import json
 import os
 import re
 import ssl
+import time
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from http.cookies import CookieError, SimpleCookie
 from typing import Final, overload
 from urllib.parse import quote, urlsplit
 
-from gideon.host import report, secrets, tls
+from gideon.host import report, secrets, stack, tls
 from gideon.host.ingress import SniHTTPSConnection
 from gideon.host.render.grafana import GRAFANA_ADMIN_USER
 from gideon.host.sysio import Host, PathLike
@@ -94,6 +97,25 @@ class Response:
 
     status: int
     body: object | None = field(default=None, repr=False)
+    session_cookie: str | None = field(default=None, repr=False)
+
+
+SESSION_COOKIE: Final = "grafana_session"
+
+
+def _login_cookie(response: http.client.HTTPResponse) -> str | None:
+    for name, value in response.getheaders():
+        if name.lower() != "set-cookie":
+            continue
+        cookies = SimpleCookie()
+        try:
+            cookies.load(value)
+        except CookieError:
+            continue
+        cookie = cookies.get(SESSION_COOKIE)
+        if cookie and re.fullmatch(r"[A-Za-z0-9._~-]+", cookie.value):
+            return cookie.value
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -263,6 +285,7 @@ class Client:
             if self._credential is not None and response.status in _SIGN_IN_REFUSED_STATUSES:
                 response.close()
                 raise SignInRefused()
+            cookie = _login_cookie(response) if path == "/login" and response.status == 200 else None
             raw = response.read()
         except (OSError, http.client.HTTPException) as exc:
             status = response.status if response is not None else None
@@ -272,14 +295,14 @@ class Client:
 
         status = response.status
         if not raw:
-            return Response(status)
+            return Response(status, session_cookie=cookie)
         try:
             parsed = json.loads(raw.decode("utf-8"))
         except (ValueError, RecursionError) as exc:
             if 200 <= status < 300:
                 raise GrafanaError(f"Grafana returned invalid JSON for {path}.", status=status) from exc
             return Response(status)
-        return Response(status, parsed)
+        return Response(status, parsed, cookie)
 
     def get_receiver(self, title: str) -> Receiver | None:
         """Read one provisioned receiver by its display title."""
@@ -673,3 +696,94 @@ def administrator[T](
             ingress_client_factory(hostname, ca_path=tls.CA_PATH),
         )
     return Administrator(GRAFANA_ADMIN_USER, secret.value, client_factory)
+
+
+@dataclass(frozen=True, slots=True)
+class BrowserSession:
+    """One login, identified by Grafana's active token for the cookie."""
+
+    token_id: int
+    cookie: str = field(repr=False)
+    attempts: int
+
+
+def _positive_id(body: object) -> int:
+    value = body.get("id") if isinstance(body, dict) else None
+    if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+        raise GrafanaError("Grafana returned an invalid session or user id.")
+    return value
+
+
+def _tokens(response: Response) -> list[dict[str, object]]:
+    if response.status != 200 or not isinstance(response.body, list):
+        raise GrafanaError("Grafana could not list the administrator sessions.")
+    for token in response.body:
+        _positive_id(token)
+    return response.body
+
+
+def sign_in(admin: Administrator[Client]) -> BrowserSession:
+    """Identify the new session with its own cookie before sharing it."""
+
+    client = admin.factory()
+    for attempt in (1, 2):
+        if attempt == 2:
+            time.sleep(15)
+        try:
+            response = client.request("POST", "/login", {"user": admin.user, "password": admin.password})
+        except GrafanaError:
+            continue
+        if response.status == 200 and response.session_cookie:
+            break
+        body = response.body if isinstance(response.body, dict) else {}
+        message_id = body.get("messageId")
+        if message_id in ("password-auth.empty", "password-auth.failed", "password-auth.invalid") or (
+            body.get("message") == "Invalid username or password"
+        ):
+            raise GrafanaError(
+                "Grafana refused the break-glass sign-in",
+                f"{_administrator_secret_fix(missing=False)} {administrator_rotation_route()}",
+            )
+        if message_id == "login-attempt.blocked" or body.get("message") == (
+            "You have exceeded the number of login attempts for this user. Please try again later."
+        ):
+            raise GrafanaError(
+                "Grafana locked the break-glass sign-in",
+                "Wait five minutes for Grafana's login lockout, then rerun the board check.",
+            )
+    else:
+        raise GrafanaError(
+            "Grafana sign-in did not finish twice",
+            "Wait about a minute after Grafana starts, then retry. "
+            f"Run {stack.production_logs_fix('grafana')}. Check the POST /login line."
+        )
+
+    cookie = response.session_cookie
+    headers = {"Cookie": f"{SESSION_COOKIE}={cookie}"}
+    try:
+        tokens = _tokens(client.request("GET", "/api/user/auth-tokens", headers=headers))
+        active = [_positive_id(token) for token in tokens if token.get("isActive") is True]
+        if len(active) != 1:
+            raise GrafanaError("Grafana did not identify exactly one active session.")
+        return BrowserSession(active[0], cookie, attempt)
+    except GrafanaError:
+        logout = client.request("GET", "/logout", headers=headers)
+        if logout.status not in (302, 303):
+            raise GrafanaError("Grafana could not sign out the unidentified session.") from None
+        raise
+
+
+def end_session(admin: Administrator[Client], token_id: int) -> None:
+    """Only a successful listing without this id confirms revocation."""
+
+    client = admin.client()
+    user = client.request("GET", _USER_PATH)
+    if user.status != 200:
+        raise GrafanaError("Grafana could not identify the administrator.")
+    path = f"/api/admin/users/{_positive_id(user.body)}"
+    # A lost reply can still mean that Grafana revoked the token.
+    with suppress(GrafanaError):
+        client.request("POST", f"{path}/revoke-auth-token", {"authTokenId": token_id})
+    tokens = _tokens(client.request("GET", f"{path}/auth-tokens"))
+    if any(token["id"] == token_id for token in tokens):
+        raise GrafanaError("Grafana still lists the browser session.")

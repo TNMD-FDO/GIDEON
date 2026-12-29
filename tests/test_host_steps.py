@@ -32,11 +32,13 @@ import yaml  # type: ignore[import-untyped]
 from gideon.host import (
     backupset,
     dockerdaemon,
+    egress,
     releasetag,
     report,
     sessionadapter,
     sessionhook,
 )
+from gideon.host.browserenv import read_lock
 from gideon.host.checks import format_gb
 from gideon.host.cotenants import (
     DOCKER_ACTIVE_ARGV,
@@ -71,6 +73,8 @@ from gideon.host.steps import (
     Step,
     StepFailure,
     apt_install,
+    browserenv,
+    devaccount,
     openpgp_fingerprint,
     package_version,
     runnerdaemon,
@@ -285,6 +289,9 @@ class FakeHost:
         if key not in self.files:
             raise FileNotFoundError(key)
         return self.files[key]
+
+    def read_bytes(self, path: PathLike) -> bytes:
+        return self.read_text(path).encode()
 
     def write_text(
         self,
@@ -597,14 +604,14 @@ class RegistryContract(unittest.TestCase):
             [step.name for step in STEPS[:5]],
             ["platform", "wait-online", "egress-proxy", "host-tools", "gideon-command"],
         )
-        self.assertEqual(len(STEPS), 27)
+        self.assertEqual(len(STEPS), 28)
         self.assertEqual(
             {step.name for step in STEPS if step.gpu_host_only},
             {"nvidia-driver", "nvidia-toolkit"},
         )
         self.assertEqual(
             {step.name for step in STEPS if step.build_box_only},
-            {"kvm", "registry", "gh-runner", "archive-tools", "session-hook", "dev-wrappers", "dev-account"},
+            {"kvm", "registry", "gh-runner", "archive-tools", "session-hook", "browser-env", "dev-wrappers", "dev-account"},
         )
         self.assertTrue(
             {
@@ -614,9 +621,328 @@ class RegistryContract(unittest.TestCase):
         ordered_names = [step.name for step in STEPS]
         self.assertEqual(ordered_names[ordered_names.index("time-sync") + 1], "timezone")
         self.assertEqual(ordered_names[ordered_names.index("archive-tools") + 1], "session-hook")
-        self.assertEqual(ordered_names[ordered_names.index("session-hook") + 1], "dev-wrappers")
+        self.assertEqual(ordered_names[ordered_names.index("session-hook") + 1], "browser-env")
+        self.assertEqual(ordered_names[ordered_names.index("browser-env") + 1], "dev-wrappers")
         self.assertEqual(ordered_names[ordered_names.index("dev-wrappers") + 1], "dev-account")
         self.assertEqual(ordered_names[-1], "roots-wall")
+
+
+
+class BrowserHost(FakeHost):
+    """Recorded build-box reads with real release metadata and no network."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.lock = read_lock(browserenv.LOCK)
+        self.files[str(browserenv.LOCK)] = browserenv.LOCK.read_text()
+        allowlist = egress.default_egress_path()
+        self.files[str(allowlist)] = allowlist.read_text()
+        self.stats[str(browserenv.HOME)] = directory_stat(0o755)
+        self.stats[str(browserenv.ENV_HOME)] = directory_stat(0o755)
+        self.files[str(browserenv.LAUNCHER)] = browserenv.LAUNCHER_TEXT
+        self.stats[str(browserenv.LAUNCHER)] = file_stat(0o755, 0, 0)
+        self.old = browserenv.ENV_HOME / self.lock.directory_name()
+        self.new = browserenv.ENV_HOME / self.lock.directory_name()
+        self.stats[str(self.old)] = directory_stat(0o755)
+        self.stats[str(browserenv.CURRENT)] = os.stat_result((stat.S_IFLNK | 0o777, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+        self.record(tuple(browserenv._TAG), self.lock.python)
+        self.record(("/usr/bin/readlink", "--", str(browserenv.CURRENT)), self.old.name + "\n")
+        self.record(self.child("verify", self.old))
+        self.record(self.child("unpack", browserenv.FETCH, self.new))
+        self.record(self.child("verify", self.new))
+        for package in browserenv.PACKAGES[context(self).lock.os_lts]:
+            argv, answer = package_result(package, "1.0-fictitious")
+            self.commands[argv] = answer
+        name = browserenv.ACCOUNT
+        self.record(("getent", "passwd"), f"{name}:x:2042:2042::{browserenv.HOME}:{browserenv.SHELL}\n")
+        self.record(("getent", "group"), f"{name}:x:2042:\n")
+        self.record(("passwd", "--status", name), f"{name} L\n")
+        for tool in ("getfacl", "setfacl"):
+            self.record(("which", tool), f"/usr/bin/{tool}")
+        for root in devaccount.WALLED_ROOTS:
+            self.stats[str(root)] = directory_stat(0o755)
+            self.record(self.acl(root), "user:2042:---\n")
+            self.record(self.traverse(root), status=devaccount._REFUSED)
+
+    holder: str | None = None
+    locked = False
+
+    def take_lock(self, path: PathLike, record: str) -> str | None:
+        self.calls.append(("take_lock", (str(path),)))
+        if self.holder is None:
+            self.locked = True
+        return self.holder
+
+    def release_lock(self, path: PathLike) -> None:
+        self.calls.append(("release_lock", (str(path),)))
+        self.locked = False
+
+    def listdir(self, path: PathLike) -> list[str]:
+        if Path(path) == browserenv.ENV_HOME:
+            return [Path(key).name for key in self.stats if Path(key).parent == browserenv.ENV_HOME]
+        return super().listdir(path)
+
+    def mkdir(self, path: PathLike, *, mode: int = 0o755, parents: bool = False, exist_ok: bool = False) -> None:
+        super().mkdir(path, mode=mode, parents=parents, exist_ok=exist_ok)
+        self.stats.setdefault(str(path), directory_stat(mode))
+
+    def record(self, argv: tuple[str, ...], stdout: str = "", *, status: int = 0, stderr: str = "") -> None:
+        self.commands[argv] = subprocess.CompletedProcess(argv, status, stdout, stderr)
+
+    def child(self, verb: str, *paths: Path) -> tuple[str, ...]:
+        return (browserenv.PYTHON, "-I", str(browserenv.PROGRAM), verb, str(browserenv.LOCK), *map(str, paths))
+
+    def acl(self, root: Path) -> tuple[str, ...]:
+        return ("getfacl", "--numeric", "--absolute-names", "--omit-header", "--no-effective", str(root))
+
+    def traverse(self, root: Path) -> tuple[str, ...]:
+        return ("setpriv", "--reuid", "2042", "--regid", "2042", "--init-groups",
+                "/usr/bin/python3", "-I", "-c", devaccount._TRAVERSAL_PROBE, str(root))
+
+    def downloads(self) -> None:
+        from gideon.host.checks.network import PROBE_TIMEOUT_SECONDS
+
+        result = egress.load_egress_allowlist(egress.default_egress_path(), host=self)
+        assert result.allowlist
+        group = result.allowlist.group("browser-tools")
+        assert group
+        for entry in group.hosts:
+            self.record(("wget", "--tries=1", "-S", f"--connect-timeout={PROBE_TIMEOUT_SECONDS}",
+                         f"--read-timeout={PROBE_TIMEOUT_SECONDS}", "-qO", "/dev/null", entry.probe_url),
+                        status=8, stderr="  HTTP/1.1 404 Not Found\n")
+        for archive in self.lock.archives:
+            path = str(browserenv.FETCH / archive.name)
+            self.record(("wget", "-qO", path, archive.url))
+            self.stats[path] = os.stat_result((stat.S_IFREG | 0o600, 0, 0, 1, 0, 0, archive.size, 0, 0, 0))
+            self.record(("sha256sum", path), f"{archive.sha256}  {path}\n")
+        link = str(browserenv.FETCH / "current")
+        self.record(("/usr/bin/ln", "-s", "--", self.new.name, link))
+        self.record(("/usr/bin/mv", "-Tf", "--", link, str(browserenv.CURRENT)))
+        for directory in (self.old, browserenv.FETCH):
+            self.record(("/usr/bin/rm", "-rf", "--", str(directory)))
+
+
+class BrowserEnvTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.host = BrowserHost()
+        self.step = browserenv.BrowserEnvStep()
+        self.inputs = context(self.host, no_site=True)
+
+    def test_converged_and_apply_noop(self) -> None:
+        self.assertFalse(self.step.needs_site)
+        self.assertTrue(self.step.build_box_only)
+        self.assertEqual(self.step.requires, ("session-hook", "disk-layout", "secrets-dirs"))
+        for entry in (browserenv.SEAT_LOCK, browserenv.SESSION_RECORD):
+            self.host.stats[str(entry)] = file_stat(0o600, 0, 0)
+        result = self.step.check(self.inputs)
+        self.assertEqual(result.disposition, Disposition.CONVERGED, result)
+        self.assertIn(str(len(self.host.lock.files)), result.detail)
+        self.assertIsNone(self.step.apply(self.inputs))
+        self.assertFalse(any(argv[0] == "wget" for argv, _, _ in self.host.runs))
+        self.assertFalse(self.host.write_modes)
+
+    def test_unfixable_inputs_precede_mutation(self) -> None:
+        for case in ("absent", "invalid", "python", "foreign", "account", "shared", "group"):
+            with self.subTest(case=case):
+                host = BrowserHost()
+                if case == "absent":
+                    del host.files[str(browserenv.LOCK)]
+                elif case == "invalid":
+                    host.files[str(browserenv.LOCK)] = "{}"
+                elif case == "python":
+                    host.record(tuple(browserenv._TAG), "cp999")
+                elif case == "foreign":
+                    host.stats[str(browserenv.ENV_HOME / "foreign")] = file_stat(0o644)
+                elif case == "account":
+                    host.record(("getent", "passwd"), f"{browserenv.ACCOUNT}:x:0:0::/root:/bin/bash")
+                elif case == "shared":
+                    host.record(("getent", "group"), f"{browserenv.ACCOUNT}:x:2042:someone-else")
+                else:
+                    host.record(("getent", "passwd"), "")
+                inputs = context(host)
+                result = self.step.check(inputs)
+                self.assertEqual(result.disposition, Disposition.UNFIXABLE, result)
+                if case in ("absent", "invalid", "python"):
+                    self.assertIn("tools.browserenv", result.fix)
+                with self.assertRaises(StepFailure):
+                    self.step.apply(inputs)
+                self.assertFalse(host.write_modes)
+                self.assertFalse(any(argv[0] in ("wget", "apt-get", "useradd", "/usr/bin/rm")
+                                     for argv, _, _ in host.runs))
+
+    def test_each_repairable_finding(self) -> None:
+        for case in ("package", "account", "acl", "home", "store", "link", "digest", "verify",
+                     "leftover", "fetch", "text", "mode", "owner", "linger", "password", "groups"):
+            with self.subTest(case=case):
+                host = BrowserHost()
+                if case == "package":
+                    del host.commands[package_result(next(iter(browserenv.PACKAGES[self.inputs.lock.os_lts])), "x")[0]]
+                elif case == "account":
+                    host.record(("getent", "passwd"))
+                    host.record(("getent", "group"))
+                    del host.stats[str(browserenv.HOME)]
+                elif case == "acl":
+                    host.record(host.acl(devaccount.WALLED_ROOTS[0]))
+                elif case == "home":
+                    host.stats[str(browserenv.HOME)] = directory_stat(0o755, 2042, 2042)
+                elif case == "store":
+                    host.stats[str(browserenv.ENV_HOME)] = directory_stat(0o775)
+                elif case == "link":
+                    del host.stats[str(browserenv.CURRENT)]
+                elif case == "digest":
+                    host.record(("/usr/bin/readlink", "--", str(browserenv.CURRENT)), "env-foreign")
+                elif case == "verify":
+                    host.record(host.child("verify", host.old), status=1)
+                elif case in ("leftover", "fetch"):
+                    path = browserenv.ENV_HOME / host.lock.directory_name() if case == "leftover" else browserenv.FETCH
+                    host.stats[str(path)] = directory_stat(0o755)
+                elif case == "text":
+                    host.files[str(browserenv.LAUNCHER)] = "stale"
+                elif case == "mode":
+                    host.stats[str(browserenv.LAUNCHER)] = file_stat(0o700, 0, 0)
+                elif case == "owner":
+                    host.stats[str(browserenv.LAUNCHER)] = file_stat(0o755)
+                elif case == "linger":
+                    host.files[f"/var/lib/systemd/linger/{browserenv.ACCOUNT}"] = ""
+                elif case == "password":
+                    host.record(("passwd", "--status", browserenv.ACCOUNT), f"{browserenv.ACCOUNT} P")
+                else:
+                    host.record(("getent", "group"), f"{browserenv.ACCOUNT}:x:2042:\nextra:x:2043:{browserenv.ACCOUNT}")
+                result = self.step.check(context(host))
+                self.assertEqual(result.disposition, Disposition.DRIFT, result)
+                self.assertIn("--only browser-env", result.fix)
+
+    def test_first_install_creates_locked_account_and_checks_both_walls_before_fetch(self) -> None:
+        host = self.host
+        host.record(("getent", "passwd"))
+        host.record(("getent", "group"))
+        for path in (browserenv.HOME, browserenv.ENV_HOME, browserenv.CURRENT, host.old):
+            del host.stats[str(path)]
+        host.downloads()
+        name = browserenv.ACCOUNT
+        uid = str(devaccount._MIN_UID)
+        create = [
+            ("groupadd", "--gid", uid, name),
+            ("useradd", "--uid", uid, "--gid", uid, "--home-dir", str(browserenv.HOME),
+             "--no-create-home", "--shell", browserenv.SHELL,
+             "--key", "SUB_UID_COUNT=0", "--key", "SUB_GID_COUNT=0", name),
+            ("passwd", "--lock", name),
+        ]
+        for argv in create:
+            host.record(argv)
+        for root in devaccount.WALLED_ROOTS:
+            host.record(host.acl(root))
+            host.record(("setfacl", "--no-mask", "--modify", f"user:{uid}:---", str(root)))
+            host.record(("setpriv", "--reuid", uid, "--regid", uid, "--init-groups",
+                         "/usr/bin/python3", "-I", "-c", devaccount._TRAVERSAL_PROBE, str(root)),
+                        status=devaccount._REFUSED)
+        with patch.object(type(host.lock), "directory_name", return_value=host.new.name):
+            self.step.apply(self.inputs)
+        commands = [argv for argv, _, _ in host.runs]
+        self.assertEqual([argv for argv in commands if argv in create], create)
+        changes = [argv[0] for argv in commands if argv[0] in ("setfacl", "setpriv", "wget")]
+        self.assertEqual(changes[:5], ["setfacl", "setfacl", "setpriv", "setpriv", "wget"])
+        self.assertNotIn("loginctl", [cmd[0] for cmd in commands])
+        self.assertIn(("chown", (str(browserenv.HOME), 0, 0)), host.calls)
+        self.assertIn(("chmod", (str(browserenv.HOME), 0o755)), host.calls)
+        self.assertEqual([cmd for cmd in commands if cmd[0] == "/usr/bin/rm"],
+                         [("/usr/bin/rm", "-rf", "--", str(browserenv.FETCH))])
+
+    def test_repair_order_and_effective_wall(self) -> None:
+        host = self.host
+        host.downloads()
+        root = devaccount.WALLED_ROOTS[0]
+        host.record(host.acl(root))
+        write = ("setfacl", "--no-mask", "--modify", "user:2042:---", str(root))
+        host.record(write)
+        absent = browserenv.PACKAGES[self.inputs.lock.os_lts][0]
+        del host.commands[package_result(absent, "x")[0]]
+        host.commands.update(apt_command_results([absent]))
+        host.record(("passwd", "--status", browserenv.ACCOUNT), f"{browserenv.ACCOUNT} P")
+        host.record(("passwd", "--lock", browserenv.ACCOUNT))
+        other = browserenv.ENV_HOME / host.lock.directory_name()
+        host.stats[str(other)] = directory_stat(0o755)
+        host.record(("/usr/bin/rm", "-rf", "--", str(other)))
+        with patch.object(type(host.lock), "directory_name", return_value=host.new.name):
+            self.assertIn(str(len(host.lock.files)), self.step.apply(self.inputs) or "")
+        commands = [argv for argv, _, _ in host.runs]
+        expected = [
+            ("apt-get", "install", "-y", absent), ("passwd", "--lock", browserenv.ACCOUNT),
+            write, host.traverse(root), ("/usr/bin/rm", "-rf", "--", str(other)),
+            *[argv for argv in host.commands if argv[0] in ("wget", "sha256sum")],
+            host.child("unpack", browserenv.FETCH, host.new), host.child("verify", host.new),
+        ]
+        self.assertEqual([argv for argv in commands if argv in expected], expected)
+        actions = [value[0][0] for kind, value in host.calls if kind == "run" and isinstance(value, tuple)]
+        self.assertLess(actions.index("/usr/bin/ln"), actions.index("/usr/bin/mv"))
+        publish = next(i for i, (kind, value) in enumerate(host.calls)
+                       if kind == "run" and isinstance(value, tuple) and value[0][0] == "/usr/bin/mv")
+        launcher = host.calls.index(("write_text", (str(browserenv.LAUNCHER), browserenv.LAUNCHER_TEXT)))
+        self.assertLess(publish, launcher)
+        self.assertEqual(commands[-2:], [("/usr/bin/rm", "-rf", "--", str(path))
+                                        for path in (host.old, browserenv.FETCH)])
+
+    def test_build_holds_the_seat_and_a_busy_seat_removes_nothing(self) -> None:
+        host = self.host
+        host.downloads()
+        host.record(host.child("verify", host.old), status=1)
+        with patch.object(type(host.lock), "directory_name", return_value=host.new.name):
+            self.step.apply(self.inputs)
+        seat = (str(browserenv.SEAT_LOCK),)
+        taken = host.calls.index(("take_lock", seat))
+        released = host.calls.index(("release_lock", seat))
+        changes = [index for index, (kind, value) in enumerate(host.calls)
+                   if kind == "run" and isinstance(value, tuple)
+                   and value[0][0] in ("/usr/bin/rm", "wget", "/usr/bin/mv")]
+        self.assertTrue(changes)
+        self.assertLess(taken, min(changes))
+        self.assertLess(max(changes), released)
+        self.assertFalse(host.locked)
+
+        busy = BrowserHost()
+        busy.downloads()
+        busy.record(busy.child("verify", busy.old), status=1)
+        busy.holder = "4242\n"
+        with self.assertRaises(StepFailure) as caught:
+            self.step.apply(context(busy, no_site=True))
+        self.assertIn("busy", caught.exception.detail)
+        self.assertFalse(any(argv[0] in ("/usr/bin/rm", "wget", "/usr/bin/mv") for argv, _, _ in busy.runs))
+        self.assertNotIn(("release_lock", seat), busy.calls)
+
+    def test_failed_build_preserves_current_and_launcher(self) -> None:
+        for failure in ("probe", "wget", "size", "digest", "checksum-tool", "unpack", "verify", "move"):
+            with self.subTest(failure=failure):
+                host = BrowserHost()
+                host.downloads()
+                host.files[str(browserenv.LAUNCHER)] = "previous"
+                archive = host.lock.archives[0]
+                path = str(browserenv.FETCH / archive.name)
+                if failure == "probe":
+                    host.record(next(cmd for cmd in host.commands if cmd[:2] == ("wget", "--tries=1")), status=4)
+                elif failure == "wget":
+                    host.record(("wget", "-qO", path, archive.url), status=4)
+                elif failure == "size":
+                    host.stats[path] = file_stat(0o600)
+                elif failure in ("digest", "checksum-tool"):
+                    host.record(("sha256sum", path), "0" * 64 + "  archive", status=0 if failure == "digest" else 127)
+                elif failure == "unpack":
+                    host.record(host.child("unpack", browserenv.FETCH, host.new), status=1)
+                elif failure == "verify":
+                    host.record(host.child("verify", host.new), status=1)
+                else:
+                    host.record(next(cmd for cmd in host.commands if cmd[0] == "/usr/bin/mv"), status=1)
+                with patch.object(type(host.lock), "directory_name", return_value=host.new.name), self.assertRaises(
+                    StepFailure
+                ) as failure_result:
+                    self.step.apply(context(host, no_site=True))
+                commands = [argv for argv, _, _ in host.runs]
+                if failure == "probe":
+                    self.assertIn("config/egress.yaml", failure_result.exception.fix)
+                    self.assertFalse(any(argv[:2] == ("wget", "-qO") for argv in commands))
+                if failure != "move":
+                    self.assertFalse(any(argv[0] == "/usr/bin/mv" for argv in commands))
+                self.assertFalse(host.write_modes)
+                self.assertFalse(any(str(host.old) in argv and argv[0] == "/usr/bin/rm" for argv in commands))
 
 
 class PlatformStepTests(unittest.TestCase):
@@ -10318,6 +10644,7 @@ class BaselineCheckPass(unittest.TestCase):
             "gh-runner": Disposition.DRIFT,
             "archive-tools": Disposition.DRIFT,
             "session-hook": Disposition.DRIFT,
+            "browser-env": Disposition.UNFIXABLE,
             "dev-wrappers": Disposition.UNFIXABLE,
             "dev-account": Disposition.UNFIXABLE,
             "roots-wall": Disposition.CONVERGED,
@@ -10443,14 +10770,11 @@ class DevWrapperHost(FakeHost):
         if old_copy:
             self.stats[str(self.home)] = directory_stat(0o755)
             self.stats[str(self.old)] = directory_stat(0o755)
-            self.stats[str(self.old / "gideon")] = directory_stat(0o755)
             self.seed_file(self.old / wrappers.MARKER, "v9875.0.0\n" + "d" * 40 + "\n")
-            self.seed_file(self.old / "gideon/__main__.py", "example old release")
-            for directory in ("tools", "tools/cistack"):
-                self.stats[str(self.old / directory)] = directory_stat(0o755)
-            self.seed_file(self.old / "tools/cistack/__main__.py", "example old sibling entry")
-            self.stats[str(self.old / "tools/turns")] = directory_stat(0o755)
-            self.seed_file(self.old / "tools/turns/__main__.py", "example old turn entry")
+            for entry in wrappers._ENTRYPOINTS:
+                for parent in entry.parents[:-1]:
+                    self.stats[str(self.old / parent)] = directory_stat(0o755)
+                self.seed_file(self.old / entry, "example old entry point")
             self.seed_link(self.current, self.old.name)
             leftover = self.home / "interrupted-copy"
             self.stats[str(leftover)] = directory_stat(0o700)
@@ -10653,9 +10977,9 @@ class DevWrappersStepTests(unittest.TestCase):
                          {"tables-read", "window-show", "logs", "locks", "ci-up", "ci-smoke", "ci-down", "ci-turns", "ci-eval-run", "ci-sample-build", "ci-program", "status",
                           "apply", "render-diff", "host-provision", "upgrade",
                           "journal-starts", "nightly-rows", "containers", "log-counts", "nightly-stop", "nightly-start",
-                          "rendered", "engine-verify", "eval-pair", "eval-reference", "eval-run", "turns",
-                          "acceptance"})
-        self.assertEqual(len(wrappers.WRAPPERS), 29)
+                          "rendered", "engine-verify", "eval-pair", "eval-reference", "eval-run", "eval-cross-judge", "panel-packets", "panel-intake", "turns",
+                          "boards", "turns-browser", "acceptance"})
+        self.assertEqual(len(wrappers.WRAPPERS), 34)
         host = DevWrapperHost()
         self.assertEqual(self.check(host).disposition, Disposition.DRIFT)
         announcement = self.apply(host)

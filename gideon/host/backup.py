@@ -18,7 +18,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Final
+from typing import Final, Protocol
 
 import gideon
 from gideon.host import (
@@ -54,7 +54,13 @@ from gideon.host.steps.site_dirs import (
     AGE_RECIPIENT_PATH,
     age_identity_fix,
 )
-from gideon.host.sysio import Host, LockingHost, PathLike, RealHost
+from gideon.host.sysio import (
+    Host,
+    LockingHost,
+    PathLike,
+    RealHost,
+    StreamingReadBytesHost,
+)
 
 RUN_STAGES: Final = (
     "intent", "indexes", "files", "secrets", "postgres", "complete", "counts", "manifest", "prune", "applied",
@@ -86,6 +92,10 @@ _PROTECTED_PASS_STATES: Final = frozenset({"unset", "ok"})
 _RSYNC_STAT_PATTERN = re.compile(
     r"^\s*Total (file size|transferred file size):\s*([0-9][0-9,]*) bytes\s*$"
 )
+
+
+class BackupRunHost(LockingHost, StreamingReadBytesHost, Protocol):
+    """The locking host with streaming reads for snapshot inventories."""
 
 
 def _root_fix() -> str:
@@ -1013,7 +1023,7 @@ def _applied_stage(
 def run_backup_run(
     args: object,
     *,
-    host: LockingHost | None = None,
+    host: BackupRunHost | None = None,
     rendered_dir: PathLike = _RENDERED_DIR,
     site_path: PathLike = _SITE_PATH,
     root: PathLike | None = None,
@@ -1063,7 +1073,7 @@ def run_backup_run(
 def _backup_run_body(
     args: object,
     *,
-    io: Host,
+    io: BackupRunHost,
     rendered_dir: PathLike,
     site_path: PathLike,
     root: PathLike | None,

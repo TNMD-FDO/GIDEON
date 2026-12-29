@@ -53,7 +53,8 @@ class WrapperSpec:
         "apply", "render-diff", "host-provision", "upgrade",
         "journal-starts", "nightly-rows", "containers", "log-counts", "nightly-stop", "nightly-start",
         "rendered",
-        "engine-verify", "eval-pair", "eval-reference", "eval-run", "turns",
+        "engine-verify", "eval-pair", "eval-reference", "eval-run", "eval-cross-judge", "panel-packets", "panel-intake",
+        "turns", "boards", "turns-browser",
         "acceptance",
     ]
     passes_stdin: bool
@@ -61,10 +62,29 @@ class WrapperSpec:
     requires_session_guard: bool = False
 
 
+# A test holds these two lists to the rendered timers: read a new timer's code before adding its job.
+_LISTED_JOBS: Final = {
+    "users-reconcile": "Frontend user and knowledge-base ids, roles, counts, dates, directory accounts and site groups.",
+    "backup-drill-retry": "Last drill state, unit names, times and the lock holder's command and pid.",
+    "eval-nightly": "Suite and case ids, verdicts, counts, figures, hashes and public corpus ids.",
+    "eval-weekly": "Suite and case ids, verdicts, counts, figures, hashes and public corpus ids.",
+    "upstream-watch": "Public source names, dates and counts.",
+    "archive-push": "Public corpus and model paths, hosts and counts.",
+    "retention-sweep": "Counts and states.",
+    "announcements-sync": "Banner ids, states, times and the administrator's validated banner slug.",
+    "attention-count": "States alone.",
+    "matters-switch": "Generation ids, states, binding, fill and job counts, room figures, times and a lock holder's command.",
+}
+_COUNTED_JOBS: Final = ("backup", "backup-drill", "backup-verify", "proposals-tally")
+_COUNTED_REFUSAL: Final = (
+    "gideon-dev-logs: a requested job is available as counts only. "
+    f"Fix: Run sudo {WRAPPER_HOME / 'gideon-dev-log-counts'} NAME [NAME ...] --since TIME."
+)
+
 WRAPPERS: Final = (
     WrapperSpec("gideon-dev-tables-read", "read tables as the session reader", ("tables", "read"), "tables-read", True),
     WrapperSpec("gideon-dev-window-show", "read the maintenance window", ("window", "show"), "window-show", False),
-    WrapperSpec("gideon-dev-logs", "scheduled job and sibling log reader", ("logs",), "logs", False),
+    WrapperSpec("gideon-dev-logs", "listed scheduled job and sibling log reader", ("logs",), "logs", False),
     WrapperSpec("gideon-dev-locks", "read bounded lock records", (), "locks", False),
     WrapperSpec("gideon-dev-ci-up", "converge the CI sibling", (), "ci-up", False),
     WrapperSpec("gideon-dev-ci-smoke", "smoke the CI sibling", (), "ci-smoke", False),
@@ -86,7 +106,7 @@ WRAPPERS: Final = (
     WrapperSpec("gideon-dev-journal-starts", "read recent supported command starts", (), "journal-starts", False),
     WrapperSpec("gideon-dev-nightly-rows", "read the nightly suite rows and verdict counts", (), "nightly-rows", False),
     WrapperSpec("gideon-dev-containers", "read the state of a Compose project's containers", (), "containers", False),
-    WrapperSpec("gideon-dev-log-counts", "count production service lines by stream", (), "log-counts", False),
+    WrapperSpec("gideon-dev-log-counts", "count log lines for production services and counted jobs", (), "log-counts", False),
     WrapperSpec("gideon-dev-nightly-stop", "stop the nightly timer until a bounded return time", (), "nightly-stop", False),
     WrapperSpec("gideon-dev-nightly-start", "start the nightly timer and clear its return", (), "nightly-start", False),
     WrapperSpec("gideon-dev-rendered", "read rendered units, record agreement and sibling source mounts", (), "rendered", False),
@@ -95,7 +115,13 @@ WRAPPERS: Final = (
     WrapperSpec("gideon-dev-eval-reference", "print reference files from a recorded run", ("eval", "reference", "--print"),
                 "eval-reference", False),
     WrapperSpec("gideon-dev-eval-run", "run production evaluation slices", ("eval", "run"), "eval-run", True),
+    WrapperSpec("gideon-dev-eval-cross-judge", "grade or close a kept evaluation run", ("eval", "cross-judge"),
+                "eval-cross-judge", False),
+    WrapperSpec("gideon-dev-panel-packets", "build a panel packet from a kept run", (), "panel-packets", False),
+    WrapperSpec("gideon-dev-panel-intake", "read panel grades or verdicts from standard input", (), "panel-intake", True),
     WrapperSpec("gideon-dev-turns", "run production turn cases", (), "turns", True),
+    WrapperSpec("gideon-dev-boards", "check production Grafana boards", (), "boards", False),
+    WrapperSpec("gideon-dev-turns-browser", "run production browser turn cases", (), "turns-browser", True),
     WrapperSpec("gideon-dev-acceptance", "run acceptance on a signed release tag or a worktree commit", (), "acceptance", False),
 )
 
@@ -127,7 +153,12 @@ _PROGRAMS: Final = {
     "eval-pair": _Program((harnesswrap,), "main", "eval-pair", "harness"),
     "eval-reference": _Program((harnesswrap,), "main", "eval-reference", "harness"),
     "eval-run": _Program((harnesswrap,), "main", "eval-run", "harness"),
+    "eval-cross-judge": _Program((harnesswrap,), "main", "eval-cross-judge", "harness"),
+    "panel-packets": _Program((harnesswrap,), "main", "panel-packets", "harness"),
+    "panel-intake": _Program((harnesswrap,), "main", "panel-intake", "harness"),
     "turns": _Program((harnesswrap,), "main", "turns", "harness"),
+    "boards": _Program((harnesswrap,), "main", "boards", "harness"),
+    "turns-browser": _Program((harnesswrap,), "main", "turns-browser", "harness"),
     "acceptance": _Program((siblingtree, acceptancewrap), "acceptance", None, "acceptance"),
 }
 _NO_WORDS: Final = ('[ "$#" -eq 0 ]', "")
@@ -201,7 +232,7 @@ check_arguments "$@"''', " TAG"),
 check_arguments() {
     [ "$#" -gt 0 ] || return 1
     case "$1" in -*) return 1 ;; esac
-    scheduled=yes
+    scheduled=yes; counted=no
     while [ "$#" -gt 0 ]; do
         case "$1" in
             -*) break ;;
@@ -222,6 +253,10 @@ check_arguments() {
         esac
         shift 2
     done
+    if [ "$sibling" = no ] && [ "$counted" = yes ]; then
+        printf '%s\\n' ''' + shlex.quote(_COUNTED_REFUSAL) + ''' >&2
+        exit 2
+    fi
     [ "$sibling" = yes ] || [ "$scheduled" = yes ]
 }
 check_arguments "$@"''', " NAME [NAME ...] [--since WORD] [--grep WORD] [--stack ci]"),
@@ -229,14 +264,9 @@ check_arguments "$@"''', " NAME [NAME ...] [--since WORD] [--grep WORD] [--stack
 
 
 def _scheduled_check() -> str:
-    # The log reader imports the step package, so its names are read when a text is built.
-    from gideon.host.logs import source_names
-
-    _, units = source_names()
-    patterns = [shlex.quote(name) for name, files in units.items() if any(file.endswith(".timer") for file in files)]
-    if not patterns:
-        return "scheduled=no"
-    return f'case "$1" in {"|".join(patterns)}) ;; *) scheduled=no ;; esac'
+    listed = "|".join(map(shlex.quote, _LISTED_JOBS))
+    counted = "|".join(map(shlex.quote, _COUNTED_JOBS))
+    return f'case "$1" in {listed}) ;; {counted}) counted=yes ;; *) scheduled=no ;; esac'
 
 
 def _boxstate_facts(verb: str) -> boxstate.Facts:
@@ -274,11 +304,23 @@ def _boxstate_facts(verb: str) -> boxstate.Facts:
 
         return {"production_project": PROJECT_NAME, "ci_project": CI_PROJECT}
     if verb == "log-counts":
-        from gideon.host.logs import source_names
+        from gideon.host.logs import _unit_match_groups, source_names
         from gideon.host.render.compose import container_name
 
-        services, _ = source_names()
-        return {"service_containers": {name: container_name(name) for name in services}}
+        services, units = source_names()
+        job_matches: dict[str, tuple[str, ...]] = {}
+        for name in _COUNTED_JOBS:
+            words: list[str] = []
+            for unit in units[name]:
+                for group in _unit_match_groups(unit):
+                    if words:
+                        words.append("+")
+                    words.extend(f"{field}={value}" for field, value in group)
+            job_matches[name] = tuple(words)
+        return {
+            "service_containers": {name: container_name(name) for name in services},
+            "job_matches": job_matches,
+        }
     if verb != "journal-starts":
         raise ValueError("no facts defined for the box-state verb")
     wrapper_runs: dict[str, tuple[str, ...]] = {}
@@ -291,7 +333,7 @@ def _boxstate_facts(verb: str) -> boxstate.Facts:
                 continue
             if program.modules == (siblingtree,):
                 wrapper_runs[spec.name] = ("-m", "tools.cistack", program.verb)
-            elif program.modules == (harnesswrap,):
+            elif program.modules == (harnesswrap,) and spec.name in boxstate.TURN_WRAPPERS:
                 harness = harnesswrap.VERBS[program.verb]
                 wrapper_runs[spec.name] = ("-m", harness.module, *harness.fixed_words)
     return {"wrapper_runs": wrapper_runs}
@@ -457,7 +499,11 @@ def _root_mode(details: stat_result, mode: int) -> bool:
 
 
 # Each entry point must be a regular file in a real directory.
-_ENTRYPOINTS: Final = (Path("gideon/__main__.py"), Path("tools/cistack/__main__.py"), Path("tools/turns/__main__.py"))
+_ENTRYPOINTS: Final = (
+    Path("gideon/__main__.py"), Path("tools/cistack/__main__.py"), Path("tools/turns/__main__.py"),
+    Path("tools/boards/__main__.py"), Path("gideon/host/browserenv.py"), Path("tools/browserenv/lock.json"),
+    Path("tools/panel/packets.py"), Path("tools/panel/intake.py"),
+)
 
 
 def _has_entrypoint(host: LstatHost, copy: Path) -> bool:

@@ -40,7 +40,7 @@ class NumberFormats(unittest.TestCase):
         self.check_three("%0", "0.24", "%24", "-%24", "%0")
 
     def test_currency_and_accounting(self) -> None:
-        # sections 6, 2: the one-section leading minus is the note's inference (unverified against Excel).
+        # sections 6, 2, 8: the one-section leading minus, as a desktop Excel showed it.
         self.check_three('"$"#,##0.00', "1234.5", "$1,234.50", "-$1,234.50", "$0.00")
         # sections 6, 1.4: show the bracket's currency before its first hyphen, including short locale ids.
         self.check_three("[$$-409]#,##0.00", "1234.5", "$1,234.50", "-$1,234.50", "$0.00")
@@ -48,7 +48,7 @@ class NumberFormats(unittest.TestCase):
         self.check_three("[$USD] #,##0.00", "1234.5", "USD 1,234.50", "-USD 1,234.50", "USD 0.00")
         self.check_three("[$USD-en-US]0", "7", "USD7", "-USD7", "USD0")
         self.check_three("[$-409]0", "7", "7", "-7", "0")
-        # sections 6, 1.3: colour, padding and fill add no characters. Escaped parentheses enclose the amount.
+        # sections 6, 1.3, 8: colour, padding and fill add no characters, Excel's padding space ruled out. Escaped parentheses enclose the amount.
         self.check_three(r'"$"#,##0.00_);[Red]\("$"#,##0.00\)', "1234.5", "$1,234.50", "($1,234.50)", "$0.00")
         # sections 5.2, 6: the two symbol-free presets and the file-carried accounting code for 44.
         self.check_three(41, "1234.6", "1,235", "(1,235)", "-")
@@ -72,23 +72,37 @@ class NumberFormats(unittest.TestCase):
 
     def test_rounding_and_sign_inferences(self) -> None:
         for value, code, expected in (
-            # section 3 inference, unverified against Excel: a positive hundredth tie rounds away from zero.
+            # sections 3, 8, checked in a desktop Excel: a positive hundredth tie rounds away from zero.
             ("0.125", "0.00", "0.13"),
-            # section 3 inference, unverified against Excel: a positive integer tie.
+            # sections 3, 8, checked in a desktop Excel: a positive integer tie.
             ("2.5", "0", "3"),
-            # section 3 inference, unverified against Excel: a negative integer tie.
+            # sections 3, 8, checked in a desktop Excel: a negative integer tie.
             ("-2.5", "0", "-3"),
-            # section 3 inference, unverified against Excel: the stored decimal wins over the binary approximation.
+            # sections 3, 8, checked in a desktop Excel: the stored decimal wins over the binary approximation.
             ("1.005", "0.00", "1.01"),
-            # section 3 inference, unverified against Excel: a second tie below its decimal midpoint in binary.
+            # sections 3, 8, checked in a desktop Excel: a second tie below its decimal midpoint in binary.
             ("0.285", "0.00", "0.29"),
-            # sections 3-4 inference, unverified against Excel: scale before rounding.
+            # sections 3-4, 8, checked in a desktop Excel: scale before rounding.
             ("0.285", "0.0%", "28.5%"),
             ("0.285", "0%", "29%"),
-            # section 2 inference, unverified against Excel: one section puts the minus before the leading literal.
+            # sections 2, 8, checked in a desktop Excel: one section puts the minus before the leading literal.
             ("-5", "$0.00", "-$5.00"),
-            # section 2, unverified against Excel: the single-section minus survives rounding to zero.
-            ("-0.001", "0.00", "-0.00"),
+            # sections 2, 8, checked in a desktop Excel (rows Z1 and Z3): one section shows no minus when every shown digit is zero.
+            ("-0.001", "0.00", "0.00"),
+            ("-0.001", '"$"#,##0.00', "$0.00"),
+            # sections 2, 8: the same reading for codes the check did not cover, a percent, a scale, a # before the point, a trailing literal, a whole number.
+            ("-0.001", "0%", "0%"),
+            ("-4", "0.00,", "0.00"),
+            ("-0.001", "#.00", ".00"),
+            ("-0.001", '0.00" kg"', "0.00 kg"),
+            ("-0.4", "0", "0"),
+            # sections 2-3: a tie rounds away from zero, so its digits are not all zero and the minus stays.
+            ("-0.005", "0.00", "-0.01"),
+            # section 2: a negative section's own minus is the code's and stays.
+            ("-0.001", "0.00;-0.00", "-0.00"),
+            # section 2, no Excel row: a code with no digit placeholder keeps the leading minus for every negative.
+            ("-0.4", '"due"', "-due"),
+            ("-1", '"due"', "-due"),
             # section 2: the sign selects the section before rounding, an exact zero selects the third.
             ("-0.001", '0.00;(0.00);"-"', "(0.00)"),
             ("-0", '0.00;(0.00);"-"', "-"),

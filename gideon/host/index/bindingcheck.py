@@ -74,12 +74,31 @@ SELECT json_build_array(b.kb_id, b.doc_id, b.state,
 FROM public.kb_documents b
 WHERE (:'tenant' = '' OR b.kb_id = :'tenant');
 """
+_SWITCH_RECORDED = """
+SELECT to_json(EXISTS (
+    SELECT 1 FROM public.binding_switch_asks AS a
+    JOIN public.index_generations AS g USING (gen_id, promoted_at)
+    WHERE g.gen_id = :'v_name' AND g.collection = 'matters' AND g.state = 'live'
+));
+"""
 _JOBS = f"""
 SELECT json_build_array(args->>'kb_id', args->>'doc_id', task_name)
 FROM public.procrastinate_jobs
 WHERE queue_name = '{BINDING_QUEUE}' AND status IN ('todo', 'doing')
   AND task_name IN ('{BIND_TASK}', '{UNBIND_TASK}', '{FILL_TASK}')
-  AND (:'tenant' = '' OR args->>'kb_id' = :'tenant');
+  AND (:'tenant' = '' OR args->>'kb_id' = :'tenant')
+"""
+_FAILED_FILLS = f"""
+SELECT json_build_array(kb_id, doc_id, '{FILL_TASK}', status)
+FROM (
+    SELECT DISTINCT ON (args->>'kb_id', args->>'doc_id')
+        args->>'kb_id' AS kb_id, args->>'doc_id' AS doc_id, status
+    FROM public.procrastinate_jobs
+    WHERE queue_name = '{BINDING_QUEUE}' AND task_name = '{FILL_TASK}'
+      AND (:'tenant' = '' OR args->>'kb_id' = :'tenant')
+    ORDER BY args->>'kb_id', args->>'doc_id', id DESC
+) AS newest
+WHERE status = 'failed';
 """
 _SELECTION = """
 SELECT coalesce(to_json((SELECT kb_id FROM public.kb_documents
@@ -105,6 +124,7 @@ class Reading:
     lexical: StoreCounts
     bindings: dict[Pair, tuple[str, int]] = field(repr=False)
     jobs: Counter[tuple[Pair, str]] = field(repr=False)
+    failed_fills: set[Pair] = field(default_factory=set, repr=False)
 
 
 def _tenant(value: object) -> bool:
@@ -157,12 +177,42 @@ def select_matter(host: Host, rendered_dir: PathLike, *, command_path: str) -> s
     return rows[0]
 
 
+def outstanding_jobs(host: Host, rendered_dir: PathLike, *, command_path: str) -> int | Problem:
+    """Count queued and running binding jobs across all tenants."""
+
+    sql = worker.bind("tenant", "") + "\nSELECT count(*) FROM (" + _JOBS + ") AS outstanding;"
+    rows = _record_rows(host, rendered_dir, sql, command_path)
+    if isinstance(rows, Problem):
+        return rows
+    if len(rows) != 1 or type(rows[0]) is not int or rows[0] < 0:
+        return Problem("invalid binding job count", database_fix(rendered_dir, command_path))
+    return rows[0]
+
+
+def switch_recorded(
+    host: Host, rendered_dir: PathLike, name: str, *, command_path: str,
+) -> bool | Problem:
+    """Check whether the live promotion already recorded its switch ask."""
+
+    fix = database_fix(rendered_dir, command_path)
+    if not valid_generation_name(name) or not re.fullmatch(MATTERS_GENERATION_PATTERN, name):
+        return Problem("invalid matters generation", fix)
+    sql = worker.bind("v_name", name) + "\n" + _SWITCH_RECORDED
+    rows = _record_rows(host, rendered_dir, sql, command_path)
+    if isinstance(rows, Problem):
+        return rows
+    if len(rows) != 1 or type(rows[0]) is not bool:
+        return Problem("invalid switch ask reply", fix)
+    return rows[0]
+
+
 def _record(
     host: Host, rendered_dir: PathLike, tenant: str | None, command_path: str,
-) -> tuple[dict[Pair, tuple[str, int]], Counter[tuple[Pair, str]]] | Problem:
+) -> tuple[dict[Pair, tuple[str, int]], Counter[tuple[Pair, str]], set[Pair]] | Problem:
     prefix = worker.bind("tenant", tenant or "") + "\n"
     bindings: dict[Pair, tuple[str, int]] = {}
     jobs: Counter[tuple[Pair, str]] = Counter()
+    failed_fills: set[Pair] = set()
     try:
         rows = _record_rows(host, rendered_dir, prefix + _BINDINGS, command_path)
         if isinstance(rows, Problem):
@@ -174,16 +224,21 @@ def _record(
             if pair in bindings:
                 raise ValueError
             bindings[pair] = row[2], _count(row[3])
-        rows = _record_rows(host, rendered_dir, prefix + _JOBS, command_path)
+        rows = _record_rows(host, rendered_dir, prefix + _JOBS + "UNION ALL" + _FAILED_FILLS, command_path)
         if isinstance(rows, Problem):
             return rows
         for row in rows:
-            if not isinstance(row, list) or len(row) != 3 or row[2] not in (BIND_TASK, UNBIND_TASK, FILL_TASK):
+            if not isinstance(row, list):
+                raise ValueError
+            if len(row) == 4 and row[2:] == [FILL_TASK, "failed"]:
+                failed_fills.add(_pair(row[0], row[1], tenant))
+                continue
+            if len(row) != 3 or row[2] not in (BIND_TASK, UNBIND_TASK, FILL_TASK):
                 raise ValueError
             jobs[_pair(row[0], row[1], tenant), row[2]] += 1
     except ValueError:
         return Problem("invalid binding or job row", database_fix(rendered_dir, command_path))
-    return bindings, jobs
+    return bindings, jobs, failed_fills
 
 
 def _point_order(value: object) -> tuple[int, int]:
@@ -715,10 +770,11 @@ class CandidatePass:
     fills: int
     jobs: int
     whole: bool
+    failed: int = 0
 
 
 def check_candidate(
-    host: Host, rendered_dir: PathLike, name: str, *, command_path: str,
+    host: Host, rendered_dir: PathLike, name: str, *, command_path: str, unattended: bool = False,
 ) -> CandidatePass | Problem:
     """Check the candidate once, filling indexed pairs without changing their state."""
 
@@ -729,12 +785,17 @@ def check_candidate(
     if isinstance(cleaned, Problem):
         return cleaned
     counts, marks = cleaned
+    failed = 0
+    if unattended:
+        eligible = [pair for pair in marks if pair not in reading.failed_fills]
+        failed = len(marks) - len(eligible)
+        marks = eligible
     fills = _batches(host, rendered_dir, marks, counts, command_path, "fill")
     if isinstance(fills, Problem):
         return fills
     jobs = reading.jobs.total()
-    whole = not (counts.dense_deleted or counts.lexical_deleted or marks or jobs)
-    return CandidatePass(counts, fills, jobs, whole)
+    whole = not (counts.dense_deleted or counts.lexical_deleted or marks or jobs or failed)
+    return CandidatePass(counts, fills, jobs, whole, failed)
 
 
 def fill_figures(
@@ -757,6 +818,7 @@ def fill_figures(
         "fill_lexical_deleted": counts.lexical_deleted,
         "fill_asked": candidate.fills if candidate is not None else 0,
         "fill_jobs": candidate.jobs if candidate is not None else 0,
+        "fill_failed": candidate.failed if candidate is not None else 0,
         "fill_room_refused": int(room_refused),
         "fill_build_busy": int(build_busy),
     }

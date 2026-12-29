@@ -71,6 +71,7 @@ class CourtAgreement:
     map_pairs: int
     agreed: int
     gideon_only: int
+    map_picked: int
     map_only_seen: int
     map_only_missed: int
     job: int
@@ -95,6 +96,8 @@ class CourtAgreement:
         """Validate the persisted counts, timing, and agreement arithmetic."""
 
         names = {field.name for field in fields(cls)}
+        if isinstance(value, dict) and "map_picked" not in value:
+            value = {**value, "map_picked": 0}
         if not isinstance(value, dict) or set(value) != names:
             return None
         if (
@@ -106,7 +109,7 @@ class CourtAgreement:
             or value["agreed"] > value["gideon_pairs"]
             or value["agreed"] > value["map_pairs"]
             or value["gideon_only"] != value["gideon_pairs"] - value["agreed"]
-            or value["map_only_seen"] + value["map_only_missed"]
+            or value["map_only_seen"] + value["map_only_missed"] + value["map_picked"]
             != value["map_pairs"] - value["agreed"]
             or value["map_outside"] > value["map_rows"]
         ):

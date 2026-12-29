@@ -281,6 +281,7 @@ class TurnRouteTests(unittest.TestCase):
             "chat_id": "fictitious-chat",
             "message_id": "fictitious-message",
             "parent_message_id": None,
+            "kb_ids": None,
             "history": self.history,
         }
         self.headers = {
@@ -289,7 +290,7 @@ class TurnRouteTests(unittest.TestCase):
             API_USER_ID_HEADER: self.expected["user_id"],
             API_CHAT_HEADER: self.expected["chat_id"],
         }
-        self.body = {
+        self.body: dict[str, object] = {
             "message": "Fictitious latest question.",
             "message_id": self.expected["message_id"],
             "history": self.history,
@@ -369,7 +370,7 @@ class TurnRouteTests(unittest.TestCase):
         self.assertEqual(body, first + last)
 
     def test_verdicts_record_only_the_keys_and_request_matches(self) -> None:
-        self.stage(groups=[])
+        self.stage(expect={**self.expected, "message": self.body["message"], "form_request": None}, groups=[])
         self.headers[API_SOURCE_HEADER] = "different-reader@example.invalid"
         self.body["message_id"] = "fictitious-different-message"
         self.body["history"] = [*self.history, {"role": "assistant", "text": "Fictitious extra text."}]
@@ -379,7 +380,9 @@ class TurnRouteTests(unittest.TestCase):
         self.assertEqual(log, "POST /turn status=200 sentinel=no\n")
         self.assertEqual(list(self.verdict.parent.iterdir()), [self.verdict])
         self.assertEqual(json.loads(self.verdict.read_text()), {
-            "email": False, "user_id": True, "chat_id": True, "message_id": False, "parent_message_id": True, "history": False,
+            "email": False, "user_id": True, "chat_id": True, "message_id": False,
+            "parent_message_id": True, "kb_ids": True, "history": False,
+            "message": True, "form_request": True,
         })
 
     def test_parent_verdict_distinguishes_absent_null_and_matching_id(self) -> None:
@@ -396,6 +399,21 @@ class TurnRouteTests(unittest.TestCase):
                 headers, _, _ = self.post(self.handler())
                 self.assertTrue(headers.startswith(b"HTTP/1.1 200 "))
                 self.assertEqual(json.loads(self.verdict.read_text())["parent_message_id"], verdict)
+
+    def test_kb_ids_verdict_requires_absence_or_the_exact_list(self) -> None:
+        ids = ["fictitious-b", "fictitious-a"]
+        for expected, supplied, verdict in (
+            (None, {}, True), (None, {"kb_ids": None}, False), (None, {"kb_ids": []}, False),
+            (None, {"kb_ids": ids}, False), (ids, {}, False), (ids, {"kb_ids": ids}, True),
+            (ids, {"kb_ids": ids[::-1]}, False),
+        ):
+            with self.subTest(expected=expected, supplied=supplied):
+                self.stage(expect={**self.expected, "kb_ids": expected}, groups=[])
+                self.body.pop("kb_ids", None)
+                self.body.update(supplied)
+                headers, _, _ = self.post(self.handler())
+                self.assertTrue(headers.startswith(b"HTTP/1.1 200 "))
+                self.assertEqual(json.loads(self.verdict.read_text())["kb_ids"], verdict)
 
     def test_refusal_script_sends_json_before_any_stream(self) -> None:
         refusal = {"error": {"message": "Fictitious refusal."}}
@@ -431,6 +449,7 @@ class TurnRouteTests(unittest.TestCase):
             "user_id": True,
             "message_id": True,
             "parent_message_id": True,
+            "kb_ids": True,
             "history": True,
             "received_chat_id": chat_ids,
         })
@@ -446,6 +465,15 @@ class TurnRouteTests(unittest.TestCase):
 
     def test_missing_chat_id_expectation_refuses_without_a_verdict(self) -> None:
         del self.expected["chat_id"]
+        self.stage(groups=[])
+
+        headers, body, _log = self.post(self.handler())
+        self.assertTrue(headers.startswith(b"HTTP/1.1 500 "))
+        self.assertEqual(body, b"unreadable turn script\n")
+        self.assertEqual(list(self.verdict.parent.iterdir()), [])
+
+    def test_missing_kb_ids_expectation_refuses_without_a_verdict(self) -> None:
+        del self.expected["kb_ids"]
         self.stage(groups=[])
 
         headers, body, _log = self.post(self.handler())

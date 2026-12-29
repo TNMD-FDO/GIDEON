@@ -9,7 +9,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Collection, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Final, Protocol
@@ -66,6 +66,7 @@ from gideon.host.render.compose import (
 from gideon.host.render.grafana import GRAFANA_ADMIN_USER
 from gideon.host.render.owui import BREAK_GLASS
 from gideon.host.render.services import slow_start_services
+from gideon.host.render.systemd import MATTERS_LOCK_WAIT_SECONDS
 from gideon.host.report import (
     StageResult,
     command_detail,
@@ -884,13 +885,40 @@ def wait_for_store_tier(
     )
 
 
+def take_matters_lock(
+    io: LockingHost, *, command_path: str, now: datetime, sleep: Callable[[float], None],
+) -> backuplock.Outcome:
+    """Wait for an in-flight check and name the command to repeat if the wait expires."""
+
+    lock = backuplock.MATTERS_LOCK
+    retry = report.command(command_path)
+    try:
+        outcome = backuplock.take_with_wait(
+            io, command=report.command_name(command_path), now=now, lock=lock,
+            wait_seconds=MATTERS_LOCK_WAIT_SECONDS, sleep=sleep,
+        )
+    except OSError as exc:
+        return backuplock.Outcome(backuplock.State.UNREADABLE, report.Problem(
+            f"the {lock.noun} lock could not be taken: {exc}",
+            f"Repair access to the {lock.noun} lock, then run {retry} again.",
+        ))
+    if outcome.problem is None:
+        return outcome
+    if outcome.holder is not None:
+        fix = f"Wait for {outcome.holder.command} to finish, then run {retry} again."
+    else:
+        fix = f"{outcome.problem.fix} Then run {retry} again."
+    return replace(outcome, problem=report.Problem(outcome.problem.problem, fix))
+
+
 def _stores_stage(
-    io: Host,
+    io: LockingHost,
     rendered_dir: PathLike,
     context: _ApplyContext,
     sleep: Callable[[float], None],
     *,
     site_path: PathLike,
+    now: datetime | None,
 ) -> StageResult:
     ready, detail, service = wait_for_store_tier(io, rendered_dir, sleep)
     if not ready:
@@ -932,11 +960,20 @@ def _stores_stage(
     if cipher_problem is not None:
         return StageResult("stores", False, cipher_problem.problem, cipher_problem.fix)
     context.repository_empty = not found.has_backup
-    generation = matters.ensure_generation(
-        io, rendered_dir, Path(context.inputs.checkout), site_path,
-        command_path="apply", profile=context.inputs.profile, carry_check=True,
-        unchecked_marker=backupset.UNCHECKED_MATTERS_MARKER,
+    outcome = take_matters_lock(
+        io, command_path="apply", now=now if now is not None else datetime.now(UTC), sleep=sleep,
     )
+    if outcome.problem is not None:
+        return StageResult("stores", False, outcome.problem.problem, outcome.problem.fix)
+    try:
+        generation = matters.ensure_generation(
+            io, rendered_dir, Path(context.inputs.checkout), site_path,
+            command_path="apply", profile=context.inputs.profile, carry_check=True,
+            unchecked_marker=backupset.UNCHECKED_MATTERS_MARKER,
+        )
+    finally:
+        if outcome.state is backuplock.State.HELD:
+            backuplock.release(io, lock=backuplock.MATTERS_LOCK)
     if generation.problem is not None:
         return StageResult("stores", False, generation.problem.problem, generation.problem.fix)
     if generation.outcome == "held":
@@ -1049,6 +1086,9 @@ def _apply_manifest_stage(
     reader = stores.converge_owui_reader(io, rendered_dir)
     if isinstance(reader, report.Problem):
         return StageResult("apply-manifest", False, reader.problem, reader.fix)
+    owner_change = stores.converge_owui_owner_change(io, rendered_dir)
+    if isinstance(owner_change, report.Problem):
+        return StageResult("apply-manifest", False, owner_change.problem, owner_change.fix)
     manifest = _load_frontend_manifest(io, rendered_dir)
     if isinstance(manifest, report.Problem):
         return StageResult("apply-manifest", False, manifest.problem, manifest.fix)
@@ -1106,7 +1146,8 @@ def _apply_manifest_stage(
     )
     if isinstance(synced, report.Problem):
         return StageResult("apply-manifest", False, synced.problem, synced.fix)
-    return StageResult("apply-manifest", True, f"{_manifest_detail(result, synced.changes, legal)}; {reader}", "")
+    detail = _manifest_detail(result, synced.changes, legal)
+    return StageResult("apply-manifest", True, f"{detail}; {reader}; {owner_change}", "")
 
 
 def _verify_stage(
@@ -1566,7 +1607,7 @@ def converge(
         return 1
 
     start_stage("stores")
-    stores_result = _stores_stage(io, rendered_dir, context, sleep, site_path=site_path)
+    stores_result = _stores_stage(io, rendered_dir, context, sleep, site_path=site_path, now=now)
     print_stage(stores_result)
     if not stores_result.ok:
         return 1

@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from gideon.cli import build_parser
+from gideon.host import harnesswrap
 
 ROOT = Path(__file__).resolve().parent.parent
 RUNBOOK = Path("docs/runbooks/model-upgrade.md")
@@ -157,12 +158,18 @@ def rule_tool_modules(root: Path) -> list[Finding]:
         return [Finding(RUNBOOK, 1, "runbook is missing or unreadable")]
     findings: list[Finding] = []
     for line, content in enumerate(source.splitlines(), 1):
-        for match in _TOOL.finditer(content):
-            relative = Path(*match.group(1).split("."))
+        modules = _TOOL.findall(content)
+        for verb in re.findall(r'/usr/local/sbin/<prefix>(panel-[a-z-]+)"', content):
+            if verb not in harnesswrap.VERBS:
+                findings.append(Finding(RUNBOOK, line, f"unknown panel wrapper {verb}"))
+                continue
+            modules.append(harnesswrap.VERBS[verb].module)
+        for module in modules:
+            relative = Path(*module.split("."))
             if not (root / relative.with_suffix(".py")).is_file() and not (
                 root / relative / "__main__.py"
             ).is_file():
-                findings.append(Finding(RUNBOOK, line, f"tool module {match.group(1)} does not exist"))
+                findings.append(Finding(RUNBOOK, line, f"tool module {module} does not exist"))
     return findings
 
 

@@ -3,16 +3,16 @@
 import subprocess
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Final
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import gideon
 from gideon.evaluation import record
-from gideon.host import announcements, backupset, report, stack, tls, tree, windowrecord
+from gideon.host import announcements, backupset, report, stack, tls, windowrecord
 from gideon.host.checks import format_gb
 from gideon.host.checks.capacity import DATA_DF_ARGV, parse_size_and_available
 from gideon.host.owuifeedbackshapes import ID_SHAPE
+from gideon.host.render import worker
 from gideon.host.report import Problem, one_line
 from gideon.host.sysio import Host, PathLike
 from gideon.improvement import sections
@@ -49,6 +49,12 @@ FROM public.unowned_matters
 ORDER BY expires_at, kb_id
 LIMIT {_MATTER_LIMIT}
 """
+_SEARCH_ROOM_SQL: Final[str] = """\
+SELECT COALESCE(r.valid_until > statement_timestamp(), false),
+       public.room_left(r), r.reserved_chunks, r.matters_points,
+       floor(extract(epoch FROM statement_timestamp() - r.read_at))::bigint
+FROM public.search_room AS r;
+"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,7 +70,11 @@ class Fact:
 def age_text(now: datetime, then: datetime) -> str:
     """Render a non-negative age as minutes, hours, or days and hours."""
 
-    seconds = max(0, int((now - then).total_seconds()))
+    return _age_seconds(int((now - then).total_seconds()))
+
+
+def _age_seconds(seconds: int) -> str:
+    seconds = max(0, seconds)
     if seconds < 3600:
         return f"{seconds // 60}m"
     if seconds < 86_400:
@@ -223,7 +233,7 @@ def record_facts(
 
 
 def unowned_matters_fact(
-    host: Host, rendered_dir: PathLike, timezone: str, now: datetime, *, root: Path | None = None,
+    host: Host, rendered_dir: PathLike, timezone: str, now: datetime,
 ) -> Fact:
     """List the earliest unowned matters and their office-time delete dates."""
 
@@ -260,9 +270,48 @@ def unowned_matters_fact(
         return invalid
     if total > len(rows):
         details.append(f"{total - len(rows)} more")
-    checkout = tree.tree_root() if root is None else root
-    fix = f"See the Matter unowned row in {checkout / 'docs/runbooks/observability.md'} §4."
+    fix = f"Run {report.command('matters reassign <matter-id> <address>')}."
     return Fact(name, f"{total} — {'; '.join(details)}", fix, failed=True)
+def search_room_fact(host: Host, rendered_dir: PathLike) -> Fact:
+    """Estimate pages left for uploads only while the store reading is fresh."""
+
+    name = "search room"
+
+    def failed(problem: str = "metrics reader returned an invalid search room row.") -> Fact:
+        return failure(name, problem, stack.logs_fix(rendered_dir, record.POSTGRES_SERVICE))
+
+    result = sections.read_rows(host, rendered_dir, _SEARCH_ROOM_SQL)
+    if isinstance(result, Problem):
+        return failed(result.problem)
+    if len(result) != 1:
+        return failed()
+    fields = result[0].split("|")
+    if len(fields) != 5:
+        return failed()
+    fresh, left, reserved, points, seconds = fields
+    worker_fix = stack.logs_fix(rendered_dir, worker.WORKER_SERVICE_NAME)
+    try:
+        reserved_chunks = int(reserved)
+        if reserved_chunks < 0:
+            return failed()
+        if fresh == "f" and left == points == seconds == "":
+            return Fact(name, "no reading taken yet", worker_fix, failed=True)
+        chunks = int(left)
+        matters_points = int(points)
+        age = _age_seconds(int(seconds))
+    except ValueError:
+        return failed()
+    if fresh not in ("t", "f") or matters_points < 0:
+        return failed()
+    if fresh == "f":
+        return Fact(name, f"reading expired ({age} old)", worker_fix, failed=True)
+    pages = max(0, chunks) // worker.ROOM_CHUNKS_PER_PAGE
+    return Fact(
+        name,
+        f"about {pages:,} pages left before uploads stop "
+        f"(reading {age} old; {reserved_chunks:,} chunks reserved, {matters_points:,} matters points)",
+        "",
+    )
 
 
 def tls_fact(host: Host, hostname: str, now: datetime) -> Fact:

@@ -10,6 +10,7 @@ import unittest
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, replace
 from pathlib import Path
+from typing import Literal
 from unittest.mock import patch
 
 from derivedstores_fake import (
@@ -138,6 +139,7 @@ class MattersHost(RealHost):
         self.asked = 0
         self.bindings: list[list[object]] = []
         self.figures: list[dict[str, int]] = []
+        self.reserved = 0
 
     def read_text(self, path: PathLike, *, encoding: str = "utf-8") -> str:
         name = os.fspath(path)
@@ -165,7 +167,12 @@ class MattersHost(RealHost):
         if "RETURNING row_to_json(generation)" in input:
             name = input.splitlines()[0].removeprefix("\\set v_name '").removesuffix("'")
             row = self.rows[name]
-            if "fill_checked_at" in input:
+            if "fill_begun" in input:
+                clear = input.splitlines()[1] == "\\set v_clear 'true'"
+                begun = 0 if clear else row.counts.get("fill_begun", 0) + 1
+                row = replace(row, counts={**row.counts, "fill_begun": begun})
+                self.stores.events.append("clear pass" if clear else "begin pass")
+            elif "fill_checked_at" in input:
                 figures = json.loads(input.splitlines()[1].removeprefix("\\set v_figures '").removesuffix("'"))
                 self.figures.append(figures)
                 row = replace(row, counts={**row.counts, **figures, "fill_checked_at": 42})
@@ -176,6 +183,18 @@ class MattersHost(RealHost):
                 self.stores.events.append("record built")
             self.rows[name] = row
             reply = subprocess.CompletedProcess(list(argv), 0, json.dumps(asdict(row)), "")
+        elif "/points/count HTTP/" in input and "filter" not in input:
+            self.stores.events.append("point count")
+            body = json.dumps({"result": {"count": len(self.stores.points)}})
+            response = f"HTTP/1.0 200 OK\r\ncontent-length: {len(body)}\r\n\r\n{body}"
+            reply = subprocess.CompletedProcess(list(argv), 0, response, "")
+        elif "FROM public.search_room" in input:
+            self.stores.events.append("room read")
+            snapshot = {"reserved_chunks": self.reserved, "release_count": 0, "holds": []}
+            reply = subprocess.CompletedProcess(list(argv), 0, json.dumps(snapshot), "")
+        elif "SELECT count(*) FROM (" in input and "procrastinate_jobs" in input:
+            self.stores.events.append("outstanding")
+            reply = subprocess.CompletedProcess(list(argv), 0, "0", "")
         elif "promotion_outcome" in input:
             payload = json.loads(input.splitlines()[0].removeprefix("\\set v_payload '").removesuffix("'"))
             name = payload["name"]
@@ -263,6 +282,94 @@ class Ensure(unittest.TestCase):
         host.stores.events.clear()
         host.stores.writes.clear()
         return host
+
+    def test_whole_pass_records_figures_before_the_guard_and_clears_after_the_flip(self) -> None:
+        host = self.ready("built")
+        host.stores.aliases.clear()
+        host.bindings = [["fictitious-tenant", "c" * 64, "indexed", 1]]
+        host.stores.points = [{"kb_id": "fictitious-tenant", "doc_id": "c" * 64}]
+        host.stores.documents = host.stores.points.copy()
+
+        def proceed() -> Literal["proceed"]:
+            self.assertEqual(host.rows[self.name].state, "built")
+            self.assertEqual(host.rows[self.name].counts["fill_whole"], 1)
+            self.assertEqual(host.rows[self.name].counts["fill_begun"], 1)
+            host.stores.events.append("corpus check")
+            return "proceed"
+
+        result = matters.ensure_generation(host, RENDERED, ROOT, SITE_PATH, unattended=True, before_guard=proceed)
+        self.assertEqual(result.outcome, "switched", result.problem)
+        self.assertEqual(host.rows[self.name].counts["fill_begun"], 0)
+        events = host.stores.events
+        record_events = [event for event in events if not event.startswith((OPENSEARCH_SERVICE_NAME, QDRANT_SERVICE_NAME))]
+        self.assertEqual(record_events, [
+            "record read", "outstanding", "begin pass", "record bindings", "record jobs", "record fill",
+            "corpus check", "record read", "room read", "point count", "record switch", "clear pass", "switch ask",
+        ])
+        for store in (OPENSEARCH_SERVICE_NAME, QDRANT_SERVICE_NAME):
+            self.assertEqual(host.stores.aliases[store][self.collection], (self.name,))
+
+    def test_short_candidate_asks_once_and_leaves_the_old_targets_in_place(self) -> None:
+        host = self.ready("built")
+        previous = matters_generation("fictional-previous-space", "live")
+        host.rows[previous.gen_id] = previous
+        self.seed_live_objects(host, previous.gen_id)
+        for aliases in host.stores.aliases.values():
+            aliases[self.collection] = (previous.gen_id,)
+        original = {store: entries.copy() for store, entries in host.stores.aliases.items()}
+        host.bindings = [["fixture-tenant", "c" * 64, "indexed", 1]]
+        result = matters.ensure_generation(host, RENDERED, ROOT, SITE_PATH, unattended=True, before_guard=self.fail)
+        self.assertEqual((result.outcome, result.reason), ("filling", "work"), result.problem)
+        self.assertEqual(host.rows[self.name].state, "built")
+        self.assertEqual(host.rows[self.name].counts["fill_begun"], 0)
+        self.assertEqual(host.rows[self.name].counts["fill_asked"], 1)
+        self.assertEqual(host.rows[previous.gen_id], previous)
+        self.assertEqual(host.stores.aliases, original)
+        self.assertNotIn("switch ask", host.stores.events)
+        self.assertNotIn("room read", host.stores.events)
+
+    def test_unattended_leaves_the_restore_and_the_first_build_to_apply(self) -> None:
+        marker = backupset.UNCHECKED_MATTERS_MARKER
+        for state, marked in (("live", True), ("building", True), ("building", False)):
+            with self.subTest(state=state, marked=marked):
+                row = matters_generation(self.space.id, state)
+                host = MattersHost([row])
+                if marked:
+                    host.files[str(marker)] = "restored"
+                result = matters.ensure_generation(host, RENDERED, ROOT, SITE_PATH, unattended=True, unchecked_marker=marker)
+                self.assertEqual(result.outcome, "apply", result.problem)
+                self.assertIn("apply", result.clause)
+                self.assertEqual(host.exists(marker), marked)
+                self.assertEqual(host.stores.events, ["record read"])
+                self.assertEqual(host.rows, {self.name: row})
+                manual = matters.ensure_generation(host, RENDERED, ROOT, SITE_PATH, unchecked_marker=marker)
+                self.assertEqual(manual.outcome, "made-live", manual.problem)
+                self.assertFalse(host.exists(marker))
+                self.assert_live(host)
+                self.assertIn("record make live", host.stores.events)
+                self.assertEqual("record hold" in host.stores.events, state == "live")
+
+    def test_missing_store_objects_require_apply_until_a_person_creates_them(self) -> None:
+        for absent in ("opensearch", "qdrant", "payload"):
+            with self.subTest(absent=absent):
+                host = self.ready("built")
+                if absent == "opensearch":
+                    del host.stores.indices[self.name]
+                elif absent == "qdrant":
+                    del host.stores.collections[self.name]
+                else:
+                    host.stores.collections[self.name]["payload_schema"] = {}
+                result = matters.ensure_generation(host, RENDERED, ROOT, SITE_PATH, unattended=True)
+                assert result.problem is not None
+                self.assertIn(absent, result.problem.problem)
+                self.assertIn("apply", result.problem.fix)
+                self.assertFalse(host.stores.writes)
+                self.assertEqual(host.rows[self.name].state, "built")
+                self.assertEqual(host.rows[self.name].counts["fill_begun"], 1)
+                manual = self.ensure(host)
+                self.assertEqual(manual.outcome, "switched", manual.problem)
+                self.assertTrue(host.stores.writes)
+                self.assertEqual(host.rows[self.name].counts["fill_begun"], 0)
 
     def test_first_creation_checks_tenant_schema_before_make_live_and_aliases(self) -> None:
         base = row_for()

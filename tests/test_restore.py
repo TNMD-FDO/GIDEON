@@ -2,13 +2,14 @@
 
 import argparse
 import contextlib
+import errno
 import hashlib
 import io
 import json
 import os
 import subprocess
 import unittest
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from itertools import pairwise
@@ -59,6 +60,8 @@ from gideon.host.render.pgbackrest import (
     REPOSITORY_PATH,
 )
 from gideon.host.render.stackroots import PRODUCTION_STACK
+from gideon.host.render.systemd import MATTERS_LOCK_WAIT_SECONDS
+from gideon.host.steps.disk import data_directory_modes
 from gideon.host.steps.site_dirs import AGE_RECIPIENT_PATH
 from gideon.host.sysio import Command, Host, PathLike
 
@@ -230,6 +233,7 @@ class FakeHost:
         manifest_value: backupset.Manifest | None = None,
         physical_escape: bool = False,
         extra_physical_file: tuple[str, str] | None = None,
+        failed_find: tuple[str, str] | None = None,
         registry_active: bool = False,
         registry_has_image: bool = True,
         registry_image_after_restart: bool = True,
@@ -256,6 +260,7 @@ class FakeHost:
         self.fail_swap = fail_swap
         self.physical_escape = physical_escape
         self.extra_physical_file = extra_physical_file
+        self.failed_find = failed_find
         self.registry_active = registry_active
         self.registry_has_image = registry_has_image
         self.registry_image_after_restart = registry_image_after_restart
@@ -307,6 +312,13 @@ class FakeHost:
         self.recovery_polls_remaining = self.replay.recovery_polls
         self.fail_identity_exec = fail_identity_exec
         self.calls: list[tuple[tuple[str, ...], str | None, str | None, float | None]] = []
+        self.chmods: list[tuple[str, int, int]] = []
+        self.fail_chmod: str | None = None
+        self.fail_copy_to: str | None = None
+        self.fail_owner: str | None = None
+        self.owner_refused_at: int | None = None
+        self.chowns: list[tuple[str, int, int]] = []
+        self.lchowns: list[tuple[str, int, int]] = []
         self.events: list[str] = []
         self.render_calls: list[dict[str, object]] = []
         self.render_outcome: RenderOutcome | None = None
@@ -327,6 +339,10 @@ class FakeHost:
             self.files[backupset.listing_path(backupset.set_dir(LOCAL_SET), STORE_ROOT.name)] = store_listing
         self.secrets_present = secrets_present
         self.locks: dict[str, str] = {}
+        self.lock_log: list[tuple[str, str]] = []
+        self.sleep: Callable[[float], None] = lambda _: None
+        self.mark_locks: list[set[str]] = []
+        self.level_locks: list[set[str]] = []
         self.reseed_entries: list[str] = []
         self.reseed_lock_reads: list[set[str]] = []
 
@@ -364,6 +380,13 @@ class FakeHost:
         del check, env
         command = tuple(argv)
         self.calls.append((command, input, None if cwd is None else os.fspath(cwd), timeout))
+        if command[:4] == ("stat", "-c", "%f", "--"):
+            record_names = {backupset.PUSH_RECORD_NAME, backupset.MANIFEST_NAME, backupset.TARBALL_NAME}
+            kinds = (
+                "81a4" if os.path.basename(path) in record_names or path.endswith(".listing") else "41ed"
+                for path in command[4:]
+            )
+            return completed(command, stdout="".join(f"{kind}\n" for kind in kinds))
         if "psql" in command and input is not None:
             if "pg_is_in_recovery()" in input:
                 recovering = self.recovery_polls_remaining > 0
@@ -380,6 +403,7 @@ class FakeHost:
         if command == tuple(worker.psql_argv(RENDERED)):
             assert input is not None
             self.generation_statements.append(input)
+            self.level_locks.append(set(self.locks))
             if "SELECT row_to_json(generation)" in input:
                 return completed(
                     command, stdout="".join(json.dumps(row) + "\n" for row in self.generations),
@@ -462,6 +486,8 @@ class FakeHost:
                         break
                 return completed(command, stdout=record.to_json())
         if command and command[0] == "rsync":
+            if command[-1].rstrip("/") == self.fail_copy_to:
+                return completed(command, returncode=1, stderr="copy denied")
             if "--files-from=-" in command:
                 paths = (input or "").splitlines()
                 set_path = (
@@ -503,6 +529,12 @@ class FakeHost:
             # with their declared kinds, unless the tree has been made to escape.
             base = str(command[1])
             root_name = self._root_for(base)
+            if self.failed_find is not None and self.failed_find[0] == root_name:
+                return completed(
+                    command,
+                    returncode=1,
+                    stderr=f"find: '{base}/{self.failed_find[1]}': Permission denied\n",
+                )
             value = self.manifest_value
             if "/files/" in base:
                 set_path = base.split("/files/", 1)[0]
@@ -622,6 +654,14 @@ class FakeHost:
         )
         return recovery_reply if recovery_reply is not None else completed(command)
 
+    def read_bytes(self, path: PathLike) -> bytes:
+        return self.read_text(path).encode("utf-8")
+
+    def read_pieces(self, path: PathLike, piece_size: int) -> Generator[bytes, None, None]:
+        data = self.read_bytes(path)
+        for start in range(0, len(data), piece_size):
+            yield data[start : start + piece_size]
+
     def read_text(self, path: PathLike, *, encoding: str = "utf-8") -> str:
         del encoding
         key = self._local_path(os.fspath(path))
@@ -641,6 +681,8 @@ class FakeHost:
         mode: int = 0o644,
     ) -> None:
         del encoding, mode
+        if os.fspath(path) == str(backupset.UNCHECKED_MATTERS_MARKER):
+            self.mark_locks.append(set(self.locks))
         self.files[os.fspath(path)] = text
 
     def exists(self, path: PathLike) -> bool:
@@ -682,10 +724,21 @@ class FakeHost:
         raise FileNotFoundError(os.fspath(path))
 
     def chmod(self, path: PathLike, mode: int) -> None:
-        del path, mode
+        self.chmods.append((os.fspath(path), mode, len(self.calls)))
+        if os.fspath(path) == self.fail_chmod:
+            raise OSError("mode denied")
+
+    def lchown(self, path: PathLike, uid: int, gid: int) -> None:
+        self.lchowns.append((os.fspath(path), uid, gid))
+        if os.fspath(path) == self.fail_owner:
+            self.owner_refused_at = len(self.calls)
+            raise PermissionError(errno.EACCES, f"denied {path}", path)
 
     def chown(self, path: PathLike, uid: int, gid: int) -> None:
-        del path, uid, gid
+        self.chowns.append((os.fspath(path), uid, gid))
+        if os.fspath(path) == self.fail_owner:
+            self.owner_refused_at = len(self.calls)
+            raise PermissionError(errno.EACCES, f"denied {path}", path)
 
     def mkdir(
         self,
@@ -699,12 +752,14 @@ class FakeHost:
 
     def take_lock(self, path: PathLike, record: str) -> str | None:
         key = os.fspath(path)
+        self.lock_log.append(("take", key))
         if key in self.locks:
             return self.locks[key]
         self.locks[key] = record
         return None
 
     def release_lock(self, path: PathLike) -> None:
+        self.lock_log.append(("release", os.fspath(path)))
         self.locks.pop(os.fspath(path), None)
 
     def geteuid(self) -> int:
@@ -766,7 +821,7 @@ class RenderedRestoreCase(unittest.TestCase):
         for key, value in args.items():
             setattr(namespace, key, value)
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = restore.run_restore(namespace, host=fake, now=NOW, sleep=lambda _: None)
+            code = restore.run_restore(namespace, host=fake, now=NOW, sleep=fake.sleep)
         return code, out.getvalue(), err.getvalue()
 
     def _row(self, output: str, name: str) -> str:
@@ -860,6 +915,7 @@ class CipherSwitchRestore(RenderedRestoreCase):
         landed.assert_not_called()
         fetched.assert_not_called()
         self.assertFalse(any("pgbackrest" in argv or argv[0] == "chown" for argv, *_ in fake.calls))
+        self.assertEqual((fake.chowns, fake.lchowns), ([], []))
         self._assert_not_stopped(fake)
 
     def test_files_stage_keeps_the_rendered_postgres_env(self) -> None:
@@ -940,6 +996,8 @@ class RegistrySeed(RenderedRestoreCase):
         self.assertEqual(fake.calls[checked][1], expected_checks)
         seeded = next(index for index, call in enumerate(fake.calls) if call[0] == ("rsync", "-a", copy + "/", REGISTRY_ROOT.source + "/"))
         self.assertNotIn("--delete", fake.calls[seeded][0])
+        mode = dict(data_directory_modes())[Path(REGISTRY_ROOT.source)]
+        self.assertIn((REGISTRY_ROOT.source, mode, seeded + 1), fake.chmods)
         restarted = next(index for index, call in enumerate(fake.calls) if call[0] == ("systemctl", "restart", "gideon-registry"))
         identity = next(index for index, call in enumerate(fake.calls) if "id" in call[0])
         one_off = next(index for index, call in enumerate(fake.calls) if "id" in call[0] and "run" in call[0])
@@ -948,6 +1006,32 @@ class RegistrySeed(RenderedRestoreCase):
             self.assertLess(before, after)
         self.assertEqual(fake.events[:3], ["registry-probe", "registry-restart", "registry-probe"])
         self.assertEqual(sleeps, [])
+
+    def test_seed_holds_even_on_copy_failure_and_refuses_before_restart(self) -> None:
+        source = REGISTRY_ROOT.source
+        mode = dict(data_directory_modes())[Path(source)]
+        for copy_failed, hold_failed in ((False, True), (True, False), (True, True)):
+            with self.subTest(copy_failed=copy_failed, hold_failed=hold_failed):
+                fake = self._host(registry_has_image=False)
+                if copy_failed:
+                    fake.fail_copy_to = source
+                if hold_failed:
+                    fake.fail_chmod = source
+
+                code, output, _ = self._run(fake)
+
+                self.assertEqual(code, 1, output)
+                row = self._row(output, "fetch")
+                self.assertTrue(row.startswith("fetch: refuse"), row)
+                self.assertNotIn("registry-restart", fake.events)
+                self.assertIn((source, mode, len(fake.calls)), fake.chmods)
+                if copy_failed:
+                    self.assertIn("copy denied", row)
+                if hold_failed:
+                    self.assertIn(f"cannot set {REGISTRY_ROOT.name} to mode {mode:04o}: mode denied", row)
+                    self.assertTrue(row.endswith(f"Fix: {cas.provision_fix()}"), row)
+                else:
+                    self.assertTrue(row.endswith(f"Fix: {restore._REGISTRY_FIX}"), row)
 
     def test_present_image_skips_seed_and_restart(self) -> None:
         fake = self._host()
@@ -1077,6 +1161,197 @@ class RegistrySeed(RenderedRestoreCase):
 
 
 class RestoreContracts(RenderedRestoreCase):
+    def test_staging_has_a_layout_mode(self) -> None:
+        self.assertIn(Path(backupset.STAGING), dict(data_directory_modes()))
+
+    def test_failed_swap_hold_refuses_before_any_move(self) -> None:
+        fake = make_host(source="target", remote_listing=f"{REMOTE_SNAPSHOT}\t1\n")
+        side = f"{backupset.STAGING}.fetch-{backupset.nightly_label(NOW)}"
+        mode = dict(data_directory_modes())[Path(backupset.STAGING)]
+        chmod = fake.chmod
+
+        def fail_swap_hold(path: PathLike, value: int) -> None:
+            earlier = sum(held == side for held, _, _ in fake.chmods)
+            chmod(path, value)
+            if os.fspath(path) == side and earlier == 2:
+                raise OSError("mode denied")
+
+        with patch.object(fake, "chmod", side_effect=fail_swap_hold):
+            code, output, _ = self.run_restore(fake)
+
+        self.assertEqual(code, 1, output)
+        self.assertEqual(
+            self._row(output, "swap"),
+            f"swap: refuse — cannot set {backupset.STAGING} to mode {mode:04o}: mode denied Fix: {cas.provision_fix()}",
+        )
+        self.assertFalse(any(argv[0] == "mv" for argv, *_ in fake.calls))
+
+    def test_target_fetch_side_takes_the_staging_mode_and_its_skeleton_stays_open(self) -> None:
+        fake = make_host(source="target", remote_listing=f"{REMOTE_SNAPSHOT}\t1\n")
+        side = f"{backupset.STAGING}.fetch-{REMOTE_SNAPSHOT}"
+        mode = dict(data_directory_modes())[Path(backupset.STAGING)]
+
+        code, output, _ = self.run_restore(fake)
+
+        self.assertEqual(code, 0, output)
+        self.assertEqual(mode & 0o007, 0)
+        transfer = next(index for index, (argv, *_) in enumerate(fake.calls) if argv[0] == "rsync")
+        self.assertEqual(fake.chmods[0], (side, mode, transfer + 1))
+        self.assertEqual({value for path, value, _ in fake.chmods if path == side}, {mode})
+        skeleton = [path for path, value, _ in fake.chmods if value == 0o755]
+        self.assertIn(backupset.sets_dir(side), skeleton)
+        self.assertIn(backupset.files_dir(os.path.join(backupset.sets_dir(side), LOCAL_SET)), skeleton)
+
+    def assert_refused_fetch_kept_closed(self, fake: FakeHost, output: str, code: int) -> None:
+        side = f"{backupset.STAGING}.fetch-{REMOTE_SNAPSHOT}"
+        mode = dict(data_directory_modes())[Path(backupset.STAGING)]
+        self.assertEqual(code, 1, output)
+        self.assertTrue(self._row(output, "fetch").startswith("fetch: refuse"), output)
+        self.assertIn((side, mode), [(path, value) for path, value, _ in fake.chmods])
+        self.assertFalse(any(argv[0] == "mv" for argv, *_ in fake.calls))
+
+    def test_failed_transfer_keeps_its_side_at_the_staging_mode(self) -> None:
+        fake = make_host(source="target", remote_listing=f"{REMOTE_SNAPSHOT}\t1\n")
+
+        with self.fail_side_transfer(fake):
+            code, output, _ = self.run_restore(fake)
+
+        self.assert_refused_fetch_kept_closed(fake, output, code)
+
+    def fail_side_transfer(self, fake: FakeHost) -> Any:
+        side = f"{backupset.STAGING}.fetch-{REMOTE_SNAPSHOT}"
+        run = fake.run
+
+        def fail_transfer(argv: Command, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            result = run(argv, **kwargs)
+            if argv[0] == "rsync" and argv[-1] == side + "/":
+                return completed(argv, returncode=23, stderr="fictitious partial transfer")
+            return result
+
+        return patch.object(fake, "run", side_effect=fail_transfer)
+
+    def test_failed_transfer_and_failed_close_name_both_and_the_open_side(self) -> None:
+        fake = make_host(source="target", remote_listing=f"{REMOTE_SNAPSHOT}\t1\n")
+        side = f"{backupset.STAGING}.fetch-{REMOTE_SNAPSHOT}"
+        mode = dict(data_directory_modes())[Path(backupset.STAGING)]
+        fake.fail_chmod = side
+
+        with self.fail_side_transfer(fake):
+            code, output, _ = self.run_restore(fake)
+
+        self.assertEqual(code, 1, output)
+        row = self._row(output, "fetch")
+        self.assertIn("fictitious partial transfer", row)
+        self.assertIn(f"; cannot set {side} to mode {mode:04o}: mode denied", row)
+        self.assertIn(f"Fix: Close {side} to other accounts or remove it, then retry restore.", row)
+        self.assertFalse(any(argv[0] == "mv" for argv, *_ in fake.calls))
+
+    def test_failed_transfer_with_no_side_refuses_on_the_transfer_alone(self) -> None:
+        fake = make_host(source="target", remote_listing=f"{REMOTE_SNAPSHOT}\t1\n")
+        chmod = fake.chmod
+
+        def absent(path: PathLike, value: int) -> None:
+            chmod(path, value)
+            raise FileNotFoundError(os.fspath(path))
+
+        with self.fail_side_transfer(fake), patch.object(fake, "chmod", side_effect=absent):
+            code, output, _ = self.run_restore(fake)
+
+        self.assertEqual(code, 1, output)
+        row = self._row(output, "fetch")
+        self.assertIn("fictitious partial transfer", row)
+        self.assertNotIn("cannot set", row)
+        self.assertNotIn("Close ", row)
+
+    def test_fetch_refused_after_its_transfer_keeps_its_side_at_the_staging_mode(self) -> None:
+        fake = make_host(source="target", remote_listing=f"{REMOTE_SNAPSHOT}\t1\n", side_names=())
+
+        code, output, _ = self.run_restore(fake)
+
+        self.assert_refused_fetch_kept_closed(fake, output, code)
+
+    def test_swap_closes_the_live_staging_before_it_moves_aside(self) -> None:
+        fake = make_host(source="target", remote_listing=f"{REMOTE_SNAPSHOT}\t1\n")
+        replaced = f"{backupset.STAGING}.replaced-{REMOTE_SNAPSHOT}"
+
+        code, output, _ = self.run_restore(fake)
+
+        self.assertEqual(code, 0, output)
+        commands = [argv for argv, *_ in fake.calls]
+        close = commands.index(("chmod", "o-rwx", "--", backupset.STAGING))
+        self.assertEqual(commands[close + 1], ("mv", backupset.STAGING, replaced))
+
+    def test_refused_close_of_the_live_staging_refuses_swap_before_any_move(self) -> None:
+        fake = make_host(source="target", remote_listing=f"{REMOTE_SNAPSHOT}\t1\n")
+        run = fake.run
+
+        def fail_close(argv: Command, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if tuple(argv) == ("chmod", "o-rwx", "--", backupset.STAGING):
+                return completed(argv, returncode=1, stderr="fictitious mode failure")
+            return run(argv, **kwargs)
+
+        with patch.object(fake, "run", side_effect=fail_close):
+            code, output, _ = self.run_restore(fake)
+
+        self.assertEqual(code, 1, output)
+        self.assertTrue(
+            self._row(output, "swap").startswith("swap: refuse — closed the live staging to other accounts:"),
+            output,
+        )
+        self.assertFalse(any(argv[0] == "mv" for argv, *_ in fake.calls))
+
+    def test_later_copy_and_claim_refusals_leave_earlier_roots_at_layout_modes(self) -> None:
+        modes = dict(data_directory_modes())
+        for refusal in ("copy", "claims"):
+            with self.subTest(refusal=refusal):
+                fake = make_host(manifest_value=manifest_with_snapshots(*DERIVED_ROOTS))
+                if refusal == "copy":
+                    fake.fail_copy_to = DERIVED_ROOTS[0].source
+                else:
+                    fake.fail_owner = "/etc/gideon/config.yaml"
+
+                code, output, _ = self.run_restore(fake)
+
+                self.assertEqual(code, 1, output)
+                row = self._row(output, "files")
+                if refusal == "copy":
+                    self.assertIn("copy denied", row)
+                    refused = next(
+                        index for index, (argv, *_) in enumerate(fake.calls)
+                        if argv[0] == "rsync" and argv[-1].rstrip("/") == fake.fail_copy_to
+                    )
+                else:
+                    self.assertIn("files: owner changes failed after", row)
+                    self.assertIn("PermissionError (EACCES)", row)
+                    self.assertNotIn("config.yaml", output)
+                    assert fake.owner_refused_at is not None
+                    refused = fake.owner_refused_at
+                for root in (REGISTRY_ROOT, UPLOADS_ROOT):
+                    holds = [(mode, index) for path, mode, index in fake.chmods if path == root.source]
+                    self.assertEqual([mode for mode, _ in holds], [modes[Path(root.source)]])
+                    self.assertLessEqual(holds[0][1], refused)
+                    paths = {root.source, os.path.join(root.source, backupset.ROOT_ENTRY)}
+                    self.assertEqual([path for path, _, _ in fake.chmods if path in paths], [root.source])
+
+    def test_fetch_and_files_refuse_without_the_inventoried_name(self) -> None:
+        side = f"{backupset.STAGING}.fetch-{REMOTE_SNAPSHOT}"
+        fetched = backupset.files_dir(os.path.join(backupset.sets_dir(side), LOCAL_SET))
+        for stage, base in (("fetch", os.path.join(fetched, UPLOADS_ROOT.name)), ("files", UPLOADS_ROOT.source)):
+            with self.subTest(stage=stage):
+                fake = make_host(source="target", remote_listing=f"{REMOTE_SNAPSHOT}\t1\n", side_names=(LOCAL_SET,))
+                item, = fake.manifest_value.inventory[UPLOADS_ROOT.name]
+                fake.fail_owner = os.path.join(base, item.path)
+                code, output, errors = self.run_restore(fake)
+
+                self.assertEqual(code, 1, output)
+                row = self._row(output, stage)
+                self.assertIn(f"{stage}: refuse — {stage}: owner changes failed after ", row)
+                self.assertRegex(row, r"\d+ of \d+: PermissionError \(EACCES\)")
+                self.assertIn(backuproots.REOWN_FIX, row)
+                self.assertIn((fake.fail_owner, item.uid, item.gid), fake.chowns)
+                self.assertNotIn(item.path, output + errors)
+                self.assertNotIn(base, row)
+
     def _assert_kept_staging(self, fake: FakeHost, row: str, fix: str) -> None:
         replaced = f"{backupset.STAGING}.replaced-{backupset.nightly_label(NOW)}"
         self.assertIn(
@@ -1088,6 +1363,65 @@ class RestoreContracts(RenderedRestoreCase):
         commands = [argv for argv, _, _, _ in fake.calls]
         self.assertIn(("mv", backupset.STAGING, replaced), commands)
         self.assertNotIn(("rm", "-rf", replaced), commands)
+
+    def test_restore_waits_after_backup_and_holds_matters_from_the_mark_through_level(self) -> None:
+        fake = make_host()
+        backup = backuplock.BACKUP_LOCK.path
+        matters = backuplock.MATTERS_LOCK.path
+        holder = backuplock.Record("fixture check", os.getpid() + 1, NOW).to_json()
+        fake.locks[matters] = holder
+        pauses: list[float] = []
+
+        def finish(seconds: float) -> None:
+            self.assertIn(backup, fake.locks)
+            self.assertFalse(fake.calls)
+            self.assertEqual(fake.locks.pop(matters), holder)
+            pauses.append(seconds)
+
+        fake.sleep = finish
+        code, out, err = self.run_restore(fake)
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertEqual(len(pauses), 1)
+        self.assertEqual(fake.lock_log[:3], [("take", backup), ("take", matters), ("take", matters)])
+        self.assertEqual(fake.mark_locks, [{backup, matters}])
+        self.assertTrue(fake.level_locks)
+        self.assertTrue(all({backup, matters} <= locks for locks in fake.level_locks))
+        self.assertEqual(fake.lock_log[-2:], [("release", matters), ("release", backup)])
+        self.assertFalse(fake.locks)
+
+    def test_expired_matters_wait_refuses_before_selection_or_stop_and_preserves_the_holder(self) -> None:
+        fake = make_host()
+        path = backuplock.MATTERS_LOCK.path
+        holder = backuplock.Record("fixture promotion", os.getpid() + 1, NOW)
+        fake.locks[path] = holder.to_json()
+        before = fake.files.copy()
+        pauses: list[float] = []
+        fake.sleep = pauses.append
+        code, out, err = self.run_restore(fake, set=LOCAL_SET)
+        self.assertEqual((code, out), (1, ""), err)
+        self.assertIn(f"Wait for {holder.command} to finish", err)
+        self.assertIn(report.command(f"restore --from {fake.source} --set {LOCAL_SET}"), err)
+        self.assertEqual(sum(pauses), MATTERS_LOCK_WAIT_SECONDS)
+        self.assertEqual(fake.locks, {path: holder.to_json()})
+        self.assertEqual(fake.files, before)
+        self.assertFalse(fake.calls)
+        self.assertFalse(fake.mark_locks)
+        self.assertFalse(fake.level_locks)
+
+    def test_restore_releases_matters_and_backup_on_a_refusal_or_interrupt(self) -> None:
+        for interrupted in (True, False):
+            with self.subTest(interrupted=interrupted):
+                fake = make_host(fail_checksum=True)
+                if interrupted:
+                    with patch.object(fake, "listdir", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                        self.run_restore(fake)
+                else:
+                    code, out, err = self.run_restore(fake)
+                    self.assertEqual(code, 1, out + err)
+                self.assertEqual(fake.lock_log[-2:], [
+                    ("release", backuplock.MATTERS_LOCK.path), ("release", backuplock.BACKUP_LOCK.path),
+                ])
+                self.assertEqual(fake.locks, {})
 
     def test_refuses_while_a_foreign_holder_has_the_lock(self) -> None:
         fake = make_host()
@@ -1134,7 +1468,7 @@ class RestoreContracts(RenderedRestoreCase):
                     f"{report.command(f'restore --from {source}{suffix}')} again.",
                     err,
                 )
-                self.assertEqual(fake.reseed_lock_reads, [{backuplock.BACKUP_LOCK.path}])
+                self.assertEqual(fake.reseed_lock_reads, [{backuplock.BACKUP_LOCK.path, backuplock.MATTERS_LOCK.path}])
                 self.assertEqual(fake.locks, {})
                 self.assertEqual(fake.calls, [])
                 self.assertEqual(fake.events, [])
@@ -1152,9 +1486,30 @@ class RestoreContracts(RenderedRestoreCase):
         self.assertEqual(code, 0, out + err)
         for name in ("select", "stop", "swap", "stores"):
             self.assertIn(f"{name}: ok", self._row(out, name))
-        self.assertEqual(fake.reseed_lock_reads, [{backuplock.BACKUP_LOCK.path}])
+        self.assertEqual(fake.reseed_lock_reads, [{backuplock.BACKUP_LOCK.path, backuplock.MATTERS_LOCK.path}])
         self.assertEqual(fake.reseed_entries, [discard.name])
         self.assertEqual(fake.locks, {})
+
+    def test_staging_restore_holds_uploads_closed_despite_recorded_mode(self) -> None:
+        value = manifest()
+        root = backupset.Entry(backupset.ROOT_ENTRY, "d", 4096, 1000, 1000, 0o755, 100.0, None)
+        inventory = dict(value.inventory)
+        inventory[UPLOADS_ROOT.name] = (root, *inventory[UPLOADS_ROOT.name])
+        fake = make_host(manifest_value=replace(value, inventory=inventory))
+        source = UPLOADS_ROOT.source
+        mode = next(mode for path, mode in data_directory_modes() if str(path) == source)
+
+        code, output, errors = self.run_restore(fake)
+
+        self.assertEqual((code, errors), (0, ""), output)
+        self.assertIn("files: ok", output)
+        self.assertFalse(any(path.startswith(backupset.STAGING + ".fetch-") for path, _, _ in fake.chmods))
+        self.assertEqual(mode & 0o007, 0)
+        paths = {source, os.path.join(source, backupset.ROOT_ENTRY)}
+        self.assertEqual(
+            [(path, held) for path, held, _ in fake.chmods if path in paths],
+            [(source, mode), (os.path.join(source, root.path), mode)],
+        )
 
     def test_staging_restore_verifies_before_down_and_prints_next_steps(self) -> None:
         fake = make_host()
@@ -1518,6 +1873,41 @@ class RestoreContracts(RenderedRestoreCase):
         )
         self.assertIn("--exclude=build-box", etc_rsync)
 
+    def test_older_set_verifies_the_archive_credential_and_leaves_the_live_file_alone(self) -> None:
+        name, credential = backupset.ARCHIVE_CREDENTIAL
+        value = manifest()
+        recorded = entry(credential, mode=0o600)
+        older = replace(value, inventory={**value.inventory, name: (*value.inventory[name], recorded)})
+        row = next(root for root in backupset.inventory_roots(value.checkout) if root.name == name)
+        live = os.path.join(row.source, credential)
+        local = backupset.set_dir(LOCAL_SET)
+        copy = os.path.join(backupset.files_dir(local), name)
+        for present in (False, True):
+            with self.subTest(present=present):
+                fake = make_host(manifest_value=older)
+                if present:
+                    fake.files[live] = "fictitious current credential"
+                else:
+                    # The live walk uses the box's inventory and the stored walk reads the set's manifest.
+                    fake.manifest_value = value
+                code, output, errors = self.run_restore(fake)
+
+                self.assertEqual((code, errors), (0, ""), output)
+                self.assertIn("files: ok", output)
+                self.assertTrue(any(
+                    argv == ("sha256sum", "-c", "-") and cwd == copy and credential in (lines or "")
+                    for argv, lines, cwd, _ in fake.calls
+                ))
+                transfer, = [argv for argv, *_ in fake.calls if argv[0] == "rsync" and argv[-1] == row.source + "/"]
+                self.assertIn("--delete", transfer)
+                self.assertIn(f"--exclude=/{credential}", transfer)
+                self.assertNotIn(live, [path for path, _, _ in (*fake.chowns, *fake.lchowns, *fake.chmods)])
+                self.assertIn(os.path.join(row.source, value.inventory[name][0].path), [path for path, _, _ in fake.chowns])
+                if present:
+                    self.assertEqual(fake.files[live], "fictitious current credential")
+                else:
+                    self.assertNotIn(live, fake.files)
+
     def test_target_fetch_reowns_whole_side_and_swaps_after_verify(self) -> None:
         fake = make_host(
             source="target",
@@ -1549,9 +1939,6 @@ class RestoreContracts(RenderedRestoreCase):
             any(call[0][:4] == ("chown", "-R", "-h", "1000:1001") for call in fake.calls)
         )
         self.assertTrue(
-            any("/etc/gideon/config.yaml" in call[0] for call in fake.calls if call[0][0] == "chown")
-        )
-        self.assertTrue(
             any(
                 call[0][:2]
                 == ("find", f"{backupset.STAGING}.fetch-20260902T120000Z/{CIPHER_REPOSITORY_ROOT}")
@@ -1560,17 +1947,30 @@ class RestoreContracts(RenderedRestoreCase):
         )
         self.assertTrue(any(call[0][:2] == ("mv", backupset.STAGING) for call in fake.calls))
         side = f"{backupset.STAGING}.fetch-{REMOTE_SNAPSHOT}"
-        chowns = [call[0] for call in fake.calls if call[0][0] == "chown"]
-        self.assertTrue(
-            any(
-                argv[1] == "1000:1000" and "/etc/gideon/config.yaml" in argv
-                for argv in chowns
-            )
+        first = next(index for index, (argv, *_) in enumerate(fake.calls) if argv[0] == "mv")
+        self.assertEqual(fake.calls[first - 1][0], ("chmod", "o-rwx", "--", backupset.STAGING))
+        self.assertEqual(
+            [(path, mode, index) for path, mode, index in fake.chmods if path == side][-1],
+            (side, dict(data_directory_modes())[Path(backupset.STAGING)], first - 1),
         )
+        chowns = [call[0] for call in fake.calls if call[0][0] == "chown"]
         self.assertIn(("chown", "gideon:gideon", "--", side), chowns)
-        skeleton = [argv for argv in chowns if argv[1] == "0:0" and f"{side}/sets" in argv]
-        self.assertTrue(skeleton, chowns)
-        self.assertIn(f"{side}/sets/{LOCAL_SET}/files", skeleton[0])
+        self.assertIn((backupset.sets_dir(side), 0, 0), fake.chowns)
+        files = backupset.files_dir(os.path.join(backupset.sets_dir(side), LOCAL_SET))
+        self.assertIn((files, 0, 0), fake.chowns)
+        modes = [(path, mode) for path, mode, _ in fake.chmods]
+        for root in backupset.inventory_roots(fake.manifest_value.checkout):
+            for item in fake.manifest_value.inventory.get(root.name, ()):
+                for argv, *_ in fake.calls:
+                    self.assertFalse(any(item.path in arg for arg in argv), argv)
+                if root.kind is backupset.RootKind.SNAPSHOT:
+                    bases = [os.path.join(files, root.name)]
+                    if root.restore_in_place:
+                        bases.append(root.source)
+                    for base in bases:
+                        path = os.path.join(base, item.path)
+                        self.assertIn((path, item.uid, item.gid), fake.chowns)
+                        self.assertIn((path, item.mode), modes)
         self.assertIn("frontend and ingress down", out.getvalue())
 
     def test_recorded_ids_are_mapped_in_fetch_and_files_for_target_and_staging(self) -> None:
@@ -1613,23 +2013,17 @@ class RestoreContracts(RenderedRestoreCase):
                     f"4 {restore.REOWN_MAPPED_DETAIL} {host_ids.uid}:{host_ids.gid}",
                     output,
                 )
-                chowns = [call[0] for call in fake.calls if call[0][0] == "chown"]
-                self.assertIn(
-                    ("chown", "998:997", "--", "/etc/gideon/mapped-both"),
-                    chowns,
-                )
-                self.assertIn(
-                    ("chown", "998:0", "--", "/etc/gideon/mapped-uid"),
-                    chowns,
-                )
-                self.assertIn(
-                    ("chown", "0:997", "--", "/etc/gideon/mapped-gid"),
-                    chowns,
-                )
-                self.assertIn(
-                    ("chown", "-h", "998:997", "--", "/etc/gideon/mapped-link"),
-                    chowns,
-                )
+                bases = ["/etc/gideon"]
+                if source == "target":
+                    side = f"{backupset.STAGING}.fetch-{REMOTE_SNAPSHOT}"
+                    files = backupset.files_dir(os.path.join(backupset.sets_dir(side), LOCAL_SET))
+                    bases.append(os.path.join(files, "etc-gideon"))
+                for base in bases:
+                    self.assertIn((f"{base}/mapped-both", host_ids.uid, host_ids.gid), fake.chowns)
+                    self.assertIn((f"{base}/mapped-uid", host_ids.uid, 0), fake.chowns)
+                    self.assertIn((f"{base}/mapped-gid", 0, host_ids.gid), fake.chowns)
+                    self.assertIn((f"{base}/mapped-link", host_ids.uid, host_ids.gid), fake.lchowns)
+                    self.assertNotIn(f"{base}/mapped-link", [path for path, _, _ in (*fake.chowns, *fake.chmods)])
 
     def test_no_record_rows_and_next_line_name_host_provision(self) -> None:
         fake = make_host(
@@ -1793,6 +2187,8 @@ class RestoreContracts(RenderedRestoreCase):
                     _nested_returns: list[str] = nested_returns,
                 ) -> str | None:
                     result = _original_take_lock(path, record)
+                    if path != backuplock.BACKUP_LOCK.path:
+                        return result
                     if result is None:
                         _outer_records.append(record)
                     else:
@@ -1851,6 +2247,7 @@ class RestoreContracts(RenderedRestoreCase):
                 )
                 self.assertTrue(all(value == outer_records[0] for value in nested_returns))
                 self.assertNotIn(backuplock.BACKUP_LOCK.path, fake.locks)
+                self.assertNotIn(backuplock.MATTERS_LOCK.path, fake.locks)
 
     def test_fresh_target_skips_pre_restore_for_absent_and_empty_sets(self) -> None:
         for sets_absent in (True, False):
@@ -2403,6 +2800,11 @@ class RestoreContracts(RenderedRestoreCase):
         self.assertEqual(code, 1)
         moves = [call[0] for call in fake.calls if call[0][0] == "mv"]
         self.assertEqual(moves[-1], ("mv", f"{backupset.STAGING}.replaced-{REMOTE_SNAPSHOT}", backupset.STAGING))
+        commands = [call[0] for call in fake.calls]
+        self.assertLess(
+            commands.index(("chmod", "o-rwx", "--", backupset.STAGING)),
+            commands.index(moves[0]),
+        )
         self.assertIn("moved back", out.getvalue())
         self.assertFalse(any("pgbackrest" in call[0] and "restore" in call[0] for call in fake.calls))
 
@@ -2542,10 +2944,9 @@ class RestoreContracts(RenderedRestoreCase):
         with contextlib.redirect_stdout(io.StringIO()):
             code = restore.run_restore(argparse.Namespace(source="staging", at=None), host=fake, now=NOW)
         self.assertEqual(code, 0)
-        chowns = [call[0] for call in fake.calls if call[0][0] == "chown"]
-        self.assertIn(("chown", "-h", "1000:1000", "--", "/etc/gideon/link-to-elsewhere"), chowns)
-        chmods = [call[0] for call in fake.calls if call[0][0] == "chmod"]
-        self.assertFalse(any("/etc/gideon/link-to-elsewhere" in argv for argv in chmods))
+        path = os.path.join("/etc/gideon", link.path)
+        self.assertEqual(fake.lchowns, [(path, link.uid, link.gid)])
+        self.assertNotIn(path, [name for name, _, _ in (*fake.chowns, *fake.chmods)])
 
     def test_a_path_beneath_a_link_refuses_before_any_metadata_is_applied(self) -> None:
         value = manifest()
@@ -2564,16 +2965,14 @@ class RestoreContracts(RenderedRestoreCase):
                     code = restore.run_restore(argparse.Namespace(source=source, at=None), host=fake, now=NOW)
                 self.assertEqual(code, 1)
                 self.assertIn("beneath a link", out.getvalue())
-                self.assertFalse(any("escape/passwd" in call[0] for call in fake.calls if call[0][0] in ("chown", "chmod")))
+                self.assertFalse(any("escape/passwd" in path for path, _, _ in (*fake.chowns, *fake.lchowns, *fake.chmods)))
 
     def test_a_root_without_a_dot_entry_keeps_the_live_directory_owner(self) -> None:
         fake = make_host()
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(restore.run_restore(argparse.Namespace(source="staging", at=None), host=fake, now=NOW), 0)
-        chowns = [call[0] for call in fake.calls if call[0][0] == "chown"]
-        self.assertIn(("chown", "999:983", "--", "/data/registry"), chowns)
-        chmods = [call[0] for call in fake.calls if call[0][0] == "chmod"]
-        self.assertIn(("chmod", "0755", "--", "/data/registry"), chmods)
+        self.assertIn((REGISTRY_ROOT.source, 999, 983), fake.chowns)
+        self.assertIn((REGISTRY_ROOT.source, 0o755), [(path, mode) for path, mode, _ in fake.chmods])
 
         value = manifest()
         dotted = replace(
@@ -2589,9 +2988,8 @@ class RestoreContracts(RenderedRestoreCase):
         fake = make_host(manifest_value=dotted)
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(restore.run_restore(argparse.Namespace(source="staging", at=None), host=fake, now=NOW), 0)
-        chowns = [call[0] for call in fake.calls if call[0][0] == "chown"]
-        self.assertNotIn(("chown", "999:983", "--", "/data/registry"), chowns)
-        self.assertIn(("chown", "999:983", "--", "/data/registry/."), chowns)
+        self.assertNotIn((REGISTRY_ROOT.source, 999, 983), fake.chowns)
+        self.assertIn((os.path.join(REGISTRY_ROOT.source, backupset.ROOT_ENTRY), 999, 983), fake.chowns)
 
     def test_a_path_the_manifest_never_inventoried_refuses_at_verify_before_stop(self) -> None:
         """A snapshotted root is the manifest's set and nothing else, an empty root included."""
@@ -2604,7 +3002,41 @@ class RestoreContracts(RenderedRestoreCase):
             code = restore.run_restore(argparse.Namespace(source="staging", at=None), host=fake, now=NOW)
         self.assertEqual(code, 1)
         self.assertIn("verify: refuse — 1 path(s) under", out.getvalue())
-        self.assertIn("are not in the manifest: stray.blob", out.getvalue())
+        self.assertIn("/data-registry are not in the manifest Fix:", out.getvalue())
+        self.assertNotIn("stray.blob", out.getvalue())
+        self.assertFalse(any(call[0][-1] == "down" for call in fake.calls))
+
+    def test_a_stray_upload_refuses_at_verify_by_its_root_and_count_alone(self) -> None:
+        """A path under the uploads root is a user's file name, and no row or stream carries it."""
+
+        stray = "uploads/Smith v Jones settlement draft.docx"
+        fake = make_host(extra_physical_file=(UPLOADS_ROOT.name, stray))
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = restore.run_restore(argparse.Namespace(source="staging", at=None), host=fake, now=NOW)
+        self.assertEqual(code, 1)
+        self.assertIn(
+            f"verify: refuse — 1 path(s) under {os.path.join(backupset.files_dir(backupset.set_dir(LOCAL_SET)), UPLOADS_ROOT.name)} are not in the manifest Fix:",
+            out.getvalue(),
+        )
+        for stream in (out.getvalue(), err.getvalue()):
+            self.assertNotIn("Smith v Jones", stream)
+            self.assertNotIn("settlement draft", stream)
+        self.assertFalse(any(call[0][-1] == "down" for call in fake.calls))
+
+    def test_a_find_that_fails_over_a_snapshot_root_refuses_by_its_exit_status(self) -> None:
+        fake = make_host(failed_find=(UPLOADS_ROOT.name, "uploads/Smith v Jones settlement draft.docx"))
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = restore.run_restore(argparse.Namespace(source="staging", at=None), host=fake, now=NOW)
+        self.assertEqual(code, 1)
+        self.assertIn(
+            f"verify: refuse — cannot list {os.path.join(backupset.files_dir(backupset.set_dir(LOCAL_SET)), UPLOADS_ROOT.name)}: find exited with status 1 Fix:",
+            out.getvalue(),
+        )
+        for stream in (out.getvalue(), err.getvalue()):
+            self.assertNotIn("Smith v Jones", stream)
+            self.assertNotIn("Permission denied", stream)
         self.assertFalse(any(call[0][-1] == "down" for call in fake.calls))
 
     def test_a_root_with_no_files_is_verified_without_a_checksum_call(self) -> None:
@@ -3020,11 +3452,11 @@ class StoreRestoreCommands(RenderedRestoreCase):
                 self.assertEqual(reowns, [(("chown", "-R", "-h", "0:0", copy), None, None, None) for copy in copies])
                 listing_paths = tuple(os.path.join(backupset.sets_dir(side), item.label, item.listings[STORE_ROOT.name].file)
                                       for item in (current, older))
-                owners = [call for call in fake.calls if call[0][:3] == ("chown", "0:0", "--") and any(path in call[0] for path in listing_paths)]
-                self.assertEqual(owners, [(("chown", "0:0", "--", *listing_paths), None, None, None)])
-                modes = [call for call in fake.calls if call[0][:3] == ("chmod", "0644", "--") and any(path in call[0] for path in listing_paths)]
-                self.assertEqual(len(modes), 1)
-                self.assertEqual(tuple(path for path in modes[0][0][3:] if path in listing_paths), listing_paths)
+                owners = [call for call in fake.chowns if call[0] in listing_paths]
+                self.assertEqual(owners, [(path, 0, 0) for path in listing_paths])
+                self.assertFalse(any(call[0] in listing_paths for call in fake.lchowns))
+                modes = [(path, mode) for path, mode, _ in fake.chmods if path in listing_paths]
+                self.assertEqual(modes, [(path, 0o644) for path in listing_paths])
                 installed = backupset.store_copy(backupset.STAGING, backupset.set_dir(LOCAL_SET), current, STORE_ROOT.name)
                 transfers = [call for call in fake.calls if "--files-from=-" in call[0]]
                 self.assertEqual(len(transfers), 1)
@@ -3538,6 +3970,7 @@ class ArchiveEndRestore(RenderedRestoreCase):
         self.assertEqual(fake.files, {**before_files, str(backupset.UNCHECKED_MATTERS_MARKER): "restore\n"})
         self.assertEqual(fake.store_live, before_store)
         self.assertFalse(any(argv[0] in {"rsync", "chown"} for argv, _, _, _ in fake.calls))
+        self.assertEqual((fake.chowns, fake.lchowns), ([], []))
         restore_argv = next(argv for argv, _, _, _ in fake.calls if "pgbackrest" in argv and "restore" in argv)
         self.assertEqual(restore_argv[restore_argv.index("restore") + 1:], (
             "--delta", f"--set={value.pgbackrest_label}", "--type=default", "--target-timeline=latest",

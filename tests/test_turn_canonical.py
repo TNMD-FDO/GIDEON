@@ -3,12 +3,13 @@
 import asyncio
 import tempfile
 import unittest
-from collections.abc import Sequence
+from collections.abc import Callable, Coroutine, Sequence
 from dataclasses import replace
 from functools import partial
 from hashlib import sha256
 from pathlib import Path
 from threading import Event, get_ident
+from typing import Any
 from unittest.mock import AsyncMock, Mock, call
 
 import anyio
@@ -20,7 +21,7 @@ from gideon.api.settings import RecordCoordinates
 from gideon.host.cas import get, object_path
 from gideon.host.report import Problem
 from gideon.host.sysio import PathLike, ReadBytesHost, RealHost
-from gideon.turn.canonical import read_canonical
+from gideon.turn.canonical import read_bound_documents, read_canonical
 from gideon.turn.citation import CanonicalSpan, PageFacts, PageRow, render_citation
 from gideon.turn.states import State, TurnFailure
 
@@ -185,6 +186,47 @@ class TurnCanonical(unittest.IsolatedAsyncioTestCase):
         for private in (_DIAGNOSTIC, _FIRST_TEXT, _SECOND_TEXT, _OTHER_TEXT):
             self.assertNotIn(private, repr(result))
 
+    async def test_bound_documents_include_unnamed_rows_and_allow_missing_bindings(self) -> None:
+        grants = ("fixture-west", "fixture-east")
+        docs = (self.hit.doc_id, "fixture-unnamed", "fixture-missing", self.hit.doc_id)
+        self.rows[NAMES_QUERY] = [(docs[0], _DIAGNOSTIC), (docs[1], None)]
+        bound = await read_bound_documents(self.record, docs, kb_ids=grants, word="carry", connect=self.connect)
+        self.assertIsInstance(bound, frozenset)
+        self.assertEqual(bound, frozenset(docs[:2]))
+        self.connect.assert_awaited_once()
+        self.cursor.execute.assert_awaited_once_with(NAMES_QUERY, (list(grants), sorted(set(docs))))
+        self.connection.close.assert_awaited_once()
+        self.rows[NAMES_QUERY] = []
+        self.assertEqual(await read_bound_documents(self.record, docs, kb_ids=grants, word="carry", connect=self.connect), set())
+
+    async def test_bound_read_refuses_an_empty_password_before_connecting(self) -> None:
+        self.record.password_file.write_text(" ", encoding="utf-8")
+        with self.assertRaises(TurnFailure) as caught:
+            await read_bound_documents(self.record, [self.hit.doc_id], kb_ids=("fixture-west",), word="carry", connect=self.connect)
+        self.assertEqual((caught.exception.state, caught.exception.word), (State.RECORD_UNAVAILABLE, "carry"))
+        self.connect.assert_not_called()
+
+    async def test_bound_read_deadline_and_record_failures_close_the_connection(self) -> None:
+        async def stall() -> None:
+            await asyncio.Future()
+
+        for failure, state in (
+            (DataError(_DIAGNOSTIC), State.RECORD_REPLY_INVALID),
+            (OperationalError(_DIAGNOSTIC), State.RECORD_UNAVAILABLE),
+            (None, State.RETRIEVAL_TIMEOUT),
+        ):
+            with self.subTest(state=state):
+                self.connection.close.reset_mock()
+                self.rows[NAMES_QUERY] = []
+                self.cursor.fetchall.side_effect = failure if failure else stall
+                with self.assertRaises(TurnFailure) as caught:
+                    await read_bound_documents(
+                        self.record, [self.hit.doc_id], kb_ids=("fixture-west",), word="carry",
+                        connect=self.connect, timeout=0 if failure is None else 1,
+                    )
+                self.assertEqual((caught.exception.state, caught.exception.word), (state, "carry"))
+                self.connection.close.assert_awaited_once()
+
     async def test_matter_names_refuse_malformed_duplicate_and_unrequested_rows(self) -> None:
         doc = self.hit.doc_id
         for rows in (
@@ -196,6 +238,10 @@ class TurnCanonical(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(TurnFailure) as caught:
                     await read_canonical(self.record, self.request, self.cas_root, kb_ids=("fixture-west",), connect=self.connect)
                 self.assert_refusal(caught.exception, State.RECORD_REPLY_INVALID)
+
+                with self.assertRaises(TurnFailure) as invalid:
+                    await read_bound_documents(self.record, [doc], kb_ids=("fixture-west",), word="carry", connect=self.connect)
+                self.assertEqual((invalid.exception.state, invalid.exception.word), (State.RECORD_REPLY_INVALID, "carry"))
 
     async def test_a_document_no_granted_base_still_binds_is_never_read(self) -> None:
         """A document mid-removal fails the read before its text leaves the store."""
@@ -398,10 +444,25 @@ class TurnCanonical(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(finished.wait(), timeout=2)
 
     async def test_disconnect_closes_before_waiting_for_the_driver(self) -> None:
+        cancelled = await self.disconnect_during(
+            DOCUMENT_PAGES_QUERY, partial(read_canonical, self.record, self.request, self.cas_root, connect=self.connect),
+        )
+        self.connection.close.assert_awaited_once()
+        self.assertTrue(cancelled.is_set())
+
+    async def test_bound_document_read_closes_before_waiting_for_the_driver(self) -> None:
+        cancelled = await self.disconnect_during(NAMES_QUERY, partial(
+            read_bound_documents, self.record, [self.hit.doc_id], kb_ids=("fixture-west",),
+            word="carry", connect=self.connect,
+        ))
+        self.connection.close.assert_awaited_once()
+        self.assertTrue(cancelled.is_set())
+
+    async def disconnect_during(self, stalled_query: str, read: Callable[[], Coroutine[Any, Any, object]]) -> asyncio.Event:
         reading, closed, cancelled = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
         async def stall(query: str, params: tuple[list[str]]) -> None:
-            if query != DOCUMENT_PAGES_QUERY:
+            if query != stalled_query:
                 await self.execute(query, params)
                 return
             reading.set()
@@ -418,9 +479,7 @@ class TurnCanonical(unittest.IsolatedAsyncioTestCase):
         self.cursor.execute.side_effect = stall
         self.connection.close.side_effect = close
         async with anyio.create_task_group() as group:
-            group.start_soon(partial(read_canonical, self.record, self.request, self.cas_root, connect=self.connect))
+            group.start_soon(read)
             await asyncio.wait_for(reading.wait(), timeout=1)
             group.cancel_scope.cancel()
-
-        self.connection.close.assert_awaited_once()
-        self.assertTrue(cancelled.is_set())
+        return cancelled

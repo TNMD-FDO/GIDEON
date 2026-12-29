@@ -1,8 +1,9 @@
-"""Check the matters generation against the record and repair it under both locks."""
+"""Check the matters generation against the record and repair it under the backup, engine and matters locks."""
 
 import argparse
 import sys
 import time
+from collections.abc import Callable
 from contextlib import ExitStack
 from datetime import UTC, datetime
 from pathlib import Path
@@ -124,6 +125,7 @@ def _check(io: Host, rendered_dir: PathLike, name: str, state: str) -> int:
 def run_index_level(
     args: argparse.Namespace, *, host: LockingHost | None = None, rendered_dir: PathLike = "/etc/gideon/rendered",
     checkout: PathLike | None = None, site_path: PathLike = "/etc/gideon/site.yaml",
+    sleep: Callable[[float], None] = time.sleep,
 ) -> int:
     """Check the stores twice on disagreement, or hold and repair the generation."""
 
@@ -145,6 +147,11 @@ def run_index_level(
                     if not claim.taken:
                         return _refuse(stage, Problem(claim.detail, "Wait for the current command to finish."), path)
                     locks.callback(backuplock.release_claim, io, claim, lock=lock)
+                outcome = apply.take_matters_lock(io, command_path=path, now=datetime.now(UTC), sleep=sleep)
+                if outcome.problem is not None:
+                    return _refuse(stage, outcome.problem, path)
+                if outcome.state is backuplock.State.HELD:
+                    locks.callback(backuplock.release, io, lock=backuplock.MATTERS_LOCK)
             ready = _preconditions(io, rendered_dir, root, site_path, path)
             if isinstance(ready, Problem):
                 return _refuse(stage, ready, path)

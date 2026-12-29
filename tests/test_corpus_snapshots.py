@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import stat
 import subprocess
 import tempfile
@@ -172,7 +173,10 @@ class Files(unittest.TestCase):
                 assert issue is not None
                 self.assertIn("pinned sidecar", issue.detail)
                 removal = snapshots.refetch_fix(self.path, command_path="corpus install")
-                self.assertIn(f"remove {self.path} and {self.record_path}", issue.fix.lower())
+                # The verb opens the fix or follows a repin's "Then"; the paths match exactly.
+                self.assertRegex(
+                    issue.fix, rf"[Rr]emove {re.escape(str(self.path))} and {re.escape(str(self.record_path))}",
+                )
                 self.assertIn(report.command("corpus install"), issue.fix)
                 if fetched:
                     self.assertIn("mirror_url in corpus/lockfiles/corpus-2099-01-03.yaml", issue.fix)

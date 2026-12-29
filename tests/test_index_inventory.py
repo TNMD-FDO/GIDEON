@@ -161,11 +161,11 @@ class Inventory(unittest.TestCase):
         counts = {
             "fill_indexed": 11, "fill_whole": 8, "fill_asked": 3, "fill_jobs": 2,
             "fill_build_busy": 1, "fill_room_refused": 1, "fill_dense_deleted": 4, "fill_lexical_deleted": 5,
-            "fill_checked_at": 42,
+            "fill_checked_at": 42, "fill_begun": inventory.FILL_BEGUN_LIMIT, "fill_failed": 3,
         }
         for changes, reason in (
-            ({}, "busy"), ({"fill_build_busy": 0}, "room refused"),
-            ({"fill_room_refused": 0}, "deleted"), ({"fill_dense_deleted": 0}, "deleted"),
+            ({}, "check unfinished"), ({"fill_begun": 1}, "busy"), ({"fill_build_busy": 0}, "room refused"),
+            ({"fill_room_refused": 0}, "fill failed"), ({"fill_failed": 0}, "deleted"), ({"fill_dense_deleted": 0}, "deleted"),
             ({"fill_lexical_deleted": 0}, "jobs"), ({"fill_jobs": 0}, "jobs"),
             ({"fill_asked": 0, "fill_whole": counts["fill_indexed"]}, "whole"),
         ):
@@ -183,12 +183,23 @@ class Inventory(unittest.TestCase):
                     self.assertTrue(fill.startswith(f"fill: {reason}"), fill)
                     self.assertIn(f"{counts['fill_whole']} of {counts['fill_indexed']} indexed bindings whole", fill)
                     self.assertIn(f"{counts['fill_asked']} fills asked", fill)
+                    self.assertIn(f"{counts['fill_failed']} fills failed", fill)
+                    self.assertIn("1 pass begun" if counts["fill_begun"] == 1 else f"{counts['fill_begun']} passes begun", fill)
                     self.assertIn(f"{counts['fill_jobs']} jobs outstanding", fill)
                     self.assertIn("checked 1970-01-01T00:00:42+00:00", fill)
                     self.assertTrue(any(line.startswith(row.gen_id) and line.endswith(f"; {fill}") for line in lines))
                     self.assertGreater(lines.index(fill), lines.index(f"inventory {row.gen_id}"))
 
-    def test_only_upload_candidates_with_a_check_show_fill(self) -> None:
+    def test_unfinished_first_pass_prints_without_inventing_a_check_time(self) -> None:
+        host = FakeHost()
+        row = replace(matters_generation("fixture-started"), counts={"fill_begun": 1})
+        host.generation_rows = (row,)
+        code, out, err = run_report(host, row.gen_id)
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("fill: check unfinished; 1 pass begun; no completed check", out)
+        self.assertNotIn("checked 1970", out)
+
+    def test_only_upload_candidates_with_a_started_or_finished_check_show_fill(self) -> None:
         counts = {"fill_checked_at": 42}
         for row in (matters_generation("fictitious-space"), replace(live_for(), counts=counts, state="built", promoted_at=None),
                     *(replace(matters_generation("fictitious-space", state), counts=counts) for state in ("live", "failed", "retired"))):

@@ -351,6 +351,41 @@ class InstallTests(unittest.TestCase):
             self.assertIsNone(row.actor_user_id)
             self.assertEqual(row.kb_ids, ())
 
+    def test_drill_phase_judges_the_local_result_beside_a_failed_protected_pass(self) -> None:
+        for local_failure in (False, True):
+            with self.subTest(local_failure=local_failure):
+                host = test_drill.FakeHost(
+                    has_index_generations=False, protected_path=test_drill.PROTECTED_PATH,
+                    fail_counts=local_failure,
+                )
+                runners = FakeRunners().mapping()
+                runners["drill"] = install._default_runners(
+                    host, site_path=test_drill.SITE_PATH, rendered_dir=RENDERED,
+                )["drill"]
+                backend = FakeAudit()
+                output = io.StringIO()
+                with (
+                    contextlib.redirect_stdout(output),
+                    patch.object(install.drill.owui, "Client", return_value=test_drill.FakeClient(True)),
+                ):
+                    code = install.run_install(
+                        argparse.Namespace(command_path="install"), host=host,
+                        site_path=test_drill.SITE_PATH, rendered_dir=RENDERED, runners=runners, audit=backend,
+                    )
+                rows = output.getvalue()
+                self.assertIn("protected: refuse — no-copy", rows)
+                self.assertNotIn("observe", vars(next(phase.child for phase in install._PHASES if phase.name == "drill")))
+                if local_failure:
+                    self.assertEqual(code, 1, rows)
+                    self.assertIn("drill: refuse — backup drill refused (exit 1)", rows)
+                    self.assertEqual(backend.rows[-1].detail["failed_phase"], "drill")
+                    self.assertNotIn("url: ok", rows)
+                else:
+                    self.assertEqual(code, 0, rows)
+                    self.assertIn("drill: ok — backup drill completed; the protected pass failed (no-copy) and does not stop install", rows)
+                    self.assertEqual(backend.rows[-1].detail["phase"], "applied")
+                    self.assertIn("url: ok", rows)
+
     def test_gpu_install_passes_the_real_drill_with_no_live_generation(self) -> None:
         host = test_drill.FakeHost(has_index_generations=False)
         runners = FakeRunners().mapping()
@@ -421,7 +456,7 @@ class InstallTests(unittest.TestCase):
             patch.object(install.preflight, "run_preflight", success),
             patch.object(install.users, "run_reconcile", reconcile_standin),
             patch.object(install.backup, "run_backup_run", success),
-            patch.object(install.drill, "run_backup_drill", success),
+            patch.object(install.drill, "run_backup_drill_outcome", return_value=install.drill.DrillOutcome(True, "unset")),
             contextlib.redirect_stdout(output),
         ):
             code = install.run_install(

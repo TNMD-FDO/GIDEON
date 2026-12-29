@@ -25,8 +25,9 @@ OWNER = "fictional-owner"
 MEMBERSHIP = (KB, FILE, ADDER, 10)
 DOCUMENTS = {FILE: DOC, OTHER_FILE: DOC}
 PENDING, INDEXED, REMOVING = binding.BINDING_STATES
-LEARNED = reconcile.Binding(KB, DOC, INDEXED, True)
+LEARNED = reconcile.Binding(KB, DOC, INDEXED, True, True)
 IMPORTED = replace(LEARNED, learned=False)
+MEMBER = replace(IMPORTED, own=False)
 
 
 def snapshot(
@@ -126,8 +127,8 @@ class RecordAdapter(unittest.TestCase):
         self.addCleanup(self.record.close)
 
     def test_reads_non_session_bindings_recorded_files_and_live_binding_jobs(self) -> None:
-        self.connection.rows = [(KB, DOC, INDEXED, True), (KB, OTHER_DOC, PENDING, False)]
-        self.assertEqual(self.record.bindings(), (LEARNED, replace(IMPORTED, doc_id=OTHER_DOC, state=PENDING)))
+        self.connection.rows = [(KB, DOC, INDEXED, True, True), (KB, OTHER_DOC, PENDING, False, False)]
+        self.assertEqual(self.record.bindings(), (LEARNED, replace(MEMBER, doc_id=OTHER_DOC, state=PENDING)))
         self.connection.rows = [(FILE, DOC), (OTHER_FILE, DOC)]
         self.assertEqual(self.record.documents((FILE, OTHER_FILE)), DOCUMENTS)
         jobs = {(binding.BIND_TASK, KB, DOC), (binding.UNBIND_TASK, KB, OTHER_DOC)}
@@ -138,11 +139,67 @@ class RecordAdapter(unittest.TestCase):
             (reconcile.FILES_SQL, ([FILE, OTHER_FILE],)),
             (reconcile.LIVE_JOBS_SQL, (binding.BINDING_QUEUE,)),
         ])
+        self.assertIn("SELECT kb_id, doc_id, state, learned, own FROM", reconcile.BINDINGS_SQL)
         self.assertIn("NOT starts_with(kb_id, 'session:')", reconcile.BINDINGS_SQL)
         self.assertIn("file_id = ANY(%s)", reconcile.FILES_SQL)
         self.assertIn("status IN ('todo', 'doing')", reconcile.LIVE_JOBS_SQL)
         self.assertIn("args->>'kb_id', args->>'doc_id'", reconcile.LIVE_JOBS_SQL)
         self.assertEqual(self.connection.commits, 3)
+
+    def test_binding_holds_require_boolean_marks(self) -> None:
+        for marks in ((False,), (0, True), (False, 1)):
+            with self.subTest(marks=marks), self.assertRaises(reconcile.ReconcileFailure):
+                self.connection.rows = [(KB, DOC, INDEXED, *marks)]
+                self.record.bindings()
+
+    def test_member_reads_cover_all_tenants_and_only_their_owed_and_stuck_pairs(self) -> None:
+        session = "session:fictional"
+        pairs = [(KB, DOC), (session, OTHER_DOC)]
+        for read, statement, rows in (
+            (self.record.owed_containers, reconcile.OWED_CONTAINERS_SQL, pairs),
+            (self.record.held_pending, reconcile.HELD_PENDING_SQL, pairs),
+            (self.record.session_removing, reconcile.SESSION_REMOVING_SQL, pairs[1:]),
+        ):
+            with self.subTest(statement=statement):
+                self.connection.rows = list(rows)
+                self.assertEqual(read(), tuple(rows))
+                self.assertEqual(self.connection.statements[-1], (statement, ()))
+                for row in ((KB,), (KB, DOC, True), (None, DOC), (KB, 1)):
+                    with self.subTest(row=row), self.assertRaises(reconcile.ReconcileFailure):
+                        self.connection.rows = [row]
+                        read()
+        owed = reconcile.OWED_CONTAINERS_SQL
+        self.assertIn(f"b.state <> '{REMOVING}' AND d.status = 'ready' AND EXISTS", owed)
+        self.assertIn("FROM public.document_members AS m", owed)
+        self.assertIn("child.doc_id = m.member AND child.status = 'ready'", owed)
+        self.assertIn("LEFT JOIN public.kb_documents AS held ON held.kb_id = b.kb_id AND held.doc_id = m.member", owed)
+        self.assertIn(f"m.container = b.doc_id AND (held.doc_id IS NULL OR held.state = '{REMOVING}')", owed)
+        self.assertNotIn("session:", owed)
+        self.assertNotIn("session:", reconcile.HELD_PENDING_SQL)
+        self.assertIn(f"WHERE state = '{PENDING}' AND NOT own", reconcile.HELD_PENDING_SQL)
+        self.assertIn(f"WHERE state = '{REMOVING}' AND starts_with(kb_id, 'session:')", reconcile.SESSION_REMOVING_SQL)
+
+    def test_members_and_ask_commit_separately_and_check_their_answers(self) -> None:
+        self.connection.rows = [(3, 2)]
+        self.assertEqual(self.record.binding_members(KB, DOC), (3, 2))
+        self.assertEqual(self.connection.statements, [(reconcile.MEMBERS_SQL, (KB, DOC))])
+        self.assertEqual(self.connection.commits, 1)
+        for answer in ("asked", "waiting", "absent", INDEXED, "not-live"):
+            self.connection.rows = [(answer,)]
+            self.assertEqual(self.record.binding_ask(KB, OTHER_DOC), answer)
+            self.assertEqual(self.connection.statements[-1], (reconcile.ASK_SQL, (KB, OTHER_DOC)))
+            self.assertEqual(self.connection.commits, len(self.connection.statements))
+        malformed: tuple[list[tuple[object, ...]], ...] = (
+            [], [(0,)], [(0, 1, 2)], [(0, 0), (0, 0)], [(True, 1)], [(0, False)], [(-1, 0)], [(0, -1)], [("0", 1)],
+        )
+        for rows in malformed:
+            with self.subTest(rows=rows), self.assertRaises(reconcile.ReconcileFailure):
+                self.connection.rows = rows
+                self.record.binding_members(KB, DOC)
+        for row in ((), (None,), (1,), ("asked", 2), ("fictional",)):
+            with self.subTest(row=row), self.assertRaises(reconcile.ReconcileFailure):
+                self.connection.rows = [row]
+                self.record.binding_ask(KB, DOC)
 
     def test_each_correction_commits_alone_and_passes_the_function_answer(self) -> None:
         for answer in (PENDING, INDEXED, room.ROOM_REASON):
@@ -151,18 +208,20 @@ class RecordAdapter(unittest.TestCase):
                 self.assertEqual(self.record.binding_open(KB, DOC, ADDER, True), answer)
                 self.assertEqual(self.connection.statements[-1], (reconcile.OPEN_SQL, (KB, DOC, ADDER, True)))
                 self.assertEqual(self.connection.commits, len(self.connection.statements))
-        for answer in (REMOVING, "absent"):
+        for answer in (REMOVING, "absent", "held"):
             with self.subTest(answer=answer):
                 self.connection.rows = [(answer,)]
                 self.assertEqual(self.record.binding_close(KB, DOC), answer)
-                self.assertEqual(self.connection.statements[-1], (reconcile.CLOSE_SQL, (KB, DOC)))
+                self.assertEqual(self.connection.statements[-1], (reconcile.CLOSE_SQL, (KB, DOC, None)))
                 self.assertEqual(self.connection.commits, len(self.connection.statements))
 
     def test_refusal_rolls_back_only_its_own_correction(self) -> None:
         with patch.object(self.connection, "execute", side_effect=psycopg.errors.RaiseException("private detail")):
             self.assertIsNone(self.record.binding_open(KB, DOC, ADDER, True))
             self.assertIsNone(self.record.binding_close(KB, DOC))
-        self.assertEqual(self.connection.rollbacks, 2)
+            self.assertIsNone(self.record.binding_members(KB, DOC))
+            self.assertIsNone(self.record.binding_ask(KB, DOC))
+        self.assertEqual(self.connection.rollbacks, 4)
         self.connection.rows = [(PENDING,)]
         self.assertEqual(self.record.binding_open(KB, OTHER_DOC, ADDER, True), PENDING)
         self.assertEqual(self.connection.commits, 1)
@@ -170,36 +229,30 @@ class RecordAdapter(unittest.TestCase):
     def test_a_lost_connection_ends_the_run_instead_of_refusing_one_binding(self) -> None:
         self.connection.fail_execute = True
         for correct in (lambda: self.record.binding_open(KB, DOC, ADDER, True),
-                        lambda: self.record.binding_close(KB, DOC)):
+                        lambda: self.record.binding_close(KB, DOC), lambda: self.record.binding_members(KB, DOC),
+                        lambda: self.record.binding_ask(KB, DOC)):
             with self.subTest(correct=correct), self.assertRaises(reconcile.ReconcileFailure) as caught:
                 correct()
             self.assertEqual((caught.exception.reason, caught.exception.error), ("database", "OperationalError"))
             self.assertNotIn("private", str(caught.exception))
 
     def test_a_guarded_close_checks_the_locked_row_before_closing(self) -> None:
-        for guard in ("learned", "removing"):
+        for guard in reconcile.CLOSE_GUARDS:
             with self.subTest(guard=guard):
                 self.connection.statements.clear()
-                self.connection.rows = []
+                self.connection.rows = [(reconcile.CLOSE_CHANGED,)]
                 self.assertEqual(self.record.binding_close(KB, DOC, guard), reconcile.CLOSE_CHANGED)
-                self.assertEqual(self.connection.statements, [(reconcile.CLOSE_GUARDS[guard], (KB, DOC))])
-                self.connection.rows = [(REMOVING,)]
-                self.assertEqual(self.record.binding_close(KB, DOC, guard), REMOVING)
-                self.assertEqual(self.connection.statements[1:], [
-                    (reconcile.CLOSE_GUARDS[guard], (KB, DOC)), (reconcile.CLOSE_SQL, (KB, DOC)),
-                ])
-                self.assertTrue(reconcile.CLOSE_GUARDS[guard].endswith("FOR UPDATE"))
-        self.assertIn("AND learned", reconcile.CLOSE_GUARDS["learned"])
-        self.assertIn("state = 'removing'", reconcile.CLOSE_GUARDS["removing"])
+                self.assertEqual(self.connection.statements, [(reconcile.CLOSE_SQL, (KB, DOC, guard))])
 
     def test_a_failed_record_read_refuses_the_run(self) -> None:
         self.connection.fail_execute = True
-        for read in (self.record.bindings, lambda: self.record.documents([FILE]), self.record.live_jobs):
+        for read in (self.record.bindings, lambda: self.record.documents([FILE]), self.record.live_jobs,
+                     self.record.owed_containers, self.record.held_pending, self.record.session_removing):
             with self.subTest(read=read), self.assertRaises(reconcile.ReconcileFailure) as caught:
                 read()
             self.assertEqual(caught.exception.reason, "database")
             self.assertNotIn("private", str(caught.exception))
-        self.assertEqual(self.connection.rollbacks, 3)
+        self.assertEqual(self.connection.rollbacks, 6)
         self.assertEqual(self.connection.commits, 0)
 
 
@@ -215,6 +268,8 @@ class Planning(unittest.TestCase):
         unchanged = reconcile.Plan("complete")
         cases = (
             ("add", wanted, (), opening),
+            ("add own hold", wanted, (MEMBER,), opening),
+            ("container holds member", empty, (MEMBER,), standing),
             ("remove", empty, (LEARNED,), replace(standing, removals=((KB, DOC),))),
             ("add again", wanted, (replace(LEARNED, state=REMOVING),), opening),
             ("delete", deleted, (LEARNED,), deletion),
@@ -396,6 +451,29 @@ class FakeRecord:
         self.writes: list[tuple[object, ...]] = []
         self.files: dict[str, str] = {}
         self.answers: dict[str, str | None] = {}
+        self.owed: list[tuple[str, str]] = []
+        self.member_counts: dict[str, tuple[int, int] | None] = {}
+        self.jobs: set[tuple[str, str, str]] = set()
+
+    def owed_containers(self) -> list[tuple[str, str]]:
+        self.reads.append("owed")
+        return self.owed
+
+    def held_pending(self) -> list[tuple[str, str]]:
+        self.reads.append("pending")
+        return [(row.kb_id, row.doc_id) for row in self.rows if row.state == PENDING and not row.own]
+
+    def session_removing(self) -> list[tuple[str, str]]:
+        self.reads.append("sessions")
+        return [(row.kb_id, row.doc_id) for row in self.rows if row.state == REMOVING and row.kb_id.startswith("session:")]
+
+    def binding_members(self, kb_id: str, doc_id: str) -> tuple[int, int] | None:
+        self.writes.append(("members", kb_id, doc_id))
+        return self.member_counts.get(doc_id, (0, 0))
+
+    def binding_ask(self, kb_id: str, doc_id: str) -> str | None:
+        self.writes.append(("ask", kb_id, doc_id))
+        return self.answers.get(doc_id, "asked")
 
     def bindings(self) -> tuple[reconcile.Binding, ...]:
         self.reads.append("bindings")
@@ -407,7 +485,7 @@ class FakeRecord:
 
     def live_jobs(self) -> set[tuple[str, str, str]]:
         self.reads.append("jobs")
-        return set()
+        return self.jobs
 
     def binding_open(self, kb_id: str, doc_id: str, added_by: str, learned: bool) -> str | None:
         self.writes.append(("open", kb_id, doc_id, added_by, learned))
@@ -553,6 +631,23 @@ class DeletionLag(unittest.TestCase):
         figures = self.measures.snapshot()
         self.assertEqual((sum(figures.lag_buckets), figures.unobserved), (0, 0))
 
+    def test_a_held_removal_counts_and_ends_its_timing_without_an_unbind(self) -> None:
+        self.read(snapshot(MEMBERSHIP), 1)
+        self.record.answers[DOC] = "held"
+        self.assertEqual(self.read(snapshot(), 3).removed, 1)
+        self.measures.removed(KB, DOC, 9)
+        figures = self.measures.snapshot()
+        self.assertEqual((sum(figures.lag_buckets), figures.unobserved), (0, 0))
+
+    def test_a_held_deletion_counts_and_waits_for_the_container_to_release_the_member(self) -> None:
+        self.record.rows = [MEMBER, replace(IMPORTED, doc_id=OTHER_DOC)]
+        self.read(snapshot(), 1)
+        self.record.answers[DOC] = "held"
+        self.assertEqual(self.read(snapshot(tenants=()), 3).deleted, 2)
+        self.measures.removed(KB, DOC, 9)
+        figures = self.measures.snapshot()
+        self.assertEqual((sum(figures.lag_buckets), figures.lag_sum, figures.unobserved), (1, 8, 0))
+
     def test_the_read_time_is_taken_before_the_frontend_snapshot(self) -> None:
         def clock() -> float:
             self.record.reads.append("clock")
@@ -560,7 +655,9 @@ class DeletionLag(unittest.TestCase):
 
         reconcile.run(FakeReader(self.record, snapshot(MEMBERSHIP)), self.record,
                       retries=self.retries, measures=self.measures, clock=clock)
-        self.assertEqual(self.record.reads, ["bindings", "clock", "frontend", "files", "jobs"])
+        self.assertEqual(self.record.reads, [
+            "owed", "pending", "sessions", "clock", "bindings", "clock", "frontend", "files", "jobs",
+        ])
 
     def test_a_timing_reopened_from_a_stale_row_goes_when_the_row_does(self) -> None:
         pair = (KB, DOC)
@@ -612,6 +709,134 @@ class DeletionLag(unittest.TestCase):
             self.read(snapshot(), 0)
         runs = self.measures.snapshot().runs
         self.assertEqual((runs["failed", "database"], runs["complete", ""]), (1, 0))
+
+
+class MemberStep(unittest.TestCase):
+    def setUp(self) -> None:
+        self.record = FakeRecord()
+        self.reader = FakeReader(self.record, snapshot())
+        self.measures = reconcile.ReconcileMeasures()
+        self.retries = reconcile.RetryStore()
+        self.member_retries = reconcile.RetryStore()
+        self.interval = reconcile.INTERVAL_SECONDS
+        self.session = "session:fictional"
+
+    def read(self, now: float) -> reconcile.Counts:
+        self.record.writes.clear()
+        return reconcile.run(
+            self.reader, self.record, retries=self.retries, member_retries=self.member_retries,
+            measures=self.measures, clock=lambda: now,
+        )
+
+    def test_a_ready_zip_is_asked_at_once_then_after_each_doubling_wait_until_the_cap(self) -> None:
+        self.record.owed = [(self.session, DOC)]
+        self.record.member_counts[DOC] = (0, 1)
+        now = 0
+        wait = self.interval
+        self.assertEqual(self.read(now), reconcile.Counts(room=1))
+        self.assertEqual(self.record.writes, [("members", self.session, DOC)])
+        self.assertEqual(self.measures.snapshot().stuck, 0)
+        for _ in range(reconcile.RETRY_CAP_SECONDS.bit_length() + 2):
+            with self.subTest(now=now, wait=wait):
+                now += wait
+                self.assertEqual(self.read(now - 1), reconcile.Counts())
+                self.assertEqual(self.record.writes, [])
+                self.assertEqual(self.read(now), reconcile.Counts(room=1))
+                self.assertEqual(self.record.writes, [("members", self.session, DOC)])
+                wait = min(2 * wait, reconcile.RETRY_CAP_SECONDS)
+        self.assertEqual(wait, reconcile.RETRY_CAP_SECONDS)
+        self.assertEqual(self.measures.snapshot().stuck, 1)
+        self.record.member_counts[DOC] = (1, 0)
+        self.assertEqual(self.read(now + wait), reconcile.Counts(opened=1))
+        self.record.owed.clear()
+        self.read(now + wait)
+        self.assertEqual(self.measures.snapshot().stuck, 0)
+        self.record.owed.append((self.session, DOC))
+        self.assertEqual(self.read(now + wait), reconcile.Counts(opened=1))
+
+    def test_a_live_job_holds_the_member_wait_and_a_refused_ask_counts_apart(self) -> None:
+        self.record.rows = [replace(MEMBER, state=PENDING)]
+        self.assertEqual(self.read(0), reconcile.Counts())
+        self.record.jobs = {(binding.UNBIND_TASK, KB, DOC)}
+        self.assertEqual(self.read(self.interval), reconcile.Counts())
+        self.assertEqual(self.record.writes, [])
+        self.record.jobs.clear()
+        self.assertEqual(self.read(2 * self.interval), reconcile.Counts())
+        self.assertEqual(self.read(3 * self.interval), reconcile.Counts(asked_again=1))
+        self.assertEqual(self.record.writes, [("ask", KB, DOC)])
+        self.record.jobs = {(binding.BIND_TASK, KB, DOC)}
+        self.assertEqual(self.read(5 * self.interval), reconcile.Counts())
+        self.assertEqual(self.measures.snapshot().stuck, 1)
+        self.record.jobs.clear()
+        self.read(6 * self.interval)
+        self.assertEqual(self.read(7 * self.interval), reconcile.Counts())
+        self.record.answers[DOC] = None
+        self.assertEqual(self.read(8 * self.interval), reconcile.Counts(refused=1))
+        self.record.rows.clear()
+        self.read(9 * self.interval)
+        self.assertEqual(self.measures.snapshot().stuck, 0)
+
+    def test_session_and_matter_stuck_rows_use_separate_paths_and_both_count(self) -> None:
+        self.record.rows = [
+            replace(MEMBER, state=PENDING, kb_id=self.session),
+            replace(MEMBER, state=REMOVING, kb_id=self.session, doc_id=OTHER_DOC),
+            replace(MEMBER, state=REMOVING, doc_id=OTHER_DOC),
+            replace(IMPORTED, state=PENDING),
+        ]
+        self.read(0)
+        self.assertEqual(self.record.writes, [])
+        self.assertEqual(self.measures.snapshot().stuck, 0)
+        self.assertEqual(self.read(self.interval), reconcile.Counts(asked_again=3))
+        self.assertEqual(self.record.writes, [
+            ("ask", self.session, DOC), ("ask", self.session, OTHER_DOC), ("close", KB, OTHER_DOC),
+        ])
+        self.assertEqual(self.measures.snapshot().stuck, 3)
+        self.record.answers[OTHER_DOC] = "waiting"
+        self.record.answers[DOC] = "not-live"
+        self.assertEqual(self.read(3 * self.interval), reconcile.Counts())
+        self.assertEqual(self.record.writes, [
+            ("ask", self.session, DOC), ("ask", self.session, OTHER_DOC), ("close", KB, OTHER_DOC),
+        ])
+
+    def test_a_held_pending_row_wanted_on_its_own_gets_one_frontend_open_and_no_frontend_retry(self) -> None:
+        self.record.rows = [replace(MEMBER, state=PENDING)]
+        self.record.files = DOCUMENTS
+        self.reader.frontend = snapshot(MEMBERSHIP)
+        self.read(0)
+        self.assertEqual(self.read(self.interval), reconcile.Counts(opened=1, asked_again=1))
+        self.assertEqual(self.record.writes, [("ask", KB, DOC), ("open", KB, DOC, ADDER, True)])
+        self.assertEqual(self.measures.snapshot().stuck, 1)
+
+    def test_room_refusals_and_committed_opens_add_to_the_frontend_counts_without_ids(self) -> None:
+        self.record.owed = [(self.session, DOC), (KB, OTHER_DOC)]
+        self.record.member_counts = {DOC: (2, 3), OTHER_DOC: None}
+        self.record.files = DOCUMENTS
+        self.reader.frontend = snapshot(MEMBERSHIP)
+        with self.assertLogs(reconcile.logger, level="INFO") as captured:
+            counts = self.read(0)
+        self.assertEqual(counts, reconcile.Counts(opened=3, room=3, refused=1))
+        self.assertEqual(len(captured.records), 2)
+        self.assertEqual(captured.records[0].getMessage(), "binding members owed=2 opened=2 room=3 asked_again=0 refused=1")
+        figures = self.measures.snapshot()
+        self.assertEqual((figures.last["opened"], figures.totals["opened"], figures.room), (3, 3, 3))
+        for line in [*captured.output, repr(counts), repr(figures), repr(self.member_retries)]:
+            for identifier in (KB, self.session, FILE, DOC, OTHER_DOC, ADDER, OWNER):
+                self.assertNotIn(identifier, line)
+
+    def test_database_failure_keeps_committed_members_and_restores_the_unreached_asks(self) -> None:
+        self.record.owed = [(KB, DOC), (KB, OTHER_DOC), (self.session, OTHER_DOC)]
+        self.record.member_counts[DOC] = (2, 1)
+        with patch.object(self.record, "binding_members", side_effect=[
+            (2, 1), reconcile.ReconcileFailure("database"),
+        ]), self.assertRaises(reconcile.ReconcileFailure) as caught:
+            self.read(0)
+        self.assertEqual(caught.exception.reason, "database")
+        self.assertNotIn("bindings", self.record.reads)
+        figures = self.measures.snapshot()
+        self.assertEqual(figures.runs["failed", "database"], 1)
+        self.assertEqual((figures.last["opened"], figures.room, figures.stuck), (2, 1, 0))
+        self.read(0)
+        self.assertEqual(self.record.writes, [("members", KB, OTHER_DOC), ("members", self.session, OTHER_DOC)])
 
 
 class Run(unittest.TestCase):
@@ -670,7 +895,7 @@ class Run(unittest.TestCase):
         reader = FakeReader(record, snapshot(tenants=()))
         reader.concurrent = replace(IMPORTED, kb_id="fictional-new")
         self.assertEqual(reconcile.run(reader, record), reconcile.Counts(deleted=1))
-        self.assertEqual(record.reads, ["bindings", "frontend", "files", "jobs"])
+        self.assertEqual(record.reads, ["owed", "pending", "sessions", "bindings", "frontend", "files", "jobs"])
         self.assertEqual(record.writes, [("close", KB, DOC)])
 
     def test_opens_are_marked_and_refusals_leave_later_corrections_to_run(self) -> None:
@@ -705,12 +930,33 @@ class Run(unittest.TestCase):
             ("close", gone, deleted_doc),
         ])
 
+    def test_failed_frontend_read_propagates_after_reporting_the_member_step_once(self) -> None:
+        record = FakeRecord(LEARNED)
+        record.owed = [(KB, OTHER_DOC)]
+        record.member_counts[OTHER_DOC] = (3, 2)
+        with self.assertLogs(reconcile.logger, level="INFO") as captured, self.assertRaises(reconcile.ReconcileFailure) as caught:
+            reconcile.run(FakeReader(record, None), record, member_retries=reconcile.RetryStore())
+        self.assertEqual(caught.exception.reason, "frontend")
+        self.assertEqual(record.writes, [("members", KB, OTHER_DOC)])
+        self.assertEqual(record.reads, ["owed", "pending", "sessions", "bindings", "frontend"])
+        self.assertEqual([row.getMessage() for row in captured.records], [
+            "binding members owed=1 opened=3 room=2 asked_again=0 refused=0",
+        ])
+        figures = reconcile.read_measures()
+        self.assertEqual(figures.runs["failed", "frontend"], 1)
+        self.assertEqual((figures.last["opened"], figures.totals["opened"], figures.room), (3, 3, 2))
+
     def test_failed_frontend_read_propagates_without_writing_or_logging_twice(self) -> None:
         record = FakeRecord(LEARNED)
-        with self.assertNoLogs(reconcile.logger), self.assertRaises(reconcile.ReconcileFailure) as caught:
-            reconcile.run(FakeReader(record, None), record)
+        with self.assertLogs(reconcile.logger, level="INFO") as captured, \
+                self.assertRaises(reconcile.ReconcileFailure) as caught:
+            reconcile.run(FakeReader(record, None), record, member_retries=reconcile.RetryStore())
         self.assertEqual(caught.exception.reason, "frontend")
         self.assertEqual(record.writes, [])
+        self.assertEqual(
+            [entry.getMessage() for entry in captured.records],
+            ["binding members owed=0 opened=0 room=0 asked_again=0 refused=0"],
+        )
         self.assertEqual(reconcile.read_measures().runs["failed", "frontend"], 1)
 
     def test_logs_and_representations_omit_identifiers(self) -> None:

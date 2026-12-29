@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from gideon.turn.passagevalue import MatterPassage, Passage
 
 HOLDING_SECTIONS: Final = ("majority", "per_curiam")
+_MATTER_WRITING: Final = "document"
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,8 +60,10 @@ def render_name(hit: CitationHit) -> str:
 
 
 def _writing(hit: CitationHit) -> str:
-    """Identify the writing within the case using its displayed attribution."""
+    """Group a matter document's sections or identify the writing within a case."""
 
+    if hit.authority_tier == "matter":
+        return _MATTER_WRITING
     section, author = writing_attribution(hit)
     if section in HOLDING_SECTIONS:
         return "majority"

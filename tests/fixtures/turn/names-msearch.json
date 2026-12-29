@@ -1,0 +1,89 @@
+{
+  "responses": [
+    {
+      "status": 200,
+      "timed_out": false,
+      "_shards": {"total": 1, "successful": 1, "skipped": 0, "failed": 0},
+      "hits": {"hits": [
+        {"_source": {"doc_id": "fixture-name-document-99999"}, "fields": {"cluster_id": [99999]}}
+      ]}
+    },
+    {
+      "status": 200,
+      "timed_out": false,
+      "_shards": {"total": 1, "successful": 1, "skipped": 0, "failed": 0},
+      "hits": {"hits": [
+        {"_source": {"doc_id": "fixture-name-document-110003"}, "fields": {"cluster_id": [110003]}},
+        {"_source": {"doc_id": "fixture-name-document-99999"}, "fields": {"cluster_id": [99999]}},
+        {"_source": {"doc_id": "fixture-name-document-110001"}, "fields": {"cluster_id": [110001]}},
+        {"_source": {"doc_id": "fixture-name-document-110002"}, "fields": {"cluster_id": [110002]}},
+        {"_source": {"doc_id": "fixture-name-document-110004"}, "fields": {"cluster_id": [110004]}}
+      ]}
+    },
+    {
+      "status": 200,
+      "timed_out": false,
+      "_shards": {"total": 1, "successful": 1, "skipped": 0, "failed": 0},
+      "hits": {"hits": [
+        {"_source": {"doc_id": "fixture-name-document-910000"}, "fields": {"cluster_id": [910000]}},
+        {"_source": {"doc_id": "fixture-name-document-910001"}, "fields": {"cluster_id": [910001]}},
+        {"_source": {"doc_id": "fixture-name-document-910002"}, "fields": {"cluster_id": [910002]}},
+        {"_source": {"doc_id": "fixture-name-document-910003"}, "fields": {"cluster_id": [910003]}},
+        {"_source": {"doc_id": "fixture-name-document-910004"}, "fields": {"cluster_id": [910004]}},
+        {"_source": {"doc_id": "fixture-name-document-910005"}, "fields": {"cluster_id": [910005]}},
+        {"_source": {"doc_id": "fixture-name-document-910006"}, "fields": {"cluster_id": [910006]}},
+        {"_source": {"doc_id": "fixture-name-document-910007"}, "fields": {"cluster_id": [910007]}},
+        {"_source": {"doc_id": "fixture-name-document-910008"}, "fields": {"cluster_id": [910008]}},
+        {"_source": {"doc_id": "fixture-name-document-910009"}, "fields": {"cluster_id": [910009]}},
+        {"_source": {"doc_id": "fixture-name-document-910010"}, "fields": {"cluster_id": [910010]}},
+        {"_source": {"doc_id": "fixture-name-document-910011"}, "fields": {"cluster_id": [910011]}},
+        {"_source": {"doc_id": "fixture-name-document-910012"}, "fields": {"cluster_id": [910012]}},
+        {"_source": {"doc_id": "fixture-name-document-910013"}, "fields": {"cluster_id": [910013]}},
+        {"_source": {"doc_id": "fixture-name-document-910014"}, "fields": {"cluster_id": [910014]}},
+        {"_source": {"doc_id": "fixture-name-document-910015"}, "fields": {"cluster_id": [910015]}},
+        {"_source": {"doc_id": "fixture-name-document-910016"}, "fields": {"cluster_id": [910016]}},
+        {"_source": {"doc_id": "fixture-name-document-910017"}, "fields": {"cluster_id": [910017]}},
+        {"_source": {"doc_id": "fixture-name-document-910018"}, "fields": {"cluster_id": [910018]}},
+        {"_source": {"doc_id": "fixture-name-document-910019"}, "fields": {"cluster_id": [910019]}},
+        {"_source": {"doc_id": "fixture-name-document-910020"}, "fields": {"cluster_id": [910020]}},
+        {"_source": {"doc_id": "fixture-name-document-910021"}, "fields": {"cluster_id": [910021]}},
+        {"_source": {"doc_id": "fixture-name-document-910022"}, "fields": {"cluster_id": [910022]}},
+        {"_source": {"doc_id": "fixture-name-document-910023"}, "fields": {"cluster_id": [910023]}},
+        {"_source": {"doc_id": "fixture-name-document-910024"}, "fields": {"cluster_id": [910024]}},
+        {"_source": {"doc_id": "fixture-name-document-910025"}, "fields": {"cluster_id": [910025]}},
+        {"_source": {"doc_id": "fixture-name-document-910026"}, "fields": {"cluster_id": [910026]}},
+        {"_source": {"doc_id": "fixture-name-document-910027"}, "fields": {"cluster_id": [910027]}},
+        {"_source": {"doc_id": "fixture-name-document-910028"}, "fields": {"cluster_id": [910028]}},
+        {"_source": {"doc_id": "fixture-name-document-910029"}, "fields": {"cluster_id": [910029]}},
+        {"_source": {"doc_id": "fixture-name-document-910030"}, "fields": {"cluster_id": [910030]}},
+        {"_source": {"doc_id": "fixture-name-document-910031"}, "fields": {"cluster_id": [910031]}},
+        {"_source": {"doc_id": "fixture-name-document-910032"}, "fields": {"cluster_id": [910032]}},
+        {"_source": {"doc_id": "fixture-name-document-910033"}, "fields": {"cluster_id": [910033]}},
+        {"_source": {"doc_id": "fixture-name-document-910034"}, "fields": {"cluster_id": [910034]}},
+        {"_source": {"doc_id": "fixture-name-document-910035"}, "fields": {"cluster_id": [910035]}},
+        {"_source": {"doc_id": "fixture-name-document-910036"}, "fields": {"cluster_id": [910036]}},
+        {"_source": {"doc_id": "fixture-name-document-910037"}, "fields": {"cluster_id": [910037]}},
+        {"_source": {"doc_id": "fixture-name-document-910038"}, "fields": {"cluster_id": [910038]}},
+        {"_source": {"doc_id": "fixture-name-document-910039"}, "fields": {"cluster_id": [910039]}},
+        {"_source": {"doc_id": "fixture-name-document-910040"}, "fields": {"cluster_id": [910040]}},
+        {"_source": {"doc_id": "fixture-name-document-910041"}, "fields": {"cluster_id": [910041]}},
+        {"_source": {"doc_id": "fixture-name-document-910042"}, "fields": {"cluster_id": [910042]}},
+        {"_source": {"doc_id": "fixture-name-document-910043"}, "fields": {"cluster_id": [910043]}},
+        {"_source": {"doc_id": "fixture-name-document-910044"}, "fields": {"cluster_id": [910044]}},
+        {"_source": {"doc_id": "fixture-name-document-910045"}, "fields": {"cluster_id": [910045]}},
+        {"_source": {"doc_id": "fixture-name-document-910046"}, "fields": {"cluster_id": [910046]}},
+        {"_source": {"doc_id": "fixture-name-document-910047"}, "fields": {"cluster_id": [910047]}},
+        {"_source": {"doc_id": "fixture-name-document-910048"}, "fields": {"cluster_id": [910048]}},
+        {"_source": {"doc_id": "fixture-name-document-910049"}, "fields": {"cluster_id": [910049]}},
+        {"_source": {"doc_id": "fixture-name-document-910050"}, "fields": {"cluster_id": [910050]}}
+      ]}
+    },
+    {
+      "status": 200,
+      "timed_out": false,
+      "_shards": {"total": 1, "successful": 1, "skipped": 0, "failed": 0},
+      "hits": {"hits": [
+      ]}
+    }
+  ]
+}

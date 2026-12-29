@@ -223,12 +223,13 @@ def chunk_rows(
     doc_id: str, pipeline: Pipeline, text: str,
     section_rows: tuple[NewSection, ...],
     citation_rows: tuple[citations.NewCitation, ...], count: Counter,
+    *, protected: tuple[tuple[int, int], ...] = (),
 ) -> tuple[chunker.NewChunk, ...]:
-    """Build chunks with no edge inside a citation span."""
+    """Build chunks with no edge inside a citation or a protected text range."""
 
     try:
         spans = tuple((row.char_start, row.char_end) for row in citation_rows)
-        return chunker.chunk(doc_id, pipeline, text, section_rows, spans, count)
+        return chunker.chunk(doc_id, pipeline, text, section_rows, spans + protected, count)
     except Exception as exc:  # a chunker defect fails the job, filed by class.
         raise DocumentFailure("chunker", error=type(exc).__name__) from exc
 

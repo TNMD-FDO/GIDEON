@@ -373,6 +373,14 @@ class LockContracts(unittest.TestCase):
             ),
         )
         self.assertEqual(
+            backuplock.MATTERS_LOCK,
+            backuplock.Lock(
+                f"{backuplock.LOCK_DIR}/matters.lock",
+                "matters",
+                "Wait for the running matters check to finish, then retry.",
+            ),
+        )
+        self.assertEqual(
             backuplock.RETENTION_LOCK,
             backuplock.Lock(
                 "/run/gideon/retention.lock",

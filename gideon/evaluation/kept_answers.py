@@ -408,8 +408,14 @@ def _encode(record: KeptHeader | KeptAnswer) -> bytes:
         return b""
 
 
-def write(path: str | Path, header: KeptHeader, answers: Iterable[KeptAnswer]) -> KeptPin:
-    """Validate and atomically publish a mode-0600 file, then return its pin."""
+def write(
+    path: str | Path, header: KeptHeader, answers: Iterable[KeptAnswer], *, staging_prefix: str = "tmp",
+) -> KeptPin:
+    """Validate and atomically publish a mode-0600 file, then return its pin.
+
+    ``staging_prefix`` names the unpublished file, so a directory's own sweep
+    can find one an interrupted write left behind.
+    """
 
     data = _encode(header) + b"\n" + b"".join(_encode(answer) + b"\n" for answer in answers)
     checked = _parse(data, formats=frozenset({FORMAT}))
@@ -421,7 +427,7 @@ def write(path: str | Path, header: KeptHeader, answers: Iterable[KeptAnswer]) -
     # never recover its texts, so the publish links without overwriting.
     try:
         target = Path(path)
-        with tempfile.NamedTemporaryFile(dir=target.parent) as temporary:
+        with tempfile.NamedTemporaryFile(dir=target.parent, prefix=staging_prefix) as temporary:
             os.fchmod(temporary.fileno(), 0o600)
             temporary.write(data)
             temporary.flush()

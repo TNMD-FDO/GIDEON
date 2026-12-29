@@ -428,11 +428,15 @@ class CommittedTree(unittest.TestCase):
         inactive = "systemctl is-active gideon-eval-nightly.service"
         self.assertEqual(sequence.count(f"`{stop}`"), 2)
         self.assertEqual(sequence.count(f"`{inactive}`"), 2)
+        wrapper = 'sudo "/usr/local/sbin/<prefix>'
         cursor = 0
         for command in (
+            f'{wrapper}eval-run" --slice research-qa-synthesis --keep',
+            f'{wrapper}ci-eval-run" --worktree "<path>" --slice research-qa-synthesis --kind candidate --keep',
             'sudo python3 -B -m gideon eval run --slice research-qa-synthesis --keep "<kept file>"',
             stop,
             inactive,
+            f'{wrapper}eval-cross-judge" --run "<run id>" --judge "<repository>"',
             'gideon eval cross-judge --run "<run id>" --kept "<kept file>" --judge "<repository>"',
             "sudo python3 -B -m gideon apply",
             stop,
@@ -443,7 +447,22 @@ class CommittedTree(unittest.TestCase):
             self.assertGreaterEqual(position, cursor, command)
             cursor = position + len(command) + 2
         close = '`gideon eval cross-judge --close --run "<run id>" --kept "<kept file>"`'
-        self.assertEqual("\n".join(lines[panel[0]:panel[1]]).count(close), 1)
+        sitting = "\n".join(lines[panel[0]:panel[1]]).replace("\\\n  ", "")
+        self.assertEqual(sitting.count(close), 1)
+        forms = sitting.replace("`", "\n").splitlines()
+        draw = '--reader "<role id>" --random "<random count>" --enriched "<enriched count>" --seed "<seed>"'
+        for form in (
+            f'panel-packets" --run "<run id>" {draw}',
+            'panel-packets" --run "<run id>" --first-packet "<first packet digest>" '
+            '--reader "<second role id>" --random "<second count>" --seed "<second seed>"',
+            'eval-cross-judge" --self-agreement shipped --seed "<first seed>" --run "<run id>" --judge "<repository>"',
+            'eval-cross-judge" --self-agreement sampled --seed "<second seed>" --run "<run id>" --judge "<repository>"',
+            'panel-intake" --packet "<packet digest>" < "<grades file>"',
+            f'panel-packets" --claims --run "<run id>" {draw}',
+            'panel-intake" --packet "<claims packet digest>" < "<verdicts file>"',
+            'eval-cross-judge" --close --run "<run id>"',
+        ):
+            self.assertEqual(forms.count(wrapper + form), 1, form)
 
     def test_model_upgrade_blind_pairs_commands_in_order(self) -> None:
         lines = (ROOT / RUNBOOKS / "model-upgrade.md").read_text(encoding="utf-8").splitlines()

@@ -438,6 +438,12 @@ class PathTests(unittest.TestCase):
             "SESSIONS_ACCOUNT": (sessionhook.SESSIONS_ACCOUNT, "fictitious-sessions"),
             "SYSLOG_SOCKET": (sessionhook.SYSLOG_SOCKET, str(self.root / "missing-log")),
         })
+        # The runner's own groups never decide the result: the copy fences one fictitious group.
+        groups = 'FENCED_GROUPS: Final = frozenset({"sudo", "docker", "lxd", "libvirt"})'
+        text = self.hook.read_text(encoding="utf-8")
+        self.assertEqual(text.count(groups), 1)
+        self.hook.write_text(text.replace(groups, 'FENCED_GROUPS: Final = frozenset({"fictitious-fenced"})'),
+                             encoding="utf-8")
         # Root is always fenced, so a root test runner drops to a co-tenant for this proof.
         self.root.chmod(0o755)
         user = pwd.getpwnam("nobody").pw_uid if os.getuid() == 0 else None

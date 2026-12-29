@@ -1,0 +1,78 @@
+      - uid: gideon-search-room-low
+        title: Search room low
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: {from: 60, to: 0}
+            datasourceUid: gideon-rows
+            model:
+              datasource: {type: postgres, uid: gideon-rows}
+              format: table
+              rawQuery: true
+              rawSql: |
+                SELECT COALESCE(100.0 * public.room_left(r)
+                                / NULLIF(r.ceiling_chunks - r.margin_chunks, 0), 0) AS value
+                FROM public.search_room AS r
+                WHERE r.read_at IS NOT NULL AND r.valid_until > statement_timestamp()
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model: {datasource: {type: __expr__, uid: __expr__}, expression: A, reducer: last, refId: B, type: reduce}
+          - refId: C
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - {evaluator: {params: [$search_room_low_percent], type: lt}, operator: {type: and}, query: {params: [B, 5m, now]}, reducer: {params: [], type: avg}, type: query}
+              datasource: {type: __expr__, uid: __expr__}
+              expression: B
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: C
+              type: threshold
+        for: 0s
+        noDataState: OK
+        execErrState: OK
+        annotations: {summary: Less than $search_room_low_percent percent of the upload limit remains, runbook: docs/runbooks/observability.md §4}
+        labels: {class: page}
+        isPaused: false
+      - uid: gideon-search-room-reading-stale
+        title: Search room reading stale
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: {from: 60, to: 0}
+            datasourceUid: gideon-rows
+            model:
+              datasource: {type: postgres, uid: gideon-rows}
+              format: table
+              rawQuery: true
+              rawSql: |
+                SELECT CASE WHEN EXISTS (
+                  SELECT 1 FROM public.search_room
+                  WHERE read_at IS NOT NULL AND valid_until > statement_timestamp()
+                ) THEN 0 ELSE 1 END AS value
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model: {datasource: {type: __expr__, uid: __expr__}, expression: A, reducer: last, refId: B, type: reduce}
+          - refId: C
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - {evaluator: {params: [0], type: gt}, operator: {type: and}, query: {params: [B, 5m, now]}, reducer: {params: [], type: avg}, type: query}
+              datasource: {type: __expr__, uid: __expr__}
+              expression: B
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: C
+              type: threshold
+        for: 0s
+        noDataState: Alerting
+        execErrState: Alerting
+        annotations: {summary: The worker has no current search room reading, runbook: docs/runbooks/observability.md §4}
+        labels: {class: page}
+        isPaused: false

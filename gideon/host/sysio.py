@@ -113,6 +113,12 @@ class LstatHost(Host, Protocol):
     def lstat(self, path: PathLike) -> os.stat_result: ...
 
 
+class LchownHost(Host, Protocol):
+    """Re-own a symbolic link itself without touching its referent."""
+
+    def lchown(self, path: PathLike, uid: int, gid: int) -> None: ...
+
+
 class LockingHost(Host, Protocol):
     """The host operations plus the shared advisory lock pair."""
 
@@ -647,6 +653,9 @@ class RealHost:
 
     def chown(self, path: PathLike, uid: int, gid: int) -> None:
         os.chown(path, uid, gid)
+
+    def lchown(self, path: PathLike, uid: int, gid: int) -> None:
+        os.lchown(path, uid, gid)
 
     def mkdir(
         self,

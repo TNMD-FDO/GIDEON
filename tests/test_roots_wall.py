@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from test_host_steps import HOST_LOCK, FakeHost
 
-from gideon.host import restore
+from gideon.host import backupset, restore
 from gideon.host.acceptancewrap import HARNESS_ROOT
 from gideon.host.gpus import GPU_RECORD_PATH
 from gideon.host.nogpu import BUILD_BOX_PATH, NO_GPU_PATH
@@ -41,6 +41,7 @@ from gideon.host.steps.site_dirs import AGE_RECIPIENT_PATH, ETC_GIDEON
 from gideon.host.sysio import PathLike, RealHost
 from gideon.host.tls import CA_PATH, CERT_PATH
 from gideon.host.weights import MODELS_ROOT
+from tools.acceptance.domain import RUN_DIR_MODE
 from tools.cistack import run as cistack_run
 
 
@@ -96,7 +97,7 @@ class RootsWalk(unittest.TestCase):
         self.context = ProvisionContext(self.host, HOST_LOCK, site=None)
         self.enterContext(patch.multiple(
             rootswall, ROOTS=self.roots, DATA_MOUNT=self.data, ETC_GIDEON=self.config,
-            HARNESS_ROOT=self.local(HARNESS_ROOT), RESTORE_PREFIXES=self.prefixes,
+            RESTORE_PREFIXES=self.prefixes,
             data_directory_modes=lambda: self.layout, entries=lambda: self.listed,
         ))
 
@@ -118,11 +119,23 @@ class RootsWalk(unittest.TestCase):
         result = self.step.check(self.context)
         self.assertEqual(result.disposition, Disposition.UNFIXABLE)
         self.assertIn(f"{named} open to others: 1 directories, 1 files", result.detail)
-        self.assertIn(str(named), result.fix)
+        self.assertNotIn("acceptance", result.fix)
         self.assertIn("sudo find <directory> -perm /o=rwx", result.fix)
         self.assertIn("host provision --only roots-wall", result.fix)
         self.assert_private(planted.name, findings, result)
         self.assert_private(planted.parent.name, findings, result)
+
+    def test_closed_acceptance_run_hides_its_readable_disk_and_open_subdirectory(self) -> None:
+        root = self.local(HARNESS_ROOT)
+        run = root / "invented-vm"
+        readable_file(run / "data.qcow2")
+        directory(run / "open")
+        run.chmod(RUN_DIR_MODE)
+
+        self.assertEqual(self.inspect(), Findings())
+        self.assertEqual(self.step.check(self.context).disposition, Disposition.CONVERGED)
+        self.assertIn(root, self.host.listed)
+        self.assertNotIn(run, self.host.listed)
 
     def test_closed_directory_is_never_listed(self) -> None:
         hidden = readable_file(self.config / "private-example" / "inside").parent
@@ -182,6 +195,18 @@ class RootsWalk(unittest.TestCase):
                 self.assert_private(tree.name, findings, result)
                 self.assertNotIn(tree, self.host.listed)
                 tree.chmod(0o700)
+
+    def test_closed_restore_directories_at_the_staging_mode_read_clean(self) -> None:
+        mode = dict(data_directory_modes())[Path(backupset.STAGING)]
+        for prefix in self.prefixes:
+            with self.subTest(prefix=prefix):
+                tree = Path(prefix + "invented-run")
+                readable_file(tree / "inside")
+                tree.chmod(mode)
+                result = self.step.check(self.context)
+                self.assertEqual(self.inspect(), Findings())
+                self.assertEqual(result.disposition, Disposition.CONVERGED)
+                self.assertNotIn(tree, self.host.listed)
 
     def test_link_to_open_tree_is_neither_counted_nor_followed(self) -> None:
         target = readable_file(self.base / "outside" / "example").parent

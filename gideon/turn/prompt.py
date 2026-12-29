@@ -467,7 +467,7 @@ def _provenance_block(provenance: PromptProvenance, version: Instruction) -> str
 
 def legal_messages(
     question: str, hits: Sequence[EvidenceHit], provenance: PromptProvenance, *, version: Instruction, support_level: str,
-    prior_messages: Sequence[dict[str, str]] = (),
+    prior_messages: Sequence[dict[str, str]] = (), form_request: str | None = None,
 ) -> list[dict[str, str]]:
     """Build the system instruction, prior messages, and the evidence and question."""
 
@@ -476,6 +476,7 @@ def legal_messages(
         _evidence_block(hits, version),
         _provenance_block(provenance, version),
         f"{version.question_label}\n{question}",
+        form_request,
     )
     return [
         {"role": "system", "content": system},

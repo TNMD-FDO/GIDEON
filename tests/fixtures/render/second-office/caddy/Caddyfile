@@ -55,9 +55,16 @@ https://gideon.exd.example.internal, https://198.51.100.10 {
 		}
 	}
 	redir /grafana /grafana/
+	# No log search in Grafana's lines: its request line, its data-source
+	# proxy's error line, and its plugin-CDN warning each name the referring
+	# page, and Explore's address carries the search. So the Referer passed to
+	# Grafana has its whole query string replaced by "?redacted", the log
+	# filters' own pattern and replacement. The path stays, and a Referer with
+	# no query string is unchanged. Grafana's CSRF check reads Origin alone.
 	handle /grafana/* {
 		reverse_proxy grafana:3000 {
 			flush_interval -1
+			header_up Referer \?.* ?redacted
 		}
 	}
 	# No typed address in the frontend's log: its three routes that fetch an

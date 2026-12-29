@@ -30,6 +30,7 @@ from gideon.host import (
     render,
     report,
     secrets,
+    servedpins,
     siblingtree,
     site,
     stack,
@@ -152,6 +153,9 @@ _SMOKE_FAILED_FIX: Final = "Read the eval run rows above, the gate's first, then
 _NETWORK_ABSENT_MARK: Final = "network {} not found"
 _BACKUP_LOCK_READ_FIX: Final = "Repair access to the backup lock and the kernel lock table, then retry."
 _SIBLING_DOCUMENT_FIX: Final = "Restore read access to the sibling's rendered compose.yaml, then retry."
+# Production's render, read for its model pins alone; the sibling's relays
+# forward to the model servers it declares.
+_PRODUCTION_RENDERED_DIR: Final = Path("/etc/gideon/rendered")
 # A source mount from a wrapper's tree copy, the slug its first group.
 _TREE_MOUNT: Final = re.compile(
     rf"{re.escape(str(TREES_HOME))}/([A-Za-z0-9._-]+)/[0-9a-f]{{64}}/gideon:{re.escape(API_MOUNT_TARGET)}(?![\w/.-])"
@@ -425,6 +429,10 @@ def _backup_lock_row(io: Host, *, skip: bool) -> StageResult | None:
     )
 
 
+def _is_push_copy(ci_stack: CiStack) -> bool:
+    return ci_stack.checkout.is_relative_to(TREES_HOME / PUSH_TREE_NAME)
+
+
 def _worktree_mount_skip(ci_stack: CiStack, io: Host) -> StageResult | None:
     """Describe a push smoke's skip while the sibling mounts a worktree's tree copy.
 
@@ -434,7 +442,7 @@ def _worktree_mount_skip(ci_stack: CiStack, io: Host) -> StageResult | None:
     worktree's or a tag's smoke is its session's, under the lister's reads.
     """
 
-    if not ci_stack.checkout.is_relative_to(TREES_HOME / PUSH_TREE_NAME):
+    if not _is_push_copy(ci_stack):
         return None
     document = ci_stack.project_dir / "compose.yaml"
     try:
@@ -452,6 +460,34 @@ def _worktree_mount_skip(ci_stack: CiStack, io: Host) -> StageResult | None:
     return StageResult(
         "skipped", True,
         f"the sibling mounts the tree copy of {', '.join(slugs)}, a cycle's sibling proof; "
+        "the sibling untouched, nothing evaluated, nothing recorded",
+        "",
+    )
+
+
+def _served_candidate_skip(ci_stack: CiStack, io: Host) -> StageResult | None:
+    """Describe a push smoke's skip while the box serves a model pin its installed release does not carry.
+
+    The sibling's relays forward to production's model servers, so a push's
+    smoke then would judge a candidate under test against the release's
+    reference. An unreadable pin record cannot show the served model is the
+    release's, so it refuses with the reader's fix. Only the push's own copy
+    skips this way: a release's smoke of a model upgrade runs while the box
+    serves the proposed pin and the installed release still carries the
+    outgoing one, and a session's smoke is under the lister's reads.
+    """
+
+    if not _is_push_copy(ci_stack):
+        return None
+    pins = servedpins.differing_pins(io, _PRODUCTION_RENDERED_DIR)
+    if isinstance(pins, Problem):
+        return StageResult("preconditions", False, pins.problem, pins.fix)
+    if not pins:
+        return None
+    return StageResult(
+        "skipped", True,
+        f"the box serves a candidate model, {', '.join(pin.service_name for pin in pins)} "
+        "pinned apart from the installed release; "
         "the sibling untouched, nothing evaluated, nothing recorded",
         "",
     )
@@ -1269,9 +1305,11 @@ def smoke(
     """Converge the sibling from the selected tree and run the push smoke on it.
 
     The engine lock is taken before anything of the sibling is touched and held
-    until the run ends. Five conditions skip in order: the engine lock held,
+    until the run ends. Six conditions skip in order: the engine lock held,
     the backup lock held, a push's smoke while the sibling mounts a
-    worktree's tree copy, a live sample job, and the production stack down.
+    worktree's tree copy, a live sample job, the production stack down, and
+    a push's smoke while the box serves a model pin its installed release
+    does not carry.
     Each prints two ok rows and exits 0, the sibling untouched. The evaluation
     runs in-process under the same lock, which it passes as nested, and reads
     its cases, reference, and provenance from the selected checkout.
@@ -1339,6 +1377,14 @@ def smoke(
         if networks.refusal is not None:
             print_stage(networks.refusal)
             return 1
+        candidate = _served_candidate_skip(ci_stack, io)
+        if candidate is not None and not candidate.ok:
+            print_stage(candidate)
+            return 1
+        if candidate is not None:
+            print_stage(StageResult("preconditions", True, lock_row.detail, ""))
+            print_stage(candidate)
+            return 0
         result = _up_stages(
             ci_stack,
             io,

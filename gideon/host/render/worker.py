@@ -47,6 +47,8 @@ CASELAW_TASK: Final[str] = "gideon.worker.tasks.caselaw"
 CASELAW_QUEUE: Final[str] = "caselaw"
 UPLOAD_TASK: Final[str] = "gideon.worker.tasks.upload"
 UPLOAD_QUEUE: Final[str] = "upload"
+# E94 starting value: chunks one page of an upload makes, until a measured matter's ingest corrects it.
+ROOM_CHUNKS_PER_PAGE: Final[int] = 1
 BIND_TASK: Final[str] = "gideon.worker.tasks.bind"
 UNBIND_TASK: Final[str] = "gideon.worker.tasks.unbind"
 FILL_TASK: Final[str] = "gideon.worker.tasks.fill"
@@ -146,6 +148,7 @@ ALL_GENERATION_PATTERN: Final[str] = rf"(?:{GENERATION_PATTERN}|{MATTERS_GENERAT
 LEXICAL_MAPPING_VERSION: Final[int] = 1
 CASELAW_FAILURE_REASONS: Final = frozenset({
     "invalid", "missing-stage", "stage-mismatch", "malformed", "store",
+    "missing-input", "input-mismatch",
     "database", "local", "busy", "segmenter", "anchors", "text-mismatch",
     "citations", "treatment", "tokenizer", "chunker", "pipeline",
 })
@@ -169,7 +172,7 @@ SECTION_TYPES: Final = (
 SECTION_TYPED_BY: Final = ("row", "flag", "element", "line", "markup", "none")
 ANCHOR_KINDS: Final = (
     "reporter_page", "pdf_page", "bates", "tr_page", "tr_line",
-    "uslm_id", "guideline_id", "sheet_row",
+    "uslm_id", "guideline_id", "sheet_row", "paragraph",
 )
 CITE_TYPES: Final = (
     "statute", "guideline", "court_rule", "bare_section", "bare_rule",
@@ -177,7 +180,8 @@ CITE_TYPES: Final = (
     "state_code", "case_cite", "law_cite", "journal_cite", "unknown",
 )
 CITE_FORMS: Final = ("full", "short", "id", "supra", "reference")
-PATTERN_SET_ID: Final = "treatment/patterns@6"
+PICK_COURTS: Final[tuple[str, ...]] = ("ca6", "scotus")
+PATTERN_SET_ID: Final = "treatment/patterns@7"
 # On at 0.996 measured precision; the build's materialization reads
 # the switch here, held equal to the worker's, which never imports the host.
 SIGNAL_PATTERN: Final[bool] = True

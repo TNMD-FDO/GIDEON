@@ -264,7 +264,7 @@
         },
         {
           "kind": "footer",
-          "text": "Quotes and pincites verified against GIDEON's corpus text (corpus-2099-04-01). Treatment signals come from explicit negative language in GIDEON's own corpus and detect nothing else — not point-specific overruling, statutory abrogation, implicit overruling, or anything decided after the snapshot. GIDEON is not a citator. Validate every authority in Westlaw or Lexis before filing or client reliance."
+          "text": "Quotes and pincites verified against GIDEON's corpus text (corpus-2099-04-01). GIDEON does not check whether a source supports the proposition it is cited for, whether a passage states the court's holding, or whether contrary authority exists. Treatment signals come from explicit negative language in GIDEON's own corpus and detect nothing else — not point-specific overruling, statutory abrogation, implicit overruling, or anything decided after the snapshot. GIDEON is not a citator. Validate every authority in Westlaw or Lexis before filing or client reliance."
         }
       ]
     },
@@ -274,8 +274,8 @@
         "The fictitious ledger wrote: “File at https\\://cedar.invalid/receipt.” Fictitious Cedar Ledger, folio 7 [1]\n\n[analysis] You typed <u>ftp\\://maple.invalid/form</u>.\n\n",
         "The fictitious ledger wrote: “File at https\\://cedar.invalid/receipt.” Fictitious Cedar Ledger, folio 7 [1]\n\n[analysis] You typed <u>ftp\\://maple.invalid/form</u>.\n\n[analysis] Mail clerk\\@birch.invalid. [analysis] See www\\.cedar.invalid/notice and <custom+form\\://maple.invalid/path>. [analysis] See [entry]\\(https\\://birch.invalid/page).\n\n[analysis] See [entry][ref] and [other].\n\n[ref]\\: https\\://cedar.invalid/reference\n\n- [other]\\: //maple.invalid/reference\n\nEntry | Address\n--- | ---\nLedger | http\\://birch.invalid/table\n\n[analysis] The fictitious code is `https\\://maple.invalid/code`. [analysis] The fictitious note spells https\\\\\\://cedar.invalid/typed."
       ],
-      "stored": "The fictitious ledger wrote: “File at https\\://cedar.invalid/receipt.” Fictitious Cedar Ledger, folio 7 [1]\n\n[analysis] You typed <u>ftp\\://maple.invalid/form</u>.\n\n[analysis] Mail clerk\\@birch.invalid. [analysis] See www\\.cedar.invalid/notice and <custom+form\\://maple.invalid/path>. [analysis] See [entry]\\(https\\://birch.invalid/page).\n\n[analysis] See [entry][ref] and [other].\n\n[ref]\\: https\\://cedar.invalid/reference\n\n- [other]\\: //maple.invalid/reference\n\nEntry | Address\n--- | ---\nLedger | http\\://birch.invalid/table\n\n[analysis] The fictitious code is `https\\://maple.invalid/code`. [analysis] The fictitious note spells https\\\\\\://cedar.invalid/typed.\n\nSupport for this answer is thin: Legal found few passages that met its bar. Treat it as a starting point.\n\nSearched: Fictitious Court of Paper Appeals, case law as of April 1, 2099. This answer is built from the top-ranked passages and is not a complete list.\n\nQuotes and pincites verified against GIDEON's corpus text (corpus-2099-04-01). Treatment signals come from explicit negative language in GIDEON's own corpus and detect nothing else — not point-specific overruling, statutory abrogation, implicit overruling, or anything decided after the snapshot. GIDEON is not a citator. Validate every authority in Westlaw or Lexis before filing or client reliance.",
-      "history": "The fictitious ledger wrote: “File at https://cedar.invalid/receipt.” Fictitious Cedar Ledger, folio 7 [1]\n\n[analysis] You typed ftp://maple.invalid/form.\n\n[analysis] Mail clerk@birch.invalid. [analysis] See www.cedar.invalid/notice and <custom+form://maple.invalid/path>. [analysis] See [entry](https://birch.invalid/page).\n\n[analysis] See [entry][ref] and [other].\n\n[ref]: https://cedar.invalid/reference\n\n- [other]: //maple.invalid/reference\n\nEntry | Address\n--- | ---\nLedger | http://birch.invalid/table\n\n[analysis] The fictitious code is `https://maple.invalid/code`. [analysis] The fictitious note spells https\\://cedar.invalid/typed.\n\nSupport for this answer is thin: Legal found few passages that met its bar. Treat it as a starting point.\n\nSearched: Fictitious Court of Paper Appeals, case law as of April 1, 2099. This answer is built from the top-ranked passages and is not a complete list.\n\nQuotes and pincites verified against GIDEON's corpus text (corpus-2099-04-01). Treatment signals come from explicit negative language in GIDEON's own corpus and detect nothing else — not point-specific overruling, statutory abrogation, implicit overruling, or anything decided after the snapshot. GIDEON is not a citator. Validate every authority in Westlaw or Lexis before filing or client reliance."
+      "stored": "The fictitious ledger wrote: “File at https\\://cedar.invalid/receipt.” Fictitious Cedar Ledger, folio 7 [1]\n\n[analysis] You typed <u>ftp\\://maple.invalid/form</u>.\n\n[analysis] Mail clerk\\@birch.invalid. [analysis] See www\\.cedar.invalid/notice and <custom+form\\://maple.invalid/path>. [analysis] See [entry]\\(https\\://birch.invalid/page).\n\n[analysis] See [entry][ref] and [other].\n\n[ref]\\: https\\://cedar.invalid/reference\n\n- [other]\\: //maple.invalid/reference\n\nEntry | Address\n--- | ---\nLedger | http\\://birch.invalid/table\n\n[analysis] The fictitious code is `https\\://maple.invalid/code`. [analysis] The fictitious note spells https\\\\\\://cedar.invalid/typed.\n\nSupport for this answer is thin: Legal found few passages that met its bar. Treat it as a starting point.\n\nSearched: Fictitious Court of Paper Appeals, case law as of April 1, 2099. This answer is built from the top-ranked passages and is not a complete list.\n\nQuotes and pincites verified against GIDEON's corpus text (corpus-2099-04-01). GIDEON does not check whether a source supports the proposition it is cited for, whether a passage states the court's holding, or whether contrary authority exists. Treatment signals come from explicit negative language in GIDEON's own corpus and detect nothing else — not point-specific overruling, statutory abrogation, implicit overruling, or anything decided after the snapshot. GIDEON is not a citator. Validate every authority in Westlaw or Lexis before filing or client reliance.",
+      "history": "The fictitious ledger wrote: “File at https://cedar.invalid/receipt.” Fictitious Cedar Ledger, folio 7 [1]\n\n[analysis] You typed ftp://maple.invalid/form.\n\n[analysis] Mail clerk@birch.invalid. [analysis] See www.cedar.invalid/notice and <custom+form://maple.invalid/path>. [analysis] See [entry](https://birch.invalid/page).\n\n[analysis] See [entry][ref] and [other].\n\n[ref]: https://cedar.invalid/reference\n\n- [other]: //maple.invalid/reference\n\nEntry | Address\n--- | ---\nLedger | http://birch.invalid/table\n\n[analysis] The fictitious code is `https://maple.invalid/code`. [analysis] The fictitious note spells https\\://cedar.invalid/typed.\n\nSupport for this answer is thin: Legal found few passages that met its bar. Treat it as a starting point.\n\nSearched: Fictitious Court of Paper Appeals, case law as of April 1, 2099. This answer is built from the top-ranked passages and is not a complete list.\n\nQuotes and pincites verified against GIDEON's corpus text (corpus-2099-04-01). GIDEON does not check whether a source supports the proposition it is cited for, whether a passage states the court's holding, or whether contrary authority exists. Treatment signals come from explicit negative language in GIDEON's own corpus and detect nothing else — not point-specific overruling, statutory abrogation, implicit overruling, or anything decided after the snapshot. GIDEON is not a citator. Validate every authority in Westlaw or Lexis before filing or client reliance."
     },
     "cards": {
       "streamed": [
@@ -283,7 +283,7 @@
         ":::source{subject=\"Fictitious Cedar Ledger\"}\nThe fictitious ledger wrote:[1]\n\n> File at https\\://cedar.invalid/receipt.\n:::\n\nYou typed <u>ftp\\://maple.invalid/form</u>.",
         ":::source{subject=\"Fictitious Cedar Ledger\"}\nThe fictitious ledger wrote:[1]\n\n> File at https\\://cedar.invalid/receipt.\n:::\n\nYou typed <u>ftp\\://maple.invalid/form</u>.\n\nMail clerk\\@birch.invalid. See www\\.cedar.invalid/notice and <custom+form\\://maple.invalid/path>. See [entry]\\(https\\://birch.invalid/page).\n\nSee [entry][ref] and [other].\n\n[ref]\\: https\\://cedar.invalid/reference\n\n- [other]\\: //maple.invalid/reference\n\nEntry | Address\n--- | ---\nLedger | http\\://birch.invalid/table\n\nThe fictitious code is `https\\://maple.invalid/code`. The fictitious note spells https\\\\\\://cedar.invalid/typed."
       ],
-      "stored": "> [!WARNING]\n> Support for this answer is thin: Legal found few passages that met its bar. Treat it as a starting point.\n\n:::source{subject=\"Fictitious Cedar Ledger\"}\nThe fictitious ledger wrote:[1]\n\n> File at https\\://cedar.invalid/receipt.\n:::\n\nYou typed <u>ftp\\://maple.invalid/form</u>.\n\nMail clerk\\@birch.invalid. See www\\.cedar.invalid/notice and <custom+form\\://maple.invalid/path>. See [entry]\\(https\\://birch.invalid/page).\n\nSee [entry][ref] and [other].\n\n[ref]\\: https\\://cedar.invalid/reference\n\n- [other]\\: //maple.invalid/reference\n\nEntry | Address\n--- | ---\nLedger | http\\://birch.invalid/table\n\nThe fictitious code is `https\\://maple.invalid/code`. The fictitious note spells https\\\\\\://cedar.invalid/typed.\n\n| Source | Citation | Notes |\n| --- | --- | --- |\n| [1] | Fictitious Cedar Ledger, folio 7 | Published |\n\n> [!NOTE]\n> Searched: Fictitious Court of Paper Appeals, case law as of April 1, 2099. This answer is built from the top-ranked passages and is not a complete list.\n\n> [!IMPORTANT]\n> Quotes and pincites verified against GIDEON's corpus text (corpus-2099-04-01). Treatment signals come from explicit negative language in GIDEON's own corpus and detect nothing else — not point-specific overruling, statutory abrogation, implicit overruling, or anything decided after the snapshot. GIDEON is not a citator. Validate every authority in Westlaw or Lexis before filing or client reliance.",
+      "stored": "> [!WARNING]\n> Support for this answer is thin: Legal found few passages that met its bar. Treat it as a starting point.\n\n:::source{subject=\"Fictitious Cedar Ledger\"}\nThe fictitious ledger wrote:[1]\n\n> File at https\\://cedar.invalid/receipt.\n:::\n\nYou typed <u>ftp\\://maple.invalid/form</u>.\n\nMail clerk\\@birch.invalid. See www\\.cedar.invalid/notice and <custom+form\\://maple.invalid/path>. See [entry]\\(https\\://birch.invalid/page).\n\nSee [entry][ref] and [other].\n\n[ref]\\: https\\://cedar.invalid/reference\n\n- [other]\\: //maple.invalid/reference\n\nEntry | Address\n--- | ---\nLedger | http\\://birch.invalid/table\n\nThe fictitious code is `https\\://maple.invalid/code`. The fictitious note spells https\\\\\\://cedar.invalid/typed.\n\n| Source | Citation | Notes |\n| --- | --- | --- |\n| [1] | Fictitious Cedar Ledger, folio 7 | Published |\n\n> [!NOTE]\n> Searched: Fictitious Court of Paper Appeals, case law as of April 1, 2099. This answer is built from the top-ranked passages and is not a complete list.\n\n> [!IMPORTANT]\n> Quotes and pincites verified against GIDEON's corpus text (corpus-2099-04-01). GIDEON does not check whether a source supports the proposition it is cited for, whether a passage states the court's holding, or whether contrary authority exists. Treatment signals come from explicit negative language in GIDEON's own corpus and detect nothing else — not point-specific overruling, statutory abrogation, implicit overruling, or anything decided after the snapshot. GIDEON is not a citator. Validate every authority in Westlaw or Lexis before filing or client reliance.",
       "history": "Fictitious Cedar Ledger. The fictitious ledger wrote:[1] “File at https://cedar.invalid/receipt.”\n\nYou typed ftp://maple.invalid/form.\n\nMail clerk@birch.invalid. See www.cedar.invalid/notice and <custom+form://maple.invalid/path>. See [entry](https://birch.invalid/page).\n\nSee [entry][ref] and [other].\n\n[ref]: https://cedar.invalid/reference\n\n- [other]: //maple.invalid/reference\n\nEntry | Address\n--- | ---\nLedger | http://birch.invalid/table\n\nThe fictitious code is `https://maple.invalid/code`. The fictitious note spells https\\://cedar.invalid/typed.\n"
     }
   },
@@ -4180,6 +4180,385 @@
         ":::source{subject=\"Sangineto-Miranda (6th Cir. 2020)\"}\nThe fictitious record describes the lantern.[1]\n:::"
       ],
       "stored": ":::source{subject=\"Sangineto-Miranda (6th Cir. 2020)\"}\nThe fictitious record describes the lantern.[1]\n:::\n\n| Source | Citation | Notes |\n| --- | --- | --- |\n| [1] | United States v. Sangineto-Miranda, 999 F.3d 42 (6th Cir. 2020) | Published |"
+    }
+  },
+  "matter-document": {
+    "generate": true,
+    "passages": [
+      {
+        "number": 1,
+        "chunk_id": "fictitious-inventory-body",
+        "pool_rank": 1,
+        "name": "Fictitious Harbor Inventory [1]",
+        "citation": "Fictitious Harbor Inventory [matter] [1]",
+        "document": "The fictitious keeper stocked the pier.",
+        "attribution": "Fictitious Harbor Inventory | Matter document",
+        "risk_state": null,
+        "risk_parenthetical": null,
+        "badges": [],
+        "bare_citation": "Fictitious Harbor Inventory [matter]",
+        "writing_label": null,
+        "treatment_panel": null,
+        "payload": {
+          "number": 1,
+          "chunk_id": "fictitious-inventory-body",
+          "pool_rank": 1,
+          "rank": 1,
+          "stage2_score": null,
+          "authority_tier": "matter",
+          "seat": "matter",
+          "object": null,
+          "doc_id": "fictitious-inventory",
+          "tokens": 6,
+          "section_type": "body",
+          "case": "fictitious-inventory",
+          "writing": "document"
+        }
+      },
+      {
+        "number": 2,
+        "chunk_id": "fictitious-inventory-table",
+        "pool_rank": 2,
+        "name": "Fictitious Harbor Inventory [2]",
+        "citation": "Fictitious Harbor Inventory [matter] [2]",
+        "document": "The table lists four lanterns.",
+        "attribution": "Fictitious Harbor Inventory | Matter document | Table",
+        "risk_state": null,
+        "risk_parenthetical": null,
+        "badges": [],
+        "bare_citation": "Fictitious Harbor Inventory [matter]",
+        "writing_label": null,
+        "treatment_panel": null,
+        "payload": {
+          "number": 2,
+          "chunk_id": "fictitious-inventory-table",
+          "pool_rank": 2,
+          "rank": 2,
+          "stage2_score": null,
+          "authority_tier": "matter",
+          "seat": "matter",
+          "object": null,
+          "doc_id": "fictitious-inventory",
+          "tokens": 5,
+          "section_type": "table",
+          "case": "fictitious-inventory",
+          "writing": "document"
+        }
+      },
+      {
+        "number": 3,
+        "chunk_id": "fictitious-unnamed-body",
+        "pool_rank": 3,
+        "name": "Matter document [3]",
+        "citation": "Matter document [matter] [3]",
+        "document": "The fictitious ferry carried two bells.",
+        "attribution": "Matter document",
+        "risk_state": null,
+        "risk_parenthetical": null,
+        "badges": [],
+        "bare_citation": "Matter document [matter]",
+        "writing_label": null,
+        "treatment_panel": null,
+        "payload": {
+          "number": 3,
+          "chunk_id": "fictitious-unnamed-body",
+          "pool_rank": 3,
+          "rank": 3,
+          "stage2_score": null,
+          "authority_tier": "matter",
+          "seat": "matter",
+          "object": null,
+          "doc_id": "fictitious-unnamed",
+          "tokens": 6,
+          "section_type": "body",
+          "case": "fictitious-unnamed",
+          "writing": "document"
+        }
+      }
+    ],
+    "texts": [
+      {
+        "text": "The fictitious keeper stocked the pier. The table lists four lanterns.\n\n",
+        "sentences": [
+          {
+            "start": 0,
+            "end": 39,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 38,
+                "passage": 1,
+                "before": " ",
+                "text": "Fictitious Harbor Inventory [matter] [1]",
+                "form": "full",
+                "bare_text": "Fictitious Harbor Inventory [matter]",
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "Fictitious Harbor Inventory [matter]"
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          },
+          {
+            "start": 40,
+            "end": 70,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 69,
+                "passage": 2,
+                "before": " ",
+                "text": "Fictitious Harbor Inventory [matter] [2]",
+                "form": "short",
+                "bare_text": "Fictitious Harbor Inventory [matter]",
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "Fictitious Harbor Inventory [matter]"
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          }
+        ]
+      },
+      {
+        "text": "The fictitious ferry carried two bells.",
+        "sentences": [
+          {
+            "start": 0,
+            "end": 39,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 38,
+                "passage": 3,
+                "before": " ",
+                "text": "Matter document [matter] [3]",
+                "form": "full",
+                "bare_text": "Matter document [matter]",
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "Matter document [matter]"
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          }
+        ]
+      }
+    ],
+    "answer": {
+      "text": "The fictitious keeper stocked the pier. The table lists four lanterns.\n\nThe fictitious ferry carried two bells.",
+      "end": "complete",
+      "timings_ms": {},
+      "sentences": [
+        {
+          "start": 0,
+          "end": 39,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 38,
+              "passage": 1,
+              "before": " ",
+              "text": "Fictitious Harbor Inventory [matter] [1]",
+              "form": "full",
+              "bare_text": "Fictitious Harbor Inventory [matter]",
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "Fictitious Harbor Inventory [matter]"
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        },
+        {
+          "start": 40,
+          "end": 70,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 69,
+              "passage": 2,
+              "before": " ",
+              "text": "Fictitious Harbor Inventory [matter] [2]",
+              "form": "short",
+              "bare_text": "Fictitious Harbor Inventory [matter]",
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "Fictitious Harbor Inventory [matter]"
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        },
+        {
+          "start": 72,
+          "end": 111,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 110,
+              "passage": 3,
+              "before": " ",
+              "text": "Matter document [matter] [3]",
+              "form": "full",
+              "bare_text": "Matter document [matter]",
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "Matter document [matter]"
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        }
+      ],
+      "parts": []
+    },
+    "inline": {
+      "streamed": [
+        "The fictitious keeper stocked the pier Fictitious Harbor Inventory [matter] [1]. The table lists four lanterns Fictitious Harbor Inventory [matter] [2].\n\n",
+        "The fictitious keeper stocked the pier Fictitious Harbor Inventory [matter] [1]. The table lists four lanterns Fictitious Harbor Inventory [matter] [2].\n\nThe fictitious ferry carried two bells Matter document [matter] [3]."
+      ],
+      "stored": "The fictitious keeper stocked the pier Fictitious Harbor Inventory [matter] [1]. The table lists four lanterns Fictitious Harbor Inventory [matter] [2].\n\nThe fictitious ferry carried two bells Matter document [matter] [3].",
+      "history": "The fictitious keeper stocked the pier Fictitious Harbor Inventory [matter] [1]. The table lists four lanterns Fictitious Harbor Inventory [matter] [2].\n\nThe fictitious ferry carried two bells Matter document [matter] [3]."
+    },
+    "cards": {
+      "streamed": [
+        ":::source{subject=\"Fictitious Harbor Inventory\"}\nThe fictitious keeper stocked the pier.[1] The table lists four lanterns.[2]\n:::",
+        ":::source{subject=\"Fictitious Harbor Inventory\"}\nThe fictitious keeper stocked the pier.[1] The table lists four lanterns.[2]\n:::\n\n:::source{subject=\"Matter document\"}\nThe fictitious ferry carried two bells.[3]\n:::"
+      ],
+      "stored": ":::source{subject=\"Fictitious Harbor Inventory\"}\nThe fictitious keeper stocked the pier.[1] The table lists four lanterns.[2]\n:::\n\n:::source{subject=\"Matter document\"}\nThe fictitious ferry carried two bells.[3]\n:::\n\n| Source | Citation | Notes |\n| --- | --- | --- |\n| [1] | Fictitious Harbor Inventory [matter] | Matter document |\n| [2] | Fictitious Harbor Inventory [matter] | Matter document, table |\n| [3] | Matter document [matter] | Matter document |",
+      "history": "Fictitious Harbor Inventory. The fictitious keeper stocked the pier.[1] The table lists four lanterns.[2]\n\nMatter document. The fictitious ferry carried two bells.[3]\n"
+    }
+  },
+  "matter-address": {
+    "generate": true,
+    "passages": [
+      {
+        "number": 1,
+        "chunk_id": "fictitious-directory-body",
+        "pool_rank": 1,
+        "name": "Fictitious directory http://ash.invalid https://elm.invalid ftp://oak.invalid www.pine.invalid clerk@fir.invalid <custom+form://bay.invalid> www\\.reed.invalid [1]",
+        "citation": "Fictitious directory http://ash.invalid https://elm.invalid ftp://oak.invalid www.pine.invalid clerk@fir.invalid <custom+form://bay.invalid> www\\.reed.invalid [matter] [1]",
+        "document": "The fictitious directory lists the boathouse.",
+        "attribution": "Fictitious directory http://ash.invalid https://elm.invalid ftp://oak.invalid www.pine.invalid clerk@fir.invalid <custom+form://bay.invalid> www\\.reed.invalid | Matter document",
+        "risk_state": null,
+        "risk_parenthetical": null,
+        "badges": [],
+        "bare_citation": "Fictitious directory http://ash.invalid https://elm.invalid ftp://oak.invalid www.pine.invalid clerk@fir.invalid <custom+form://bay.invalid> www\\.reed.invalid [matter]",
+        "writing_label": null,
+        "treatment_panel": null,
+        "payload": {
+          "number": 1,
+          "chunk_id": "fictitious-directory-body",
+          "pool_rank": 1,
+          "rank": 1,
+          "stage2_score": null,
+          "authority_tier": "matter",
+          "seat": "matter",
+          "object": null,
+          "doc_id": "fictitious-directory",
+          "tokens": 6,
+          "section_type": "body",
+          "case": "fictitious-directory",
+          "writing": "document"
+        }
+      }
+    ],
+    "texts": [
+      {
+        "text": "The fictitious directory lists the boathouse.",
+        "sentences": [
+          {
+            "start": 0,
+            "end": 45,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 44,
+                "passage": 1,
+                "before": " ",
+                "text": "Fictitious directory http://ash.invalid https://elm.invalid ftp://oak.invalid www.pine.invalid clerk@fir.invalid <custom+form://bay.invalid> www\\.reed.invalid [matter] [1]",
+                "form": "full",
+                "bare_text": "Fictitious directory http://ash.invalid https://elm.invalid ftp://oak.invalid www.pine.invalid clerk@fir.invalid <custom+form://bay.invalid> www\\.reed.invalid [matter]",
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "Fictitious directory http://ash.invalid https://elm.invalid ftp://oak.invalid www.pine.invalid clerk@fir.invalid <custom+form://bay.invalid> www\\.reed.invalid [matter]"
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          }
+        ]
+      }
+    ],
+    "answer": {
+      "text": "The fictitious directory lists the boathouse.",
+      "end": "complete",
+      "timings_ms": {},
+      "sentences": [
+        {
+          "start": 0,
+          "end": 45,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 44,
+              "passage": 1,
+              "before": " ",
+              "text": "Fictitious directory http://ash.invalid https://elm.invalid ftp://oak.invalid www.pine.invalid clerk@fir.invalid <custom+form://bay.invalid> www\\.reed.invalid [matter] [1]",
+              "form": "full",
+              "bare_text": "Fictitious directory http://ash.invalid https://elm.invalid ftp://oak.invalid www.pine.invalid clerk@fir.invalid <custom+form://bay.invalid> www\\.reed.invalid [matter]",
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "Fictitious directory http://ash.invalid https://elm.invalid ftp://oak.invalid www.pine.invalid clerk@fir.invalid <custom+form://bay.invalid> www\\.reed.invalid [matter]"
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        }
+      ],
+      "parts": []
+    },
+    "inline": {
+      "streamed": [
+        "The fictitious directory lists the boathouse Fictitious directory http\\://ash.invalid https\\://elm.invalid ftp\\://oak.invalid www\\.pine.invalid clerk\\@fir.invalid <custom+form\\://bay.invalid> www\\\\\\.reed.invalid [matter] [1]."
+      ],
+      "stored": "The fictitious directory lists the boathouse Fictitious directory http\\://ash.invalid https\\://elm.invalid ftp\\://oak.invalid www\\.pine.invalid clerk\\@fir.invalid <custom+form\\://bay.invalid> www\\\\\\.reed.invalid [matter] [1].",
+      "history": "The fictitious directory lists the boathouse Fictitious directory http://ash.invalid https://elm.invalid ftp://oak.invalid www.pine.invalid clerk@fir.invalid <custom+form://bay.invalid> www\\.reed.invalid [matter] [1]."
+    },
+    "cards": {
+      "streamed": [
+        ":::source{subject=\"Fictitious directory http://ash.invalid https://elm.invalid ftp://oak.invalid www.pine.invalid clerk@fir.invalid <custom+form://bay.invalid> www\\.reed.invalid\"}\nThe fictitious directory lists the boathouse.[1]\n:::"
+      ],
+      "stored": ":::source{subject=\"Fictitious directory http://ash.invalid https://elm.invalid ftp://oak.invalid www.pine.invalid clerk@fir.invalid <custom+form://bay.invalid> www\\.reed.invalid\"}\nThe fictitious directory lists the boathouse.[1]\n:::\n\n| Source | Citation | Notes |\n| --- | --- | --- |\n| [1] | Fictitious directory http\\://ash.invalid https\\://elm.invalid ftp\\://oak.invalid www\\.pine.invalid clerk\\@fir.invalid <custom+form\\://bay.invalid> www\\\\\\.reed.invalid [matter] | Matter document |",
+      "history": "Fictitious directory http://ash.invalid https://elm.invalid ftp://oak.invalid www.pine.invalid clerk@fir.invalid <custom+form://bay.invalid> www\\.reed.invalid. The fictitious directory lists the boathouse.[1]\n"
     }
   }
 }

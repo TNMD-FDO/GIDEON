@@ -22,6 +22,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
+from urllib.parse import quote
 from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -238,12 +239,15 @@ class LegalPipeContract(manifest_contract.FrontendContract):
         self, *groups: _Group, prompt: str = _PROMPT, parent_id: str | None = None,
         history: Sequence[Mapping[str, str]] = (), system: str | None = None,
         refusal: TurnFailure | None = None, streamed: bool = True,
+        files: list[dict[str, object]] | None = None, kb_ids: list[str] | None = None,
     ) -> _Turn:
         chat_id, ids_before = self.chat
         user_id, assistant_id = str(uuid4()), str(uuid4())
         expected = {
             "email": self.account.email, "user_id": self.account.id, "chat_id": chat_id,
             "message_id": assistant_id, "parent_message_id": parent_id, "history": list(history),
+            "kb_ids": kb_ids,
+            "message": prompt, "form_request": None,
         }
         name, gates = self._stage_script(groups, expected, refusal=refusal)
 
@@ -258,6 +262,8 @@ class LegalPipeContract(manifest_contract.FrontendContract):
                 "childrenIds": [assistant_id], "timestamp": int(time.time()), "models": [LEGAL_PIPE_ID],
             },
         }
+        if files is not None:
+            request["files"] = files
         checkpoints = []
         # Without a socket session the managed request waits for the Pipe.
         with ThreadPoolExecutor(max_workers=1) as worker:
@@ -512,7 +518,8 @@ class LegalPipeContract(manifest_contract.FrontendContract):
     def test_caller_headers_and_message_id_match_the_signed_in_admin(self) -> None:
         turn = self._research_turn()
         self.assertEqual(turn.verdicts, dict.fromkeys((
-            "email", "user_id", "chat_id", "message_id", "parent_message_id", "history",
+            "email", "user_id", "chat_id", "message_id", "parent_message_id", "kb_ids", "history",
+            "message", "form_request",
         ), True))
 
     def _use_eval_identity(self) -> None:
@@ -551,7 +558,8 @@ class LegalPipeContract(manifest_contract.FrontendContract):
         user_id, assistant_id = str(uuid4()), str(uuid4())
         expected: dict[str, object] = {
             "email": self.account.email, "user_id": self.account.id, "chat_id": None,
-            "message_id": assistant_id, "parent_message_id": None, "history": [],
+            "message_id": assistant_id, "parent_message_id": None, "kb_ids": None, "history": [],
+            "message": _PROMPT, "form_request": None,
         }
         name, gates = self._stage_script(self._research_groups(), expected)
         for gate in gates:
@@ -588,7 +596,8 @@ class LegalPipeContract(manifest_contract.FrontendContract):
             self.assertTrue(verdict.is_file(), "The stub did not write a verdict for this turn.")
             self.assertEqual(json.loads(verdict.read_text(encoding="utf-8")), {
                 "email": True, "user_id": True, "message_id": True, "parent_message_id": True, "history": True,
-                "received_chat_id": [chat_id],
+                "kb_ids": True, "received_chat_id": [chat_id],
+                "message": True, "form_request": True,
             })
 
             history = owuiturn.chat_history(self.client, chat_id, assistant_id)
@@ -603,7 +612,8 @@ class LegalPipeContract(manifest_contract.FrontendContract):
             next_user_id, next_assistant_id = str(uuid4()), str(uuid4())
             expected = {
                 "email": self.account.email, "user_id": self.account.id, "chat_id": chat_id,
-                "message_id": next_assistant_id, "parent_message_id": assistant_id,
+                "message_id": next_assistant_id, "parent_message_id": assistant_id, "kb_ids": None,
+                "message": _FOLLOW_UP, "form_request": None,
                 "history": [{"role": "user", "text": _PROMPT}, {"role": "assistant", "text": _MARKED_HISTORY}],
             }
             answer = "Fictitious answer to the managed follow-up."
@@ -645,6 +655,71 @@ class LegalPipeContract(manifest_contract.FrontendContract):
         finally:
             self.assertIsNone(owuiturn.delete_chat(self.client, chat_id), "Legal contract chat cleanup failed")
         self.assertEqual(owuiturn.chat_ids(self.client), ids_before)
+
+    def test_knowledge_base_ids_follow_each_turns_files_list(self) -> None:
+        created = self.client.request("POST", "/api/v1/knowledge/create", {
+            "name": f"Fictitious Legal archive {uuid4().hex}",
+            "description": "Fictitious records for the Legal Pipe contract.",
+            "access_grants": [],
+        })
+        self.assertEqual(created.status, 200)
+        assert isinstance(created.body, dict)
+        kb_id = created.body["id"]
+        assert isinstance(kb_id, str) and kb_id
+        try:
+            base = {**created.body, "type": "collection", "status": "processed"}
+            file = {"type": "file", "id": str(uuid4()), "status": "processed"}
+            answer = "Fictitious answer about the archive."
+            group = _Group(events.answer(answer, "complete", {}))
+            history: list[dict[str, str]] = []
+            parent_id = None
+            for files in ([base], [base, file], [base, base], [base], None):
+                with self.subTest(entries=None if files is None else [entry["type"] for entry in files]):
+                    prompt = _PROMPT if parent_id is None else _FOLLOW_UP
+                    turn = self._play(
+                        group, prompt=prompt, parent_id=parent_id, history=history,
+                        files=files, kb_ids=[kb_id] if files else None,
+                    )
+                    self._assert_answer(turn, answer)
+                    parent_id = turn.assistant_id
+                    history.extend(({"role": "user", "text": prompt}, {"role": "assistant", "text": answer}))
+        finally:
+            deleted = self.client.request("DELETE", f"/api/v1/knowledge/{quote(kb_id, safe='')}/delete")
+            self.assertEqual(deleted.status, 200, "Knowledge deletion was refused.")
+
+    def test_collection_without_an_id_stores_the_error_before_calling_the_service(self) -> None:
+        chat_id, ids_before = self.chat
+        user_id, assistant_id = str(uuid4()), str(uuid4())
+        request = {
+            "model": LEGAL_PIPE_ID, "stream": True, "chat_id": chat_id,
+            "id": assistant_id, "parent_id": None, "messages": [{"role": "user", "content": _PROMPT}],
+            "files": [{"type": "collection", "status": "processed"}],
+            "user_message": {
+                "id": user_id, "role": "user", "content": _PROMPT, "parentId": None,
+                "childrenIds": [assistant_id], "timestamp": int(time.time()), "models": [LEGAL_PIPE_ID],
+            },
+        }
+        name, gates = self._stage_script((_Group(events.answer("Fictitious answer.", "complete", {})),), {
+            "email": self.account.email, "user_id": self.account.id, "chat_id": chat_id,
+            "message_id": assistant_id, "parent_message_id": None, "kb_ids": None, "history": [],
+        })
+        try:
+            for gate in gates:
+                gate.touch()
+            response = self.client.request("POST", owuiturn.COMPLETIONS_PATH, request)
+            self.assertEqual(response.status, 200)
+            found = owuiturn.find_turn_chat(
+                self.client, ids_before=ids_before, user_id=user_id, assistant_id=assistant_id,
+            )
+            self.assertEqual(found.chat_id, chat_id, found.problem)
+            stored = found.stored
+            assert stored is not None and stored.assistant is not None
+            self.assertEqual(stored.assistant.get("error"), {
+                "content": {"detail": "An attached knowledge base could not be identified."},
+            })
+            self.assertFalse((self.stack.turn_verdicts / f"{name}.json").exists())
+        finally:
+            (self.stack.turn_scripts / "next.json").unlink(missing_ok=True)
 
     def test_failure_and_http_refusal_store_errors_and_stay_out_of_history(self) -> None:
         failure = TurnFailure(State.GENERATOR_UNAVAILABLE, "generate")
@@ -706,6 +781,36 @@ class LegalPipeContract(manifest_contract.FrontendContract):
         turn = self._play(_Group(events.phase("retrieve", {}, line=line) + events.answer(text, "abstained", {})))
         self._assert_answer(turn, text)
         self.assertFalse(turn.assistant.get("sources"))
+
+    def test_matter_sections_keep_their_notes_and_share_one_document_card(self) -> None:
+        case = self.answer_looks["matter-document"]
+        passages = case["passages"]
+        assert isinstance(passages, list)
+        body, table, unnamed = passages
+        group = _fixture_group(case)
+        for look in ("inline", "cards"):
+            with self.subTest(look=look):
+                self._set_look(look)
+                turn = self._play(group)
+                self._assert_answer(turn, _fixture_text(case, look, "stored"))
+                sources = turn.assistant.get("sources")
+                assert isinstance(sources, list)
+                content = turn.assistant["content"]
+                assert isinstance(content, str)
+                for passage, source, notes in zip(
+                    (body, table, unnamed), sources,
+                    (notice.MATTER_DOCUMENT, f"{notice.MATTER_DOCUMENT}, table", notice.MATTER_DOCUMENT), strict=True,
+                ):
+                    bare = passage["bare_citation"]
+                    self.assertEqual(source["document"][0], f"**Citation**\n\n{bare}\n\n*{notes}*")
+                    if look == "cards":
+                        self.assertIn(f"| [{passage['number']}] | {bare} | {notes} |", content.splitlines())
+                if look == "cards":
+                    subject = body["name"].removesuffix(" [1]")
+                    self.assertEqual(content.count(f':::source{{subject="{subject}"}}'), 1)
+                    first_card = content.split("\n:::\n", 1)[0]
+                    self.assertIn("[1]", first_card)
+                    self.assertIn("[2]", first_card)
 
     def test_stored_answers_match_each_fixture_in_both_looks(self) -> None:
         for look in ("inline", "cards"):
@@ -770,6 +875,67 @@ class LegalPipeContract(manifest_contract.FrontendContract):
                 self._set_look(look)
                 self.assertIn(LEGAL_PIPE_ID, owui.list_live_model_ids(client))
 
+    def test_managed_regeneration_keeps_the_saved_question_and_its_parent(self) -> None:
+        # Seed an earlier exchange so dropping the history or the parent fails the contract.
+        earlier_answer = "The fictitious log lists a blue hat."
+        earlier = self._play(_Group(events.answer(earlier_answer, "complete", {})))
+        self._assert_answer(earlier, earlier_answer)
+        chat_id, _ = self.chat
+        history = owuiturn.chat_history(self.client, chat_id, earlier.assistant_id)
+        user_id, original_id = str(uuid4()), str(uuid4())
+        revision_id = str(uuid4())
+        for assistant_id, form_request, answer in (
+            (original_id, None, "The fictitious log also lists a blue scarf."),
+            (revision_id, "More Concise", "A blue scarf."),
+        ):
+            expected = {
+                "email": self.account.email, "user_id": self.account.id, "chat_id": chat_id,
+                "message_id": assistant_id, "parent_message_id": earlier.assistant_id, "kb_ids": None,
+                "history": [{"role": "user", "text": _PROMPT}, {"role": "assistant", "text": earlier_answer}],
+                "message": _FOLLOW_UP, "form_request": form_request,
+            }
+            listed_model = owuiturn.require_listed_model(
+                self.client, LEGAL_PIPE_ID, rendered_dir=self.stack.directory,
+            )
+            if isinstance(listed_model, Problem):
+                self.fail(f"{listed_model.problem} {listed_model.fix}")
+            name, gates = self._stage_script((_Group(events.answer(answer, "complete", {})),), expected)
+            for gate in gates:
+                gate.touch()
+            if form_request is None:
+                send_problem = owuiturn.managed_turn(
+                    self.client, listed_model=listed_model, prompt=_FOLLOW_UP, user_id=user_id,
+                    assistant_id=assistant_id, timestamp=int(time.time()), chat_id=chat_id,
+                    parent_message_id=earlier.assistant_id, history_messages=history,
+                )
+            else:
+                send_problem = owuiturn.managed_regeneration(
+                    self.client, listed_model=listed_model, chat_id=chat_id, user_id=user_id,
+                    previous_assistant_id=original_id, assistant_id=assistant_id, regeneration_prompt=form_request,
+                )
+            self.assertIsNone(send_problem)
+            verdict = self.stack.turn_verdicts / f"{name}.json"
+            self.assertTrue(verdict.is_file(), "The stub did not write a verdict for this turn.")
+            self.assertEqual(json.loads(verdict.read_text(encoding="utf-8")), dict.fromkeys(expected, True))
+
+            found = owuiturn.read_turn_chat(
+                self.client, chat_id, user_id=user_id, assistant_id=assistant_id,
+            )
+            self.assertIsNone(found.problem)
+            stored = found.stored
+            assert stored is not None and stored.assistant is not None and stored.user is not None
+            self.assertIsNone(stored.problem)
+            self.assertTrue(stored.user.get("content") == _FOLLOW_UP, "The stored question changed.")
+            self.assertEqual(stored.user.get("parentId"), earlier.assistant_id)
+            self.assertEqual(stored.assistant.get("parentId"), user_id)
+            self._assert_stored_answer(stored.assistant, answer)
+
+        messages = owuiturn.candidate_messages(self.client, chat_id)
+        assert messages is not None
+        question = messages[user_id]
+        assert isinstance(question, Mapping)
+        self.assertCountEqual(question["childrenIds"], [original_id, revision_id])
+
     def test_legal_refuses_another_users_chat_before_calling_the_pipe(self) -> None:
         answer = "Fictitious answer for the chat's owner."
         group = _Group(events.answer(answer, "complete", {}))
@@ -789,7 +955,8 @@ class LegalPipeContract(manifest_contract.FrontendContract):
             }
             name, gates = self._stage_script((group,), {
                 "email": account.email, "user_id": account.id, "chat_id": chat_id,
-                "message_id": assistant_id, "parent_message_id": None, "history": [],
+                "message_id": assistant_id, "parent_message_id": None, "kb_ids": None, "history": [],
+                "message": _PROMPT, "form_request": None,
             })
             try:
                 for gate in gates:

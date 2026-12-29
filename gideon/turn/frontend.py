@@ -30,8 +30,10 @@ TRANSPORT_LOGGERS: Final = (
     "httpcore.socks",
 )
 _TOKEN_ALPHABET: Final = re.compile(r"[A-Za-z0-9_.-]+")
+_FILE_ID: Final = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
 
 type ReplyWord = int | Literal["invalid", "none"]
+type FileStatus = Literal["pending", "failed", "settled"]
 
 
 class _RejectCookies(DefaultCookiePolicy):
@@ -75,6 +77,11 @@ def unavailable(reply: ReplyWord) -> bool:
 def session_token_shaped(token: str) -> bool:
     """Allow only the JWT alphabet and keep API keys off the session route."""
     return not token.startswith("sk-") and _TOKEN_ALPHABET.fullmatch(token) is not None
+
+
+def file_id_shaped(file_id: str) -> bool:
+    """Require a canonical lowercase UUID4 so a file cannot name a static route."""
+    return _FILE_ID.fullmatch(file_id) is not None
 
 
 async def _json_body(response: httpx.Response) -> object:
@@ -138,3 +145,19 @@ async def read_knowledge(client: httpx.AsyncClient, token: str, kb_id: str) -> t
     if isinstance(payload, dict) and payload.get("id") == kb_id:
         return True, reply
     return False, "invalid"
+
+
+async def read_file(client: httpx.AsyncClient, token: str, file_id: str) -> tuple[bool, ReplyWord, FileStatus | None]:
+    """Read only processing status because the full file route also returns extracted text."""
+    if not session_token_shaped(token) or not file_id_shaped(file_id):
+        return False, "invalid", None
+    payload, reply = await _read_json(client, f"/api/v1/files/{file_id}/process/status", token)
+    if reply != HTTPStatus.OK:
+        return False, reply, None
+    if not isinstance(payload, dict) or not isinstance(status := payload.get("status"), str):
+        return False, "invalid", None
+    if status == "pending":
+        return True, reply, "pending"
+    if status == "failed":
+        return True, reply, "failed"
+    return True, reply, "settled"

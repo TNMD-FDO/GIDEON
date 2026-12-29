@@ -16,6 +16,11 @@ from gideon.host.report import Problem, StageResult, print_stage
 from gideon.host.sysio import LockingHost, RealHost
 from tools.turns import cli
 
+_SEARCH_PROBLEM = "the CI sibling has no web search"
+_SEARCH_FIX = (
+    "Run with --stack production or use --case to select cases without search, then retry."
+)
+
 type LoopbackFactory = Callable[
     [str, chromium.RequestLog], tuple[browser.Page, Callable[[], None], Callable[[], tuple[bool, bool]]]
 ]
@@ -52,7 +57,7 @@ def _selection(options: argparse.Namespace) -> cases.CaseSet | Problem:
         if isinstance(loaded, Problem):
             return loaded
     if loaded.searched:
-        return Problem("search cases run in the API mode", cli._BROWSER_SEARCH_FIX)
+        return Problem(_SEARCH_PROBLEM, _SEARCH_FIX)
     if refused := cli._case_mode_refusal(options, loaded.cases):
         return Problem(refused.detail, refused.fix)
     return loaded

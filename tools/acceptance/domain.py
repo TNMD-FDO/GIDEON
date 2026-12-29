@@ -4,18 +4,23 @@ import hashlib
 import ipaddress
 import os
 import re
+import stat
 import subprocess
 import xml.etree.ElementTree as ET
+from dataclasses import dataclass
 from pathlib import Path
 from string import Template
 from typing import Final
 from xml.sax.saxutils import escape
 
 from gideon.host.report import StageResult, command_detail
-from gideon.host.sysio import Host, PathLike
+from gideon.host.sysio import Host, LstatHost, PathLike
 
 DOMAIN_TEMPLATE: Final = Path(__file__).with_name("domain.xml.tmpl")
 HARNESS_NAMESPACE: Final = "https://gideon.invalid/acceptance"
+# QEMU's account traverses the run directory through kvm. Others get nothing.
+RUN_DIR_MODE: Final = 0o710
+RUN_DIR_GROUP: Final = "kvm"
 _GIDEON_RUN = f"{{{HARNESS_NAMESPACE}}}run"
 _IPV4 = re.compile(r"(?<![0-9])(?P<address>[0-9]{1,3}(?:\.[0-9]{1,3}){3})/[0-9]{1,2}(?![0-9])")
 _DOMAIN_FIX = "Remove the foreign VM or use a different acceptance --name, then retry."
@@ -111,6 +116,81 @@ def _owned(xml: str, harness_root: Path) -> bool:
     return True
 
 
+@dataclass(frozen=True, slots=True)
+class RunDirectory:
+    """The maker's outcome: its failed row, and whether a real directory stands at the path."""
+
+    failure: StageResult | None
+    stands: bool
+
+
+def make_run_dir(io: LstatHost, run_dir: Path, harness_root: Path, stage: str) -> RunDirectory:
+    """Close a new or existing directory and report whether teardown owns it."""
+    if not _under(run_dir, harness_root):
+        failure = StageResult(stage, False, f"refused unsafe acceptance run directory: {run_dir}", _DOMAIN_FIX)
+        return RunDirectory(failure, False)
+
+    lookup_error = ""
+    try:
+        lookup = io.run(["getent", "group", RUN_DIR_GROUP])
+    except OSError as exc:
+        lookup_error = f"getent: {exc}"
+    else:
+        if lookup.returncode == 2:
+            return RunDirectory(
+                StageResult(
+                    stage, False, f"group {RUN_DIR_GROUP} is missing",
+                    f"Restore the group with sudo groupadd --system {RUN_DIR_GROUP} then "
+                    f"sudo usermod -aG {RUN_DIR_GROUP} libvirt-qemu, then retry acceptance.",
+                ),
+                False,
+            )
+        if lookup.returncode:
+            lookup_error = f"getent exited {lookup.returncode}"
+    if lookup_error:
+        return RunDirectory(
+            StageResult(
+                stage, False, f"could not read group {RUN_DIR_GROUP}: {lookup_error}",
+                "Repair the system's group lookup and retry acceptance.",
+            ),
+            False,
+        )
+
+    fix = (
+        f"Repair the run directory path. Check that {harness_root} is mounted, writable, "
+        "and has space, then retry acceptance."
+    )
+    try:
+        io.mkdir(run_dir, mode=0o700, parents=True, exist_ok=False)
+    except FileExistsError:
+        try:
+            entry = io.lstat(run_dir)
+        except OSError as exc:
+            return RunDirectory(StageResult(stage, False, f"lstat {run_dir}: {exc}", fix), False)
+        if not stat.S_ISDIR(entry.st_mode):
+            return RunDirectory(
+                StageResult(
+                    stage, False, f"{run_dir} is not a directory",
+                    f"Remove the entry at {run_dir} and retry acceptance.",
+                ),
+                False,
+            )
+    except OSError as exc:
+        return RunDirectory(StageResult(stage, False, f"mkdir {run_dir}: {exc}", fix), False)
+
+    try:
+        io.chmod(run_dir, RUN_DIR_MODE)
+    except OSError as exc:
+        return RunDirectory(StageResult(stage, False, f"chmod {run_dir}: {exc}", fix), True)
+    try:
+        owner = io.run(["chown", "--no-dereference", f"root:{RUN_DIR_GROUP}", str(run_dir)])
+    except OSError as exc:
+        return RunDirectory(StageResult(stage, False, f"chown {run_dir}: {exc}", fix), True)
+    if owner.returncode:
+        return RunDirectory(StageResult(stage, False, f"chown {run_dir}: {command_detail(owner)}", fix), True)
+    return RunDirectory(None, True)
+
+
 def _remove_run_dir(io: Host, run_dir: Path, harness_root: Path) -> StageResult:
     if not _under(run_dir, harness_root):
         return StageResult(
@@ -186,7 +266,7 @@ def sweep_leftover(
 
 
 def define(
-    io: Host,
+    io: LstatHost,
     *,
     name: str,
     run_dir: PathLike,
@@ -204,7 +284,9 @@ def define(
     root = Path(harness_root)
     if not _under(run_path, root):
         return StageResult("domain", False, f"refused unsafe acceptance run directory: {run_path}", _DOMAIN_FIX)
-    io.mkdir(run_path, mode=0o755, parents=True, exist_ok=True)
+    directory = make_run_dir(io, run_path, root, "domain")
+    if directory.failure is not None:
+        return directory.failure
     xml_path = run_path / "domain.xml"
     xml = domain_xml(
         io,

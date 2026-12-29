@@ -2,15 +2,19 @@
 
 import argparse
 import contextlib
+import errno
 import hashlib
 import io
 import json
 import os
+import shutil
 import subprocess
+import tempfile
 import unittest
-from collections.abc import Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from unittest import mock
 
 from derivedstores_fake import empty_store_result, empty_store_secrets
@@ -38,7 +42,7 @@ from gideon.host.render.pgbackrest import (
 from gideon.host.render.qdrant import QDRANT_SNAPSHOTS_ROOT
 from gideon.host.report import StageResult
 from gideon.host.steps.site_dirs import AGE_IDENTITY_PATH, AGE_RECIPIENT_PATH
-from gideon.host.sysio import Command, PathLike
+from gideon.host.sysio import Command, PathLike, RealHost
 
 RENDERED = "/etc/gideon/rendered"
 SITE_PATH = "/etc/gideon/site.yaml"
@@ -164,6 +168,7 @@ class FakeHost:
         euid: int = 0,
     ) -> None:
         self.files = dict(files or {})
+        self.piece_reads: list[tuple[str, int]] = []
         self.names = list(names)
         self.commands = {key: list(value) for key, value in (commands or {}).items()}
         self.stats = dict(stats or {})
@@ -215,6 +220,18 @@ class FakeHost:
                     self.files.pop(path)
             self.names = [name for name in self.names if backupset.set_dir(name) != removed]
         return reply
+
+    def read_bytes(self, path: PathLike) -> bytes:
+        key = os.fspath(path)
+        if key not in self.files:
+            raise FileNotFoundError(errno.ENOENT, f"missing {key}", key)
+        return self.files[key].encode("utf-8")
+
+    def read_pieces(self, path: PathLike, piece_size: int) -> Generator[bytes, None, None]:
+        self.piece_reads.append((os.fspath(path), piece_size))
+        data = self.read_bytes(path)
+        for start in range(0, len(data), piece_size):
+            yield data[start : start + piece_size]
 
     def read_text(self, path: PathLike, *, encoding: str = "utf-8") -> str:
         del encoding
@@ -350,7 +367,6 @@ def _commands(
         )
         if inventory_root.name == "etc-gideon":
             records = "d\t4096\t1000\t1000\t755\t100.0\t\0f\t10\t1000\t1000\t644\t100.0\tunchanged\0"
-            file_name = "unchanged"
         elif inventory_root.name == CIPHER_REPOSITORY_ROOT:
             records = (
                 "d\t4096\t1000\t1000\t755\t100.0\t\0"
@@ -358,18 +374,11 @@ def _commands(
                 "f\t10\t1000\t1000\t644\t100.0\told.dat\0"
                 "f\t10\t1000\t1000\t644\t101.0\tnew.dat\0"
             )
-            file_name = ""
         else:
             records = "d\t4096\t1000\t1000\t755\t100.0\t\0f\t5\t1000\t1000\t644\t101.0\tfile.txt\0"
-            file_name = "file.txt"
         find_argv: tuple[str, ...] = ("find", directory, "-printf", backupset.FIND_FORMAT)
         commands[find_argv] = [result(find_argv, stdout=records)]
-        if inventory_root.snapshotted:
-            hash_argv = ("find", directory, "-type", "f", "-exec", "sha256sum", "{}", "+")
-            commands[hash_argv] = [
-                result(hash_argv, stdout=f"{'a' * 64}  {directory}/{file_name}\n")
-            ]
-        else:
+        if inventory_root.kind is backupset.RootKind.REPOSITORY:
             repository_paths = sorted(
                 os.path.join(directory, name)
                 for name in ("backup.info", "old.dat", "new.dat")
@@ -437,6 +446,13 @@ def _host(*, previous: bool = False, euid: int = 0, pre_restore: bool = False) -
     stats: dict[str, os.stat_result] = {}
     label = backupset.pre_restore_label(NOW) if pre_restore else backupset.nightly_label(NOW)
     partial = backupset.partial_dir(label)
+    for row in backupset.inventory_roots(CHECKOUT):
+        if row.kind is backupset.RootKind.SNAPSHOT:
+            copy = os.path.join(backupset.files_dir(partial), row.name)
+            if row.name == "etc-gideon":
+                files[os.path.join(copy, "unchanged")] = "unchanged!"
+            else:
+                files[os.path.join(copy, "file.txt")] = "draft"
     old = previous_manifest() if previous else None
     if old is not None:
         names.append(OLD_LABEL)
@@ -692,6 +708,22 @@ class BackupRun(unittest.TestCase):
         self.assertEqual(parsed.commit, "new-commit")
         self.assertEqual(parsed.recipients, (RECIPIENT, "age1" + "c" * 58))
         self.assertEqual(parsed.gideon_ids, GIDEON_IDS)
+        partial = backupset.partial_dir(parsed.label)
+        for row in backupset.inventory_roots(CHECKOUT):
+            if row.kind is not backupset.RootKind.SNAPSHOT:
+                continue
+            with self.subTest(root=row.name):
+                copy = os.path.join(backupset.files_dir(partial), row.name)
+                installed = os.path.join(backupset.files_dir(backupset.set_dir(parsed.label)), row.name)
+                for argv, *_ in host.calls:
+                    for argument in argv:
+                        self.assertNotIn(copy + "/", argument.rstrip("/"), argv)
+                files = [item for item in parsed.inventory[row.name] if item.kind == "f"]
+                self.assertTrue(files)
+                for item in files:
+                    data = host.read_bytes(os.path.join(installed, item.path))
+                    self.assertEqual(item.sha256, hashlib.sha256(data).hexdigest())
+                    self.assertIn((os.path.join(copy, item.path), cas.READ_PIECE_BYTES), host.piece_reads)
         store = next(root for root in backupset.inventory_roots(CHECKOUT) if root.kind is backupset.RootKind.STORE)
         self.assertNotIn(store.name, parsed.inventory)
         self.assertNotIn(os.path.join(backupset.files_dir(backupset.partial_dir("20260902T120000Z")), store.name), host.mkdir_calls)
@@ -733,6 +765,7 @@ class BackupRun(unittest.TestCase):
                 "--exclude=build-box",
                 "--exclude=backup_age_identity",
                 "--exclude=matters-unchecked",
+                "--exclude=/archive-remote.conf",
                 "/etc/gideon/",
                 f"{backupset.partial_dir('20260902T120000Z')}/files/etc-gideon/",
             ),
@@ -819,6 +852,28 @@ class BackupRun(unittest.TestCase):
         )
         self.assertNotIn("invalid-name", "".join(psql_inputs))
 
+    def test_manifest_names_only_the_snapshot_root_and_progress_on_a_failed_read(self) -> None:
+        host = _host()
+        uploads = next(row for row in backupset.inventory_roots(CHECKOUT) if row.user_written)
+        partial = backupset.partial_dir(backupset.nightly_label(NOW))
+        copy = os.path.join(backupset.files_dir(partial), uploads.name)
+        path, = (name for name in host.files if name.startswith(copy + "/"))
+        del host.files[path]
+
+        output = io.StringIO()
+        errors = io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+            code = backup.run_backup_run(argparse.Namespace(full=True, label=None), host=host, root=CHECKOUT, now=NOW)
+
+        self.assertEqual(code, 1, output.getvalue())
+        self.assertIn((path, cas.READ_PIECE_BYTES), host.piece_reads)
+        row = next(line for line in output.getvalue().splitlines() if line.startswith("manifest:"))
+        self.assertIn(f"manifest: refuse — hashing failed for {uploads.name} after 0 of 1 file(s): FileNotFoundError (ENOENT)", row)
+        self.assertIn(backup._stage_fix(), row)
+        self.assertNotIn(copy, output.getvalue() + errors.getvalue())
+        self.assertNotIn(os.path.basename(path), output.getvalue() + errors.getvalue())
+        self.assertNotIn(os.path.join(partial, backupset.MANIFEST_NAME), host.files)
+
     def test_run_duration_includes_manifest_and_prune_on_the_stage_clock(self) -> None:
         """The run's final tick follows every stage's closing tick."""
 
@@ -887,7 +942,6 @@ class BackupRun(unittest.TestCase):
         second_pass = ("rsync", "-a", "--stats", uploads.source + "/", copy + "/")
         boundary_check = tuple(pgbackrest.exec_argv(RENDERED, "check"))
         find_argv = ("find", copy, "-printf", backupset.FIND_FORMAT)
-        hash_argv = ("find", copy, "-type", "f", "-exec", "sha256sum", "{}", "+")
         digest = hashlib.sha256(text.encode()).hexdigest()
         original_run = host.run
 
@@ -920,10 +974,6 @@ class BackupRun(unittest.TestCase):
                         "f\t5\t1000\t1000\t644\t101.0\tfile.txt\0"
                         f"f\t{len(text)}\t1000\t1000\t644\t102.0\t{name}\0"
                     ),
-                )]
-                host.commands[hash_argv] = [result(
-                    hash_argv,
-                    stdout=f"{'a' * 64}  {copy}/file.txt\n{digest}  {copy_file}\n",
                 )]
                 return result(second_pass, stdout="Number of regular files transferred: 1\n")
             return response
@@ -1041,6 +1091,66 @@ class BackupRun(unittest.TestCase):
         self.assertNotIn(os.path.join(backupset.partial_dir("20260902T120000Z"), backupset.MANIFEST_NAME), host.files)
         self.assertNotIn(os.path.join(backupset.set_dir("20260902T120000Z"), backupset.MANIFEST_NAME), host.files)
         self.assertFalse(any(call[0][0] == "mv" for call in host.calls))
+
+    @unittest.skipUnless(shutil.which("rsync"), "rsync is required for the snapshot copy")
+    def test_archive_credential_stays_out_of_the_copy_and_inventory(self) -> None:
+        name, credential = backupset.ARCHIVE_CREDENTIAL
+        row = next(root for root in backupset.inventory_roots(CHECKOUT) if root.name == name)
+        with tempfile.TemporaryDirectory() as temporary:
+            live = Path(temporary) / "live"
+            live.mkdir()
+            (live / credential).write_bytes(b"fictitious archive configuration")
+            nested = live / "nested" / credential
+            nested.parent.mkdir()
+            nested.write_bytes(b"fictitious file of the same name")
+            site = live / "site.yaml"
+            site.write_bytes(b"fictitious site")
+            partial = Path(temporary) / "current.partial"
+            host = RealHost()
+            (root,) = backuproots.taking(host, (replace(row, source=str(live)),), str(partial), None)
+            with mock.patch.object(host, "read_pieces", wraps=host.read_pieces) as reads:
+                self.assertEqual(root.take(), backuproots.Taken(True, {}))
+                self.assertEqual(root.complete(), backuproots.Completed(False, 0, ""))
+                inventory = root.inventory()
+
+            assert isinstance(inventory, backuproots.Inventoried), inventory
+            copy = Path(backupset.files_dir(partial)) / name
+            self.assertFalse((copy / credential).exists())
+            self.assertEqual((copy / "nested" / credential).read_bytes(), nested.read_bytes())
+            self.assertEqual(
+                [item.path for item in inventory.entries],
+                [backupset.ROOT_ENTRY, "nested", f"nested/{credential}", site.name],
+            )
+            for call in reads.call_args_list:
+                self.assertNotEqual(Path(call.args[0]), copy / credential)
+
+    def test_previous_set_with_archive_credential_keeps_the_other_hard_link(self) -> None:
+        host = _host(previous=True)
+        name, credential = backupset.ARCHIVE_CREDENTIAL
+        old = previous_manifest()
+        recorded = entry(credential, sha256="f" * 64)
+        old = replace(old, inventory={**old.inventory, name: (*old.inventory[name], recorded)})
+        host.files[os.path.join(backupset.set_dir(old.label), backupset.MANIFEST_NAME)] = old.to_json()
+        host.stats[os.path.join(backupset.files_dir(backupset.set_dir(old.label)), name, credential)] = stat_result(8)
+        root = next(row for row in backupset.inventory_roots(CHECKOUT) if row.name == name)
+        host.files[os.path.join(root.source, credential)] = "fictitious archive configuration"
+
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = backup.run_backup_run(argparse.Namespace(full=True, label=None), host=host, root=CHECKOUT, now=NOW)
+
+        self.assertEqual(code, 0, output.getvalue())
+        self.assertIn("files: ok", output.getvalue())
+        copies = [argv for argv, *_ in host.calls if argv[0] == "rsync" and argv[-2] == root.source + "/"]
+        self.assertEqual(len(copies), 1)
+        self.assertIn(f"--exclude=/{credential}", copies[0])
+        label = backupset.nightly_label(NOW)
+        path = os.path.join(backupset.set_dir(label), backupset.MANIFEST_NAME)
+        current = backupset.parse_manifest(host.files[path])
+        assert isinstance(current, backupset.Manifest)
+        self.assertEqual(current.hard_links, old.hard_links)
+        self.assertNotIn(credential, [item.path for item in current.inventory[name]])
+        self.assertFalse(any(Path(read).name == credential for read, _ in host.piece_reads))
 
     def test_incremental_rule_and_link_dest(self) -> None:
         host = _host(previous=True)

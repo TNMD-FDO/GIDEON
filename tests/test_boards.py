@@ -6,19 +6,23 @@ import importlib.metadata
 import io
 import json
 import os
+import stat
 import subprocess
+import sys
 import unittest
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import redirect_stderr, redirect_stdout
 from functools import partial
 from pathlib import Path, PurePosixPath
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 from urllib.parse import unquote, urlsplit
 
 from forms_harness import assert_logs_fix, command_form
 from test_grafana import canned_grafana_connection
+from test_turns_browser import ProductionSeatHost
 
-from gideon.evaluation.turns import chromium
+from gideon.evaluation.turns import browserseat, chromium, imageframes
 from gideon.evaluation.turns.browser import PageError
 from gideon.host import grafana, report, site, tls
 from gideon.host.render import ARTIFACTS
@@ -28,6 +32,7 @@ from gideon.host.render.services.grafana import GrafanaService
 from gideon.host.render.stackroots import PRODUCTION_STACK
 from gideon.host.report import Problem
 from gideon.host.secrets import secret_path
+from gideon.host.steps.browserenv import ACCOUNT, HOME, LAUNCHER, SESSION_RECORD, SHELL
 from gideon.host.sysio import PathLike
 from tools.boards import cli, inventory, page
 
@@ -36,11 +41,6 @@ SITE_PATH = Path("/example/site.yaml")
 RENDERED_ROOT = Path("/example/rendered")
 OUTPUT = Path("/example/output")
 PASSWORD = "fictitious-board-password"
-LOGIN_SERVER_ERROR_TEXT = (
-    "Login failed\nFictitious startup failure: "
-    + "x" * page.MESSAGE_LENGTH
-    + "\nFictitious trailing detail"
-)
 SITE_TEXT = (ROOT / "config/site.example.yaml").read_text()
 BOARD_PATH = next(
     RENDERED_ROOT / artifact.relative_path
@@ -183,6 +183,8 @@ class FakeHost:
     ) -> subprocess.CompletedProcess[str]:
         del check, input, cwd, env, timeout, passthrough
         self.commands.append(tuple(argv))
+        if tuple(argv) == ("getent", "passwd", ACCOUNT):
+            return subprocess.CompletedProcess(argv, 0, f"{ACCOUNT}:x:2042:2042::{HOME}:{SHELL}\n", "")
         if argv and argv[0] == "find" and self.find_result is not None:
             return self.find_result
         return subprocess.CompletedProcess(argv, 0, "", "")
@@ -198,6 +200,11 @@ class FakeHost:
         del missing_ok
         self.files.pop(os.fspath(path), None)
 
+    def lstat(self, path: PathLike) -> os.stat_result:
+        if Path(path) == LAUNCHER:
+            return os.stat_result((stat.S_IFREG | 0o755, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+        raise FileNotFoundError(os.fspath(path))
+
     def stat(self, path: PathLike) -> os.stat_result:
         raise FileNotFoundError(os.fspath(path))
 
@@ -210,10 +217,8 @@ class FakePage:
         host: FakeHost,
         panels: list[tuple[str, str, str]],
         *,
-        password: str = PASSWORD,
-        refuse_fill: bool = False,
-        login_mode: str = "success",
-        login_first_failure: str = "server-error",
+        redirect: bool = False,
+        certificate: bool = False,
         boards: Mapping[str, list[tuple[str, str, str]]] | None = None,
         fail_navigation: set[str] | None = None,
         sections: Mapping[str, str] | None = None,
@@ -224,10 +229,8 @@ class FakePage:
         document_heights: Mapping[str, int] | None = None,
     ) -> None:
         self.host = host
-        self.password = password
-        self.refuse_fill = refuse_fill
-        self.login_mode = login_mode
-        self.login_first_failure = login_first_failure
+        self.redirect = redirect
+        self.certificate = certificate
         self.boards = boards or {}
         self.fail_navigation = fail_navigation or set()
         self.sections = sections or {}
@@ -240,10 +243,9 @@ class FakePage:
         self.current_url = ""
         self.tooltip = ""
         self.hovered = False
-        self.login_error: str | None = None
+        self.cookies: list[str] = []
         self.events: list[str] = []
         self.goto_paths: list[str] = []
-        self.fill_selectors: list[str] = []
         self.click_selectors: list[str] = []
         self.count_selectors: list[str] = []
         self.resizes: list[tuple[int, int]] = []
@@ -284,20 +286,15 @@ class FakePage:
     def goto(self, path: str) -> None:
         self.events.append("goto")
         self.goto_paths.append(path)
-        self.login_error = None
-        if path == page.LOGIN_PATH and self.login_mode == "certificate":
-            raise PageError(f"certificate error with {self.password}", certificate=True)
-        if (
-            path == page.LOGIN_PATH
-            and self.login_mode == "late"
-            and self.goto_paths.count(page.LOGIN_PATH) == 2
-        ):
-            self.current_url = "/grafana/"
+        if self.certificate:
+            raise PageError("certificate error", certificate=True)
+        if self.redirect:
+            self.current_url = f"{page.LOGIN_PATH}?redirect=1"
             return
         if "/d/" in urlsplit(path).path:
             uid = unquote(urlsplit(path).path.split("/d/", 1)[1])
             if uid in self.fail_navigation:
-                raise PageError(f"navigation failed with {self.password}")
+                raise PageError("navigation failed")
             self._install_panels(self.boards.get(uid, self.default_panels))
             self.row_buttons = {
                 f'button[data-testid="{page.ROW_BUTTON_PREFIX}{title}"]': (
@@ -311,11 +308,10 @@ class FakePage:
                 self._add_panels(self.rows[title])
         self.current_url = path
 
-    def fill(self, selector: str, text: str) -> None:
-        del text
-        self.fill_selectors.append(selector)
-        if self.refuse_fill:
-            raise PageError(f"page fill failed with {self.password}")
+    def set_session_cookie(self, value: str) -> None:
+        self.events.append("cookie")
+        self.cookies.append(value)
+        self.record = self.host.files[str(SESSION_RECORD)]
 
     def click(self, selector: str) -> None:
         self.click_selectors.append(selector)
@@ -330,33 +326,9 @@ class FakePage:
             ).removesuffix('"]')
             if title not in self.unopenable_rows:
                 self._add_panels(self.rows[title])
-            return
-        login_mode = self.login_mode
-        if login_mode == "recovers" and self.click_selectors.count(page.LOGIN_SELECTOR) == 1:
-            login_mode = self.login_first_failure
-        if login_mode == "failed":
-            self.login_error = f"Login failed\n{page.LOGIN_INVALID_TEXT}"
-            return
-        if login_mode == "locked":
-            self.login_error = f"Login failed\n{page.LOGIN_BLOCKED_TEXT}"
-            return
-        if login_mode == "server-error":
-            self.login_error = LOGIN_SERVER_ERROR_TEXT
-            return
-        if login_mode in {"stalled", "late"}:
-            return
-        self.current_url = "/grafana/"
 
     def count(self, selector: str) -> int:
         self.count_selectors.append(selector)
-        if selector in {
-            page.USERNAME_SELECTOR,
-            page.PASSWORD_SELECTOR,
-            page.LOGIN_SELECTOR,
-        }:
-            return 1
-        if selector == page.LOGIN_ERROR_SELECTOR:
-            return int(self.login_error is not None)
         if selector == page.TOOLTIP_SELECTOR:
             return int(self.hovered)
         if selector in self.row_buttons:
@@ -368,8 +340,6 @@ class FakePage:
         return int(selector in self.present or selector in self.values)
 
     def text(self, selector: str) -> str | None:
-        if selector == page.LOGIN_ERROR_SELECTOR:
-            return self.login_error
         if selector == page.TOOLTIP_SELECTOR and self.hovered:
             return self.tooltip
         return self.values.get(selector)
@@ -435,6 +405,17 @@ class FakeClient:
 class BoardInventory(unittest.TestCase):
     """The viewport accounts for every grid item in the dashboard document."""
 
+    def test_each_dashboard_has_exactly_one_image_policy(self) -> None:
+        self.assertTrue(inventory.LISTED_BOARDS.isdisjoint(inventory.WITHHELD_BOARDS))
+        rendered = set()
+        for artifact in ARTIFACTS:
+            if RENDERED_ROOT / artifact.relative_path in DASHBOARD_PATHS:
+                document = ROOT / "compose" / artifact.template_paths[0]
+                uid = json.loads(document.read_text())["uid"]
+                self.assertIn(uid, inventory.LISTED_BOARDS | inventory.WITHHELD_BOARDS)
+                rendered.add(uid)
+        self.assertTrue(rendered >= inventory.LISTED_BOARDS)
+
     def test_stacked_grid_rows_include_rows_and_nested_panels(self) -> None:
         document = json.loads(
             board_document(
@@ -470,6 +451,93 @@ class BoardInventory(unittest.TestCase):
         self.assertEqual(board.stacked_grid_rows, board.lowest_grid_row)
 
 
+class SessionRecovery(unittest.TestCase):
+    def test_failed_close_retains_only_the_private_id_for_recovery(self) -> None:
+        host = FakeHost(board_document("example-board", []))
+        client = Mock(spec=grafana.Client)
+        admin = grafana.Administrator[grafana.Client]("example", PASSWORD, Mock(return_value=client))
+        client.request.side_effect = [
+            grafana.Response(200, {}, "example-cookie"),
+            grafana.Response(200, [{"id": 71, "isActive": True}]),
+            grafana.Response(200, {"id": 9}),
+            grafana.Response(200),
+            grafana.Response(503),
+        ]
+        with (
+            patch.object(host, "write_text", wraps=host.write_text) as write,
+            self.assertRaises(grafana.GrafanaError),
+            browserseat.board_session(host, admin),
+        ):
+            write.assert_called_once_with(SESSION_RECORD, "71\n", mode=0o600)
+        self.assertEqual(host.files[str(SESSION_RECORD)], "71\n")
+        client.request.assert_called_with("GET", "/api/admin/users/9/auth-tokens")
+
+    def test_confirm_revocation_under_lock_before_starting_either_browser(self) -> None:
+        for status, listing, allowed in (
+            (200, grafana.Response(200, [{"id": 44}]), True),
+            (404, grafana.Response(200, []), True),
+            (200, grafana.Response(503), False),
+            (200, grafana.Response(200, [{"id": 71}]), False),
+        ):
+            with self.subTest(status=status, listing=listing):
+                self.check_recovery(status, listing, allowed)
+
+    def check_recovery(self, status: int, listing: grafana.Response, allowed: bool) -> None:
+        host = ProductionSeatHost()
+        host.files[str(SESSION_RECORD)] = "71\n"
+        host.stats[str(SESSION_RECORD)] = SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_uid=0)
+        host.files[str(cli.DEFAULT_SITE_PATH)] = SITE_TEXT
+        host.files[str(secret_path("grafana_admin_password"))] = PASSWORD
+        api = Mock()
+        start = api.sync_playwright.return_value.start
+        client = Mock(spec=grafana.Client)
+        replies = iter([grafana.Response(200, {"id": 9}), grafana.Response(status), listing])
+
+        def reply(*args: object) -> grafana.Response:
+            self.assertIn(str(browserseat.SEAT_LOCK), host.locks)
+            start.assert_not_called()
+            self.assertEqual(host.files[str(SESSION_RECORD)], "71\n")
+            return next(replies)
+
+        client.request.side_effect = reply
+
+        def launch() -> tuple[chromium.PlaywrightPage, Callable[[], None]]:
+            return chromium.launch(
+                "example.invalid", browsers_dir=chromium.BROWSERS_DIR, browser_home=chromium.BROWSER_HOME,
+                request_log=chromium.RequestLog(), page_timeout=chromium.PAGE_TIMEOUT_SECONDS, host=host,
+            )
+
+        with (
+            patch.dict(sys.modules, {"playwright.sync_api": api}),
+            patch.object(grafana, "ingress_client_factory", return_value=Mock(return_value=client)),
+        ):
+            if allowed:
+                browser_page, close = launch()
+                try:
+                    self.assertNotIn(str(SESSION_RECORD), host.files)
+                    start.assert_called_once()
+                    driver = start.return_value.chromium.launch
+                    self.assertNotIn(PASSWORD, repr(driver.call_args))
+                    context = driver.return_value.new_context.return_value
+                    browser_page.set_session_cookie("example-token")
+                    context.new_page.assert_not_called()
+                    cookie = context.add_cookies.call_args.args[0][0]
+                    self.assertEqual(cookie["domain"], "example.invalid")
+                    self.assertEqual(cookie["path"], page.GRAFANA_SUB_PATH)
+                    self.assertNotIn("expires", cookie)
+                    self.assertNotIn(PASSWORD, repr(context.mock_calls))
+                finally:
+                    close()
+            else:
+                with self.assertRaises(browserseat.SeatFailure):
+                    launch()
+                self.assertIn(str(SESSION_RECORD), host.files)
+                api.sync_playwright.assert_not_called()
+        self.assertEqual(client.request.call_args_list[1].args[-1], {"authTokenId": 71})
+        client.request.assert_called_with("GET", "/api/admin/users/9/auth-tokens")
+        self.assertFalse(host.locks)
+
+
 class BoardRows(unittest.TestCase):
     def invoke(
         self,
@@ -479,9 +547,20 @@ class BoardRows(unittest.TestCase):
         argv: Sequence[str] = ("--out", str(OUTPUT)),
         client_factory: Callable[..., inventory.BoardClient] | None = None,
         playwright_problem: Problem | None = None,
+        refusal: grafana.GrafanaError | None = None,
     ) -> tuple[int, str, str]:
-        stdout, stderr = io.StringIO(), io.StringIO()
+        wire = io.BytesIO()
+        stdout, stderr = io.TextIOWrapper(wire, encoding="utf-8"), io.StringIO()
+
+        def launch(hostname: str, log: chromium.RequestLog) -> tuple[FakePage, Callable[[], None]]:
+            if "--images" in argv:
+                log.append("request", "GET", f"https://{hostname}/example", "continue")
+                log.append("request", "GET", "https://refused.invalid/private", "abort")
+            return browser_page, lambda: setattr(browser_page, "closed", True)
+
         with (
+            patch.object(grafana, "sign_in", side_effect=refusal, return_value=grafana.BrowserSession(71, "example-cookie", 1)),
+            patch.object(grafana, "end_session"),
             patch.object(
                 chromium, "playwright_problem", return_value=playwright_problem
             ),
@@ -492,27 +571,24 @@ class BoardRows(unittest.TestCase):
             code = cli.main(
                 argv,
                 host=host,
-                page_factory=lambda hostname, log: (
-                    browser_page,
-                    lambda: setattr(browser_page, "closed", True),
-                ),
+                page_factory=launch,
                 client_factory=client_factory,
                 site_path=SITE_PATH,
                 rendered_root=RENDERED_ROOT,
             )
-        return code, stdout.getvalue(), stderr.getvalue()
+        stdout.flush()
+        return code, wire.getvalue().decode(), stderr.getvalue()
 
     def run_board(
         self,
         expected: list[tuple[str, str]],
         visible: list[tuple[str, str, str]],
         *,
-        refuse_fill: bool = False,
         grid_widths: Mapping[str, tuple[int, int]] | None = None,
     ) -> tuple[int, str, str, FakeHost, FakePage]:
         document = board_document("example-board", expected)
         host = FakeHost(document)
-        browser_page = FakePage(host, visible, refuse_fill=refuse_fill, grid_widths=grid_widths)
+        browser_page = FakePage(host, visible, grid_widths=grid_widths)
         code, stdout, stderr = self.invoke(host, browser_page)
         return code, stdout, stderr, host, browser_page
 
@@ -543,8 +619,10 @@ class BoardRows(unittest.TestCase):
         signin_row = next(row for row in stdout.splitlines() if row.startswith("signin:"))
         self.assertEqual(signin_row, f"signin: ok — signed in as {GRAFANA_ADMIN_USER}")
         self.assertNotIn("retry", signin_row)
-        self.assertEqual(browser_page.click_selectors, [page.LOGIN_SELECTOR])
-        self.assertEqual(browser_page.goto_paths.count(page.LOGIN_PATH), 1)
+        self.assertEqual(browser_page.cookies, ["example-cookie"])
+        self.assertEqual(browser_page.record, "71\n")
+        self.assertNotIn(str(SESSION_RECORD), host.files)
+        self.assertNotIn(page.LOGIN_PATH, browser_page.goto_paths)
         self.assertIn(f"panel: ok — example-board: {expected[0][0]}: drawn", stdout)
         self.assertIn(f"panel: ok — example-board: {expected[1][0]}: empty", stdout)
         self.assertIn("board: ok", stdout)
@@ -634,43 +712,25 @@ class BoardRows(unittest.TestCase):
         )
         self.assertIn(str(OUTPUT / "example-board.png"), host.files)
 
-    def test_password_is_absent_from_rows_logs_and_argv(self) -> None:
-        modes = [
-            ("success", "server-error"),
-            ("failed", "server-error"),
-            ("locked", "server-error"),
-            ("server-error", "server-error"),
-            ("stalled", "server-error"),
-            ("recovers", "server-error"),
-            ("recovers", "stalled"),
-            ("late", "server-error"),
-            ("certificate", "server-error"),
-        ]
-        for login_mode, first_failure in modes:
-            for refuse_fill in (False, True):
-                with self.subTest(
-                    login_mode=login_mode, first_failure=first_failure,
-                    refuse_fill=refuse_fill,
-                ):
-                    host = FakeHost(board_document("example-board", [("Figure", "timeseries")]))
-                    browser_page = FakePage(
-                        host, [("Figure", "drawn", "Fictitious points")],
-                        login_mode=login_mode, login_first_failure=first_failure,
-                        refuse_fill=refuse_fill,
-                    )
-                    code, stdout, stderr = self.invoke(host, browser_page)
-                    passed = not refuse_fill and login_mode in {"success", "recovers", "late"}
-                    self.assertEqual(code, 0 if passed else 1)
-                    self.assertEqual(stderr, "")
-                    self.assertIn("signin: ok" if passed else "signin: refuse", stdout)
-                    if not passed:
-                        self.assertNotIn("panel:", stdout)
-                    self.assertTrue(browser_page.closed)
-                    for value in (
-                        stdout, stderr, host.files[str(OUTPUT / "requests.log")],
-                        *(" ".join(cmd) for cmd in host.commands),
-                    ):
-                        self.assertNotIn(PASSWORD, value)
+    def test_images_print_an_errored_panels_state_without_its_message(self) -> None:
+        uid = sorted(inventory.LISTED_BOARDS)[0]
+        host = FakeHost(board_document(uid, [("Faulty figure", "timeseries")]))
+        browser_page = FakePage(host, [("Faulty figure", "error", page.NO_DATA_TEXT)])
+        code, stdout, _ = self.invoke(host, browser_page, argv=("--images",))
+        self.assertEqual(code, 1)
+        row = next(line for line in stdout.splitlines() if line.startswith("panel:"))
+        self.assertTrue(row.startswith(f"panel: refuse — {uid}: Faulty figure: errored Fix: "), row)
+        self.assertNotIn("Fictitious query refused", stdout)
+
+    def test_password_is_absent_from_driver_rows_logs_and_argv(self) -> None:
+        host = FakeHost(board_document("example-board", [("Figure", "timeseries")]))
+        browser_page = FakePage(host, [("Figure", "drawn", "Fictitious points")])
+        code, stdout, stderr = self.invoke(host, browser_page)
+        self.assertEqual(code, 0)
+        self.assertLess(browser_page.events.index("cookie"), browser_page.events.index("goto"))
+        for value in (stdout, stderr, host.files[str(OUTPUT / "requests.log")],
+                      repr(host.commands), repr(browser_page.cookies), browser_page.record):
+            self.assertNotIn(PASSWORD, value)
 
     def test_data_error_no_data_is_empty(self) -> None:
         code, stdout, _, _, _ = self.run_board(
@@ -859,7 +919,7 @@ class BoardRows(unittest.TestCase):
         self.assertEqual(stderr, "")
         self.assertIn("panel: ok — example-board: Host load: drawn", stdout)
         self.assertEqual(browser_page.events.count("row click"), 0)
-        self.assertEqual(browser_page.click_selectors, [page.LOGIN_SELECTOR])
+        self.assertEqual(browser_page.click_selectors, [])
 
     def test_row_that_never_opens_reports_its_panels_missing(self) -> None:
         """A failed row opening names the row on each missing panel."""
@@ -920,205 +980,134 @@ class BoardRows(unittest.TestCase):
                     browser_page.events.index("hover"),
                 )
 
-    def test_sign_in_attempts_form_once_after_failure(self) -> None:
+    def test_unidentified_session_refuses_before_cookie_or_navigation(self) -> None:
         host = FakeHost(board_document("example-board", [("Figure", "timeseries")]))
-        browser_page = FakePage(host, [], login_mode="failed")
+        browser_page = FakePage(host, [])
+        code, stdout, _ = self.invoke(host, browser_page, refusal=grafana.GrafanaError("ambiguous session"))
+        self.assertEqual(code, 1)
+        self.assertIn("signin: refuse", stdout)
+        self.assertFalse(browser_page.events)
+        self.assertTrue(browser_page.closed)
+        self.assertNotIn(str(SESSION_RECORD), host.files)
+
+    def test_login_redirect_fails_signin_and_revokes_session(self) -> None:
+        host = FakeHost(board_document("example-board", [("Figure", "timeseries")]))
+        browser_page = FakePage(host, [], redirect=True)
         code, stdout, _ = self.invoke(host, browser_page)
         self.assertEqual(code, 1)
         self.assertIn("signin: refuse", stdout)
-        self.assertEqual(browser_page.fill_selectors.count(page.USERNAME_SELECTOR), 1)
-        self.assertEqual(browser_page.fill_selectors.count(page.PASSWORD_SELECTOR), 1)
-        self.assertEqual(browser_page.click_selectors, [page.LOGIN_SELECTOR])
-        self.assertEqual(browser_page.sleeps, [])
-        self.assertEqual(
-            browser_page.text(page.LOGIN_ERROR_SELECTOR),
-            f"Login failed\n{page.LOGIN_INVALID_TEXT}",
-        )
-
-    def test_failed_sign_in_alert_has_a_fix(self) -> None:
-        rows = []
-        try:
-            for installed in (False, True):
-                with self.subTest(installed=installed):
-                    report.set_installed_form(installed)
-                    host = FakeHost(board_document("example-board", [("Figure", "timeseries")]))
-                    browser_page = FakePage(host, [], login_mode="failed")
-                    code, stdout, stderr = self.invoke(host, browser_page)
-                    self.assertEqual(code, 1)
-                    self.assertEqual(stderr, "")
-                    row = next(line for line in stdout.splitlines() if line.startswith("signin: refuse"))
-                    self.assertIn("Grafana refused the break-glass sign-in Fix: ", row)
-                    self.assertIn(
-                        f"Rewrite {secret_path('grafana_admin_password')} in place from the office "
-                        "password manager if the file is wrong.",
-                        row,
-                    )
-                    self.assertIn("If Grafana's stored password is what differs, or is one nobody knows:", row)
-                    self.assertIn(report.command("secrets rotate grafana_admin_password"), row)
-                    self.assertIn(grafana.administrator_rotation_route(), row)
-                    self.assertIn("After repeated failures wait five minutes for Grafana's login lockout, then retry.", row)
-                    self.assertNotIn("/api/", row)
-                    self.assertEqual(browser_page.click_selectors, [page.LOGIN_SELECTOR])
-                    self.assertEqual(browser_page.sleeps, [])
-                    self.assertEqual(
-                        browser_page.text(page.LOGIN_ERROR_SELECTOR),
-                        f"Login failed\n{page.LOGIN_INVALID_TEXT}",
-                    )
-                    if installed:
-                        self.assertNotIn("python3 -m gideon", row)
-                    for value in (
-                        stdout, stderr, host.files[str(OUTPUT / "requests.log")],
-                        *(" ".join(command) for command in host.commands),
-                    ):
-                        self.assertNotIn(PASSWORD, value)
-                    rows.append(row)
-        finally:
-            report.set_installed_form(False)
-        self.assertNotEqual(rows[0], rows[1])
-
-    def test_locked_sign_in_waits_without_a_secret_fix(self) -> None:
-        try:
-            for installed in (False, True):
-                with self.subTest(installed=installed):
-                    report.set_installed_form(installed)
-                    host = FakeHost(board_document("example-board", [("Figure", "timeseries")]))
-                    browser_page = FakePage(host, [], login_mode="locked")
-                    code, stdout, stderr = self.invoke(host, browser_page)
-                    self.assertEqual(code, 1)
-                    self.assertEqual(stderr, "")
-                    row = next(line for line in stdout.splitlines() if line.startswith("signin: refuse"))
-                    self.assertEqual(
-                        row,
-                        "signin: refuse — Grafana locked the break-glass sign-in Fix: "
-                        "Wait five minutes for Grafana's login lockout, then rerun the board check.",
-                    )
-                    for forbidden in (
-                        str(secret_path("grafana_admin_password")),
-                        grafana.administrator_rotation_route(), "secrets rotate", "/api/",
-                    ):
-                        self.assertNotIn(forbidden, row)
-                    self.assertEqual(
-                        browser_page.text(page.LOGIN_ERROR_SELECTOR),
-                        f"Login failed\n{page.LOGIN_BLOCKED_TEXT}",
-                    )
-                    self.assertEqual(browser_page.fill_selectors, [page.USERNAME_SELECTOR, page.PASSWORD_SELECTOR])
-                    self.assertEqual(browser_page.click_selectors, [page.LOGIN_SELECTOR])
-                    self.assertEqual(browser_page.goto_paths, [page.LOGIN_PATH])
-                    self.assertEqual(browser_page.sleeps, [])
-        finally:
-            report.set_installed_form(False)
-
-    def test_sign_in_that_does_not_finish_has_a_fix(self) -> None:
-        try:
-            for installed in (False, True):
-                for login_mode in ("server-error", "stalled"):
-                    with self.subTest(installed=installed, login_mode=login_mode):
-                        report.set_installed_form(installed)
-                        host = FakeHost(board_document("example-board", [("Figure", "timeseries")]))
-                        browser_page = FakePage(host, [], login_mode=login_mode)
-                        code, stdout, stderr = self.invoke(host, browser_page)
-                        self.assertEqual(code, 1)
-                        self.assertEqual(stderr, "")
-                        row = next(line for line in stdout.splitlines() if line.startswith("signin: refuse"))
-                        message, fix = row.split(" Fix: ", 1)
-                        if login_mode == "server-error":
-                            text = LOGIN_SERVER_ERROR_TEXT.replace("\n", " ")
-                            self.assertGreater(len(text), page.MESSAGE_LENGTH)
-                            self.assertEqual(
-                                message,
-                                "signin: refuse — Grafana did not accept the break-glass sign-in twice: "
-                                + text[:page.MESSAGE_LENGTH],
-                            )
-                            self.assertNotIn("Fictitious trailing detail", row)
-                        else:
-                            self.assertEqual(message, "signin: refuse — Grafana sign-in did not finish twice")
-                        self.assertIn("Grafana may still be starting", fix)
-                        self.assertIn("wait about a minute after its container's start", fix)
-                        self.assertIn("rerun the board check", fix)
-                        self.assertIn("Grafana's container log", fix)
-                        self.assertIn("POST /login", fix)
-                        for forbidden in (
-                            str(secret_path("grafana_admin_password")),
-                            grafana.administrator_rotation_route(), "secrets rotate", "/api/",
-                        ):
-                            self.assertNotIn(forbidden, row)
-                        self.assertEqual(browser_page.sleeps, [page.SIGNIN_RETRY_WAIT_SECONDS])
-                        self.assertEqual(browser_page.goto_paths, [page.LOGIN_PATH] * 2)
-                        self.assertEqual(browser_page.click_selectors, [page.LOGIN_SELECTOR] * 2)
-                        self.assertEqual(
-                            browser_page.fill_selectors,
-                            [page.USERNAME_SELECTOR, page.PASSWORD_SELECTOR] * 2,
-                        )
-                        self.assertNotIn("panel:", stdout)
-        finally:
-            report.set_installed_form(False)
-
-    def test_sign_in_recovers_after_one_retry(self) -> None:
-        for first_failure in ("server-error", "stalled"):
-            with self.subTest(first_failure=first_failure):
-                host = FakeHost(board_document("example-board", [("Figure", "timeseries")]))
-                browser_page = FakePage(
-                    host, [("Figure", "drawn", "Fictitious points")],
-                    login_mode="recovers", login_first_failure=first_failure,
-                )
-                code, stdout, stderr = self.invoke(host, browser_page)
-                self.assertEqual(code, 0)
-                self.assertEqual(stderr, "")
-                self.assertIn(
-                    f"signin: ok — signed in as {GRAFANA_ADMIN_USER} after one retry",
-                    stdout.splitlines(),
-                )
-                self.assertIn("panel: ok — example-board: Figure: drawn", stdout.splitlines())
-                self.assertIn("board: ok", stdout)
-                self.assertIn("summary: ok", stdout)
-                self.assertIn(str(OUTPUT / "example-board.png"), host.files)
-                self.assertEqual(browser_page.goto_paths[:2], [page.LOGIN_PATH] * 2)
-                self.assertEqual(browser_page.goto_paths.count(page.LOGIN_PATH), 2)
-                self.assertEqual(browser_page.click_selectors, [page.LOGIN_SELECTOR] * 2)
-                self.assertEqual(
-                    browser_page.fill_selectors,
-                    [page.USERNAME_SELECTOR, page.PASSWORD_SELECTOR] * 2,
-                )
-                self.assertEqual(
-                    browser_page.sleeps,
-                    [page.SIGNIN_RETRY_WAIT_SECONDS, page.SETTLE_INTERVAL_SECONDS],
-                )
-
-    def test_late_sign_in_passes_without_a_second_submit(self) -> None:
-        host = FakeHost(board_document("example-board", [("Figure", "timeseries")]))
-        browser_page = FakePage(
-            host, [("Figure", "drawn", "Fictitious points")], login_mode="late",
-        )
-        code, stdout, stderr = self.invoke(host, browser_page)
-        self.assertEqual(code, 0)
-        self.assertEqual(stderr, "")
-        self.assertIn(
-            f"signin: ok — signed in as {GRAFANA_ADMIN_USER} after one retry",
-            stdout.splitlines(),
-        )
-        self.assertIn("panel: ok — example-board: Figure: drawn", stdout.splitlines())
-        self.assertIn("board: ok", stdout)
-        self.assertIn("summary: ok", stdout)
-        self.assertIn(str(OUTPUT / "example-board.png"), host.files)
-        self.assertEqual(browser_page.goto_paths[:2], [page.LOGIN_PATH] * 2)
-        self.assertEqual(browser_page.goto_paths.count(page.LOGIN_PATH), 2)
-        self.assertEqual(browser_page.click_selectors, [page.LOGIN_SELECTOR])
-        self.assertEqual(browser_page.fill_selectors, [page.USERNAME_SELECTOR, page.PASSWORD_SELECTOR])
-        self.assertEqual(
-            browser_page.sleeps,
-            [page.SIGNIN_RETRY_WAIT_SECONDS, page.SETTLE_INTERVAL_SECONDS],
-        )
+        self.assertNotIn("signin: ok", stdout)
+        self.assertNotIn("screenshot", browser_page.events)
+        self.assertNotIn(str(SESSION_RECORD), host.files)
+        self.assertTrue(browser_page.closed)
 
     def test_certificate_page_error_has_trust_ca_fix(self) -> None:
         host = FakeHost(board_document("example-board", [("Figure", "timeseries")]))
-        browser_page = FakePage(host, [], login_mode="certificate")
+        browser_page = FakePage(host, [], certificate=True)
         code, stdout, stderr = self.invoke(host, browser_page)
         self.assertEqual(code, 1)
         self.assertEqual(stderr, "")
         self.assertIn("signin: refuse — the browser does not trust", stdout)
         self.assertIn("Fix: Run with --trust-ca", stdout)
         self.assertNotIn(PASSWORD, stdout)
-        self.assertEqual(browser_page.fill_selectors, [])
+        self.assertEqual(browser_page.cookies, ["example-cookie"])
+
+    def test_images_refuse_out_and_unlisted_uids_before_launch(self) -> None:
+        for words in (("--out", str(OUTPUT)), ("stored-only",), ("../board",),
+                      *((uid,) for uid in inventory.WITHHELD_BOARDS)):
+            with self.subTest(words=words):
+                host = FakeHost(board_document(words[0], [("Figure", "timeseries")]))
+                browser_page = FakePage(host, [])
+                with patch.object(cli, "sudo_ids") as owner:
+                    code, stdout, stderr = self.invoke(host, browser_page, argv=("--images", *words))
+                    owner.assert_not_called()
+                self.assertNotEqual(code, 0)
+                if "--out" in words:
+                    self.assertIn("--out", stderr)
+                else:
+                    self.assertIn("preconditions: refuse", stdout)
+                    self.assertTrue(stdout.endswith(" done 0 1\n"))
+                self.assertFalse(browser_page.events)
+                self.assertFalse(browser_page.closed)
+
+    def test_images_never_fetch_a_missing_listed_board(self) -> None:
+        uid = next(iter(inventory.LISTED_BOARDS))
+        host = FakeHost(board_document("stored-only", [("Figure", "timeseries")]))
+        browser_page = FakePage(host, [])
+        factory = Mock()
+        code, stdout, _ = self.invoke(host, browser_page, argv=("--images", uid), client_factory=factory)
+        self.assertEqual(code, 1)
+        self.assertIn(f"board: refuse — {uid}", stdout)
+        self.assertTrue(stdout.endswith(" done 0 1\n"))
+        factory.assert_not_called()
+        self.assertFalse(browser_page.goto_paths)
+
+    def test_images_open_only_rendered_listed_boards_and_frame_after_counts(self) -> None:
+        first, second = sorted(inventory.LISTED_BOARDS)[:2]
+        panels = [("Figure", "timeseries")]
+        host = FakeHost(board_document(first, panels))
+        other = next(path for path in DASHBOARD_PATHS if path != BOARD_PATH)
+        host.files[str(other)] = board_document(next(iter(inventory.WITHHELD_BOARDS)), panels)
+        third = next(path for path in DASHBOARD_PATHS if path not in (BOARD_PATH, other))
+        host.files[str(third)] = board_document(second, panels)
+        paths: list[Path] = []
+        for words in ((), (second,), (second, "--width", "900", first)):
+            with self.subTest(words=words):
+                browser_page = FakePage(host, [("Figure", "drawn", "example points")])
+                paths.clear()
+
+                def capture(path: Path, *, full_page: bool) -> None:
+                    paths.append(path)
+                    self.assertEqual(stat.S_IMODE(path.parent.stat().st_mode), 0o700)
+                    self.assertEqual(path.parent.stat().st_uid, os.geteuid())
+                    path.write_bytes(b"\x89PNG\r\n\x1a\nexample")
+
+                with (
+                    patch.object(browser_page, "screenshot", side_effect=capture),
+                    patch("tools.boards.cli.restore_ownership") as hand_back,
+                    patch.dict(os.environ, {"SUDO_UID": "12345"}),
+                ):
+                    code, stdout, stderr = self.invoke(host, browser_page, argv=("--images", *words))
+                self.assertEqual((code, stderr), (0, ""))
+                hand_back.assert_not_called()
+                expected = [uid for uid in words if uid in inventory.LISTED_BOARDS] or [first, second]
+                self.assertCountEqual([path.stem for path in paths], expected)
+                self.assertEqual(len(browser_page.goto_paths), len(expected))
+                self.assertFalse(paths[0].parent.exists())
+                self.assertFalse(host.chowns)
+                self.assertNotIn("requests.log", stdout)
+                self.assertNotIn("record:", stdout)
+                self.assertNotIn(str(paths[0].parent), stdout)
+                self.assertNotIn("requests.log", repr(host.files))
+                row = next(line for line in stdout.splitlines() if line.startswith("requests:"))
+                self.assertEqual(row, "requests: ok — 1 kept; 1 refused")
+                self.assertNotIn("refused.invalid", stdout)
+                self.assertIn(f"{row}\nGIDEON-IMAGE begin ", stdout)
+                self.assertTrue(stdout.endswith(f" done {len(expected)} 0\n"))
+
+    def test_images_count_an_unreadable_dashboard_file_as_a_failing_board(self) -> None:
+        uid = sorted(inventory.LISTED_BOARDS)[0]
+        host = FakeHost(board_document(uid, [("Figure", "timeseries")]))
+        broken = next(path for path in DASHBOARD_PATHS if path != BOARD_PATH)
+        host.files[str(broken)] = "{not json"
+        browser_page = FakePage(host, [("Figure", "drawn", "example points")])
+        code, stdout, _ = self.invoke(host, browser_page, argv=("--images",))
+        self.assertEqual(code, 1)
+        self.assertIn(f"board: refuse — {broken.name}: ", stdout)
+        self.assertIn(f"panel: ok — {uid}: Figure: drawn", stdout)
+        summary = next(line for line in stdout.splitlines() if line.startswith("summary:"))
+        self.assertTrue(summary.startswith("summary: refuse — 1/2 boards opened"), summary)
+
+    def test_images_remove_private_output_when_framing_fails(self) -> None:
+        uid = next(iter(inventory.LISTED_BOARDS))
+        host = FakeHost(board_document(uid, [("Figure", "timeseries")]))
+        browser_page = FakePage(host, [("Figure", "drawn", "example points")])
+        with patch.object(imageframes, "write_images", wraps=imageframes.write_images) as writer:
+            code, stdout, _ = self.invoke(host, browser_page, argv=("--images",))
+        self.assertEqual(code, 1)
+        self.assertIn("images: refuse", stdout)
+        self.assertTrue(stdout.endswith(" done 0 1\n"))
+        self.assertFalse(writer.call_args_list[0].args[0][0].parent.exists())
 
     def test_no_out_refuses_on_stderr_with_fix(self) -> None:
         host = FakeHost(board_document("example-board", [("Figure", "timeseries")]))
@@ -1220,7 +1209,7 @@ class BoardRows(unittest.TestCase):
         self.assertIn(
             "preconditions: refuse — Playwright Chromium headless shell", stdout
         )
-        self.assertIn("Fix: ", stdout)
+        self.assertIn("host provision --only browser-env", stdout)
 
     def test_unreadable_secret_precondition_refuses_with_fix(self) -> None:
         host = FakeHost(board_document("example-board", [("Figure", "timeseries")]))

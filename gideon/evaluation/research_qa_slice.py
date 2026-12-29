@@ -1,4 +1,4 @@
-"""The ``research-qa@25`` definition over a Research turn.
+"""The ``research-qa@26`` definition over a Research turn.
 
 The report head names the sampling set and instruction version after any
 thinking budget. Each setting the run cannot name reads ``shipped``.
@@ -61,6 +61,9 @@ the generation's state for the cited cluster. One batched record read serves
 both comparisons. The record comparison gates on production alone. The rules
 for reach, risk forms, and unquoted "good law", including the negated forms,
 live in ``report_readings.py``.
+The report also counts by eval id the cases whose final set holds a hit of
+the source in ``expected.relation.citing``, excluding and naming cases with
+problems. This line gates nothing.
 
 Existence reads the route from retrieval provenance. It checks complete
 answers routed ``existence`` for the scope sentence in the terminal answer's
@@ -161,13 +164,14 @@ from gideon.turn.events import EndWord
 from gideon.turn.notice import (
     FOOTER_PATTERN,
     REACH_PATTERN,
+    RETIRED_FOOTER_PATTERN,
     STATUTES_PATTERN,
     THIN_SUPPORT_PATTERN,
 )
 from gideon.turn.plan import PLAN_INTENTS
 from gideon.turn.research import THINKING_BUDGET
 
-DEFINITION_ID: Final[str] = "research-qa@25"
+DEFINITION_ID: Final[str] = "research-qa@26"
 RUN_KEY: Final[str] = "research-qa"
 # exempt: an identifier of the definition.
 FIRST_STRIPPED_DEFINITION_NUMBER: Final[int] = 21
@@ -192,7 +196,7 @@ _UNGRADED_REASONS: Final[tuple[str, ...]] = (*UNGRADED_ENDS, "problem", "no-refe
 
 _CLOSING_PARAGRAPH = re.compile(
     r"(?:\A|(?:\r?\n){2})"
-    rf"(?:{THIN_SUPPORT_PATTERN}|{REACH_PATTERN}|{STATUTES_PATTERN}|{FOOTER_PATTERN})"
+    rf"(?:{THIN_SUPPORT_PATTERN}|{REACH_PATTERN}|{STATUTES_PATTERN}|{FOOTER_PATTERN}|{RETIRED_FOOTER_PATTERN})"
     r"(?=(?:\r?\n){2}|\Z)"
 )
 
@@ -286,6 +290,7 @@ class _Measurement:
     held_keys: frozenset[report_readings.DecisionKey]
     must_cite_keys: frozenset[report_readings.DecisionKey]
     displayed_chunks: Mapping[str, report_readings.DisplayedChunk]
+    citing_seated: bool
     listed: bool
     cluster_states: Mapping[int, str]
     sample: bool
@@ -561,7 +566,11 @@ def _treatment(
         abstained=turn.end == "abstained",
         record_gates=not measurement.sample,
     )
-    return reading.passed, {_TREATMENT: {**cast(Mapping[str, JSONValue], reading.metrics), "codes": list(reading.codes)}}
+    return reading.passed, {_TREATMENT: {
+        **cast(Mapping[str, JSONValue], reading.metrics),
+        "codes": list(reading.codes),
+        "citing_seated": measurement.citing_seated,
+    }}
 
 
 def _treatment_slice_rule(results: tuple[CaseResult, ...], kind: _RunKind) -> tuple[bool, int]:
@@ -595,6 +604,7 @@ def _treatment_lines(
             codes=tuple(codes),
             good_law_count=count,
             good_law_negated_count=negated_count,
+            citing_seated=cast(bool | None, facts.get("citing_seated")),
             through_another_cluster=facts.get("through_another_cluster") is True,
             flagged_shown=cast(int, facts.get("flagged_shown", 0)),
             flagged_passed=cast(int, facts.get("flagged_passed", 0)),
@@ -982,6 +992,12 @@ def _measure(
         by_chunk_id = dict(zip(reply.chunk_ids, ranking, strict=True))
         evidence = tuple(by_chunk_id[chunk_id] for chunk_id in turns[case_id].evidence)
         final_set = tuple(by_chunk_id[chunk_id] for chunk_id in reply.final_set_chunk_ids)
+        citing_seated = False
+        if reading is _TREATMENT_READING:
+            expected = cast(Mapping[str, object], eval_set.cases_by_id[case_id]["expected"])
+            relation = cast(Mapping[str, object], expected["relation"])
+            citing_source = cast(str, relation["citing"])
+            citing_seated = any(coordinate[0] == citing_source for coordinate in final_set)
         first_final_source = first_final_sources.get(case_id)
         held_sources = held_sources_by_case[case_id]
         must_cite_sources = expected_cites_by_case.get(case_id, [])
@@ -1022,6 +1038,7 @@ def _measure(
                 for chunk_id in displayed_by_case.get(case_id, ())
                 if (chunk := displayed.get(chunk_id)) is not None
             },
+            citing_seated=citing_seated,
             listed=cited_clusters.get(case_id) in listed_clusters,
             cluster_states=cluster_states,
             sample=sample,

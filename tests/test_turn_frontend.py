@@ -1,4 +1,4 @@
-"""The frontend's session and knowledge reads for turn admission: only a 200 naming the id permits."""
+"""The frontend's session, knowledge and file reads check the reply shape before granting access."""
 
 import json
 import logging
@@ -17,6 +17,7 @@ from gideon.turn.frontend import (
     TRANSPORT_LOGGERS,
     ReplyWord,
     frontend_client,
+    read_file,
     read_knowledge,
     read_session,
     session_token_shaped,
@@ -28,6 +29,7 @@ USER_ID = "fixture-user_1"
 SESSION_ROUTE = "/api/v1/auths/"
 KNOWLEDGE_ROUTE = "/api/v1/knowledge/"
 KB_ID = "fixture-kb"
+FILE_ID = "feedface-0000-4000-8000-000000000001"
 
 
 class ReplyStream(httpx.AsyncByteStream):
@@ -284,6 +286,42 @@ class Knowledge(_FrontendRead):
         for record in logs.records:
             self.assertNotIn(TOKEN, record.getMessage())
             self.assertNotIn(TOKEN, repr(vars(record)))
+
+
+class FileRead(_FrontendRead):
+    async def test_only_a_string_status_confirms_and_only_three_words_leave_the_adapter(self) -> None:
+        for code, body, expected in (
+            (200, {"status": "pending"}, (True, 200, "pending")),
+            (200, {"status": "failed"}, (True, 200, "failed")),
+            (200, {"status": "completed"}, (True, 200, "settled")),
+            (200, {"status": "fixture-extra"}, (True, 200, "settled")),
+            (200, {"status": True}, (False, "invalid", None)),
+            (200, {}, (False, "invalid", None)),
+            (200, ["pending"], (False, "invalid", None)),
+            (404, {"status": "pending"}, (False, 404, None)),
+            (503, {}, (False, 503, None)),
+        ):
+            response = httpx.Response(code, json=body)
+            async with frontend_client(transport=httpx.MockTransport(lambda _, reply=response: reply)) as client:
+                self.assertEqual(await read_file(client, TOKEN, FILE_ID), expected)
+
+    async def test_only_a_session_and_uuid_reach_the_status_route_without_credentials_in_logs(self) -> None:
+        requests: list[httpx.Request] = []
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            raise httpx.ConnectError(TOKEN)
+
+        async with frontend_client(transport=httpx.MockTransport(respond)) as client:
+            for token, file_id in (("sk-fixture", FILE_ID), (TOKEN, "search"), (TOKEN, FILE_ID.upper())):
+                self.assertEqual(await read_file(client, token, file_id), (False, "invalid", None))
+            self.assertFalse(requests)
+            with self.assertNoLogs("httpx", level=logging.DEBUG):
+                self.assertEqual(await read_file(client, TOKEN, FILE_ID), (False, "none", None))
+        request, = requests
+        self.assertEqual((request.method, request.url.raw_path), ("GET", f"/api/v1/files/{FILE_ID}/process/status".encode()))
+        self.assertEqual(request.headers.get_list("Authorization"), [f"Bearer {TOKEN}"])
+        self.assertNotIn("cookie", request.headers)
 
 
 class FrontendContract(unittest.TestCase):

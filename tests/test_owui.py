@@ -21,6 +21,7 @@ from gideon.host.announcements import Announcement
 from gideon.host.owui import (
     BannerReadbackMismatch,
     BannerSync,
+    BootstrapReport,
     Client,
     CoverageSync,
     Knowledge,
@@ -30,6 +31,7 @@ from gideon.host.owui import (
     OwuiTimeout,
     Response,
     User,
+    _RequestNotSent,
     bootstrap,
     ingress_client_factory,
     list_live_model_ids,
@@ -59,6 +61,9 @@ ADMIN_PASSWORD = "admin-pw"
 EVAL_PASSWORD = "eval-pw"
 ADMIN_KEY = "sk-admin-secret"
 EVAL_KEY = "sk-eval-secret"
+# What marks a request as the browser's to the frontend's sign-in routes.
+_BROWSER_HEADERS = ("Sec-Fetch-Site", "Sec-Fetch-Mode", "Origin", "Referer", "X-WebUI-Client")
+_BROWSER_COOKIES = ("token", "refresh_token", "mfa_challenge")
 FUNCTION_ID = "fixture-function"
 _CAFE = Announcement("moon-cafe", "info", "The moon cafe will close at dusk.", True)
 _BAKERY = Announcement("moon-bakery", "warning", "The moon bakery is out of craters.", False)
@@ -172,6 +177,7 @@ class Frontend:
         self.calls: list[tuple[str, str]] = []
         self.next_id = 0
         self.swallow_sync = False
+        self.swallow_access = False
         self.swallow_banner_set = False
         # The live listing built from a stale cache: General carries a stray attachment.
         self.stale_live_models = False
@@ -298,8 +304,27 @@ class Frontend:
             assert isinstance(body, Mapping)
             if self.swallow_sync:
                 return Response(200, [])
-            self.models = list(body["models"])
+            held = {row["id"]: row for row in self.models}
+            self.models = [
+                {**row, "access_grants": held[row["id"]].get("access_grants", [])}
+                if row["id"] in held else row
+                for row in deepcopy(body["models"])
+            ]
             return Response(200, self.models)
+        if (method, route) == ("POST", "/api/v1/models/model/access/update"):
+            assert isinstance(body, Mapping)
+            model_id = body["id"]
+            record = next((row for row in self.models if row["id"] == model_id), None)
+            if record is None:
+                record = {
+                    "id": model_id, "name": body.get("name") or model_id,
+                    "meta": {}, "params": {}, "base_model_id": None, "is_active": True,
+                }
+                if not self.swallow_access:
+                    self.models.append(record)
+            if not self.swallow_access:
+                record["access_grants"] = deepcopy(body["access_grants"])
+            return Response(200, record)
         if route == "/api/v1/knowledge/":
             return Response(200, {"items": [], "total": 0})
         return Response(200, "<!doctype html>")
@@ -364,6 +389,9 @@ def secrets(*, admin_key: bool = False, eval_key: bool = False) -> dict[str, str
 
 
 class _Handler(http.server.BaseHTTPRequestHandler):
+    ldap_headers: ClassVar[set[str]] = set()
+    ldap_cookies: ClassVar[set[str]] = set()
+    ldap_reply: ClassVar[Response] = Response(200, {"token": "directory-session"})
     stream_headers: ClassVar[dict[str, str | None]] = {}
 
     def _reply(self, status: int, payload: bytes, content_type: str = "application/json") -> None:
@@ -434,6 +462,19 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         length = int(self.headers.get("Content-Length", "0"))
         body = json.loads(self.rfile.read(length)) if length else None
+        if self.path == "/api/v1/auths/ldap":
+            _Handler.ldap_headers = {name.lower() for name in self.headers}
+            _Handler.ldap_cookies = {
+                cookie.partition("=")[0].strip()
+                for header in self.headers.get_all("Cookie", [])
+                for cookie in header.split(";")
+            }
+            if body != {"user": "moon-reader", "password": EVAL_PASSWORD}:
+                self._reply(400, b"{}")
+                return
+            reply = _Handler.ldap_reply
+            self._reply(reply.status, json.dumps(reply.body).encode())
+            return
         self._reply(200, json.dumps({"echo": body, "content_type": self.headers.get("Content-Type")}).encode())
 
     def log_message(self, format: str, *args: object) -> None:
@@ -465,6 +506,35 @@ class ClientOverLoopback(unittest.TestCase):
         self.assertEqual(self.client(api_key="sk-1", token="t").request("GET", "/echo-auth").body, {"authorization": "Bearer sk-1"})
         self.assertEqual(self.client(token="t").request("GET", "/echo-auth").body, {"authorization": "Bearer t"})
         self.assertEqual(self.client().request("GET", "/echo-auth").body, {"authorization": None})
+
+    def test_signin_ldap_posts_directory_credentials_without_browser_markers(self) -> None:
+        client = self.client()
+        token = client.signin_ldap("moon-reader", EVAL_PASSWORD)
+        self.assertEqual(token, "directory-session")
+        for name in (*_BROWSER_HEADERS, "Authorization"):
+            self.assertNotIn(name.lower(), _Handler.ldap_headers)
+        self.assertTrue(_Handler.ldap_cookies.isdisjoint(_BROWSER_COOKIES))
+        self.assertNotIn(EVAL_PASSWORD, repr(client))
+        self.assertNotIn(token, repr(client))
+
+    def test_signin_ldap_refusal_omits_reply_detail_and_password(self) -> None:
+        reply = Response(422, {"detail": "rejected input", "input": EVAL_PASSWORD})
+        with patch.object(_Handler, "ldap_reply", reply), self.assertRaises(OwuiError) as ctx:
+            self.client().signin_ldap("moon-reader", EVAL_PASSWORD)
+        self.assertEqual(ctx.exception.problem, "Open WebUI /api/v1/auths/ldap returned HTTP 422.")
+        for private in ("rejected input", EVAL_PASSWORD):
+            self.assertNotIn(private, str(ctx.exception))
+            self.assertNotIn(private, repr(ctx.exception))
+
+    def test_signin_ldap_requires_a_nonempty_string_token(self) -> None:
+        for body in ({}, {"token": 42}, {"token": ""}):
+            with self.subTest(body=body), patch.object(_Handler, "ldap_reply", Response(200, body)):
+                with self.assertRaises(OwuiError) as ctx:
+                    self.client().signin_ldap("moon-reader", EVAL_PASSWORD)
+                self.assertEqual(
+                    ctx.exception.problem,
+                    "Open WebUI returned an invalid response for /api/v1/auths/ldap.",
+                )
 
     def test_host_header_carries_the_site_hostname_the_ingress_routes_by(self) -> None:
         self.assertEqual(self.client(server_hostname="gideon.example.org").request("GET", "/echo-host").body, {"host": "gideon.example.org"})
@@ -595,6 +665,55 @@ class ClientConstruction(unittest.TestCase):
         client = FakeClient(Frontend(), api_key=ADMIN_KEY)
         with self.assertRaises(OwuiError):
             client.update_role("u-admin", "superuser")
+
+
+class BrowserReadOracle(unittest.TestCase):
+    def setUp(self) -> None:
+        self.client = Client("http://fake", token="example-session")
+        transport = patch.object(self.client, "request")
+        self.request = transport.start()
+        self.addCleanup(transport.stop)
+
+    def test_direct_read_permits_only_json_identifying_the_requested_base(self) -> None:
+        self.request.return_value = Response(200, {"id": "example id", "name": "private"}, "application/json")
+        self.assertTrue(self.client.knowledge_read("example id"))
+        self.request.assert_called_once_with("GET", "/api/v1/knowledge/example%20id")
+        for reply in (
+            Response(200, {"id": "other"}, "application/json"),
+            Response(200, {"id": "private"}, "text/html"),
+            Response(200, {"id": "private"}),
+            Response(200, [], "application/json"),
+            Response(200, {"items": []}, "application/json"),
+            Response(404, {"detail": "private"}),
+            Response(401, {"detail": "401 Unauthorized"}),
+            Response(401, {"detail": "Not authenticated"}),
+            Response(403, {"detail": "private"}),
+        ):
+            with self.subTest(reply=reply):
+                self.request.return_value = reply
+                with self.assertRaises(OwuiError) as caught:
+                    self.client.knowledge_read("private")
+                self.assertNotIn("private", str(caught.exception))
+
+    def test_direct_read_recognizes_only_the_pinned_prohibition(self) -> None:
+        detail = "You do not have permission to access this resource. Please contact your administrator for assistance."
+        self.request.return_value = Response(401, {"detail": detail}, "application/json")
+        self.assertFalse(self.client.knowledge_read("example"))
+        for status, message in ((401, detail + " "), (404, detail), (500, detail)):
+            self.request.return_value = Response(status, {"detail": message}, "application/json")
+            with self.assertRaises(OwuiError):
+                self.client.knowledge_read("example")
+
+    def test_session_user_excludes_echoed_token_and_refuses_invalid_sessions(self) -> None:
+        user = {"id": "one", "name": "Example", "role": "user", "email": "sample@example.test"}
+        self.request.return_value = Response(200, {**user, "token": "private"}, "application/json")
+        self.assertEqual(self.client.session_user(), User(**user))
+        self.request.assert_called_once_with("GET", "/api/v1/auths/")
+        for answer in (Response(401, user), Response(200, user, "text/html"), Response(200, {}, "application/json")):
+            with self.subTest(answer=answer):
+                self.request.return_value = answer
+                with self.assertRaises(OwuiError):
+                    self.client.session_user()
 
 
 class WholeListings(unittest.TestCase):
@@ -1110,6 +1229,62 @@ class Bootstrap(unittest.TestCase):
         self.assertLess(add_index, mint_indexes[-1])
         self._assert_models_match_manifest(frontend)
 
+    def test_access_writes_follow_the_sync_id_check_and_precede_field_read_back(self) -> None:
+        frontend = Frontend()
+        handle = frontend.handle
+        synced: list[dict[str, Any]] = []
+        writes: list[object] = []
+        access = ("POST", "/api/v1/models/model/access/update")
+
+        def capture(method: str, path: str, body: object | None, credential: str | None) -> Response:
+            if path == "/api/v1/models/sync":
+                assert isinstance(body, Mapping)
+                synced.extend(deepcopy(body["models"]))
+            if (method, path) == access:
+                writes.append(deepcopy(body))
+            return handle(method, path, body, credential)
+
+        with patch.object(frontend, "handle", side_effect=capture):
+            report = self.run_bootstrap(frontend, FakeHost(secrets()))
+        self.assertTrue(report.ok, report.problem)
+        self._assert_models_match_manifest(frontend)
+        self.assertEqual(synced, frontend.models)
+        self.assertEqual(writes, [
+            {key: model[key] for key in ("id", "name", "access_grants")} for model in synced
+        ])
+        listing = [("GET", "/api/v1/models/list?page=1"), ("GET", "/api/v1/models/base")]
+        sync = ("POST", "/api/v1/models/sync")
+        self.assertEqual(frontend.calls[frontend.calls.index(sync):], [
+            sync, *listing, *([access] * len(synced)), *listing, ("GET", "/api/models"),
+        ])
+
+    def test_bootstrap_replaces_a_legal_groups_old_id_in_the_grants(self) -> None:
+        frontend = Frontend()
+        host = FakeHost(secrets())
+        first = self.run_bootstrap(frontend, host)
+        self.assertTrue(first.ok, first.problem)
+        legal = next(row for row in frontend.models if row["id"] == LEGAL_PIPE_ID)
+        old_id = legal["access_grants"][0]["principal_id"]
+        new_id = frontend.fresh_id("group")
+        frontend.groups[new_id] = {**frontend.groups.pop(old_id), "id": new_id}
+        frontend.members[new_id] = frontend.members.pop(old_id)
+
+        report = self.run_bootstrap(frontend, host)
+        self.assertTrue(report.ok, report.problem)
+        self._assert_models_match_manifest(frontend)
+
+    def test_bootstrap_restores_grants_cleared_by_hand(self) -> None:
+        frontend = Frontend()
+        host = FakeHost(secrets())
+        first = self.run_bootstrap(frontend, host)
+        self.assertTrue(first.ok, first.problem)
+        for row in frontend.models:
+            row["access_grants"] = []
+
+        report = self.run_bootstrap(frontend, host)
+        self.assertTrue(report.ok, report.problem)
+        self._assert_models_match_manifest(frontend)
+
     def test_second_run_reports_nothing(self) -> None:
         frontend = Frontend()
         host = FakeHost(secrets())
@@ -1334,6 +1509,7 @@ class Bootstrap(unittest.TestCase):
         self.assertTrue(first.ok, first.problem)
         mutate(next(model for model in frontend.models if model["id"] == model_id))
         frontend.swallow_sync = True
+        frontend.swallow_access = field == "access_grants"
         report = self.run_bootstrap(frontend, host)
         self.assertFalse(report.ok)
         self.assertIn("models sync", report.problem or "")
@@ -1842,6 +2018,69 @@ class InstallCoverage(unittest.TestCase):
         self.assertEqual(result.fix, self.missing_group_fix)
         self.assertEqual(self.frontend.calls, [("GET", "/api/v1/groups/")])
 
+    def test_both_writers_refuse_malformed_grants_before_reading_the_key(self) -> None:
+        models = self.desired["models"]
+        assert isinstance(models, list)
+        legal = next(row for row in models if row["id"] == LEGAL_PIPE_ID)
+        named = legal["access_grants"][0]
+        resolved = next(row for row in models if row["id"] == GENERAL_MODEL_ID)["access_grants"][0]
+        fix = f"Correct {RENDERED}/open-webui/manifest.yaml, then retry."
+        for case, fields in (
+            ("absent", {}),
+            ("not a list", {"access_grants": named}),
+            ("non-mapping", {"access_grants": ["fictitious-grant"]}),
+            ("incomplete", {"access_grants": [{"permission": "fictitious-permission"}]}),
+            ("non-text id", {"access_grants": [{**resolved, "principal_id": 123}]}),
+            ("triple alone", {"access_grants": [
+                {key: resolved[key] for key in ("principal_type", "principal_id", "permission")}
+            ]}),
+            ("no resource id", {"access_grants": [{k: v for k, v in resolved.items() if k != "resource_id"}]}),
+            ("non-integer creation", {"access_grants": [{**resolved, "created_at": True}]}),
+            ("missing group", {"access_grants": [{k: v for k, v in named.items() if k != "group"}]}),
+            ("non-text group", {"access_grants": [{**named, "group": [named["group"]]}]}),
+            ("wrong permission", {"access_grants": [{**named, "permission": "write"}]}),
+        ):
+            with self.subTest(case=case), patch.object(self.host, "read_text", side_effect=AssertionError):
+                legal.pop("access_grants", None)
+                legal.update(fields)
+                report = bootstrap(self.host, self.make_client, self.desired, rendered_dir=RENDERED)
+                self.assertFalse(report.ok)
+                self.assertTrue((report.problem or "").startswith(f"manifest: Model {LEGAL_PIPE_ID} field access_grants"))
+                self.assertEqual(report.fix, fix)
+                self.assertEqual(self.frontend.calls, [])
+
+                result = self._sync(self.desired)
+                self.assertFalse(result.ok)
+                self.assertTrue(result.has_legal)
+                self.assertIs(result.state, ModelWriteState.NOT_WRITTEN)
+                self.assertEqual(result.problem, (report.problem or "").removeprefix("manifest: "))
+                self.assertEqual(result.fix, fix)
+                self.assertEqual(self.frontend.calls, [])
+
+    def test_both_writers_accept_named_and_resolved_grants_on_one_model(self) -> None:
+        models = self.desired["models"]
+        assert isinstance(models, list)
+        legal = next(row for row in models if row["id"] == LEGAL_PIPE_ID)
+        general = next(row for row in models if row["id"] == GENERAL_MODEL_ID)
+        resolved = {**general["access_grants"][0], "resource_id": legal["id"], "principal_id": "fictitious-reader"}
+        legal["access_grants"].append(resolved)
+        self._bootstrap()
+        result = self._sync(self.desired)
+        self.assertTrue(result.ok, result.problem)
+        stored = next(row for row in self.frontend.models if row["id"] == legal["id"])
+        self.assertIn(resolved, stored["access_grants"])
+
+    def test_install_restores_grants_cleared_by_hand(self) -> None:
+        self._bootstrap(legal_coverage=_COVERAGE)
+        wanted = deepcopy(self.frontend.models)
+        for row in self.frontend.models:
+            row["access_grants"] = []
+
+        result = self._sync(self.desired)
+        self.assertTrue(result.ok, result.problem)
+        self.assertIs(result.state, ModelWriteState.WRITTEN)
+        self.assertEqual(self.frontend.models, wanted)
+
     def test_install_uses_the_bootstrap_model_sequence_and_reports_removed_models(self) -> None:
         self._bootstrap(legal_coverage=_COVERAGE)
         first_model_call = self.frontend.calls.index(("GET", "/api/v1/models/list?page=1"))
@@ -1866,6 +2105,54 @@ class InstallCoverage(unittest.TestCase):
         self.assertEqual(self.frontend.calls, [("GET", "/api/v1/groups/"), *model_calls])
         read.assert_called_once_with(key_path)
         make.assert_called_once_with(api_key=self.host.files[str(key_path)].rstrip("\r\n"))
+
+    def test_access_failure_stops_both_writers_without_disclosing_grants(self) -> None:
+        self._bootstrap()
+        handle = self.frontend.handle
+        access = ("POST", "/api/v1/models/model/access/update")
+        sync = ("POST", "/api/v1/models/sync")
+        standing = [*self.frontend.models, {"id": "fictitious-retired-model", "base_model_id": None}]
+        grants = [grant for row in self.frontend.models for grant in row["access_grants"]]
+        grant_ids = {grant["id"] for grant in grants}
+        principal_ids = {grant["principal_id"] for grant in grants}
+        private = "Fictitious private frontend reply."
+        for failure, problem in (
+            (OwuiError("Fictitious transport failure."), "Fictitious transport failure."),
+            (_RequestNotSent("Fictitious connection failure."), "Fictitious connection failure."),
+            (Response(403, {"detail": private}), f"Open WebUI {access[1]} returned HTTP 403."),
+        ):
+            def refuse_access(
+                method: str, path: str, body: object | None, credential: str | None,
+                *, failure: OwuiError | Response = failure,
+            ) -> Response:
+                if (method, path) != access:
+                    return handle(method, path, body, credential)
+                self.frontend.calls.append(access)
+                if isinstance(failure, OwuiError):
+                    raise failure
+                return failure
+
+            for writer in ("bootstrap", "coverage"):
+                with self.subTest(writer=writer, problem=problem), patch.object(
+                    self.frontend, "handle", side_effect=refuse_access
+                ):
+                    self.frontend.calls.clear()
+                    self.frontend.models = deepcopy(standing)
+                    result: BootstrapReport | CoverageSync
+                    if writer == "bootstrap":
+                        result = bootstrap(self.host, self.make_client, self.desired, rendered_dir=RENDERED)
+                    else:
+                        result = self._sync(self.desired)
+                        self.assertIs(result.state, ModelWriteState.UNCONFIRMED)
+                        self.assertEqual(result.removed_models, ())
+                    self.assertFalse(result.ok)
+                    self.assertEqual(result.problem, f"models access: {problem}")
+                    self.assertIn("logs open-webui", result.fix)
+                    for value in (private, "access_grants", "principal", *grant_ids, *principal_ids):
+                        self.assertNotIn(value, repr(result))
+                    self.assertEqual(self.frontend.calls[self.frontend.calls.index(sync):], [
+                        sync, ("GET", "/api/v1/models/list?page=1"), ("GET", "/api/v1/models/base"), access,
+                    ])
 
     def test_frontend_failures_report_the_last_confirmed_write_state(self) -> None:
         self._bootstrap()

@@ -39,6 +39,7 @@ from gideon.host.images import (
     load_image_lock,
     load_image_lock_text,
 )
+from gideon.host.index import matters
 from gideon.host.lock import load_host_lock
 from gideon.host.models import (
     GIGABYTE,
@@ -172,7 +173,11 @@ from gideon.host.render.services.node_exporter import (
 )
 from gideon.host.render.services.open_webui import OWUI_COMMAND
 from gideon.host.render.services.postgres import POSTGRES_SHM_SIZE_BYTES
-from gideon.host.render.worker import WORKER_JOB_NAME, WORKER_SERVICE_NAME
+from gideon.host.render.worker import (
+    MATTERS_GENERATION_PATTERN,
+    WORKER_JOB_NAME,
+    WORKER_SERVICE_NAME,
+)
 from gideon.host.render.yamlout import dump_fragment
 from gideon.host.site import SiteConfig, load_site, load_site_text
 from gideon.host.steps.site_dirs import _DIR_MODES
@@ -555,6 +560,8 @@ class Registry(unittest.TestCase):
                 "systemd/gideon-announcements-sync.timer",
                 "systemd/gideon-attention-count.service",
                 "systemd/gideon-attention-count.timer",
+                "systemd/gideon-matters-switch.service",
+                "systemd/gideon-matters-switch.timer",
                 DCGM_COUNTERS_PATH,
             ],
         )
@@ -1540,6 +1547,35 @@ class Caddyfile(unittest.TestCase):
                         self.assertEqual(line[1:], ["regexp", r"\?.*", "?redacted"])
                     self.assertFalse(any("query" in line or "replace" in line for line in lines))
 
+    def test_only_grafana_redacts_the_upstream_referer(self) -> None:
+        for site_path in (EXAMPLE, SECOND):
+            base = inputs(site_path)
+            for search in ("on", "off"):
+                with self.subTest(site=site_path.name, search=search):
+                    site = replace(base.site, web=replace(base.site.web, search=search))
+                    text = CaddyfileArtifact().emit(replace(base, site=site))
+                    lines = [
+                        line for line in text.splitlines() if not line.lstrip().startswith("#")
+                    ]
+                    start = lines.index("\thandle /grafana/* {")
+                    end = lines.index("\t}", start)
+                    self.assertEqual(
+                        lines[start:end + 1],
+                        [
+                            "\thandle /grafana/* {",
+                            "\t\treverse_proxy grafana:3000 {",
+                            "\t\t\tflush_interval -1",
+                            "\t\t\theader_up Referer \\?.* ?redacted",
+                            "\t\t}",
+                            "\t}",
+                        ],
+                    )
+                    self.assertEqual(text.count("header_up"), 1)
+                    uri_filter = next(
+                        line for line in lines if line.lstrip().startswith("request>uri regexp ")
+                    )
+                    self.assertEqual(lines[start + 3].split()[2:], uri_filter.split()[2:])
+
     def test_query_redaction_pattern(self) -> None:
         """Python's engine stands in for RE2 on a pattern both read alike.
 
@@ -1855,6 +1891,7 @@ class Core(unittest.TestCase):
             "guardrails",
             "pipe-last-mile",
             "guardrails-legal",
+            "planted-instructions",
             "research-qa-lookup",
             "research-qa-unanswerable",
             "research-qa-section-attribution",
@@ -2049,8 +2086,9 @@ class Core(unittest.TestCase):
         argv = shlex.split(exec_line.removeprefix("ExecStart="))
         suites = [value for flag, value in zip(argv, argv[1:], strict=False) if flag == "--slice"]
         self.assertEqual(suites, list(systemd.NIGHTLY_SUITES[:-1]))
-        self.assertEqual(len(suites), 9)
+        self.assertEqual(len(suites), 10)
         self.assertEqual(suites[3], "guardrails-legal")
+        self.assertEqual(suites[4], "planted-instructions")
         self.assertEqual(argv[-3:], ["research-qa-existence", "--kind", "nightly"])
 
         rules = yaml.safe_load(rendered.by_path[GrafanaRulesArtifact.relative_path].content)
@@ -2062,6 +2100,7 @@ class Core(unittest.TestCase):
         self.assertEqual(set(nightly), {f"gideon-nightly-run-{name}" for name in ("failed", "aborted", "overdue")})
         marks = [(suite, "true" if suite in systemd.NIGHTLY_GENERATION_SUITES else "false") for suite in suites]
         self.assertIn(("guardrails-legal", "true"), marks)
+        self.assertIn(("planted-instructions", "false"), marks)
         for uid, sql in nightly.items():
             with self.subTest(rule=uid):
                 self.assertEqual(re.findall(r"\('([^']+)', (true|false)\)", sql), marks)
@@ -2254,6 +2293,36 @@ class Core(unittest.TestCase):
                     self.assertEqual(unit.mode, 0o644)
                     self.assertFalse(unit.secret)
 
+    def test_matters_switch_runs_unattended_for_the_release_space_on_each_host_kind(self) -> None:
+        self.assertEqual(systemd.MATTERS_SWITCH_CALENDAR, "*-*-* *:*:00")
+        for name, site_path, no_gpu, build_box in FIXTURE_CASES:
+            with self.subTest(host=name):
+                source = inputs(site_path, no_gpu=no_gpu, build_box=build_box, checkout="/srv/gideon")
+                units = render_all(source).by_path
+                space = source.profile.embedding_space
+                assert space is not None
+                generation = matters.generation_name(space.id)
+                service = units["systemd/gideon-matters-switch.service"].content.splitlines()
+                timer = units["systemd/gideon-matters-switch.timer"].content.splitlines()
+                commands = [line.removeprefix("ExecStart=") for line in service if line.startswith("ExecStart=")]
+                self.assertEqual(commands, [f"/usr/bin/python3 -B -m gideon index promote {generation} --unattended"])
+                args = build_parser().parse_args(shlex.split(commands[0])[4:])
+                self.assertEqual(args.gen, generation)
+                self.assertTrue(args.unattended)
+                self.assertIn(f"TimeoutStartSec={systemd.MATTERS_SWITCH_TIMEOUT_START_SECONDS}", service)
+                self.assertGreater(systemd.MATTERS_LOCK_WAIT_SECONDS, systemd.MATTERS_SWITCH_TIMEOUT_START_SECONDS)
+                self.assertIn(f"OnCalendar={systemd.MATTERS_SWITCH_CALENDAR} {source.site.office.timezone}", timer)
+                self.assertIn("AccuracySec=1s", timer)
+                self.assertIn("Persistent=false", timer)
+
+    def test_profile_without_an_embedding_space_omits_both_matters_units(self) -> None:
+        source = inputs()
+        profile = replace(source.profile, embedding_space=None)
+        without_space = replace(source, profile=profile)
+        units = {artifact.relative_path for artifact in ARTIFACTS if artifact.applies(without_space)}
+        self.assertNotIn("systemd/gideon-matters-switch.service", units)
+        self.assertNotIn("systemd/gideon-matters-switch.timer", units)
+
     def test_no_rendered_unit_starts_a_corpus_act(self) -> None:
         forbidden = ("corpus cut", "corpus install", "index build", "index promote")
         for name, site_path, no_gpu, build_box in FIXTURE_CASES:
@@ -2264,6 +2333,11 @@ class Core(unittest.TestCase):
                         continue
                     for line in unit.content.splitlines():
                         if line.startswith("ExecStart="):
+                            if path == "systemd/gideon-matters-switch.service" and re.fullmatch(
+                                rf"ExecStart=/usr/bin/python3 -B -m gideon index promote {MATTERS_GENERATION_PATTERN} --unattended",
+                                line,
+                            ):
+                                continue
                             for command in forbidden:
                                 self.assertNotIn(command, line, path)
 
@@ -2373,6 +2447,8 @@ class Core(unittest.TestCase):
                 "systemd/gideon-announcements-sync.timer",
                 "systemd/gideon-attention-count.service",
                 "systemd/gideon-attention-count.timer",
+                "systemd/gideon-matters-switch.service",
+                "systemd/gideon-matters-switch.timer",
                 DCGM_COUNTERS_PATH,
             },
         )

@@ -70,6 +70,7 @@ class Case:
     overrides: Mapping[str, object] | None = field(default=None, repr=False)
     stop_after: str | None = None
     follows: str | None = None
+    regenerates: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,7 +164,7 @@ def _case_entry(
         return _problem(case_path, f"case {index} has an invalid id.")
     identifier = identifier_value
     if seed:
-        for key in ("search", "sources", "follows", "overrides", "stop_after"):
+        for key in ("search", "sources", "follows", "regenerates", "overrides", "stop_after"):
             if key in value:
                 return _problem(case_path, f"seed case {identifier!r} cannot carry {key}.")
     prompt_value = value.get("prompt")
@@ -257,17 +258,22 @@ def _case_entry(
             case_path,
             f"case {identifier!r} has an invalid search; expected true or false.",
         )
-    follows = None
-    if "follows" in value:
-        target = value["follows"]
+    if "follows" in value and "regenerates" in value:
+        return _problem(case_path, f"case {identifier!r} cannot carry follows with regenerates.")
+    for relation in ("follows", "regenerates"):
+        if relation not in value:
+            continue
+        target = value[relation]
         if not _valid_id(target):
-            return _problem(case_path, f"case {identifier!r} has an invalid follows.")
+            return _problem(case_path, f"case {identifier!r} has an invalid {relation}.")
         if target == identifier:
-            return _problem(case_path, f"case {identifier!r} cannot name itself in follows.")
-        for key in ("overrides", "stop_after"):
+            return _problem(case_path, f"case {identifier!r} cannot name itself in {relation}.")
+        excluded: tuple[str, ...] = ("overrides", "stop_after")
+        if relation == "regenerates":
+            excluded += ("search", "sources")
+        for key in excluded:
             if key in value:
-                return _problem(case_path, f"case {identifier!r} cannot carry follows with {key}.")
-        follows = target
+                return _problem(case_path, f"case {identifier!r} cannot carry {relation} with {key}.")
     overrides = None
     if "overrides" in value:
         raw = value["overrides"]
@@ -297,7 +303,8 @@ def _case_entry(
                 return _problem(case_path, f"case {identifier!r} has an incompatible {key} with stop_after.")
     return Case(
         identifier, prompt, expected_value, must, must_not, block, search=search, sources=sources,
-        from_stdin=from_stdin, overrides=overrides, stop_after=stop_after, follows=follows,
+        from_stdin=from_stdin, overrides=overrides, stop_after=stop_after,
+        follows=value.get("follows"), regenerates=value.get("regenerates"),
     )
 
 
@@ -332,16 +339,17 @@ def _retained_cases(
     earlier: set[str] = set()
     followers: dict[str, str] = {}
     for case in retained:
-        target = case.follows
+        target = case.follows or case.regenerates
         if target is not None:
+            relation = "follows" if case.follows else "regenerates"
             if target not in identifiers:
-                return _problem(case_path, f"case {case.id!r} follows unknown case {target!r}.")
+                return _problem(case_path, f"case {case.id!r} {relation} unknown case {target!r}.")
             if target in superseded:
-                return _problem(case_path, f"case {case.id!r} follows superseded case {target!r}.")
+                return _problem(case_path, f"case {case.id!r} {relation} superseded case {target!r}.")
             if target not in earlier:
-                return _problem(case_path, f"case {case.id!r} follows later case {target!r}.")
+                return _problem(case_path, f"case {case.id!r} {relation} later case {target!r}.")
             if target in followers:
-                return _problem(case_path, f"case {case.id!r} follows case {target!r}, already followed by {followers[target]!r}.")
+                return _problem(case_path, f"case {case.id!r} {relation} case {target!r}, already followed by {followers[target]!r}.")
             followers[target] = case.id
         earlier.add(case.id)
     return retained, len(superseded)
@@ -455,10 +463,12 @@ def select_cases(case_set: CaseSet, requested_ids: Sequence[str]) -> CaseSet | P
         )
     selected = tuple(case for case in case_set.cases if case.id in seen)
     for case in selected:
-        if case.follows is not None and case.follows not in seen:
+        target = case.follows or case.regenerates
+        if target is not None and target not in seen:
+            relation = "follows" if case.follows else "regenerates"
             return Problem(
-                f"selected case {case.id!r} follows unselected case {case.follows!r}.",
-                f"Include --case {case.follows} in the selection, then retry.",
+                f"selected case {case.id!r} {relation} unselected case {target!r}.",
+                f"Include --case {target} in the selection, then retry.",
             )
     return CaseSet(
         selected,
