@@ -11,6 +11,8 @@ from tempfile import TemporaryDirectory
 from typing import Literal
 from unittest.mock import patch
 
+from compound_files import CompoundFile, word_file
+
 from gideon.parse import archive
 from gideon.parse.limits import MEMBER_SIZE_BYTES, LimitExceeded, Limits, ReaderRefusal
 from gideon.parse.members import MAX_PATH_CHARS, Closing, Member, MemberWriter, Splitter
@@ -60,6 +62,18 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual(self.read(_zip({"letter.txt": data}), Closing(1, {}, 0)), [
             (Member(0, "letter.txt", "word", len(data)), data),
         ])
+
+    def test_compound_refusals_leave_the_next_member_readable(self) -> None:
+        data = _zip({
+            "cut.txt": bytes(CompoundFile([]).data[:8]),
+            "protected.txt": word_file(encrypted=True),
+            "next.txt": _NOTE,
+        })
+        cut, protected, following = self.read(data, Closing(1, {"damaged": 1, "encrypted": 1}, 0))
+        self.assertEqual(cut[0], Member(0, "cut.txt", reason="damaged"))
+        self.assertEqual(protected[0], Member(1, "protected.txt", reason="encrypted"))
+        self.assertFalse(cut[1] or protected[1])
+        self.assertEqual(following, (Member(2, "next.txt", "text", len(_NOTE)), _NOTE))
 
     def test_refused_member_and_path_keep_the_next_position(self) -> None:
         files = {"empty.txt": b"", "../outside.txt": _NOTE, "next.txt": _NOTE}

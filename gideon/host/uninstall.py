@@ -9,6 +9,7 @@ a re-run finds nothing left and exits 0.
 """
 
 import argparse
+import re
 import shlex
 import subprocess
 import sys
@@ -177,6 +178,9 @@ def _preconditions(
         return StageResult("preconditions", False, f"cannot inspect build-box roles: {exc}", fix), None
 
     reading = _Reading(listing.state, compose, registry_role, runner_role, purge, checkout)
+    # Before any service stops or any volume or directory goes.
+    if purge and (refused := _mount_refusal(io, "preconditions", _purged_directories(reading), fix)):
+        return refused, None
     tier = (
         "--purge: configuration, data, and volumes will be removed"
         if purge else "plain: configuration, data, and volumes stay"
@@ -471,6 +475,41 @@ def _files(io: LockingHost, reading: _Reading) -> StageResult:
     return StageResult("files", True, f"{changed}; kept box-wide settings: {kept}", "")
 
 
+# Every mount point on the host, one per line, its unsafe bytes written as \xHH.
+_MOUNT_TARGETS_ARGV: Final = ("findmnt", "-rn", "-o", "TARGET")
+_MOUNT_ESCAPE: Final = re.compile(r"\\x([0-9a-fA-F]{2})")
+
+
+def _mount_targets(listing: str) -> tuple[str, ...]:
+    return tuple(
+        _MOUNT_ESCAPE.sub(lambda match: chr(int(match[1], 16)), line)
+        for line in listing.splitlines() if line
+    )
+
+
+def _purged_directories(reading: _Reading) -> tuple[Path, ...]:
+    roles = dict(zip(_BUILD_BOX_DATA_EXCLUSIONS, (reading.registry_role, reading.runner_role), strict=True))
+    return tuple(disk.DATA_MOUNT / name for name in disk.data_directories() if not roles.get(name, False))
+
+
+def _mount_refusal(io: LockingHost, stage: str, paths: Sequence[Path], fix: str) -> StageResult | None:
+    """Refuse while a file system is mounted at or under any directory the purge removes."""
+
+    # rm --one-file-system still crosses a bind mount of the same file system,
+    # so a folder mounted into the import home would lose its original files.
+    listed = _read(io, stage, _MOUNT_TARGETS_ARGV, "mount points", fix)
+    if isinstance(listed, StageResult):
+        return listed
+    targets = _mount_targets(listed.stdout or "")
+    for path in paths:
+        if any(target == str(path) or target.startswith(f"{path}/") for target in targets):
+            return StageResult(
+                stage, False, f"{path} holds a mounted file system; nothing was removed by this check",
+                f"Unmount every file system at or under {path}, then {fix[0].lower()}{fix[1:]}",
+            )
+    return None
+
+
 def _data(io: LockingHost, reading: _Reading) -> StageResult:
     directories = disk.data_directories()
     if not reading.purge:
@@ -482,6 +521,9 @@ def _data(io: LockingHost, reading: _Reading) -> StageResult:
         )
 
     fix = _rerun(True, reading.checkout)
+    # Read again here: a mount made after the preconditions must still stop the removal.
+    if refused := _mount_refusal(io, "data", _purged_directories(reading), fix):
+        return refused
     roles = dict(zip(_BUILD_BOX_DATA_EXCLUSIONS, (reading.registry_role, reading.runner_role), strict=True))
     removed: list[str] = []
     absent: list[str] = []

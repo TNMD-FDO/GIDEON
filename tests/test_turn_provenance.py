@@ -1,18 +1,20 @@
 """The retrieval reply, Legal prompt, and status line share out-of-corpus facts."""
 
+import asyncio
 import json
 import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
 
+import httpx
 from test_turn_canonical import FICTITIOUS_PIPELINE
 from test_turn_legs import FIXTURES, turn_fixture
 from test_turn_prompt import fictitious_instruction
 
 from gideon.extraction.contract import ExactObject, ObjectType
 from gideon.host.index.serving import StoreNames
-from gideon.turn import attachments
+from gideon.turn import attachments, notice, objectleg
 from gideon.turn.carry import Thread, provenance_entry
 from gideon.turn.casenames import CASE_NAME_MAX_CASES, CASE_NAME_PATTERN_ID
 from gideon.turn.config import effective_config
@@ -42,11 +44,13 @@ from gideon.turn.provenance import (
     CaseNameRow,
     CaseNameRun,
     LegRun,
+    MatterCopies,
     MatterRun,
     RequestSpan,
     StatusLineFacts,
     TurnTimings,
     frozen_reply_body,
+    looked_for_facts,
     out_of_corpus_case_cites,
     prompt_provenance,
     reply_body,
@@ -249,6 +253,69 @@ class TurnProvenance(unittest.TestCase):
         self.assertEqual(reply["objects"], [])
         self.assertEqual(reply["out_of_corpus_objects"], [])
 
+    def test_party_names_use_search_space_but_never_supply_the_questions_references(self) -> None:
+        statute = ExactObject("statute", 0, 0, "18 U.S.C. § 9901", "/us/usc/t18/s9901")
+        state = ExactObject("state_code", 0, 0, "Fictitious Code § 99")
+        first = ExactObject("caption", 0, 0, "Fictitious Wren")
+        second = ExactObject("caption", 0, 0, "Fictitious Falcon")
+        unsearched = "Recognized and not searched by name: a state code section."
+        empty = turn_fixture("objects-msearch-empty.json")["responses"][0]
+        password = Path(self.enterContext(tempfile.TemporaryDirectory())) / "password"
+        password.write_text("fixture-password", encoding="utf-8")
+
+        async def search(message: str, objects: tuple[TurnObject, ...]) -> ObjectLegResult:
+            transport = httpx.MockTransport(lambda _: httpx.Response(200, json={"responses": [empty]}))
+            async with httpx.AsyncClient(base_url="http://store.example.invalid", transport=transport) as client:
+                return await objectleg.search(
+                    client, "fixture", password, "fixture-index", message, objects, 1, cap=1, collapse=True,
+                )
+
+        for exact, recognized, paragraph, skipped in (
+            ((state,), True, unsearched, 0),
+            ((first, statute), True, "", 1),
+            ((first, second), False, notice.looked_for_paragraph(notice.LookedForFacts(False)), 1),
+            ((first, state, statute), True, unsearched, 1),
+        ):
+            with self.subTest(types=[obj.type for obj in exact]):
+                message = "; ".join(obj.text for obj in exact)
+                objects = tuple(
+                    TurnObject(index, replace(obj, start=message.index(obj.text), end=message.index(obj.text) + len(obj.text)), None)
+                    for index, obj in enumerate(exact)
+                )
+                leg = asyncio.run(search(message, objects))
+                self.assertEqual(leg.past_cap_legs, skipped)
+                facts = looked_for_facts(objects=objects, object_leg=leg, stated_scope=None)
+                self.assertIs(facts.recognized, recognized)
+                self.assertEqual(facts.items, ())
+                self.assertEqual(facts.not_found, ())
+                self.assertEqual(notice.looked_for_paragraph(facts), paragraph)
+
+    def test_repeated_statute_has_one_search_and_one_display_even_beside_a_party_name(self) -> None:
+        statute = "18 U.S.C. § 9901"
+        section = ExactObject("statute", 0, len(statute), statute, "/us/usc/t18/s9901")
+        party = "Fictitious Kestrel"
+        objects = (
+            TurnObject(0, ExactObject("caption", 0, len(party), party), None),
+            TurnObject(1, section, None), TurnObject(2, section, None),
+            TurnObject(3, ExactObject("docket", 0, 6, "99-987"), None),
+        )
+        item = notice.LookedForItem("statute", statute)
+        for hits in ((), (_SELECTED,)):
+            with self.subTest(found=bool(hits)):
+                results = (SearchResult(ObjectSearch("matched", "cites", "term", (section.key or "",)), hits),)
+                leg = ObjectLegResult(
+                    {0: (SearchResult(_HELD, (_SELECTED,)),), 1: results, 2: results},
+                    None, 1, 1 + len(hits), 2, {0: 0, 1: 1, 2: 1}, cap=2, past_cap=(3,), past_cap_legs=1,
+                )
+                facts = looked_for_facts(objects=objects, object_leg=leg, stated_scope=None)
+                status = status_line_facts(
+                    lockfiles=self.lockfiles, plan_outcome=None, objects=objects, object_leg=leg, stated_scope=None,
+                    final_set=self.final_set, court_file=self.court_file, out_of_corpus_scope=False,
+                )
+                self.assertEqual(facts.items, (item,))
+                self.assertEqual(facts.not_found, () if hits else (item,))
+                self.assertEqual(len(facts.not_found), status.out_of_corpus_object_count)
+
     def test_repeated_references_share_final_seats_and_each_affected_occurrence_is_named_in_the_prompt(self) -> None:
         config = effective_config({"exact_object_cap": 2, "final_reserved_exact_object": 1}, reranker=False)
         assert isinstance(config, dict)
@@ -317,6 +384,9 @@ class TurnProvenance(unittest.TestCase):
         )
 
         self.assertEqual(facts.out_of_corpus_object_count, 5)
+        references = looked_for_facts(objects=objects, object_leg=object_leg, stated_scope=None)
+        self.assertEqual(references.items, (notice.LookedForItem("bare_section", count=facts.out_of_corpus_object_count),))
+        self.assertEqual(references.not_found, references.items)
         self.assertEqual(facts.overflow, OverflowCounts(searched=5, past_cap=1))
         self.assertEqual([obj.index for obj in prompt.out_of_corpus_objects], [0, 1, 2, 3, 4, 6])
 
@@ -370,6 +440,16 @@ class TurnProvenance(unittest.TestCase):
                     attachments=self.attachments,
                 )
                 self.assertEqual(out_of_corpus_case_cites(objects, object_leg, scope), objects[1:4])
+                references = looked_for_facts(objects=objects, object_leg=object_leg, stated_scope=scope)
+                status = status_line_facts(
+                    lockfiles=self.lockfiles, plan_outcome=None, objects=objects, object_leg=object_leg,
+                    stated_scope=scope, final_set=self.final_set, court_file=self.court_file, out_of_corpus_scope=False,
+                )
+                self.assertEqual(sum(item.count for item in references.not_found), status.out_of_corpus_object_count)
+                self.assertEqual(references.not_found, (
+                    notice.LookedForItem("case_cite", count=3), notice.LookedForItem("docket"),
+                ))
+                self.assertIs(references.scoped, scope is not None)
                 searched = self.court_file.searched_corpus(self.lockfiles, scope)
                 prompt = prompt_provenance(
                     version=LEGAL_INSTRUCTION_2, lockfiles=self.lockfiles, plan_outcome=None, objects=objects, object_leg=object_leg,
@@ -523,7 +603,7 @@ class TurnProvenance(unittest.TestCase):
         })
         self.assertEqual(provenance["matters"], {
             "gen_id": run.gen_id, "reservation": config["reservations.matter"],
-            "by_kb": {kb: {"dense": 0, "lexical": 0, "pool_seats": 0, "final_hits": 0}},
+            "by_kb": {kb: {"dense": 0, "lexical": 0, "pool_seats": 0, "final_hits": 0, "copies": {}}},
         })
 
     def test_reply_credits_shared_chunks_to_both_grants_only_after_the_pool_cut(self) -> None:
@@ -543,6 +623,15 @@ class TurnProvenance(unittest.TestCase):
             "fixture-upload-generation", 4,
             {second: {"dense": 1, "lexical": 3}, first: {"dense": 2, "lexical": 0}},
             {shared.chunk_id: (first, second), other.chunk_id: (second,), _CUT.chunk_id: (first,), corpus.chunk_id: (second,)},
+            {
+                shared.chunk_id: {
+                    first: MatterCopies(0, ()),
+                    second: MatterCopies(1, (("other-chunk", "other-doc"),)),
+                },
+                other.chunk_id: {second: MatterCopies(2, (("third-chunk", "third-doc"), ("fourth-chunk", "fourth-doc")))},
+                _CUT.chunk_id: {first: MatterCopies(1, (("cut-chunk", "cut-doc"),))},
+                corpus.chunk_id: {second: MatterCopies(1, (("corpus-chunk", "corpus-doc"),))},
+            },
         )
         selected = replace(
             self.final_set.hits[0], number=2, chunk_id=shared.chunk_id, pool_rank=2, rank=2, authority_tier="matter",
@@ -572,8 +661,14 @@ class TurnProvenance(unittest.TestCase):
         self.assertEqual(provenance["matters"], {
             "gen_id": run.gen_id, "reservation": run.reservation,
             "by_kb": {
-                first: {"dense": 2, "lexical": 0, "pool_seats": 1, "final_hits": 1},
-                second: {"dense": 1, "lexical": 3, "pool_seats": 2, "final_hits": 1},
+                first: {"dense": 2, "lexical": 0, "pool_seats": 1, "final_hits": 1, "copies": {}},
+                second: {"dense": 1, "lexical": 3, "pool_seats": 2, "final_hits": 1, "copies": {
+                    shared.chunk_id: {"count": 1, "members": [{"chunk_id": "other-chunk", "doc_id": "other-doc"}]},
+                    other.chunk_id: {"count": 2, "members": [
+                        {"chunk_id": "third-chunk", "doc_id": "third-doc"},
+                        {"chunk_id": "fourth-chunk", "doc_id": "fourth-doc"},
+                    ]},
+                }},
             },
         })
         self.assertEqual(set(provenance["legs"]), {"dense", "objects"})

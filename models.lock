@@ -5,7 +5,9 @@
 # and the trial profile `1x32v-120d`, whose quality claim is its own eval
 # and never the reference's. The site file's
 # `hardware_profile` selects one; an unknown name refuses, a non-reference one
-# warns. Model facts live here and nowhere else. The pin watch proposes a
+# warns. Model facts live here and nowhere else, but for a model file a built
+# image carries: that image's build files pin it, since the image is built
+# with it and an office never fetches it. The pin watch proposes a
 # newer revision as a pull request; a person merges and tags. A `candidates:`
 # map may name A/B weights for the build box, each in the model grammar
 # without `gpu` plus the `role` it stands in for: `models pull <candidate>`

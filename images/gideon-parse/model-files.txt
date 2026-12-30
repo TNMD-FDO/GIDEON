@@ -1,0 +1,12 @@
+# The OCR engine's model files, fetched at the image's build and kept only at
+# these digests and sizes. The pin watch does not watch them: the RapidOCR pin
+# in requirements.txt determines them, and the image's smoke command holds each
+# URL and digest to that package's own record. Re-read them whenever a Docling
+# resolution moves RapidOCR.
+host www.modelscope.cn
+host cdn-lfs-cn-1.modelscope.cn
+
+# file sha256 bytes name url
+file 090f04abcd9d9a7498bc4ebf677e4cb9bdce1fe4197ddb7e529f1ef44e1ff94f 9929594 PP-OCRv6_det_small.onnx https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv6/det/PP-OCRv6_det_small.onnx
+file 6f327246b50388f3c176ae304bd95767ea6dc0c9ae92153ef8cbe210b3c14884 21234383 PP-OCRv6_rec_small.onnx https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv6/rec/PP-OCRv6_rec_small.onnx
+file e47acedf663230f8863ff1ab0e64dd2d82b838fceb5957146dab185a89d6215c 585532 ch_ppocr_mobile_v2.0_cls_mobile.onnx https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv4/cls/ch_ppocr_mobile_v2.0_cls_mobile.onnx

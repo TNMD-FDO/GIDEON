@@ -10,6 +10,7 @@ from pathlib import Path
 from gideon.parse import delimited, filetype, sheet, table
 from gideon.parse.limits import SHEET_OUTPUT_BYTES, Limits, ReaderRefusal
 from gideon.parse.readers import READERS, load_reader
+from gideon.parse.textwire import EncodingFacts
 
 
 class Delimited(unittest.TestCase):
@@ -77,6 +78,7 @@ class DelimitedReader(unittest.TestCase):
             with output.open("rb") as wire:
                 result = table.assemble(wire, SHEET_OUTPUT_BYTES)
             self.assertEqual(result.text, "Café\ta b\nc\n\n\t\t007")
+            self.assertEqual(result.facts, EncodingFacts("utf-8", False, 0))
             self.assertEqual(result.counts, table.Closing(1, 2, 3, 0, 0, 0, 0))
             assembled, = result.sheets
             self.assertIsNone(assembled.name)
@@ -84,6 +86,25 @@ class DelimitedReader(unittest.TestCase):
             self.assertEqual([row.number for row in assembled.rows], [3, 5])
             for row in assembled.rows:
                 self.assertTrue(all(cell.type == "text" for cell in row.cells))
+
+    def test_delimited_bytes_carry_their_encoding_through_assembly(self) -> None:
+        csv_text = "Item,Cost\r\nCafé,€7\r\n"
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "invented.csv"
+            output = Path(directory) / "output"
+            for mark, codec, facts in (
+                (b"", "windows-1252", EncodingFacts("windows-1252", True, 0)),
+                (codecs.BOM_UTF16_LE, "utf-16-le", EncodingFacts("utf-16", False, 0)),
+                (codecs.BOM_UTF16_BE, "utf-16-be", EncodingFacts("utf-16", False, 0)),
+            ):
+                with self.subTest(codec=codec):
+                    source.write_bytes(mark + csv_text.encode(codec))
+                    self.assertEqual(filetype.format_of(source), "delimited")
+                    sheet.read_path(source, output, Limits())
+                    with output.open("rb") as wire:
+                        result = table.assemble(wire, SHEET_OUTPUT_BYTES)
+                    self.assertEqual(result.text, "Item\tCost\n\nCafé\t€7")
+                    self.assertEqual(result.facts, facts)
 
     def test_grouped_decimal_stays_literal_text_without_a_workbook_style(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

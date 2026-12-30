@@ -81,7 +81,9 @@ _LINK_SITE = re.compile(
 )
 
 _SETTINGS_ERROR = "The research service connection is unavailable."
+_CONTEXT_ERROR = "File Context is enabled on this model — GIDEON refuses to answer over unverified context."
 _USER_ERROR = "The signed-in user could not be identified."
+_FILE_ERROR = "An attached file could not be identified."
 _KB_ERROR = "An attached knowledge base could not be identified."
 _MESSAGE_ERROR = "The turn requires a user message."
 _SIZE_ERROR = "The turn request is too large."
@@ -145,6 +147,11 @@ class _PipeError(Exception):
 
 def _error(message: str) -> _Error:
     return {"error": {"detail": message}}
+
+
+def _has_sources(metadata: Mapping[str, object]) -> bool:
+    sources = metadata.get("sources")
+    return sources is not None and (not isinstance(sources, list) or bool(sources))
 
 
 def _settings() -> tuple[str, str]:
@@ -365,13 +372,22 @@ def _request(
     files = metadata.get("files")
     if isinstance(files, list):
         kb_ids: dict[str, None] = {}
+        file_ids: dict[str, None] = {}
         for attachment in files:
-            if not isinstance(attachment, Mapping) or attachment.get("type") != "collection":
+            if not isinstance(attachment, Mapping):
                 continue
-            kb_id = attachment.get("id")
-            if not isinstance(kb_id, str) or not kb_id:
-                raise _PipeError(_KB_ERROR)
-            kb_ids[kb_id] = None
+            kind = attachment.get("type")
+            if kind not in ("collection", "file"):
+                continue
+            attachment_id = attachment.get("id")
+            if not isinstance(attachment_id, str) or not attachment_id:
+                raise _PipeError(_KB_ERROR if kind == "collection" else _FILE_ERROR)
+            if kind == "collection":
+                kb_ids[attachment_id] = None
+            else:
+                file_ids[attachment_id] = None
+        if file_ids:
+            payload["file_ids"] = list(file_ids)
         if kb_ids:
             payload["kb_ids"] = list(kb_ids)
     while True:
@@ -604,6 +620,8 @@ def _compose_reply(payload: dict[str, Any]) -> str:
     for kind, paragraph in _closing_parts(payload):
         if kind == "refusal":
             reply.append("\n\n" + paragraph if shown else paragraph)
+        elif kind == "attachments":
+            reply.extend(("\n\n", _alert(_WARNING, paragraph)))
         elif kind in ("thin_support", "reach", "statutes", "footer"):
             reply.extend(("\n\n", paragraph))
     return "".join(reply)
@@ -886,7 +904,7 @@ def _cards_answer(
     parts = dict(_closing_parts(payload))
     end = _text_field(payload, "end")
     if end in ("abstained", "unverified") or (end == "complete" and not saw_generate):
-        return _alert(_NOTE, text.strip(), parts.get("reach", ""))
+        return _alert(_NOTE, text.strip(), parts.get("attachments", ""), parts.get("reach", ""))
 
     names = _shown_names(spans, passages, names)
     body = _draw_cards_body(text, spans, passages, names)
@@ -895,6 +913,7 @@ def _cards_answer(
     )
     blocks = (
         _alert(_WARNING, parts.get("thin_support", "")),
+        _alert(_WARNING, parts.get("attachments", "")),
         body,
         closing,
         _alert(_WARNING, parts.get("statutes", "")),
@@ -1074,10 +1093,13 @@ class Pipe:
     ) -> str | _Error | AsyncGenerator[_StreamItem, None]:
         if __task__:
             return ""
+        metadata = __metadata__ or {}
+        if _has_sources(metadata):
+            return _error(_CONTEXT_ERROR)
         look = self.valves.look
         try:
             url, key = _settings()
-            content, headers = _request(body, __request__, __metadata__ or {}, __user__, key)
+            content, headers = _request(body, __request__, metadata, __user__, key)
         except _PipeError as error:
             return _error(str(error))
 

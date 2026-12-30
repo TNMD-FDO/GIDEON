@@ -109,6 +109,7 @@ from gideon.evaluation import (
     kept_answers,
     kepthome,
     lastmile_slice,
+    longcontext_slice,
     planted_slice,
     pool_coordinates,
     reference,
@@ -1778,7 +1779,10 @@ class Command(unittest.TestCase):
                 if "nightly" in argv:
                     self.assertIn("Remove --kind nightly", stderr)
                 if expected == "no decision metric":
-                    self.assertIn("Choose a decision slice (guardrails, research-qa-retrieval, research-qa-synthesis)", stderr)
+                    names = sorted({
+                        "guardrails", "research-qa-retrieval", "research-qa-synthesis", *longcontext_slice.SLICE_NAMES,
+                    })
+                    self.assertIn(f"Choose a decision slice ({', '.join(names)})", stderr)
                 self.assertEqual(host.calls, [])
 
     def test_generation_flag_refuses_a_slice_without_stores_before_any_stage(self) -> None:

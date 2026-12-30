@@ -95,6 +95,18 @@ class Reading(unittest.TestCase):
         room.take_reading(self.configuration, self.record, self.store)
         self.assertEqual(self.record.readings[-1][2:5], (self.store.points[LIVE], [candidate], [self.store.points[candidate]]))
 
+    def test_unbound_home_moves_to_other_points_with_its_generation_at_switch(self) -> None:
+        home = len({"fictional first", "fictional last"})
+        old_points = 17 + home
+        self.store.points = {RETIRED: old_points, LIVE: 13}
+        self.record.live = RETIRED
+        room.take_reading(self.configuration, self.record, self.store)
+        self.assertEqual(self.record.readings[-1][2:5], (old_points, [LIVE], [13]))
+
+        self.record.live = LIVE
+        room.take_reading(self.configuration, self.record, self.store)
+        self.assertEqual(self.record.readings[-1][2:5], (13, [RETIRED], [old_points]))
+
     def test_absent_live_row_and_disappearing_collections(self) -> None:
         for live in (None, LIVE):
             with self.subTest(live=live):

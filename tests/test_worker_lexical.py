@@ -911,6 +911,98 @@ class StoreAdapter(unittest.TestCase):
                     rejected.create(NAME)
                 self.assertEqual(len(self.requests) - before, 1)
 
+    def test_request_failures_keep_their_kind_under_the_store_reason(self) -> None:
+        def raising(error: type[httpx.TransportError]) -> Callable[[httpx.Request], httpx.Response]:
+            def respond(request: httpx.Request) -> httpx.Response:
+                raise error("fictitious failure", request=request)
+
+            return respond
+
+        cases: tuple[tuple[str, Callable[[httpx.Request], httpx.Response], str], ...] = (
+            ("transport", raising(httpx.ConnectError), "ConnectError"),
+            ("timeout", raising(httpx.ReadTimeout), "ReadTimeout"),
+            ("busy", self.response(status=503), "HttpStatus"),
+            ("busy", self.response(status=429), "HttpStatus"),
+            ("rejected", self.response(status=400), "HttpStatus"),
+        )
+        for kind, respond, error in cases:
+            with self.subTest(kind=kind, error=error):
+                with self.assertRaises(lexical.LexicalFailure) as raised:
+                    self.store(respond).count(NAME, {"kb_id": "matter-a"})
+                self.assertEqual((raised.exception.reason, raised.exception.kind, raised.exception.error),
+                                 ("store", kind, error))
+
+    def test_bulk_item_failures_are_busy_when_throttled_and_rejected_otherwise(self) -> None:
+        def bulk(statuses: Callable[[list[str]], list[int]], *, short: bool = False) -> Callable[[httpx.Request], httpx.Response]:
+            def respond(request: httpx.Request) -> httpx.Response:
+                ids = [json.loads(line)["update"]["_id"] for line in request.content.splitlines()[::2]]
+                items = [
+                    {"update": {"_id": identifier, "status": status, **({"result": "updated"} if status == 200 else {})}}
+                    for identifier, status in zip(ids, statuses(ids), strict=True)
+                ]
+                return httpx.Response(200, json={"items": items[:-1] if short else items})
+
+            return respond
+
+        cases: tuple[tuple[Callable[[httpx.Request], httpx.Response], str, str], ...] = (
+            (bulk(lambda ids: [200 if identifier == "a" else 429 for identifier in ids]), "busy", "BulkRetriesExhausted"),
+            (bulk(lambda ids: [200 if identifier == "a" else 400 for identifier in ids]), "rejected", "BulkItemError"),
+            (bulk(lambda ids: [200 for _ in ids], short=True), "rejected", "InvalidBulkReply"),
+        )
+        for respond, kind, error in cases:
+            with self.subTest(error=error):
+                self.requests.clear()
+                with self.assertRaises(lexical.LexicalFailure) as raised:
+                    self.store(respond).set_cluster(NAME, ("a", "b"), "c" * 64)
+                self.assertEqual((raised.exception.reason, raised.exception.kind, raised.exception.error),
+                                 ("store", kind, error))
+        self.assertEqual(len(self.requests), 1)
+
+    def test_set_cluster_writes_one_field_by_id(self) -> None:
+        def respond(request: httpx.Request) -> httpx.Response:
+            ids = [json.loads(line)["update"]["_id"] for line in request.content.splitlines()[::2]]
+            return httpx.Response(200, json={"items": [
+                {"update": {"_id": identifier, "status": 200, "result": "updated"}} for identifier in ids
+            ]})
+
+        self.assertEqual(self.store(respond).set_cluster(NAME, ("a", "b"), "c" * 64), 2)
+        lines = [json.loads(line) for line in self.requests[-1].content.splitlines()]
+        self.assertEqual(lines, [
+            {"update": {"_id": "a"}}, {"doc": {"dupe_cluster": "c" * 64}},
+            {"update": {"_id": "b"}}, {"doc": {"dupe_cluster": "c" * 64}},
+        ])
+
+    def test_matter_points_walk_one_tenant_in_chunk_order(self) -> None:
+        def hit(chunk_id: str, kb_id: str = "matter-a") -> dict[str, object]:
+            source = {"chunk_id": chunk_id, "doc_id": "d" * 64, "kb_id": kb_id, "dupe_cluster": "e" * 64}
+            return {"_id": f"key-{chunk_id}", "_source": source, "sort": [chunk_id]}
+
+        pages = iter(([hit("c1"), hit("c2")], [hit("c3")]))
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={"_shards": {"failed": 0}, "timed_out": False, "hits": {"hits": next(pages)}})
+
+        points = list(self.store(respond).matter_points(NAME, "matter-a", 2))
+        self.assertEqual([(point.point_id, point.chunk_id) for point in points],
+                         [("key-c1", "c1"), ("key-c2", "c2"), ("key-c3", "c3")])
+        bodies = [json.loads(request.content) for request in self.requests]
+        self.assertEqual(bodies[0], {
+            "query": {"bool": {"filter": [{"term": {"kb_id": "matter-a"}}]}},
+            "_source": list(lexical.MATTER_FIELDS), "size": 2, "sort": [{"chunk_id": "asc"}],
+        })
+        self.assertEqual(bodies[1]["search_after"], ["c2"])
+        refused = (
+            [hit("c1", kb_id="matter-b")],
+            [{**hit("c1"), "sort": ["c0"]}],
+            [hit("c2"), hit("c1")],
+        )
+        for rows in refused:
+            with self.subTest(rows=rows):
+                store = self.store(self.response({"_shards": {"failed": 0}, "timed_out": False, "hits": {"hits": rows}}))
+                with self.assertRaises(lexical.LexicalFailure) as raised:
+                    list(store.matter_points(NAME, "matter-a", 5))
+                self.assertEqual((raised.exception.reason, raised.exception.error), ("store", "InvalidSearchReply"))
+
     def test_bulk_conflicts_and_item_pressure_preserve_successes(self) -> None:
         document = lexical.serving_document(chunk_for(), TEXT, opinion_for(), (), GEO, lexical.TextKeys(chunk_for().content_hash, False))
         identifiers = ("1" * 64, "2" * 64, "3" * 64)

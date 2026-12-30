@@ -49,7 +49,7 @@ StageWord = Literal[
     "admission", "record", "extraction", "embedding", "later_copies", "fusion", "rerank", "retrieve", "passages", "opinions",
     "amendment_search", "carry", "treatment", "canonical", "citations", "generate", "attachments",
 ]
-LegWord = Literal["dense", "lexical", "objects", "controlling", "matter_dense", "matter_lexical"]
+LegWord = Literal["dense", "lexical", "objects", "controlling", "matter_dense", "matter_lexical", "matter_copies"]
 ReasonWord = Literal["generation", "repository", "width", "listing"]
 RequestWord = Literal[
     "message", "form_request", "message_id", "parent_message_id", "history", "kb_ids", "file_ids", "session_token",

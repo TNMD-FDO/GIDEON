@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
-from gideon.host import cas
+from gideon.host import cas, importwalk
 from gideon.host.checks import format_gb
 from gideon.host.models import GIGABYTE, select_profile
 from gideon.host.render import parse, worker
@@ -116,6 +116,7 @@ _DATA_DIRS: Final[tuple[_DataDirectory, ...]] = (
     ),
     _DataDirectory("models", "gideon", 0o755),
     _DataDirectory("registry", "gideon", 0o755),
+    _DataDirectory(str(importwalk.IMPORT_HOME.relative_to(DATA_MOUNT)), "root", 0o700),
     # Only root writes either Compose project. The sibling's non-root containers
     # and the proofs lister need to read beneath ci.
     _DataDirectory("drill", "root", 0o700),

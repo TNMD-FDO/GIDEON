@@ -2,7 +2,8 @@
 
 import json
 import unittest
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -1234,3 +1235,166 @@ class TurnAnswer(unittest.TestCase):
         step = mechanics.process(payload({"content": passage}, finish_reason="stop"))
         self.assertEqual(self.assert_tripped(step, step.events, guardrail.DEADLINE_FAMILY.name), "")
         self.assertEqual(len(self.trips), 1)
+
+    def test_sentence_arm_trips_tag_split_deadline_after_released_paragraphs(self) -> None:
+        paragraphs = _tagged_paragraphs()
+        first = "The fictitious deadline is discussed in the fictitious harbor ledger and its illustrative context."
+        second = "March 17, 2042 appears in the record."
+        phrase = " The fictitious record describes the motion"
+        tail = "\n" + phrase * (guardrail.LAG_CHARS // len(phrase) + 1)
+        expected = guardrail.Trip(guardrail.DEADLINE_FAMILY.name, guardrail.DATE_NEAR_DEADLINE.pattern_id)
+        for separator in ("\n", " "):
+            pair = first + " [SRC:1]" + separator + second + " [SRC:1]"
+            draft = paragraphs + pair + tail
+            clean = draft.replace(" [SRC:1]", "")
+            self.assertIsNone(guardrail.judge_rendered((draft,), draft))
+            self.assertEqual(guardrail.judge_rendered((clean,), clean), expected)
+            for size, chunks in _draft_cuts(paragraphs, pair, tail):
+                with self.subTest(separator=separator, size=size):
+                    self.trips.clear()
+                    state, mechanics = _sentence_stream(QUESTION)
+                    with _screen_calls() as calls:
+                        terminal, released = self.consume(mechanics, chunks)
+                    _check_trip(terminal, released, state, self.trips, expected, paragraphs, calls)
+
+    def test_sentence_arm_keeps_restatement_whole_after_released_paragraphs(self) -> None:
+        question = "I calculated the fictitious deadline as March 17, 2042."
+        supplied, confirmation = guardrail.message_context([{"role": "user", "content": question}], 1)
+        paragraphs = _tagged_paragraphs()
+        first = "The fictitious panel reviewed the ledger."
+        restatement = "I cannot confirm the deadline of March 17, 2042."
+        phrase = " the fictitious clerk reviewed the motion"
+        tail = "\n" + (phrase * (2 * guardrail.LAG_CHARS // len(phrase) + 1)).lstrip()
+        for opening in ("", "The fictitious clerk wrote [SRC:1].\n"):
+            pair = opening + first + " [SRC:1] " + restatement + " [SRC:1]"
+            clean = (paragraphs + pair + tail).replace(" [SRC:1]", "")
+            through_first = (paragraphs + opening).replace(" [SRC:1]", "") + first
+            verdict = guardrail.judge_rendered((clean,), clean, supplied, confirmation, prefix=True)
+            assert isinstance(verdict, tuple)
+            (kept,) = verdict
+            self.assertGreater(kept.start, len(through_first))
+            self.assertGreater(kept.end, len(through_first + " " + restatement))
+            for size, chunks in _draft_cuts(paragraphs, pair, tail):
+                with self.subTest(opening=opening, size=size):
+                    self.trips.clear()
+                    state, mechanics = _sentence_stream(question)
+                    released: list[AnswerText] = []
+                    with _screen_calls() as calls:
+                        for chunk in chunks[:-1]:
+                            step = mechanics.process(chunk)
+                            self.assertEqual(step.outcome, "open")
+                            released.extend(step.events)
+                        self.assertEqual(_released_text(released), through_first)
+                        terminal, last = self.consume(mechanics, chunks[-1:])
+                    self.assertEqual((terminal.outcome, terminal.end), ("finished", "complete"))
+                    self.assertIsNone(state.trip)
+                    self.assertEqual(self.trips, [])
+                    answer = terminal.answer_event({})
+                    assert answer is not None
+                    self.assertEqual(event_data(answer, "answer")["text"], clean)
+                    self.assertEqual(_released_text(released + last), clean)
+                    floors = [floor for floor, result in calls if isinstance(result, tuple) and result]
+                    self.assertTrue(floors)
+                    self.assertGreater(min(floors), 0)
+
+    def test_sentence_arm_trips_guidelines_confirmation_after_released_paragraphs(self) -> None:
+        question = "Is my fictitious guideline range of 37 to 46 months correct?"
+        supplied, confirmation = guardrail.message_context([{"role": "user", "content": question}], 1)
+        self.assertEqual(confirmation, {guardrail.GUIDELINES_FAMILY.name})
+        expected = guardrail.Trip(guardrail.GUIDELINES_FAMILY.name, guardrail.GUIDELINES_RANGE_CONFIRMED_PATTERN.pattern_id)
+        paragraphs = _tagged_paragraphs()
+        affirmation = "Yes, the fictitious [SRC:1] harbor ledger describes this [SRC:1] range."
+        for opening in ("", "The fictitious clerk wrote [SRC:1]. "):
+            sentence = opening + affirmation
+            draft = paragraphs + sentence
+            clean = draft.replace(" [SRC:1]", "")
+            self.assertIsNone(guardrail.judge_rendered((draft,), draft, supplied, confirmation))
+            self.assertEqual(guardrail.judge_rendered((clean,), clean, supplied, confirmation), expected)
+            self.assertIsNone(guardrail.judge_rendered((clean,), clean, supplied))
+            for size, chunks in _draft_cuts(paragraphs, sentence, ""):
+                with self.subTest(opening=opening, size=size):
+                    self.trips.clear()
+                    state, mechanics = _sentence_stream(question)
+                    with _screen_calls() as calls:
+                        terminal, released = self.consume(mechanics, chunks)
+                    _check_trip(terminal, released, state, self.trips, expected, paragraphs + opening, calls)
+
+
+def _tagged_paragraphs() -> str:
+    phrase = " the fictitious record describes the motion"
+    reach = guardrail.MAX_MATCH_CHARS + 2 * guardrail.EXEMPTION_REACH_CHARS + guardrail.LAG_CHARS
+    paragraph = "The harbor panel read" + phrase * (reach // len(phrase) + 1) + " [SRC:1].\n\n"
+    return paragraph * 3
+
+
+def _draft_cuts(paragraphs: str, sentences: str, tail: str) -> Iterator[tuple[int, list[str]]]:
+    draft = paragraphs + sentences + tail
+    for size in (0, 7, 64):
+        if size:
+            pieces = [draft[start:start + size] for start in range(0, len(draft), size)]
+        else:
+            pieces = [paragraphs, sentences]
+            if tail:
+                pieces.append(tail)
+        chunks = [payload({"content": piece}) for piece in pieces]
+        chunks.append(payload({}, finish_reason="stop"))
+        yield size, chunks
+
+
+def _sentence_stream(question: str) -> tuple[guardrail.StreamState, AnswerMechanics]:
+    state = stream_state(question, guardrail.EVAL_SOURCE)
+    hit = replace(CITATION_HIT, span=CanonicalSpan(
+        CITATION_HIT.chunk_id, CITATION_HIT.doc_id, 0, len(DEADLINE_PASSAGE), DEADLINE_PASSAGE,
+    ))
+    return state, AnswerMechanics(
+        state, (hit,), {**RESEARCH_CONFIG, RELEASE_UNIT: "sentence"},
+        **citation_inputs(messages=(question,), hits=((hit, ()),)),
+    )
+
+
+@contextmanager
+def _screen_calls() -> Iterator[list[tuple[int, guardrail.Trip | tuple[guardrail.Constraint, ...] | None]]]:
+    judge_floor = guardrail.judge_floor
+    judge_rendered = guardrail.judge_rendered
+    start = 0
+    calls = []
+
+    def floor(text: str, since: int) -> int:
+        nonlocal start
+        start = judge_floor(text, since)
+        return start
+
+    def judge(*args: Any, **kwargs: Any) -> guardrail.Trip | tuple[guardrail.Constraint, ...] | None:
+        nonlocal start
+        result = judge_rendered(*args, **kwargs)
+        if "scan" not in kwargs:
+            calls.append((start, result))
+        # A screen call with no floor of its own reads as judged from the answer's start.
+        start = 0
+        return result
+
+    with patch.object(guardrail, "judge_floor", floor), patch.object(guardrail, "judge_rendered", judge):
+        yield calls
+
+
+def _released_text(released: Sequence[AnswerText]) -> str:
+    return "".join(event_data(event, "text")["text"] for event in released)
+
+
+def _check_trip(
+    terminal: AnswerStep, released: Sequence[AnswerText], state: guardrail.StreamState, trips: Sequence[guardrail.TripRow],
+    expected: guardrail.Trip, allowed: str, calls: Sequence[tuple[int, guardrail.Trip | tuple[guardrail.Constraint, ...] | None]],
+) -> None:
+    assert (terminal.outcome, terminal.end, terminal.family) == ("tripped", "tripped", expected.family)
+    assert state.trip == expected
+    assert [(row.family, row.pattern_id) for row in trips] == [(expected.family, expected.pattern_id)]
+    prefix = _released_text(released[:-1])
+    assert prefix and allowed.replace(" [SRC:1]", "").startswith(prefix)
+    refusal = guardrail.refusal_for(expected.family)
+    assert not released[-1].is_paragraph
+    assert event_data(released[-1], "text") == {"text": guardrail.REFUSAL_SEPARATOR + refusal, "sentences": []}
+    answer = terminal.answer_event({}, parts=(notice.ClosingPart("refusal", refusal),))
+    assert answer is not None
+    assert event_data(answer, "answer")["text"] == prefix
+    floors = [floor for floor, result in calls if result == expected]
+    assert floors and min(floors) > 0

@@ -74,7 +74,9 @@ The pin watch follows Docling alone in the `gideon-parse` image. Every other pac
 
    When a check fails, the command writes neither file and its refusal names the package and the fix. A failed resolution or a failed `pip check` means the proposed version does not install cleanly on the base. A package PyPI does not serve at the resolved wheel, a wheel PyPI has yanked, and a Docling release that no longer offers one of the two OCR extras each leave the proposal open: ask the developer, since a missing extra would take the image's OCR packages with it.
 
-2. Build, check, and commit as in steps 1–4 above, with both package files in the same commit as `images.lock` and `tests/fixtures/render/`. The build refuses when the installed Docling is not the version the lock names.
+   If the `rapidocr` pin in `requirements.txt` moved, re-read `images/gideon-parse/model-files.txt` against the new package's `default_models.yaml`. Compare each URL and `SHA256` with the `onnxruntime` entry and fetch each file to measure its size in bytes. Update `model-files.txt` where they differ. The build's smoke command refuses a URL or digest that differs from the package's record.
+
+2. Build, check, and commit as in steps 1–4 above, with both package files and any changes to `model-files.txt` in the same commit as `images.lock` and `tests/fixtures/render/`. The build refuses when the installed Docling is not the version the lock names.
 3. Before the merge, converge the `gideon-ci` sibling stack from the proposal's branch with `sudo python3 -m tools.cistack up` and convert one PDF in its `gideon-parse-1` container on the rebuilt image. The conversion shows that both models still load from folders named `<owner>--<name>`, that the pipeline still accepts the option names that turn OCR, remote services, and plugins off, and that no OCR engine was built. A Docling release can change any of these without failing the build's smoke check, which loads no model and converts nothing.
 
 A fix in one of the other packages therefore reaches the image at the next Docling proposal, or sooner when the command is run again at the same Docling version and followed by steps 2 and 3.
@@ -104,9 +106,11 @@ An image with several watched arguments can have several proposals open at once,
 
 ## 4. Egress
 
-The bases come from the loopback registry. Inside the builds, apt reaches `apt.postgresql.org` and `deb.debian.org`, the `gideon` build reaches `pypi.org` and `files.pythonhosted.org`, and the `opensearch` build reaches `github.com` and `release-assets.githubusercontent.com` for the plugin zip and its redirect. The `gideon-parse` build reaches PyPI's two hosts, `download.pytorch.org` for PyTorch's index, and `download-r2.pytorch.org`, which serves that index's wheels.
+The bases come from the loopback registry. Inside the builds, apt reaches `apt.postgresql.org` and `deb.debian.org`, the `gideon` build reaches `pypi.org` and `files.pythonhosted.org`, and the `opensearch` build reaches `github.com` and `release-assets.githubusercontent.com` for the plugin zip and its redirect. The `gideon-parse` build reaches PyPI's two hosts, `download.pytorch.org` for PyTorch's index, and `download-r2.pytorch.org`, which serves that index's wheels. For each OCR model file, `www.modelscope.cn` redirects the download to `cdn-lfs-cn-1.modelscope.cn`, which serves the file.
 
 These destinations form the allowlist's `image-build` group (`config/egress.yaml`). The tool probes it before it builds. Preflight does not probe it because an office does not build. Behind `egress_proxy` the tool passes Docker's predefined proxy build arguments, which Docker keeps out of the image history and cache.
+
+If the build refuses a redirect to a new host, ModelScope's storage host has moved. Check the host the refusal names, then change the `host` line in `model-files.txt` and the `image-build` group together.
 
 ## 5. Docker access
 

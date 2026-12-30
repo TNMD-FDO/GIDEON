@@ -37,6 +37,9 @@ The session reader retains socket access to GIDEON, lacks access to the frontend
 database, creates no large object, and can only set a password that stays expired
 until reconvergence clears it. The upload cases exercise the schema's guarded
 attempt transitions, frontend file id binding, transaction rollback, row locking and role permissions.
+The folder import cases check name ownership, atomic batches, path keys, the walk
+seal, document identity shared with uploads, list outcomes and counts, table
+permissions, and the server log after a refused batch.
 The build hold cases exercise upload admission, generation state writes and the
 worker's room readings against the same migrated record.
 The matter cases check ownership events, audit rows, reader and writer privileges,
@@ -99,10 +102,12 @@ from gideon.evaluation.turns import browser, chromium, run
 from gideon.host import (
     keepingrecord,
     keptturns,
+    matterimport,
     matterowners,
     owui,
     owuifeedbackshapes,
     owuiturn,
+    partitiondrops,
     stores,
 )
 from gideon.host.announcements import Announcement
@@ -1784,18 +1789,387 @@ class ApplyManifestContract(FrontendContract):
         self._upload_sql(f"SELECT upload_finish_ready('{doc}', {job}, '{digest}', '{digest}', clock_timestamp());")
         return file, doc
 
+    def _session_tenant(self, chat: str) -> dict[str, Any] | None:
+        rows = self._matter_rows(
+            f"SELECT * FROM public.session_tenants() WHERE chat_id = '{chat}'", role=partitiondrops.RETENTION_ROLE,
+        )
+        self.assertLessEqual(len(rows), 1)
+        return rows[0] if rows else None
+
+    def _assert_session_files(self, chat: str, *files: str, bindings: int = 0) -> None:
+        self.assertEqual(self._session_tenant(chat), {
+            "chat_id": chat, "created_by": "person", "ended": False, "ended_at": None, "bindings": bindings,
+            "files": [{"id": file, "added_by": "person"} for file in sorted(files)],
+        })
+
+    @staticmethod
+    def _session_action(
+        action: str, chat: str, files: list[dict[str, str]], run_id: str, ending: tuple[str, ...] = (),
+    ) -> str:
+        # The settle reads tonight's ending chats; the end takes none.
+        chats = "" if action == "end" else ", ARRAY[" + ", ".join(f"'{c}'" for c in (chat, *ending)) + "]"
+        return (
+            f"SELECT public.session_{action}('{chat}', '{json.dumps(files)}'::jsonb, "
+            f"'{run_id}'::uuid, '{gideon.__version__}'{chats});"
+        )
+
+    def _sweep_sql(self, statement: str) -> str:
+        return self._upload_sql(statement, role=partitiondrops.RETENTION_ROLE)
+
+    def _session_audit(self, run_id: str) -> list[dict[str, Any]]:
+        return self._matter_rows(
+            "SELECT kind, user_id, chat_id, release, detail FROM public.audit_log "
+            f"WHERE run_id = '{run_id}' ORDER BY id"
+        )
+
+    def test_session_end_marks_once_and_closes_every_state_only_in_the_named_chat(self) -> None:
+        chat, peer, matter = (uuid.uuid4().hex for _ in range(3))
+        files: list[dict[str, str]] = []
+        docs: list[str] = []
+        for state in worker.BINDING_STATES:
+            file, doc = self._session_upload(f"Fictitious {state} chat upload".encode())
+            files.append({"id": file, "outcome": "gone"})
+            docs.append(doc)
+            self.assertEqual(self._upload_sql(
+                f"SELECT state FROM session_bind('{chat}', '{file}', 'person');", role=UPLOAD_ROLE,
+            ), "pending")
+            if state == "indexed":
+                self._upload_sql(
+                    "UPDATE kb_documents SET state = 'indexed', indexed_at = now() "
+                    f"WHERE kb_id = 'session:{chat}' AND doc_id = '{doc}';"
+                )
+            elif state == "removing":
+                self.assertEqual(self._upload_sql(f"SELECT binding_close('session:{chat}', '{doc}');"), state)
+        shared = docs[0]
+        self.assertEqual(self._upload_sql(
+            f"SELECT state FROM session_bind('{peer}', '{files[0]['id']}', 'person');", role=UPLOAD_ROLE,
+        ), "pending")
+        self.assertEqual(self._upload_sql(f"SELECT binding_open('{matter}', '{shared}', 'person');"), "pending")
+        self.assertIsNone(self._session_tenant(matter))
+        matter_before = self._matter_state(matter)
+
+        def bindings() -> list[dict[str, Any]]:
+            return self._matter_rows(
+                "SELECT kb_id, doc_id, state FROM public.kb_documents "
+                f"WHERE kb_id IN ('session:{chat}', 'session:{peer}', '{matter}') ORDER BY kb_id, doc_id"
+            )
+
+        before = bindings()
+        self.assertCountEqual(
+            [row["state"] for row in before if row["kb_id"] == f"session:{chat}"], worker.BINDING_STATES,
+        )
+        untouched = [row for row in before if row["kb_id"] != f"session:{chat}"]
+        self.assertEqual(len(untouched), 2)
+        peer_before = self._session_tenant(peer)
+        undo_jobs = (
+            f"FROM procrastinate_jobs WHERE task_name = '{worker.UNBIND_TASK}' "
+            f"AND status = 'todo' AND args->>'kb_id' = 'session:{chat}'"
+        )
+        # A prior unbind can finish without removing the binding, so asking again must queue a replacement.
+        marked: dict[str, Any] | None = None
+        for attempt in range(2):
+            with self.subTest(attempt=attempt):
+                if attempt:
+                    self._upload_sql(
+                        f"UPDATE procrastinate_jobs SET status = 'succeeded' WHERE id IN (SELECT id {undo_jobs});"
+                    )
+                run_id = str(uuid.uuid4())
+                self.assertEqual(self._sweep_sql(self._session_action("end", chat, files, run_id)), str(len(docs)))
+                self.assertCountEqual(bindings(), [
+                    *untouched, *({"kb_id": f"session:{chat}", "doc_id": doc, "state": "removing"} for doc in docs),
+                ])
+                self.assertCountEqual(self._upload_sql(f"SELECT args->>'doc_id' {undo_jobs};").splitlines(), docs)
+                self.assertEqual(self._session_audit(run_id), [{
+                    "kind": "session_ended", "user_id": "person", "chat_id": chat, "release": gideon.__version__,
+                    "detail": {"files": files, "bindings_asked": len(docs)},
+                }])
+                if attempt == 0:
+                    self._upload_sql(
+                        "UPDATE kb_registry SET expires_at = now() - interval '1 day' "
+                        f"WHERE kb_id = 'session:{chat}' AND expires_at IS NOT NULL;", role=keptturns.SUPERUSER,
+                    )
+                    marked = self._session_tenant(chat)
+                    assert marked is not None
+                    self.assertTrue(marked["ended"])
+                    self.assertIsInstance(marked["ended_at"], int)
+                else:
+                    self.assertEqual(self._session_tenant(chat), marked)
+                self.assertEqual(self._session_tenant(peer), peer_before)
+        run_id = str(uuid.uuid4())
+        self.assertEqual(self._sweep_sql(self._session_action("settle", chat, files, run_id)), "waiting")
+        self.assertEqual(self._session_audit(run_id), [])
+        self._upload_sql(f"DELETE FROM kb_documents WHERE kb_id = 'session:{chat}';")
+        self.assertEqual(self._sweep_sql(self._session_action("settle", chat, files, run_id)), "settled")
+        self.assertEqual(bindings(), untouched)
+        self.assertEqual(self._matter_state(matter), matter_before)
+        self.assertEqual(self._session_tenant(peer), peer_before)
+
+    def test_session_end_empties_a_chat_whose_zip_still_holds_its_own_members(self) -> None:
+        root, *members = self._binding_archive()
+        pending, _, removing = worker.BINDING_STATES
+        docs = sorted((root, *members))
+        # The zip alone attached, its members held by it; and every member also attached in
+        # its own right, so some sort before the zip that holds them.
+        for shape, attached in (("zip", (root,)), ("each", (root, *members))):
+            with self.subTest(shape=shape):
+                chat = uuid.uuid4().hex
+                tenant = f"session:{chat}"
+                # Registered after the archive's cleanups, so it runs first and frees their documents.
+                self.addCleanup(
+                    self._upload_sql,
+                    f"DELETE FROM kb_documents WHERE kb_id = '{tenant}'; "
+                    f"DELETE FROM kb_registry WHERE kb_id = '{tenant}';",
+                    role=keptturns.SUPERUSER,
+                )
+                for doc in attached:
+                    self.assertEqual(self._upload_sql(f"SELECT binding_open('{tenant}', '{doc}', 'person');"), pending)
+                self.assertEqual(self._upload_sql(
+                    f"SELECT doc_id, own FROM kb_documents WHERE kb_id = '{tenant}' ORDER BY doc_id;"
+                ).splitlines(), [f"{doc}|{'t' if doc in attached else 'f'}" for doc in docs])
+                # A second end finds every row removing with its unbind waiting and queues none.
+                # A third follows refused unbinds and queues each row once again.
+                jobs = (
+                    f"FROM procrastinate_jobs WHERE task_name = '{worker.UNBIND_TASK}' "
+                    f"AND status = 'todo' AND args->>'kb_id' = '{tenant}'"
+                )
+                for attempt in range(3):
+                    if attempt == 2:
+                        self._upload_sql(f"UPDATE procrastinate_jobs SET status = 'failed' WHERE id IN (SELECT id {jobs});")
+                    run_id = str(uuid.uuid4())
+                    self.assertEqual(self._sweep_sql(self._session_action("end", chat, [], run_id)), str(len(docs)))
+                    self.assertEqual(self._upload_sql(
+                        f"SELECT doc_id, state FROM kb_documents WHERE kb_id = '{tenant}' ORDER BY doc_id;"
+                    ).splitlines(), [f"{doc}|{removing}" for doc in docs])
+                    self.assertEqual(self._upload_sql(f"SELECT lock {jobs} ORDER BY lock;").splitlines(), docs)
+
+    def test_session_close_rechecks_files_without_bindings_and_audits_only_committed_actions(self) -> None:
+        chat = uuid.uuid4().hex
+        first, later = str(uuid.uuid4()), str(uuid.uuid4())
+        gone = [{"id": first, "outcome": "gone"}]
+        deleted = [{"id": first, "outcome": "deleted"}]
+        handled = [*gone, {"id": later, "outcome": "kept", "reason": "knowledge"}]
+
+        def act(action: str, outcomes: list[dict[str, str]], expected: str, kind: str | None = None) -> None:
+            run_id = str(uuid.uuid4())
+            statement = self._session_action(action, chat, outcomes, run_id)
+            self.assertEqual(self._sweep_sql(statement), expected)
+            detail: dict[str, object] = {"files": outcomes}
+            if kind == "session_ended":
+                detail["bindings_asked"] = 0
+            self.assertEqual(self._session_audit(run_id), [] if kind is None else [{
+                "kind": kind, "user_id": "person", "chat_id": chat, "release": gideon.__version__, "detail": detail,
+            }])
+
+        act("end", gone, "absent")
+        act("settle", gone, "absent")
+        self.assertEqual(self._upload_sql(
+            f"SELECT state FROM session_bind('{chat}', '{first}', 'person');", role=UPLOAD_ROLE,
+        ), "unrecorded")
+        self._assert_session_files(chat, first)
+        act("settle", gone, "open")
+        act("end", gone, "0", "session_ended")
+        marked = self._session_tenant(chat)
+        act("end", gone, "0")
+        self.assertEqual(self._session_tenant(chat), marked)
+        act("end", deleted, "0", "session_ended")
+        self.assertEqual(self._upload_sql(
+            f"SELECT state FROM session_bind('{chat}', '{later}', 'fixture-reader');", role=UPLOAD_ROLE,
+        ), "unrecorded")
+        act("settle", gone, "changed")
+        current = self._session_tenant(chat)
+        assert current is not None
+        self.assertEqual(current["bindings"], 0)
+        self.assertCountEqual(current["files"], [
+            {"id": first, "added_by": "person"}, {"id": later, "added_by": "fixture-reader"},
+        ])
+        # Another chat's record of a file this tenant kept for knowledge holds the tenant open.
+        peer = uuid.uuid4().hex
+        self.assertEqual(self._upload_sql(
+            f"SELECT state FROM session_bind('{peer}', '{later}', 'fixture-reader');", role=UPLOAD_ROLE,
+        ), "unrecorded")
+        act("settle", handled, "held")
+        self.assertEqual(self._session_tenant(chat), current)
+        # A peer ending in the same run holds nothing open, so the two chats close together.
+        run_id = str(uuid.uuid4())
+        statement = self._session_action("settle", chat, handled, run_id, (peer,))
+        self.assertEqual(self._sweep_sql(statement), "settled")
+        self.assertEqual(self._session_audit(run_id), [{
+            "kind": "session_settled", "user_id": "person", "chat_id": chat, "release": gideon.__version__,
+            "detail": {"files": handled},
+        }])
+        self.assertIsNotNone(self._session_tenant(peer))
+        self.assertIsNone(self._session_tenant(chat))
+        for table in ("kb_registry", "session_files"):
+            self.assertEqual(self._upload_sql(
+                f"SELECT count(*) FROM {table} WHERE kb_id = 'session:{chat}';", role=keptturns.SUPERUSER,
+            ), "0")
+        act("settle", handled, "absent")
+
+    def test_session_audit_writers_refuse_invalid_outcomes_before_any_change(self) -> None:
+        chat, file = uuid.uuid4().hex, str(uuid.uuid4())
+        self._upload_sql(f"SELECT state FROM session_bind('{chat}', '{file}', 'person');", role=UPLOAD_ROLE)
+        for action in ("end", "settle"):
+            if action == "settle":
+                self.assertEqual(self._sweep_sql(self._session_action("end", chat, [], str(uuid.uuid4()))), "0")
+            before = self._session_tenant(chat)
+            for item in (
+                {"id": "invalid", "outcome": "deleted"},
+                {"id": file, "outcome": "invented"},
+                {"id": file, "outcome": "kept", "reason": "invented"},
+                {"id": file, "outcome": "kept"},
+                {"id": file, "outcome": "gone", "name": "invented.txt"},
+            ):
+                with self.subTest(action=action, outcome=item["outcome"]):
+                    run_id = str(uuid.uuid4())
+                    refused = self._capture_psql(
+                        self._session_action(action, chat, [item], run_id), role=partitiondrops.RETENTION_ROLE,
+                    )
+                    self.assertNotEqual(refused.returncode, 0)
+                    self.assertIn("P0001", refused.stderr)
+                    self.assertEqual(self._session_tenant(chat), before)
+                    self.assertEqual(self._session_audit(run_id), [])
+
+    def test_session_file_claim_holds_renews_and_releases_an_interrupted_delete(self) -> None:
+        file, doc = self._session_upload(b"Fictitious shared claim")
+        chats = [uuid.uuid4().hex for _ in range(2)]
+        for chat in chats:
+            self.assertEqual(self._upload_sql(
+                f"SELECT state FROM session_bind('{chat}', '{file}', 'person');", role=UPLOAD_ROLE,
+            ), "pending")
+        self.assertEqual(self._sweep_sql(f"SELECT session_file_claim('{file}', ARRAY['{chats[0]}']);"), "held")
+        claim = f"SELECT session_file_claim('{file}', ARRAY['{chats[0]}', '{chats[1]}']);"
+        self.assertEqual(self._sweep_sql(claim), "claimed")
+        # Shorten the throwaway claim so renewal must extend its deadline without a real wait.
+        table = f"public.session_file_claims WHERE file_id = '{file}'"
+        prior = self._upload_sql(
+            "UPDATE public.session_file_claims SET valid_until = clock_timestamp() + interval '1 minute' "
+            f"WHERE file_id = '{file}' RETURNING valid_until;", role=keptturns.SUPERUSER,
+        )
+        self.assertEqual(self._sweep_sql(claim), "claimed")
+        self.assertEqual(self._upload_sql(
+            f"SELECT valid_until > '{prior}'::timestamptz FROM {table};", role=keptturns.SUPERUSER,
+        ), "t")
+        self._upload_sql(
+            f"UPDATE public.session_file_claims SET valid_until = clock_timestamp() - interval '1 second' "
+            f"WHERE file_id = '{file}';", role=keptturns.SUPERUSER,
+        )
+        renewed_chat = uuid.uuid4().hex
+        self.assertEqual(self._upload_sql(
+            f"SELECT doc_id = '{doc}', state FROM session_bind('{renewed_chat}', '{file}', 'person');", role=UPLOAD_ROLE,
+        ), "t|pending")
+        self.assertEqual(self._sweep_sql(f"SELECT session_file_claim('{uuid.uuid4()}', ARRAY[]::text[]);"), "claimed")
+        self.assertEqual(self._upload_sql(f"SELECT count(*) FROM {table};", role=keptturns.SUPERUSER), "0")
+
+    def _race_session_file(
+        self, first: str, first_role: str, second: str, second_role: str,
+    ) -> tuple[str, str]:
+        """Commit the first call only after Postgres sees the other session waiting for its advisory lock."""
+
+        name = f"fixture-file-{uuid.uuid4().hex}"
+        winner = f"""
+            SET application_name = '{name}';
+            BEGIN;
+            SET LOCAL ROLE {first_role};
+            {first}
+            RESET ROLE;
+            DO $blocked$ BEGIN
+                FOR probe IN 1..300 LOOP
+                    IF EXISTS (SELECT FROM pg_locks WHERE locktype = 'advisory' AND NOT granted
+                               AND pg_backend_pid() = ANY(pg_blocking_pids(pid))) THEN RETURN; END IF;
+                    PERFORM pg_sleep(0.1);
+                END LOOP;
+                RAISE EXCEPTION 'the other session never waited for the upload';
+            END; $blocked$;
+            COMMIT;
+        """
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(self._capture_psql, winner)
+            bound = time.monotonic() + 20
+            while True:
+                active = self._upload_sql(
+                    "SELECT EXISTS (SELECT FROM pg_stat_activity "
+                    f"WHERE application_name = '{name}' AND state = 'active' AND ltrim(query) LIKE 'DO $blocked$%');",
+                    role=keptturns.SUPERUSER,
+                )
+                if active == "t":
+                    break
+                if pending.done():
+                    early = pending.result()
+                    self.fail(f"First upload call exited early ({early.returncode}): {early.stderr}")
+                self.assertLess(time.monotonic(), bound, "The first call never acquired the upload lock.")
+                time.sleep(0.1)
+            other = self._upload_sql(f"SET statement_timeout = '35s';\n{second}", role=second_role)
+            committed = pending.result()
+        self.assertEqual(committed.returncode, 0, committed.stderr)
+        return committed.stdout.strip(), other
+
+    def test_session_claim_and_turn_serialize_on_the_upload_in_both_commit_orders(self) -> None:
+        for bind_first in (True, False):
+            with self.subTest(bind_first=bind_first):
+                chat = uuid.uuid4().hex
+                file, doc = self._session_upload(f"Fictitious competing attachment {chat}".encode())
+                bind = f"SELECT doc_id, state FROM session_bind('{chat}', '{file}', 'person');"
+                claim = f"SELECT session_file_claim('{file}', ARRAY[]::text[]);"
+                if bind_first:
+                    self.assertEqual(
+                        self._race_session_file(bind, UPLOAD_ROLE, claim, partitiondrops.RETENTION_ROLE),
+                        (f"{doc}|pending", "held"),
+                    )
+                    self._assert_session_files(chat, file, bindings=1)
+                else:
+                    self.assertEqual(
+                        self._race_session_file(claim, partitiondrops.RETENTION_ROLE, bind, UPLOAD_ROLE),
+                        ("claimed", "|unrecorded"),
+                    )
+                    self.assertIsNone(self._session_tenant(chat))
+                    self.assertEqual(self._upload_sql(
+                        f"SELECT count(*) FROM kb_documents WHERE doc_id = '{doc}';"
+                    ), "0")
+
+    def test_session_sweep_entry_points_are_private_to_retention_and_the_tables_to_the_owner(self) -> None:
+        file, chat = str(uuid.uuid4()), uuid.uuid4().hex
+        statements = (
+            "SELECT * FROM public.session_tenants();",
+            f"SELECT public.session_file_claim('{file}', ARRAY[]::text[]);",
+            self._session_action("end", chat, [], str(uuid.uuid4())),
+            self._session_action("settle", chat, [], str(uuid.uuid4())),
+        )
+        for spec in stores.ROLE_SPECS:
+            if spec.name in ("gideon", partitiondrops.RETENTION_ROLE):
+                continue
+            for statement in statements:
+                with self.subTest(role=spec.name, statement=statement):
+                    denied = self._capture_psql(f"SET ROLE {spec.name};\n{statement}")
+                    self.assertNotEqual(denied.returncode, 0)
+                    self.assertIn("42501", denied.stderr)
+        for table in ("session_files", "session_file_claims", "kb_documents", "kb_registry", "documents", "audit_log"):
+            with self.subTest(table=table):
+                self._assert_matter_denied(partitiondrops.RETENTION_ROLE, f"SELECT * FROM public.{table} LIMIT 0;")
+                self.assertEqual(self._sweep_sql(
+                    f"SELECT has_table_privilege(current_user, 'public.{table}', "
+                    "'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER') OR "
+                    f"has_any_column_privilege(current_user, 'public.{table}', 'SELECT, INSERT, UPDATE, REFERENCES');"
+                ), "f")
+
     def test_session_bind_reports_missing_processing_and_failed_uploads(self) -> None:
         file = str(uuid.uuid4())
-        query = f"SELECT doc_id IS NULL, state FROM session_bind('invented', '{file}', 'person');"
-        self.assertEqual(self._upload_sql(query, role=UPLOAD_ROLE), "t|unrecorded")
+
+        def bind(chat: str) -> str:
+            reply = self._upload_sql(
+                f"SELECT doc_id IS NULL, state FROM session_bind('{chat}', '{file}', 'person');", role=UPLOAD_ROLE,
+            )
+            self._assert_session_files(chat, file)
+            return reply
+
+        self.assertEqual(bind("fixture-unrecorded"), "t|unrecorded")
         digest, doc, job = self._new_upload(b"Fictitious failed attachment")
         self._upload_open_file(digest, file)
-        self.assertEqual(self._upload_sql(query, role=UPLOAD_ROLE), "f|processing")
+        self.assertEqual(bind("fixture-processing"), "f|processing")
         self.assertEqual(self._upload_sql(f"SELECT upload_start('{doc}', {job});"), "run")
         self.assertEqual(self._upload_sql(
             f"SELECT upload_finish_failed('{doc}', {job}, 'undecodable', '{digest}');",
         ), "t")
-        self.assertEqual(self._upload_sql(query, role=UPLOAD_ROLE), "f|failed")
+        self.assertEqual(bind("fixture-failed"), "f|failed")
         self.assertEqual(self._upload_sql(f"SELECT count(*) FROM kb_documents WHERE doc_id = '{doc}';"), "0")
 
     def test_session_bind_shares_a_document_within_one_chat_and_keeps_chats_apart(self) -> None:
@@ -1817,7 +2191,9 @@ class ApplyManifestContract(FrontendContract):
             )
 
         self.assertEqual(bind("first", first), "t|pending")
+        self._assert_session_files("first", first, bindings=1)
         self.assertEqual(bind("first", second), "t|pending")
+        self._assert_session_files("first", first, second, bindings=1)
         self.assertEqual(bind("first", first), "t|pending")
         self.assertEqual(self._upload_sql(f"SELECT count(*) FROM kb_documents WHERE doc_id = '{doc}';"), "1")
         self.assertEqual(self._upload_sql(
@@ -1832,7 +2208,11 @@ class ApplyManifestContract(FrontendContract):
             "UPDATE kb_documents SET state = 'indexed', indexed_at = now() "
             f"WHERE kb_id = 'session:first' AND doc_id = '{doc}';",
         )
+        third = str(uuid.uuid4())
+        self.assertEqual(self._upload_open_file(hashlib.sha256(text).hexdigest(), third)["state"], "ready")
         self.assertEqual(bind("first", second), "t|indexed")
+        self.assertEqual(bind("first", third), "t|indexed")
+        self._assert_session_files("first", first, second, third, bindings=1)
         self.assertEqual(bind("second", first), "t|pending")
         self.assertEqual(states("second"), "t|pending")
         self._upload_sql(f"SELECT binding_close('session:second', '{doc}');")
@@ -1854,9 +2234,12 @@ class ApplyManifestContract(FrontendContract):
                     SET LOCAL ROLE {UPLOAD_ROLE};
                     SELECT state FROM session_bind('extra', '{file}', 'person');
                     SELECT count(*) FROM session_binding_states('extra', ARRAY['{doc}']);
+                    SET LOCAL ROLE {partitiondrops.RETENTION_ROLE};
+                    SELECT files = jsonb_build_array(jsonb_build_object('id', '{file}', 'added_by', 'person'))
+                    FROM session_tenants() WHERE chat_id = 'extra';
                     ROLLBACK;
                 """, role=keptturns.SUPERUSER)
-                self.assertEqual(rows.splitlines()[-2:], [expected, "0"])
+                self.assertEqual(rows.splitlines()[-3:], [expected, "0", "t"])
 
     def test_session_functions_refuse_every_application_role_except_upload(self) -> None:
         for statement in (
@@ -2923,6 +3306,197 @@ class ApplyManifestContract(FrontendContract):
             f"SELECT status FROM upload_expire('{doc_id}');", role="gideon_worker",
         ), "processing")
         self.assertEqual(self._upload_row(doc_id)["attempts"], 0)
+
+    def _import_sql(self, statement: str, payload: object, *, refused: str | None = None) -> str:
+        result = self._capture_psql(keptturns.bind_script(statement, payload), role=matterimport.IMPORT_ROLE)
+        if refused is not None:
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(refused, result.stderr)
+        else:
+            self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
+    def _begin_import(self, name: str, *, matter: str = "fixture-matter") -> str:
+        import_id = str(uuid.uuid4())
+        self.assertEqual(
+            self._import_sql(matterimport._BEGIN, [import_id, matter, name]),
+            f"begun|{import_id}\n",
+        )
+        return import_id
+
+    def _import_file(self, relative: bytes, digest: str) -> dict[str, object]:
+        return {
+            "path_key": hashlib.sha256(relative).hexdigest(), "path": "Invented clerk's exhibit.txt",
+            "size": 17, "mtime_ns": 123456789, "sha256": digest, "reason": None,
+        }
+
+    def test_import_begin_and_find_keep_one_name_with_its_first_matter(self) -> None:
+        name = "2099-01-12-01"
+        matter = "fixture-matter"
+        other = "other-fixture-matter"
+        self.assertEqual(self._import_sql(matterimport._FIND, [matter, name]), "unknown|\n")
+        import_id = self._begin_import(name)
+        for kb_id, answer in ((matter, f"standing|{import_id}\n"), (other, f"other-matter|{matter}\n")):
+            with self.subTest(kb_id=kb_id):
+                self.assertEqual(self._import_sql(matterimport._FIND, [kb_id, name]), answer)
+                self.assertEqual(self._import_sql(matterimport._BEGIN, [str(uuid.uuid4()), kb_id, name]), answer)
+
+        # An existing name must never turn invalid arguments into a lookup.
+        for invalid in ([None, name], ["session:fixture", name], [matter, None], [matter, "invented-folder"]):
+            with self.subTest(arguments=invalid):
+                self._import_sql(matterimport._FIND, invalid, refused="P0001")
+                self._import_sql(matterimport._BEGIN, [str(uuid.uuid4()), *invalid], refused="P0001")
+        self._import_sql(matterimport._BEGIN, [None, matter, name], refused="P0001")
+        self._import_sql(matterimport._BEGIN, ["invalid-uuid", matter, name], refused="22P02")
+        self.assertEqual(self._import_sql(matterimport._FIND, [matter, name]), f"standing|{import_id}\n")
+
+    def test_import_put_rejects_the_whole_batch_then_keeps_two_keys_for_one_displayed_path(self) -> None:
+        import_id = self._begin_import("2099-01-12-02")
+        data = f"Invented import exhibit {uuid.uuid4()}".encode()
+        digest = hashlib.sha256(data).hexdigest()
+        first = self._import_file(b"invented-one", digest)
+        second = {**self._import_file(b"invented-two", digest), "size": 0, "mtime_ns": -1, "sha256": None, "reason": "empty"}
+        self._import_sql(matterimport._PUT, [import_id, [first, {**second, "sha256": digest}]], refused="P0001")
+        self.assertEqual(self._import_sql(matterimport._KNOWN, [import_id]), "")
+
+        self.assertEqual(self._import_sql(matterimport._PUT, [import_id, [first, second]]), "2|0\n")
+        self.assertCountEqual(self._import_sql(matterimport._KNOWN, [import_id]).splitlines(), [
+            f"{row['path_key']}|{row['size']}|{row['mtime_ns']}" for row in (first, second)
+        ])
+        rows = self._upload_sql(keptturns.bind_script(
+            "SELECT position, path, doc_id, reason FROM public.matter_import_files "
+            "WHERE import_id = ($1::jsonb->>0)::uuid ORDER BY position", [import_id],
+        ), role=keptturns.SUPERUSER)
+        # Compare with upload_open only after the import has computed its id without a document row.
+        _, doc_id, _ = self._new_upload(data)
+        self.addCleanup(self._remove_archive_document, doc_id)
+        self.assertEqual(rows.splitlines(), [f"1|{first['path']}|{doc_id}|", f"2|{first['path']}||empty"])
+
+    def test_import_seal_stands_through_a_replay_and_clears_on_an_extension(self) -> None:
+        import_id = self._begin_import("2099-01-12-03")
+
+        def seal() -> str:
+            return self._upload_sql(keptturns.bind_script(
+                "SELECT walked_at FROM public.matter_imports WHERE import_id = ($1::jsonb->>0)::uuid", [import_id],
+            ), role=keptturns.SUPERUSER)
+
+        digest = hashlib.sha256(b"Invented exhibit.").hexdigest()
+        first = self._import_file(b"invented-first", digest)
+        second = self._import_file(b"invented-second", digest)
+        self.assertEqual(seal(), "")
+        self.assertEqual(self._import_sql(matterimport._PUT, [import_id, [first]]), "1|0\n")
+        self.assertEqual(self._import_sql(matterimport._SEAL, [import_id]), "\n")
+        sealed = seal()
+        self.assertTrue(sealed)
+        self.assertEqual(self._import_sql(matterimport._PUT, [import_id, [first]]), "0|1\n")
+        self.assertEqual(seal(), sealed)
+        self.assertEqual(self._import_sql(matterimport._PUT, [import_id, [first, second]]), "1|1\n")
+        self.assertEqual(seal(), "")
+
+    def test_import_list_and_counts_derive_each_outcome_for_the_imports_matter(self) -> None:
+        name = "2099-01-12-04"
+        matter = f"invented-{uuid.uuid4().hex}"
+        import_id = self._begin_import(name, matter=matter)
+        self.addCleanup(self._upload_sql, f"""
+            DELETE FROM kb_documents WHERE kb_id = '{matter}';
+            DELETE FROM kb_registry WHERE kb_id = '{matter}';
+            DELETE FROM documents USING matter_import_files AS f
+            WHERE f.import_id = '{import_id}' AND documents.doc_id = f.doc_id;
+        """, role=keptturns.SUPERUSER)
+        paths = ("empty", "failed", "withdrawn", "absent", "processing", "unbound", "pending", "removing", "indexed")
+        batch = []
+        for path in reversed(paths):
+            digest = hashlib.sha256(f"Invented {path} exhibit {uuid.uuid4()}".encode()).hexdigest()
+            row = self._import_file(path.encode(), digest)
+            row["path"] = path
+            if path == "empty":
+                row.update(size=0, sha256=None, reason="empty")
+            batch.append(row)
+        self.assertEqual(self._import_sql(matterimport._PUT, [import_id, batch]), f"{len(batch)}|0\n")
+        self.assertEqual(self._import_sql(matterimport._SEAL, [import_id]), "\n")
+
+        # Change the documents after the seal so both reads have to derive the current state.
+        self._upload_sql(f"""
+            BEGIN;
+            INSERT INTO documents (
+                doc_id, profile, status, failure_reason, attempts, begun_at, ingested_at, sha256, canonical_text_sha256
+            )
+            SELECT doc_id, 'matter', status, failure, 1, now(),
+                   CASE WHEN status <> 'processing' THEN now() END,
+                   CASE WHEN status = 'ready' THEN sha256 END,
+                   CASE WHEN status = 'ready' THEN sha256 END
+            FROM matter_import_files JOIN (VALUES
+                ('failed', 'failed', 'deadline'), ('withdrawn', 'withdrawn', NULL),
+                ('processing', 'processing', NULL), ('unbound', 'ready', NULL),
+                ('pending', 'ready', NULL), ('removing', 'ready', NULL), ('indexed', 'ready', NULL)
+            ) AS planted(path, status, failure) USING (path)
+            WHERE import_id = '{import_id}';
+            INSERT INTO kb_registry (kb_id, profile, retention_class, created_by)
+            VALUES ('{matter}', 'matter', 'matter', 'fictional-adder');
+            INSERT INTO kb_documents (kb_id, doc_id, added_by, state, indexed_at)
+            SELECT '{matter}', doc_id, 'fictional-adder', path, CASE WHEN path = 'indexed' THEN now() END
+            FROM matter_import_files
+            WHERE import_id = '{import_id}' AND path IN ('pending', 'removing', 'indexed');
+            COMMIT;
+        """, role=keptturns.SUPERUSER)
+
+        expected: list[list[str | None]] = [
+            ["absent", name, "waiting", None],
+            ["empty", name, "not read", "empty"],
+            ["failed", name, "not read", "deadline"],
+            ["indexed", name, "searchable", None],
+            ["pending", name, "read", None],
+            ["processing", name, "reading", None],
+            ["removing", name, "read", None],
+            ["unbound", name, "read", None],
+            ["withdrawn", name, "not read", "withdrawn"],
+        ]
+        for every in (False, True):
+            with self.subTest(every=every):
+                reply = self._import_sql(matterimport._LIST, [import_id, every])
+                self.assertEqual(
+                    [json.loads(line) for line in reply.splitlines()],
+                    [row for row in expected if every or row[2] == "not read"],
+                )
+        counts = self._import_sql(matterimport._COUNTS, [import_id])
+        self.assertCountEqual([json.loads(line) for line in counts.splitlines()], [
+            [1, "not read", "empty"], [1, "not read", "deadline"], [1, "not read", "withdrawn"],
+            [1, "waiting", None], [1, "reading", None], [3, "read", None], [1, "searchable", None],
+        ])
+
+    def test_import_tables_refuse_other_roles_and_public(self) -> None:
+        for table in ("matter_imports", "matter_import_files"):
+            statement = f"SELECT * FROM public.{table} LIMIT 0;"
+            for role in stores.ROLE_SPECS:
+                if role.name in ("gideon", matterimport.IMPORT_ROLE):
+                    continue
+                with self.subTest(table=table, role=role.name):
+                    self._assert_matter_denied(keptturns.SUPERUSER, f"SET ROLE {role.name};\n{statement}")
+            # The failed statement rolls back the login along with the transaction.
+            login = f"invented_{uuid.uuid4().hex}"
+            with self.subTest(table=table, role="PUBLIC"):
+                self._assert_matter_denied(
+                    keptturns.SUPERUSER, f"BEGIN;\nCREATE ROLE {login} LOGIN;\nSET LOCAL ROLE {login};\n{statement}",
+                )
+
+    def test_failed_import_put_keeps_the_path_out_of_the_server_log(self) -> None:
+        import_id = self._begin_import("2099-01-12-05")
+        marker = f"invented-import-{uuid.uuid4().hex}"
+        row = self._import_file(marker.encode(), hashlib.sha256(b"invented file").hexdigest())
+        row.update(path=f"{marker}/invented.txt", reason="empty")
+        self._import_sql(matterimport._PUT, [import_id, [row]], refused="P0001")
+        logs = self.stack.compose("logs", "--no-color", keptturns.POSTGRES_SERVICE)
+        self.assertEqual(logs.returncode, 0, "Could not read the throwaway Postgres log.")
+        output = logs.stdout + logs.stderr
+        self.assertFalse(marker in output, "The throwaway Postgres log contains the fixture path.")
+        _, denied, statement = output.rpartition("invalid import file")
+        self.assertTrue(denied and "STATEMENT:" in statement and matterimport._PUT in statement,
+                        "The failed put's log should show the statement with its bound placeholder.")
+
+    def test_import_role_cannot_read_documents_or_matter_bindings_directly(self) -> None:
+        for table in ("documents", "kb_documents"):
+            with self.subTest(table=table):
+                self._assert_matter_denied(matterimport.IMPORT_ROLE, f"SELECT * FROM public.{table} LIMIT 0;")
 
     def _delete_knowledge(self, admin: owui.Client, kb_id: str) -> None:
         deleted = admin.request("DELETE", f"/api/v1/knowledge/{quote(kb_id, safe='')}/delete")

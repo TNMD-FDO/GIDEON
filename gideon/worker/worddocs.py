@@ -1,10 +1,11 @@
 """Compose Word stories into canonical text, sections and paragraph anchors."""
 
 from collections.abc import Iterator, Mapping
-from dataclasses import dataclass, fields
+from dataclasses import dataclass
 from typing import Final
 
 from gideon.parse import docwire
+from gideon.parse.word_numbers import LIST_NUMBER_RULE
 
 from . import pdflayout
 from .documents import JSONValue
@@ -16,6 +17,14 @@ from .tokens import Counter
 PARAGRAPH_RULE: Final = 1
 # exempt: fixed texts for the three mark kinds.
 _MARK_LABELS: Final = {"deleted": "Deleted", "moved": "Moved from here", "comment": "Comment"}
+
+# exempt: the Word reader's ready counts in log order.
+COUNT_NAMES: Final = (
+    "pictures", "symbols", "nested_tables", "cell_changes", "paragraphs", "headings", "tables", "rows",
+    "footnotes", "endnotes", "comments", "deletions", "insertions", "moves", "hidden", "textboxes",
+    "numbered", "numbers", "numbers_not_computed", "custom_marks",
+    "outline_only", "placeholders", "parts_not_imported", "unreferenced_comments",
+)
 
 
 class WordOutputError(ValueError):
@@ -31,7 +40,7 @@ class ParagraphAnchor:
     attrs: Mapping[str, JSONValue]
 
 
-class _Text:
+class Text:
     def __init__(self, ceiling_bytes: int) -> None:
         self.ceiling_bytes = ceiling_bytes
         self.pieces: list[str] = []
@@ -47,7 +56,7 @@ class _Text:
         self.length += len(piece)
 
 
-def _mark_lines(mark: docwire.Mark, maximum: int, count: Counter) -> Iterator[str]:
+def mark_lines(mark: docwire.Mark, maximum: int, count: Counter) -> Iterator[str]:
     """Fit each labelled line independently, preferring a break between words."""
     label = _MARK_LABELS[mark.kind]
     if mark.author:
@@ -87,8 +96,8 @@ def _mark_lines(mark: docwire.Mark, maximum: int, count: Counter) -> Iterator[st
             start += 1
 
 
-def _compose(
-    text: _Text, block: docwire.Block, protected: list[tuple[int, int]],
+def compose(
+    text: Text, block: docwire.Block, protected: list[tuple[int, int]],
     maximum: int, count: Counter,
 ) -> dict[str, JSONValue]:
     """Write one block, charging separators and labels as well as its current text."""
@@ -114,9 +123,16 @@ def _compose(
     for name, ranges in (("inserted", block.inserted), ("moved", block.moved), ("hidden", block.hidden)):
         if ranges:
             attrs[name] = [[start + left, start + right] for left, right in ranges]
+    if block.numbers:
+        attrs["numbers"] = [[start + left, start + right] for left, right in block.numbers]
+        protected.extend((start + left, start + right) for left, right in block.numbers)
+    if block.uncomputed:
+        attrs["uncomputed"] = block.uncomputed
+    if block.numbers or block.uncomputed:
+        attrs["number_rule"] = LIST_NUMBER_RULE
     marks: list[JSONValue] = []
     for mark in block.marks:
-        for index, line in enumerate(_mark_lines(mark, maximum, count)):
+        for index, line in enumerate(mark_lines(mark, maximum, count)):
             if text.length > start:
                 text.append("\n")
             opening = text.length
@@ -161,11 +177,14 @@ def build(
     str, tuple[Section, ...], tuple[ParagraphAnchor, ...], tuple[tuple[str, int], ...], tuple[tuple[int, int], ...],
 ]:
     """Tile the nonempty stories and anchor each body or note block in file order."""
-    text = _Text(ceiling_bytes)
+    if document.form != "document":
+        raise docwire.DocumentWireError
+    text = Text(ceiling_bytes)
     sections: list[Section] = []
     anchors: list[ParagraphAnchor] = []
     protected: list[tuple[int, int]] = []
     references: dict[tuple[str, int], int] = {}
+    custom_marks: set[tuple[str, int]] = set()
     headings: list[tuple[int, int, JSONValue]] = []
     stories = [story for story in document.stories if story.blocks]
     for index, story in enumerate(stories):
@@ -174,17 +193,22 @@ def build(
         openings: list[tuple[int, str, str]] = []
         for number, block in enumerate(story.blocks, 1):
             start = text.length
-            attrs = _compose(text, block, protected, pipeline.chunk_maximum, count)
+            attrs = compose(text, block, protected, pipeline.chunk_maximum, count)
             if story.name == "body":
                 kind = {"paragraph": "body", "row": "table", "heading": "heading"}[block.type]
                 openings.append((start, kind, "element"))
                 _governing_heading(headings, block.level, number, attrs)
                 for ref in block.references:
-                    references.setdefault((ref.story, ref.ordinal), start + ref.offset)
+                    key = (ref.story, ref.ordinal)
+                    references.setdefault(key, start + ref.offset)
+                    if ref.custom:
+                        custom_marks.add(key)
             elif block.ordinal is not None:
-                ref_offset = references.get((story.name, block.ordinal))
-                if ref_offset is not None:
-                    attrs["ref"] = ref_offset
+                key = (story.name, block.ordinal)
+                if key in references:
+                    attrs["ref"] = references[key]
+                if key in custom_marks:
+                    attrs["custom_mark"] = True
             if story.name != "furniture":
                 label = str(number if story.name == "body" else block.ordinal)
                 attrs["scheme"] = scheme
@@ -198,5 +222,5 @@ def build(
             section_type = "unknown" if story.name == "furniture" else "footnote"
             sections.append(Section(section_type, "element", story_start, text.length, None, None, None))
 
-    counts = tuple((item.name, getattr(document.counts, item.name)) for item in fields(document.counts))
+    counts = tuple((name, getattr(document.counts, name)) for name in COUNT_NAMES)
     return "".join(text.pieces), tuple(sections), tuple(anchors), counts, tuple(protected)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from bisect import bisect_left
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
@@ -41,13 +42,35 @@ class NewChunk:
     token_count: int
 
 
-def _legal(boundary: int, citation_spans: Sequence[tuple[int, int]]) -> bool:
-    return all(not (start < boundary < end) for start, end in citation_spans)
+class _Spans:
+    """The open ranges no chunk edge may fall inside, merged once and searched by bisection.
+
+    A document can carry a protected range for every numbered paragraph, so a linear scan
+    per candidate edge would make chunking quadratic in the paragraphs.
+    """
+
+    def __init__(self, spans: Sequence[tuple[int, int]]) -> None:
+        self.starts: list[int] = []
+        self.ends: list[int] = []
+        for start, end in sorted(spans):
+            if start >= end:
+                continue
+            # Ranges that only touch stay apart: their shared end is a legal edge.
+            if self.ends and start < self.ends[-1]:
+                self.ends[-1] = max(self.ends[-1], end)
+            else:
+                self.starts.append(start)
+                self.ends.append(end)
+
+
+def _legal(boundary: int, citation_spans: _Spans) -> bool:
+    index = bisect_left(citation_spans.starts, boundary) - 1
+    return index < 0 or boundary >= citation_spans.ends[index]
 
 
 def _greedy_split(
     text: str, start: int, end: int, maximum: int,
-    citation_spans: Sequence[tuple[int, int]], count: Callable[[str], int],
+    citation_spans: _Spans, count: Callable[[str], int],
 ) -> list[tuple[int, int]]:
     """Split a sentence over the maximum at whitespace, else at code points."""
 
@@ -79,7 +102,7 @@ def _greedy_split(
 
 def _split_overlong(
     text: str, start: int, end: int, maximum: int,
-    citation_spans: Sequence[tuple[int, int]], count: Callable[[str], int],
+    citation_spans: _Spans, count: Callable[[str], int],
 ) -> list[tuple[int, int]]:
     """Split a unit over the maximum into its sentences, each then held to it."""
 
@@ -95,7 +118,7 @@ def _split_overlong(
 
 
 def _units(
-    text: str, section: SectionSpan, citation_spans: Sequence[tuple[int, int]],
+    text: str, section: SectionSpan, citation_spans: _Spans,
     maximum: int, count: Callable[[str], int],
 ) -> list[tuple[int, int]]:
     paragraph_rows = paragraphs(text, section.char_start, section.char_end)
@@ -165,8 +188,9 @@ def chunk(
     """Return ordered chunks whose spans tile each nonblank section."""
 
     rows: list[NewChunk] = []
+    blocked = _Spans(citation_spans)
     for section in sections:
-        units = _units(text, section, citation_spans, pipeline.chunk_maximum, count)
+        units = _units(text, section, blocked, pipeline.chunk_maximum, count)
         if not units:
             continue
         for first, last in _groups(text, units, pipeline, count):

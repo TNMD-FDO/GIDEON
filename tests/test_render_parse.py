@@ -1,5 +1,6 @@
 """Contracts for the isolated parse services and their container backstops."""
 
+import runpy
 import unittest
 from collections.abc import Mapping
 from dataclasses import replace
@@ -17,6 +18,7 @@ from gideon.host.render.compose import SWAP_CEILING_BYTES, service_blocks
 from gideon.host.render.services import SERVICES, image_pin
 from gideon.host.render.services.parse import ParseService
 from gideon.parse import limits, settings
+from tools.imagebuild.build import _PARSE_SMOKE_SCRIPT
 
 
 class ParseBlock(unittest.TestCase):
@@ -32,6 +34,20 @@ class ParseBlock(unittest.TestCase):
                 self.assertIn("models.lock's unserved", message)
                 self.assertIn(name, message)
                 self.assertTrue(message.endswith(MODELS_LOCK_FIX))
+
+    def test_ocr_snapshot_matches_build_inputs_and_smoke_directory(self) -> None:
+        """The image build, smoke check and parse service agree on the OCR files and directory."""
+        image = Path("images") / parse.PARSE_IMAGE_NAME
+        read_pins = runpy.run_path(str(image / "fetch-models.py"))["read_pins"]
+        _, models = read_pins(image / "model-files.txt")
+        self.assertEqual(parse.OCR_MODEL_FILES, tuple(model.name for model in models))
+
+        dockerfile = (image / "Dockerfile").read_text(encoding="utf-8").replace("\\\n", " ")
+        command, = (step for step in dockerfile.split(";") if "/fetch-models.py " in step)
+        directory = Path(command.split()[-1])
+        self.assertEqual(directory, parse.OCR_MODEL_DIRECTORY)
+        self.assertEqual(directory.name, parse.OCR_MODEL_VIEW_FOLDER)
+        self.assertIn(repr(str(directory)), _PARSE_SMOKE_SCRIPT)
 
     def test_definition_and_block_on_each_host_kind(self) -> None:
         names = parse.parse_service_names()
@@ -53,6 +69,10 @@ class ParseBlock(unittest.TestCase):
                     tuple(file.path for file in pin.files),
                 )
                 for pin in (pins["docling-layout"], pins["docling-tables"])
+            ) + (
+                settings.ModelSnapshot(
+                    parse.OCR_MODEL_VIEW_FOLDER, str(parse.OCR_MODEL_DIRECTORY), parse.OCR_MODEL_FILES,
+                ),
             )
             for definition, spool in zip(definitions, parse.parse_spool_paths(), strict=True):
                 name = definition.name

@@ -221,9 +221,11 @@ images:
     inputs_digest: sha256:071bd8e584310bb5fcc1f4299c79ebb18f759267d0fcf4b234086e88fbaaa03f
     digest: sha256:591c1d032ee6bb03c122c93f11f46897f6169e547c9da14f8f22d634dbbaee89
   # The parse sandbox's interpreter, on the gideon pin's base tag, and
-  # Docling's resolved package set. Regenerate both build files whole when
+  # Docling's resolved package set. Regenerate both requirements files when
   # resolving the set again at a Docling bump. PyTorch's wheels come from
-  # its CPU index. The OCR packages ride unused until the engine is chosen.
+  # its CPU index. OCR stays off in the converter. The OCR model files pinned
+  # in model-files.txt are unwatched because RapidOCR in the resolved set
+  # moves them. The smoke command checks them against that package's record.
   # Each base digest moves through its own bump and box build.
   gideon-parse:
     build: images/gideon-parse
@@ -239,5 +241,9 @@ images:
         resolved_with: DOCLING_VERSION
       requirements-torch.txt:
         resolved_with: DOCLING_VERSION
-    inputs_digest: sha256:ffb5fafc285d344e8089e3c8210034fa26e95b9010377d3bc4a4cee60f8d8a6a
-    digest: sha256:92f69b5a56a8720efa913866f638b077ebd5839f92ce0d9fba74793d986ddb7a
+      model-files.txt:
+        resolved_with: DOCLING_VERSION
+      fetch-models.py:
+        resolved_with: DOCLING_VERSION
+    inputs_digest: sha256:f8e2249afedaf63f56054a5124640a211a1dba1a73728ecc5de0d9328b37c84d
+    digest: sha256:6da59e1a105ce36cb7a2c93ca885f294f44257afe7372bc3fcb829e66760fc40

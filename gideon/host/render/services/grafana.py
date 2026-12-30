@@ -11,6 +11,7 @@ from gideon.host.render.grafana import (
     GRAFANA_SUB_PATH,
     HOME_DASHBOARD_PATH,
     NOTIFICATION_LOG_RETENTION,
+    ROWS_SECRET_NAME,
 )
 from gideon.host.render.services import ServiceDefinition, image_pin
 
@@ -98,7 +99,7 @@ class GrafanaService(ServiceDefinition):
             "secrets": [
                 "grafana_admin_password",
                 "ldap_bind_password",
-                "postgres_gideon_ro_metrics_password",
+                ROWS_SECRET_NAME,
                 *(["smtp_password"] if inputs.site.alerts.smtp.user else []),
             ],
             "networks": ["gideon"],

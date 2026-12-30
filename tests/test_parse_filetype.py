@@ -2,6 +2,7 @@
 
 import ast
 import codecs
+import inspect
 import io
 import tempfile
 import unittest
@@ -9,9 +10,18 @@ import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
+from compound_files import CompoundFile
 from parse_type_cases import TYPE_CASES, WORKBOOK_TYPE_CASES, zip_bytes
 
-from gideon.parse import allowlist, delimited, filetype, pdf, text
+from gideon.parse import (
+    allowlist,
+    compound_kinds,
+    delimited,
+    encoding,
+    filetype,
+    pdf,
+    text,
+)
 from gideon.parse.limits import Limits, ReaderRefusal
 from gideon.parse.readers import READERS, load_reader
 
@@ -37,8 +47,7 @@ RULE_CASES = (
     ("mail-text", b"Received: from example.test"),
     ("vcard", b"BEGIN:VCARD\nFN:Fictitious Name\nEND:VCARD"),
     ("calendar", b"BEGIN:VCALENDAR\nEND:VCALENDAR"),
-    ("utf16-text", "Fictitious note.".encode("utf-16")),
-    ("windows-1252-text", b"Fictitious caf\xe9."),
+    ("utf16-text", codecs.BOM_UTF16_LE + b"x"),
 )
 
 
@@ -63,12 +72,21 @@ class FileTypes(unittest.TestCase):
 
     def test_each_signature_row_names_its_format(self) -> None:
         for row in (*filetype.STRONG_SIGNATURES, *filetype.WEAK_SIGNATURES):
+            if row.format_key == "ole2":
+                continue
             with self.subTest(row=row):
                 self.assertEqual(self.format_of(signature_bytes(row.marks)), row.format_key)
                 if len(row.marks) > 1:
                     first, *rest = row.marks
                     self.assertNotEqual(self.format_of(signature_bytes((first,))), row.format_key)
                     self.assertNotEqual(self.format_of(signature_bytes(tuple(rest))), row.format_key)
+
+    def test_compound_signature_requires_a_walkable_file(self) -> None:
+        data = bytes(CompoundFile([]).data)
+        with self.assertRaises(ReaderRefusal) as raised:
+            self.format_of(data[:8])
+        self.assertEqual(raised.exception.reason, "damaged")
+        self.assertEqual(self.format_of(data), "ole2")
 
     def test_each_structural_and_marked_text_rule_names_its_format(self) -> None:
         for expected, data in RULE_CASES:
@@ -81,16 +99,17 @@ class FileTypes(unittest.TestCase):
         exercised.update(expected for expected, _ in RULE_CASES)
         exercised.update(case.format_key for case in (*TYPE_CASES, *WORKBOOK_TYPE_CASES))
         # Every literal format returned by a rule has an exercised example.
-        source = Path(filetype.__file__).read_text(encoding="utf-8")
-        returned = {
-            node.value.value for node in ast.walk(ast.parse(source))
-            if isinstance(node, ast.Return) and isinstance(node.value, ast.Constant)
-            and isinstance(node.value.value, str)
-        }
+        returned = set()
+        for module in (filetype, compound_kinds):
+            for node in ast.walk(ast.parse(inspect.getsource(module))):
+                if isinstance(node, ast.Return):
+                    key = node.value.elts[0] if isinstance(node.value, ast.Tuple) else node.value
+                    if isinstance(key, ast.Constant) and isinstance(key.value, str):
+                        returned.add(key.value)
         self.assertEqual(exercised, {row.format_key for row in rows} | returned)
         self.assertEqual(exercised, allowlist.FORMAT_VERDICTS.keys())
 
-    def test_zip_member_names_order_reports_workbooks_word_and_other_packages(self) -> None:
+    def test_zip_member_names_order_reports_workbooks_word_presentations_and_other_packages(self) -> None:
         for expected, names in (
             ("phone-report", ("report.xml", "files/note.txt")),
             ("phone-report", ("report.xml", "DbData/database.db")),
@@ -114,7 +133,10 @@ class FileTypes(unittest.TestCase):
             ("ooxml-word", ("[Content_Types].xml", "_rels/.rels", "word/document.xml")),
             ("ooxml-sheet", ("[Content_Types].xml", "word/document.xml", "xl/workbook.xml")),
             ("zip", ("word/document.xml",)),
-            ("ooxml-package", ("[Content_Types].xml", "ppt/presentation.xml")),
+            ("ooxml-word", ("[Content_Types].xml", "word/document.xml", "ppt/presentation.xml")),
+            ("ooxml-presentation", ("[Content_Types].xml", "ppt/presentation.xml")),
+            ("ooxml-presentation", ("[Content_Types].xml", "ppt/presentation.xml", "ppt/vbaProject.bin")),
+            ("zip", ("ppt/presentation.xml",)),
             ("ooxml-package", ("[Content_Types].xml", "visio/document.xml")),
             ("zip", ("note.txt", "files/item.txt")),
             ("zip", ("files/report.xml", "files/item.txt", "DbData/database.db")),
@@ -200,7 +222,7 @@ class FileTypes(unittest.TestCase):
             ("mail-text", b"Message-ID: invented,words\nSubject: fictitious,more\n"),
         ):
             with self.subTest(expected=expected):
-                self.assertIsNotNone(delimited.records(text.read_text(data)))
+                self.assertIsNotNone(delimited.records(text.read_text(data).text))
                 with patch.object(delimited, "records", side_effect=AssertionError("delimited rule called")):
                     self.assertEqual(self.format_of(data), expected)
 
@@ -209,28 +231,93 @@ class FileTypes(unittest.TestCase):
             data = bom + b"x" * (filetype.READ_BYTES - len(bom) - 1) + "é".encode()
             with self.subTest(bom=bom):
                 self.assertEqual(self.format_of(data), "text")
-                self.assertTrue(text.read_text(data).endswith("é"))
+                self.assertTrue(text.read_text(data).text.endswith("é"))
                 self.assertEqual(self.format_of(data + b"\x00"), "unrecognised")
-                self.assertEqual(self.format_of(data + b"\xc3"), "windows-1252-text")
+                self.assertEqual(self.format_of(data + b"\xc3"), "unrecognised" if bom else "text")
         for data in (b"text\x01with control", b" \r\n\f\t", b"\n\r\r\n", codecs.BOM_UTF8):
             with self.subTest(data=data):
                 self.assertEqual(self.format_of(data), "text")
         for end in (1, 2):
             with self.subTest(end=end):
                 data = codecs.BOM_UTF8[:end]
-                self.assertEqual(self.format_of(data), "windows-1252-text")
-                with self.assertRaises(ReaderRefusal):
-                    text.read_text(data)
+                self.assertEqual(self.format_of(data), "text")
+                reading = text.read_text(data)
+                self.assertEqual(reading.text, data.decode("windows-1252"))
+                self.assertTrue(reading.facts.assumed)
         for data in (codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE):
             with self.subTest(bom=data):
                 self.assertEqual(self.format_of(data + bytes(64)), "utf16-text")
+                self.assertEqual(self.format_of(data + b"x"), "utf16-text")
+        self.assertEqual(self.format_of("Invented".encode("utf-16-le")), "unrecognised")
+        self.assertEqual(self.format_of("Invented".encode("utf-32")), "utf16-text")
 
     def test_other_encoding_is_considered_only_after_binary_formats(self) -> None:
         plain = b"Fictitious text \xe9\t\n\r\f" + b"x" * filetype.READ_BYTES
-        self.assertEqual(self.format_of(plain), "windows-1252-text")
+        self.assertEqual(self.format_of(plain), "text")
         for control in (*range(0, 9), 11, *range(14, 32)):
             with self.subTest(control=control):
                 self.assertEqual(self.format_of(plain + bytes([control])), "unrecognised")
+
+    def test_assumed_delimited_text_yields_to_each_weak_signature(self) -> None:
+        for row in filetype.WEAK_SIGNATURES:
+            offset, mark = row.marks[0]
+            data = b" " * offset + mark + b"Caf\xe9,7\nInvented,8\n"
+            with self.subTest(row=row):
+                self.assertIsNotNone(delimited.records(encoding.settle(data).text))
+                self.assertEqual(self.format_of(data), row.format_key)
+
+    def test_only_a_page_uses_its_declared_label(self) -> None:
+        prefix = b"\n\r\r\n"
+        page = prefix + b"<html><meta charset=windows-1252><p>Caf\xe9</p>"
+        self.assertEqual(self.format_of(page), "html")
+        self.assertEqual(self.format_of(page.replace(b"windows-1252", b"utf-8")), "network-capture")
+        memo = prefix + b"Memo: <meta charset=windows-1252> Caf\xe9"
+        self.assertEqual(self.format_of(memo), "network-capture")
+
+    def test_marked_formats_in_utf16_and_windows_1252(self) -> None:
+        for mark, codec in (
+            (codecs.BOM_UTF16_LE, "utf-16-le"), (codecs.BOM_UTF16_BE, "utf-16-be"),
+            (b"", "windows-1252"),
+        ):
+            for expected, content in (
+                ("html", "<p>,Café\n</p>,fiction\n"),
+                ("xml", "<listing>,Café\n</listing>,fiction\n"),
+                ("mail-text", "Received: Café,fiction\nSubject: invented,note\n"),
+                ("vcard", "BEGIN:VCARD\nFN:Café\nEND:VCARD"),
+                ("calendar", "BEGIN:VCALENDAR\nSUMMARY:Café\nEND:VCALENDAR"),
+            ):
+                with self.subTest(codec=codec, expected=expected):
+                    self.assertEqual(self.format_of(mark + content.encode(codec), "invented.pdf"), expected)
+
+    def test_utf16_ascii_cells_are_delimited_in_both_byte_orders(self) -> None:
+        for mark, codec in ((codecs.BOM_UTF16_LE, "utf-16-le"), (codecs.BOM_UTF16_BE, "utf-16-be")):
+            with self.subTest(codec=codec):
+                self.assertEqual(self.format_of(mark + "Item,Count\nInvented,7\n".encode(codec)), "delimited")
+
+    def test_a_page_opening_with_head_elements_is_html(self) -> None:
+        for data in (
+            b"<meta charset=utf-8><title>Order</title><p>Granted.</p>",
+            b'<link rel="stylesheet" href="https://style.invalid/"><p>Invented</p>',
+            b"<script>var invented = 1;</script><p>Invented</p>",
+            b"<base href='https://base.invalid/'><div>Invented</div>",
+        ):
+            with self.subTest(data=data):
+                self.assertEqual(self.format_of(data), "html")
+
+    def test_leading_comments_and_xhtml_root(self) -> None:
+        for data, expected in (
+            (b" \t<!-- saved -->\r\n<!DOCTYPE HTML>", "html"),
+            (b"<!-- one -->\n <!-- two --> <html>", "html"),
+            (b"<!-- saved --><p>Invented</p>", "html"),
+            (b"<!-- never closed <html>", "text"),
+            (b"<!--" + b"x" * filetype.SIGNATURE_WINDOW + b"--><html>", "text"),
+            (b'<?xml version="1.0"?>\n<!DOCTYPE html PUBLIC "invented">', "html"),
+            (b'<?xml version="1.0"?> <html xmlns="urn:invented">', "html"),
+            (b'<?xml version="1.0"?><listing><html/></listing>', "xml"),
+            (b'<?xml version="1.0"?><htmlfile/>', "xml"),
+        ):
+            with self.subTest(data=data):
+                self.assertEqual(self.format_of(data), expected)
 
     def test_marked_text_accepts_bom_and_case(self) -> None:
         for expected, data in (
@@ -341,10 +428,23 @@ class FileTypes(unittest.TestCase):
         self.assertIs(load_reader(READERS[allowlist.ACCEPTED_TYPES["pdf"].reader_key]), pdf.read_path)
         reader = load_reader(READERS["filetype"])
         self.assertIs(reader, filetype.read_path)
+        detect = load_reader(READERS["detect"])
+        self.assertIs(detect, filetype.detect)
         # The layout reader is a second pass over an accepted PDF, never a type's own reader.
         self.assertEqual(set(READERS), {
-            "filetype", "layout", *(entry.reader_key for entry in allowlist.ACCEPTED_TYPES.values()),
+            "filetype", "detect", "layout", *(entry.reader_key for entry in allowlist.ACCEPTED_TYPES.values()),
         })
+        expected_wires = {
+            "text": b"text text",
+            "delimited": b"sheet delimited",
+            "ooxml-sheet": b"sheet excel",
+            "pdf": b"pdf pdf",
+            "ooxml-word": b"word word",
+            "ooxml-presentation": b"presentation powerpoint",
+            "html": b"html html",
+            "zip": b"zip",
+        }
+        detected = set()
         output = self.root / "output"
         cases = (*TYPE_CASES, *WORKBOOK_TYPE_CASES)
         for case in cases:
@@ -353,14 +453,20 @@ class FileTypes(unittest.TestCase):
                 self.assertEqual(allowlist.verdict_for(case.format_key), case.verdict)
                 source = self.root / case.name
                 if isinstance(case.verdict, str):
-                    with self.assertRaises(ReaderRefusal) as raised:
-                        reader(source, output, Limits())
-                    self.assertEqual(raised.exception.reason, case.verdict)
-                    self.assertFalse(output.exists())
+                    for check in (reader, detect):
+                        with self.assertRaises(ReaderRefusal) as raised:
+                            check(source, output, Limits())
+                        self.assertEqual(raised.exception.reason, case.verdict)
+                        self.assertFalse(output.exists())
                 else:
                     reader(source, output, Limits())
                     self.assertEqual(output.read_bytes(), case.verdict.key.encode("ascii"))
                     output.unlink()
+                    detect(source, output, Limits())
+                    self.assertEqual(output.read_bytes(), expected_wires[case.format_key])
+                    detected.add(case.format_key)
+                    output.unlink()
+        self.assertEqual(detected, expected_wires.keys())
         self.assertEqual(
             {case.verdict for case in cases},
             {*allowlist.ACCEPTED_TYPES.values(), *allowlist.REFUSAL_REASONS},

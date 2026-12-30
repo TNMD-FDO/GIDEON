@@ -321,7 +321,10 @@ def _write(archive: zipfile.ZipFile, output_path: Path, ceiling: int, limits: Li
             reason = _inflate(archive, entry, scratch, writer.budget, limits)
             if reason is None:
                 scratch.flush()
-                verdict = verdict_for(format_of(scratch_path))
+                try:
+                    verdict = verdict_for(format_of(scratch_path))
+                except ReaderRefusal as refusal:
+                    verdict = refusal.reason
                 if isinstance(verdict, str):
                     reason = verdict
                 else:

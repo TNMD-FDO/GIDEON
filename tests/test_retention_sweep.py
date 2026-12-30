@@ -60,6 +60,10 @@ FILENAME = "fictitious-private-upload.txt"
 MESSAGE = "Fictitious private message body"
 COMMENT = "Fictitious private feedback comment"
 KB_NAME = "Fictitious private knowledge name"
+# Deletable uploads reach the record, which accepts the frontend's UUIDv4 ids.
+MESSAGE_UPLOAD, TOP_UPLOAD, SHARED_UPLOAD, FAILED_UPLOAD, NEXT_UPLOAD, UPLOAD = (
+    str(uuid.UUID(int=number, version=4)) for number in range(1, 7)
+)
 ADMIN = "fixture-admin"
 ALICE = "fixture-alice"
 BOB = "fixture-bob"
@@ -98,10 +102,28 @@ def files(interval: str = "7d", *, kept_turns: str | None = None) -> dict[str, s
     }
 
 
+def tenant(
+    chat_id: str, *uploads: str, owner: str = ALICE, ended_at: int | None = None, bindings: int = 0,
+) -> dict[str, Any]:
+    """One registry row with the uploads recorded on turns in its chat."""
+
+    return {
+        "chat_id": chat_id, "created_by": owner, "ended": ended_at is not None, "ended_at": ended_at,
+        "bindings": bindings, "files": [{"id": identifier, "added_by": owner} for identifier in uploads],
+    }
+
+
 def bound_json(sql: str) -> Any:
     (bind,) = (line for line in sql.splitlines() if line.startswith("\\bind '"))
     assert bind.endswith("'")
     return json.loads(re.sub(r"\\\\|''", lambda match: match[0][0], bind[7:-1]))
+
+
+def set_argument(line: str) -> tuple[str, str]:
+    """Decode a quoted psql assignment for both the audit writer and the retention role."""
+
+    _, key, literal = line.split(" ", 2)
+    return key, literal[1:-1].replace("\\\\", "\\").replace("''", "'")
 
 
 class FakeHost:
@@ -121,6 +143,10 @@ class FakeHost:
             {"table": table, "partition": None, "kind": "p", "upper_bound": None}
             for table in partitiondrops.PARTITIONED_TABLES
         ]
+        self.tenants: list[dict[str, Any]] = []
+        self.session_replies: dict[str, deque[str | None]] = {}
+        self.session_calls: list[tuple[str, dict[str, str]]] = []
+        self.session_stderr = MESSAGE
         self.partition_drop_replies: deque[str] = deque()
         self.archives_dir = Path(OWUI_DATA_DIR)
         self.archive_files: dict[str, os.stat_result] = {}
@@ -175,6 +201,22 @@ class FakeHost:
 
     def add_archive(self, name: str, mtime: float, *, mode: int = stat.S_IFREG | 0o600) -> None:
         self.archive_files[name] = os.stat_result((mode, 0, 0, 1, 0, 0, 0, mtime, mtime, mtime))
+
+    def session_answer(self, sql: str) -> str | None:
+        """Serve the retention role's functions and record their bound arguments in request order."""
+
+        match = re.search(r"public\.session_(tenants|file_claim|end|settle)\(", sql)
+        if match is None:
+            raise AssertionError("Unexpected retention function")
+        action = match[1]
+        values = dict(set_argument(line) for line in sql.splitlines() if line.startswith("\\set "))
+        self.session_calls.append((action, values))
+        self.events.append((action, sql))
+        if self.session_replies.get(action):
+            return self.session_replies[action].popleft()
+        if action == "tenants":
+            return "".join(json.dumps(row) + "\n" for row in self.tenants)
+        return {"file_claim": "claimed", "end": "0", "settle": "settled"}[action] + "\n"
 
     def _exits_stdout(self, sql: str) -> str:
         if sql.startswith("SELECT json_build_array("):
@@ -254,6 +296,9 @@ class FakeHost:
             return subprocess.CompletedProcess(list(command), self.metrics_rc, stdout, "fictitious audit read diagnostic")
         if command == RETENTION_PSQL:
             sql = input or ""
+            if "public.session_" in sql:
+                reply = self.session_answer(sql)
+                return subprocess.CompletedProcess(list(command), 1 if reply is None else 0, reply or "", self.session_stderr)
             if sql.startswith("WITH parents AS ("):
                 self.events.append(("partitions", "read"))
                 stdout = "".join(json.dumps(row) + "\n" for row in self.partition_rows)
@@ -499,8 +544,8 @@ def audit_batches(host: FakeHost) -> list[list[dict[str, Any]]]:
         rows = []
         for line in sql.splitlines():
             if line.startswith("\\set "):
-                _, key, literal = line.split(" ", 2)
-                values[key] = literal[1:-1].replace("\\\\", "\\").replace("''", "'")
+                key, value = set_argument(line)
+                values[key] = value
             elif line.startswith("INSERT INTO audit_log "):
                 rows.append({
                     "run_id": values["v_run_id"], "kind": values["v_kind"],
@@ -568,13 +613,24 @@ class SweepCase(unittest.TestCase):
     def rows(self, kind: str) -> list[dict[str, Any]]:
         return [row for batch in audit_batches(self.host) for row in batch if row["kind"] == kind]
 
+    def calls_for(self, action: str) -> list[dict[str, str]]:
+        return [values for name, values in self.host.session_calls if name == action]
+
+    def settle_calls_without_ending(self) -> list[dict[str, str]]:
+        """The settle's bound values beside the end's, which takes no ending chats."""
+
+        return [
+            {key: value for key, value in values.items() if key != "v_ending_chat_ids"}
+            for values in self.calls_for("settle")
+        ]
+
     def assert_success(self) -> str:
         previous_signins = self.front.signins
         code, out, err = self.sweep()
         self.assertEqual((code, err), (0, ""), out)
         self.assertTrue(all(stage.ok for stage in self.stages), out)
         self.assertEqual([stage.name for stage in self.stages], [
-            "capture", "partitions", "archives", "signin", "exits", "chats", "files", "feedback", "audit",
+            "capture", "partitions", "archives", "signin", "exits", "chats", "files", "feedback", "sessions", "audit",
         ])
         self.assertEqual(self.stage("signin").detail, "signed in as the break-glass administrator")
         self.assertEqual(self.front.signins, previous_signins + 1)
@@ -708,7 +764,7 @@ class Selection(SweepCase):
             with self.subTest(response=response):
                 self.reset_case()
                 self.front.add_chat("fixture-a-refused", self.boundary - 1)
-                self.front.add_chat("fixture-b-swept", self.boundary - 1, file_ids=("fixture-upload",))
+                self.front.add_chat("fixture-b-swept", self.boundary - 1, file_ids=(UPLOAD,))
                 self.front.add_feedback("fixture-rating", self.boundary - 1)
                 self.front.overrides[("DELETE", "/api/v1/chats/fixture-a-refused")] = response
                 code, out, err = self.sweep()
@@ -723,18 +779,18 @@ class Selection(SweepCase):
                 self.assertTrue(self.stage("audit").ok)
 
     def test_chat_resumed_since_the_listing_is_kept_and_protects_its_files(self) -> None:
-        self.front.add_chat("fixture-resumed", self.boundary - 1, file_ids=("fixture-shared",))
-        self.front.add_chat("fixture-expired", self.boundary - 1, file_ids=("fixture-shared",))
+        self.front.add_chat("fixture-resumed", self.boundary - 1, file_ids=(SHARED_UPLOAD,))
+        self.front.add_chat("fixture-expired", self.boundary - 1, file_ids=(SHARED_UPLOAD,))
         resumed = dict(self.front.chats["fixture-resumed"], updated_at=int(NOW))
         self.front.overrides[("GET", "/api/v1/chats/fixture-resumed")] = Response(200, resumed)
         self.assert_success()
         self.assertEqual(set(self.front.chats), {"fixture-resumed"})
         self.assertNotIn(("DELETE", "/api/v1/chats/fixture-resumed"), self.front.requests)
-        self.assertIn("fixture-shared", self.front.uploads)
+        self.assertIn(SHARED_UPLOAD, self.front.uploads)
         self.assertEqual(self.counts("chats")["resumed"], 1)
         self.assertEqual(self.counts("chats")["swept"], 1)
         self.assertEqual(self.rows("chat_swept")[0]["detail"]["files"], [
-            {"id": "fixture-shared", "outcome": "kept", "reason": "still-named"},
+            {"id": SHARED_UPLOAD, "outcome": "kept", "reason": "still-named"},
         ])
 
     def test_unread_references_leave_the_owners_chats_for_the_next_run(self) -> None:
@@ -746,7 +802,7 @@ class Selection(SweepCase):
         ):
             with self.subTest(failing=failing):
                 self.reset_case()
-                self.front.add_chat("fixture-named", self.boundary - 1, file_ids=("fixture-upload",))
+                self.front.add_chat("fixture-named", self.boundary - 1, file_ids=(UPLOAD,))
                 self.front.add_chat("fixture-young", int(NOW))
                 if failing[1].endswith("unread-candidate"):
                     self.front.add_chat("fixture-unread-candidate", self.boundary - 1)
@@ -756,7 +812,7 @@ class Selection(SweepCase):
                 self.assertEqual((code, err), (1, ""), out)
                 self.assertFalse(self.stage("chats").ok)
                 self.assertIn("fixture-named", self.front.chats)
-                self.assertIn("fixture-upload", self.front.uploads)
+                self.assertIn(UPLOAD, self.front.uploads)
                 self.assertNotIn(("DELETE", "/api/v1/chats/fixture-named"), self.front.requests)
                 # Another account's chat naming no upload is still swept.
                 self.assertNotIn("fixture-bob-chat", self.front.chats)
@@ -839,27 +895,140 @@ class IdleAges(SweepCase):
         self.assertEqual(detail["oldest_idle_s"], 20)
 
 
+class Sessions(SweepCase):
+    """Expired chats and user deletions share the upload rule and have separate counts."""
+
+    def test_expired_chat_is_read_after_delete_and_ended_only_on_confirmed_absence(self) -> None:
+        for deleted in (True, False):
+            with self.subTest(deleted=deleted):
+                self.reset_case()
+                chat = "fixture-expired"
+                path = f"/api/v1/chats/{chat}"
+                self.front.add_chat(chat, self.boundary - 1, file_ids=(UPLOAD,))
+                self.host.tenants = [tenant(chat, UPLOAD)]
+                if not deleted:
+                    self.front.overrides["DELETE", path] = Response(503, None)
+
+                code, out, err = self.sweep()
+
+                self.assertEqual((code, err), (0 if deleted else 1, ""), out)
+                self.assertTrue(self.stage("sessions").ok, out)
+                reading = next(i for i, (kind, _) in enumerate(self.events) if kind == "tenants")
+                self.assertLess(self.events.index(("DELETE", path)), reading)
+                self.assertIn(("GET", path), self.events[reading:])
+                self.assertEqual(self.front.requests.count(("GET", path)), 2)
+                self.assertEqual(self.counts("sessions")["kept"], int(not deleted))
+                self.assertEqual(self.counts("sessions")["settled"], int(deleted))
+                if deleted:
+                    self.assertEqual(self.counts("files")["deleted"], 1)
+                    self.assertEqual(self.counts("sessions")["files-gone"], 1)
+                    self.assertEqual(self.calls_for("end")[0]["v_chat_id"], chat)
+                    self.assertEqual(self.settle_calls_without_ending(), self.calls_for("end"))
+                else:
+                    self.assertEqual(self.calls_for("end"), [])
+                    self.assertIn(UPLOAD, self.front.uploads)
+
+    def test_interrupted_sweep_reaches_upload_after_listing_loses_the_chat(self) -> None:
+        chat = "fixture-interrupted"
+        self.front.add_chat(chat, self.boundary - 1, file_ids=(UPLOAD,))
+        self.host.tenants = [tenant(chat, UPLOAD)]
+        self.front.overrides["GET", f"/api/v1/files/{UPLOAD}"] = RuntimeError("fixture sweep interrupted")
+        with self.assertRaisesRegex(RuntimeError, "fixture sweep interrupted"):
+            self.sweep()
+        self.assertNotIn(chat, self.front.chats)
+        self.assertIn(UPLOAD, self.front.uploads)
+        self.assertEqual(self.calls_for("end"), [])
+        self.front.overrides.clear()
+        self.stages.clear()
+        self.assert_success()
+        self.assertEqual(self.counts("files"), {"named": 0, "deleted": 0, "gone": 0, "kept": 0, "failed": 0})
+        self.assertEqual(self.counts("sessions")["files-deleted"], 1)
+        self.assertEqual(self.counts("sessions")["settled"], 1)
+        self.assertNotIn(UPLOAD, self.front.uploads)
+        self.assertEqual(json.loads(self.calls_for("end")[0]["v_files"]), [{"id": UPLOAD, "outcome": "deleted"}])
+
+    def test_only_confirmed_chats_of_the_owner_reach_a_claim_after_frontend_checks(self) -> None:
+        ending = ["fixture-first", "fixture-second"]
+        for chat_id in ending:
+            self.front.add_chat(chat_id, self.boundary - 1, file_ids=(UPLOAD, SHARED_UPLOAD, NEXT_UPLOAD, TOP_UPLOAD))
+        self.front.add_chat("fixture-young", int(NOW), file_ids=(SHARED_UPLOAD,))
+        self.front.knowledge = {"fixture-knowledge": [NEXT_UPLOAD]}
+        self.front.uploads[TOP_UPLOAD]["user_id"] = BOB
+        self.front.add_chat("fixture-refused", self.boundary - 1)
+        self.front.overrides["DELETE", "/api/v1/chats/fixture-refused"] = Response(503, None)
+        self.front.add_chat("fixture-second-account", self.boundary - 1, owner=BOB)
+
+        code, out, err = self.sweep()
+
+        self.assertEqual((code, err), (1, ""), out)
+        self.assertFalse(self.stage("chats").ok)
+        self.assertTrue(self.stage("files").ok)
+        claim, = self.calls_for("file_claim")
+        self.assertEqual(claim["v_file_id"], UPLOAD)
+        self.assertEqual(json.loads(claim["v_ending_chat_ids"]), ending)
+        claim_at = next(i for i, (kind, _) in enumerate(self.events) if kind == "file_claim")
+        for chat_id in ending:
+            self.assertLess(self.events.index(("DELETE", f"/api/v1/chats/{chat_id}")), claim_at)
+        self.assertLess(self.events.index(("GET", f"/api/v1/files/{UPLOAD}")), claim_at)
+        self.assertLess(claim_at, self.events.index(("DELETE", f"/api/v1/files/{UPLOAD}")))
+        self.assertEqual(set(self.front.uploads), {SHARED_UPLOAD, NEXT_UPLOAD, TOP_UPLOAD})
+        self.assertEqual(self.counts("files")["kept"], 3)
+
+    def test_held_and_failed_claims_leave_the_upload_and_report_the_outcome(self) -> None:
+        for answer, outcome in (("held", "kept"), (None, "failed"), ("unexpected", "failed")):
+            with self.subTest(answer=answer):
+                self.reset_case()
+                self.front.add_chat("fixture-expired", self.boundary - 1, file_ids=(UPLOAD,))
+                self.host.session_replies["file_claim"] = deque([answer])
+                code, out, err = self.sweep()
+                self.assertEqual((code, err), (int(outcome == "failed"), ""), out)
+                self.assertEqual(len(self.calls_for("file_claim")), 1)
+                self.assertNotIn(("DELETE", f"/api/v1/files/{UPLOAD}"), self.front.requests)
+                self.assertIn(UPLOAD, self.front.uploads)
+                self.assertEqual(self.counts("files")[outcome], 1)
+                detail = self.rows("chat_swept")[0]["detail"]["files"]
+                if outcome == "kept":
+                    self.assertEqual(detail, [{"id": UPLOAD, "outcome": "kept", "reason": "session"}])
+                else:
+                    self.assertEqual(detail, [{"id": UPLOAD, "outcome": "failed"}])
+                    self.assertIn("logs postgres", self.stage("files").fix)
+                    self.assertNotIn(MESSAGE, out)
+
+    def test_sessions_report_read_failure_after_feedback_before_audit(self) -> None:
+        self.front.add_feedback("fixture-old-rating", self.boundary - 1)
+        self.host.session_replies["tenants"] = deque([None])
+        code, out, err = self.sweep()
+        self.assertEqual((code, err), (1, ""), out)
+        self.assertEqual([stage.name for stage in self.stages if not stage.ok], ["sessions"])
+        self.assertIn("logs postgres", self.stage("sessions").fix)
+        self.assertLess(out.index("feedback:"), out.index("sessions:"))
+        self.assertLess(out.index("sessions:"), out.index("audit:"))
+        self.assertLess(self.events.index(("DELETE", owuifeedbackshapes.delete_path("fixture-old-rating"))),
+                        next(i for i, (kind, _) in enumerate(self.events) if kind == "tenants"))
+        self.assertNotIn(MESSAGE, out)
+
+
 class Uploads(SweepCase):
     def test_only_nonempty_file_ids_from_both_locations_are_deleted_once(self) -> None:
-        self.front.add_chat("fixture-chat", self.boundary - 1, file_ids=("fixture-top", "fixture-message"))
+        self.front.add_chat("fixture-chat", self.boundary - 1, file_ids=(TOP_UPLOAD, MESSAGE_UPLOAD))
         record = self.front.chats["fixture-chat"]["chat"]
         ignored = [
             {"type": kind, "id": f"fixture-{kind}"} for kind in ("image", "chat", "note")
         ] + [{"type": "file", "id": ""}, {"type": "file", "id": None}, {"type": "file", "id": 42}]
-        record["files"] = [{"type": "file", "id": "fixture-top"}, *ignored]
+        record["files"] = [{"type": "file", "id": TOP_UPLOAD}, *ignored]
         record["history"]["messages"]["fixture-message"]["files"] = [
-            {"type": "file", "id": "fixture-message"},
-            {"type": "file", "id": "fixture-top"}, *ignored,
+            {"type": "file", "id": MESSAGE_UPLOAD},
+            {"type": "file", "id": TOP_UPLOAD}, *ignored,
         ]
         self.assert_success()
         self.assertEqual(self.front.uploads, {})
         deleted = [path for method, path in self.front.requests if method == "DELETE"]
         self.assertEqual(deleted, [
-            "/api/v1/chats/fixture-chat", "/api/v1/files/fixture-message", "/api/v1/files/fixture-top",
+            "/api/v1/chats/fixture-chat", f"/api/v1/files/{MESSAGE_UPLOAD}", f"/api/v1/files/{TOP_UPLOAD}",
         ])
         self.assertEqual(self.counts("files"), {"named": 2, "deleted": 2, "gone": 0, "kept": 0, "failed": 0})
         self.assertEqual(self.rows("chat_swept")[0]["detail"]["files"], [
-            {"id": "fixture-message", "outcome": "deleted"}, {"id": "fixture-top", "outcome": "deleted"},
+            {"id": MESSAGE_UPLOAD, "outcome": "deleted"}, {"id": TOP_UPLOAD, "outcome": "deleted"},
         ])
 
     def test_another_accounts_upload_is_kept_with_its_reason(self) -> None:
@@ -891,27 +1060,27 @@ class Uploads(SweepCase):
             with self.subTest(confirmed=confirmed):
                 self.reset_case()
                 for chat_id in ("fixture-first", "fixture-second"):
-                    self.front.add_chat(chat_id, self.boundary - 1, file_ids=("fixture-shared",))
+                    self.front.add_chat(chat_id, self.boundary - 1, file_ids=(SHARED_UPLOAD,))
                 if not confirmed:
                     self.front.overrides[("DELETE", "/api/v1/chats/fixture-second")] = Response(200, False)
                 code, out, err = self.sweep()
                 self.assertEqual((code, err), (0 if confirmed else 1, ""), out)
-                file_read = self.front.requests.index(("GET", "/api/v1/files/fixture-shared"))
+                file_read = self.front.requests.index(("GET", f"/api/v1/files/{SHARED_UPLOAD}"))
                 for chat_id in ("fixture-first", "fixture-second"):
                     self.assertLess(self.front.requests.index(("DELETE", f"/api/v1/chats/{chat_id}")), file_read)
                     self.assertEqual(self.front.requests.count(("GET", f"/api/v1/chats/{chat_id}")), 1)
                 if confirmed:
                     self.assertEqual(self.front.chats, {})
-                    self.assertNotIn("fixture-shared", self.front.uploads)
-                    self.assertEqual(self.front.requests.count(("DELETE", "/api/v1/files/fixture-shared")), 1)
+                    self.assertNotIn(SHARED_UPLOAD, self.front.uploads)
+                    self.assertEqual(self.front.requests.count(("DELETE", f"/api/v1/files/{SHARED_UPLOAD}")), 1)
                     self.assertEqual(self.counts("files")["deleted"], 1)
-                    expected = {"id": "fixture-shared", "outcome": "deleted"}
+                    expected = {"id": SHARED_UPLOAD, "outcome": "deleted"}
                 else:
                     self.assertEqual(set(self.front.chats), {"fixture-second"})
-                    self.assertIn("fixture-shared", self.front.uploads)
-                    self.assertNotIn(("DELETE", "/api/v1/files/fixture-shared"), self.front.requests)
+                    self.assertIn(SHARED_UPLOAD, self.front.uploads)
+                    self.assertNotIn(("DELETE", f"/api/v1/files/{SHARED_UPLOAD}"), self.front.requests)
                     self.assertEqual(self.counts("files")["kept"], 1)
-                    expected = {"id": "fixture-shared", "outcome": "kept", "reason": "still-named"}
+                    expected = {"id": SHARED_UPLOAD, "outcome": "kept", "reason": "still-named"}
                 for row in self.rows("chat_swept"):
                     self.assertEqual(row["detail"]["files"], [expected])
 
@@ -942,8 +1111,8 @@ class Uploads(SweepCase):
         ])
 
     def test_file_delete_400_fails_the_row_but_keeps_the_chat_swept(self) -> None:
-        self.front.add_chat("fixture-chat", self.boundary - 1, file_ids=("fixture-failed", "fixture-next"))
-        self.front.file_delete_status["fixture-failed"] = 400
+        self.front.add_chat("fixture-chat", self.boundary - 1, file_ids=(FAILED_UPLOAD, NEXT_UPLOAD))
+        self.front.file_delete_status[FAILED_UPLOAD] = 400
         code, out, err = self.sweep()
         self.assertEqual((code, err), (1, ""), out)
         self.assertEqual(self.front.chats, {})
@@ -953,7 +1122,7 @@ class Uploads(SweepCase):
         self.assertFalse(self.stage("files").ok)
         self.assertIn("logs open-webui", self.stage("files").fix)
         self.assertEqual(self.rows("chat_swept")[0]["detail"]["files"], [
-            {"id": "fixture-failed", "outcome": "failed"}, {"id": "fixture-next", "outcome": "deleted"},
+            {"id": FAILED_UPLOAD, "outcome": "failed"}, {"id": NEXT_UPLOAD, "outcome": "deleted"},
         ])
 
 
@@ -1184,7 +1353,10 @@ class DeletedChatFeedback(SweepCase):
         code, out, err = self.sweep()
 
         self.assertEqual((code, err), (1, ""), out)
-        self.assertEqual([stage.name for stage in self.stages if not stage.ok], ["chats"])
+        self.assertEqual([stage.name for stage in self.stages if not stage.ok], ["chats", "sessions"])
+        self.assertIn("Open WebUI chat listing was incomplete.", self.stage("sessions").detail)
+        self.assertIn("logs open-webui", self.stage("sessions").fix)
+        self.assertEqual(self.host.session_calls, [])
         for chat_id in (expired_chat, deleted_chat):
             self.assertNotIn(("GET", f"/api/v1/chats/{chat_id}"), self.front.requests)
         self.assertFalse(any(method == "DELETE" for method, _ in self.front.requests))
@@ -1897,7 +2069,7 @@ class CapturedFeedback(SweepCase):
         return feedback_id, updated_at
 
     def test_failed_capture_holds_legal_ratings_by_age_and_with_their_chat(self) -> None:
-        chat_id, upload_id = "fixture-expired-chat", "fixture-chat-upload"
+        chat_id, upload_id = "fixture-expired-chat", UPLOAD
         self.front.add_chat(chat_id, self.boundary - 1, file_ids=(upload_id,))
         aged, linked, general = "fixture-aged-legal", "fixture-linked-legal", "fixture-general"
         self.front.add_feedback(aged, self.boundary - 1, model_id=LEGAL_PIPE_ID)
@@ -2389,7 +2561,7 @@ class Partitions(SweepCase):
         self.host.partition_rows.append({
             "table": "fixture_unlisted", "partition": None, "kind": "p", "upper_bound": None,
         })
-        self.front.add_chat("fixture-chat", self.boundary - 1, file_ids=("fixture-upload",))
+        self.front.add_chat("fixture-chat", self.boundary - 1, file_ids=(UPLOAD,))
         self.front.add_feedback("fixture-feedback", self.boundary - 1, chat_id="fixture-chat")
 
         code, out, err = self.sweep()
@@ -2417,7 +2589,7 @@ class Archives(SweepCase):
 
         self.assertEqual((code, err), (0, ""), out)
         self.assertEqual([stage.name for stage in self.stages], [
-            "capture", "partitions", "archives", "signin", "exits", "chats", "files", "feedback", "audit",
+            "capture", "partitions", "archives", "signin", "exits", "chats", "files", "feedback", "sessions", "audit",
         ])
         self.assertLess(out.index("capture:"), out.index("partitions:"))
         self.assertLess(out.index("partitions:"), out.index("archives:"))
@@ -2446,7 +2618,7 @@ class Archives(SweepCase):
         old = "audit.2030-01-01_00-00-00_000000.log.zip"
         self.host.add_archive(old, 0)
         self.host.archive_unlink_errors.add(old)
-        self.front.add_chat("fixture-chat", self.boundary - 1, file_ids=("fixture-upload",))
+        self.front.add_chat("fixture-chat", self.boundary - 1, file_ids=(UPLOAD,))
         self.front.add_feedback("fixture-feedback", self.boundary - 1, chat_id="fixture-chat")
 
         code, out, err = self.sweep()
@@ -2483,7 +2655,7 @@ class Archives(SweepCase):
 
 class Audit(SweepCase):
     def test_listings_and_intent_precede_deletes_and_applied_rows_batch_by_account(self) -> None:
-        self.front.add_chat("fixture-alice-first", self.boundary - 1, file_ids=("fixture-upload",))
+        self.front.add_chat("fixture-alice-first", self.boundary - 1, file_ids=(UPLOAD,))
         self.front.add_chat("fixture-alice-second", self.boundary - 1)
         self.front.add_chat("fixture-bob-chat", self.boundary - 1, owner=BOB)
         self.front.add_chat("fixture-control", int(NOW))
@@ -2561,18 +2733,18 @@ class Audit(SweepCase):
         for forbidden in (TITLE, FILENAME, MESSAGE, COMMENT, KB_NAME, "rater@example.org"):
             self.assertNotIn(forbidden, out)
             self.assertNotIn(forbidden, "\n".join(self.host.audit_sql))
-        for identifier in (ADMIN, ALICE, BOB, "fixture-alice-first", "fixture-upload", "fixture-age-rating"):
+        for identifier in (ADMIN, ALICE, BOB, "fixture-alice-first", UPLOAD, "fixture-age-rating"):
             self.assertNotIn(identifier, out)
 
     def test_failed_intent_writes_no_applied_rows_and_deletes_nothing(self) -> None:
-        self.front.add_chat("fixture-chat", self.boundary - 1, file_ids=("fixture-upload",))
+        self.front.add_chat("fixture-chat", self.boundary - 1, file_ids=(UPLOAD,))
         self.front.add_feedback("fixture-rating", self.boundary - 1, chat_id="fixture-chat")
         self.host.fail_writes = {2}
         code, out, err = self.sweep()
         self.assertEqual((code, err), (1, ""), out)
         self.assertFalse(any(method == "DELETE" for method, _ in self.front.requests))
         self.assertIn("fixture-chat", self.front.chats)
-        self.assertIn("fixture-upload", self.front.uploads)
+        self.assertIn(UPLOAD, self.front.uploads)
         self.assertIn("fixture-rating", self.front.feedback)
         self.assertEqual(self.counts("chats")["swept"], 0)
         self.assertEqual(self.counts("files")["deleted"], 0)

@@ -11,6 +11,7 @@ import io
 import os
 import re
 import sys
+import tempfile
 import unittest
 from functools import partial
 from pathlib import Path
@@ -18,7 +19,9 @@ from typing import cast
 from unittest.mock import patch
 
 import test_drillretry
+import test_importwalk
 import test_install
+import test_matterimport
 import test_restore
 import test_upgrade
 from forms_harness import host_without_units
@@ -47,6 +50,7 @@ from gideon.host import (
     drill,
     drillretry,
     install,
+    matterimport,
     report,
     restore,
     sysio,
@@ -303,7 +307,7 @@ class Help(unittest.TestCase):
         self.assertEqual(args.command_path, "archive push")
         self.assertIsNot(args.handler, _stub)
 
-    def test_retention_sweep_help_names_its_work_and_remaining_work(self) -> None:
+    def test_retention_sweep_help_names_its_work(self) -> None:
         group = io.StringIO()
         with contextlib.redirect_stdout(group), self.assertRaises(SystemExit) as ctx:
             main(["retention", "--help"])
@@ -321,9 +325,8 @@ class Help(unittest.TestCase):
             "The next sweep also deletes feedback rows from a chat its user deleted.",
             "one audit row per swept chat",
             "The sweep also drops operational records older than a year and the frontend audit archives of that age.",
-            "Bindings, index points, reference counts",
-            "the uploads-root walk",
-            "the files of a chat its user deleted remain for slice 6",
+            "When a chat expires or its user deletes it, that night's sweep removes the chat's files "
+            "from the search index.",
         ):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, help_text)
@@ -821,6 +824,71 @@ class BackupDrill(unittest.TestCase):
 
 
 class MatterCommands(unittest.TestCase):
+    def test_import_help_and_the_walk_and_list_forms(self) -> None:
+        parser = build_parser()
+        self.assertIn("ownership", parser.command_help("matters"))
+        self.assertIn("import", parser.command_help("matters"))
+        for path in (["matters"], ["matters", "import"]):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as exit:
+                parser.parse_args([*path, "--help"])
+            self.assertEqual(exit.exception.code, 0)
+            help_text = collapsed(out.getvalue())
+            for phrase in ("import home", "matter", "root", "stop", "resume"):
+                self.assertIn(phrase, help_text)
+            if path[-1] == "import":
+                self.assertIn("<matter-id> <name>", help_text)
+                self.assertIn("--list [all]", help_text)
+
+        argv = ["matters", "import", "fictional-matter", "2099-07-18-01"]
+        for suffix, mode in (([], None), (["--list"], "unread"), (["--list", "all"], "all")):
+            args = parser.parse_args([*argv, *suffix])
+            self.assertEqual((args.command_path, args.matter_id, args.name, args.list), ("matters import", *argv[2:], mode))
+            self.assertNotIn(argv[2], repr(args))
+            self.assertNotIn(argv[3], repr(args))
+
+    def test_import_runs_through_the_guard_and_closes_the_record(self) -> None:
+        host = test_matterimport.ImportHost()
+        record = test_matterimport.Record(host)
+        host.tree[1] = [test_importwalk.item(test_matterimport.PRIVATE.encode(), 2)]
+        host.contents[2] = (b"x",)
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            tempfile.TemporaryDirectory() as store,
+            patch.object(host, "run", side_effect=record.run),
+            patch.object(matterimport, "run_matters_import", partial(
+                matterimport.run_matters_import, host=host, rendered_dir=test_matterimport.RENDERED,
+                store_root=store, import_home=test_matterimport.HOME, client_factory=host.client,
+            )),
+            contextlib.redirect_stdout(out), contextlib.redirect_stderr(err),
+        ):
+            argv = ["matters", "import", test_matterimport.MATTER, test_matterimport.NAME]
+            self.assertEqual(main(argv, host=host_without_units()), 0, err.getvalue())
+        self.assertEqual(record.calls, ["find", "begin", "put", "seal", "counts"])
+        self.assertIn("1 walked, 1 read", out.getvalue())
+        self.assertNotIn(test_matterimport.PRIVATE, out.getvalue())
+        self.assertEqual(err.getvalue(), "")
+
+    def test_import_requires_both_values_and_redacts_diagnostics(self) -> None:
+        parser = build_parser()
+        private = "fictional-private-folder"
+        for values in ([], [private], ["kb", "name", private], ["kb", "name", "--list", private], [f"--help={private}"]):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as exit:
+                parser.parse_args(["matters", "import", *values])
+            self.assertEqual(exit.exception.code, 2)
+            self.assertNotIn(private, err.getvalue())
+            self.assertIn("production name", err.getvalue())
+        err = io.StringIO()
+        with (
+            patch("gideon.host.matterimport.run_matters_import", side_effect=RuntimeError(private)),
+            contextlib.redirect_stderr(err),
+        ):
+            self.assertEqual(main(["matters", "import", "fictional-matter", private]), 1)
+        self.assertIn("gideon matters import:", err.getvalue())
+        self.assertIn("Fix:", err.getvalue())
+        self.assertNotIn(private, err.getvalue())
+
     def test_group_and_reassign_help(self) -> None:
         """Describe the move, unchanged sharing and the reconcile that clears the mark."""
         for path, phrases in (

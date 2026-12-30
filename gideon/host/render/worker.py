@@ -172,7 +172,7 @@ SECTION_TYPES: Final = (
 SECTION_TYPED_BY: Final = ("row", "flag", "element", "line", "markup", "none")
 ANCHOR_KINDS: Final = (
     "reporter_page", "pdf_page", "bates", "tr_page", "tr_line",
-    "uslm_id", "guideline_id", "sheet_row", "paragraph",
+    "uslm_id", "guideline_id", "sheet_row", "paragraph", "slide",
 )
 CITE_TYPES: Final = (
     "statute", "guideline", "court_rule", "bare_section", "bare_rule",

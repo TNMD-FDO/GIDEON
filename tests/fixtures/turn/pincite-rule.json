@@ -508,6 +508,121 @@
       },
       "quotations": [],
       "expected": [{"state": "pinned", "cause": null, "basis": "passage", "pages": "57012"}]
+    },
+    {
+      "name": "fictitious quotation ends where the next page begins",
+      "sentence": "The opinion says \"Violet buoys drift.\" [SRC:1].",
+      "hits": {
+        "1": {
+          "reporter_cites": ["923 F.4th 62101"],
+          "span": {"start": 100, "text": "Violet buoys drift. Amber kites rise."},
+          "page_facts": {
+            "rows": [
+              {"label": "62101", "char_start": 100, "char_end": 119},
+              {"label": "62102", "char_start": 119, "char_end": 137}
+            ],
+            "scheme_count": 1,
+            "lowest_numeric_label": 62101
+          }
+        }
+      },
+      "quotations": [{"tag_numbers": [1], "hit_number": 1, "matched_ranges": [[100, 119]]}],
+      "expected": [{"state": "pinned", "cause": null, "basis": "quotation", "pages": "62101"}]
+    },
+    {
+      "name": "fictitious vendor cite precedes a fitting parallel",
+      "sentence": "The fictitious boats followed the channel [SRC:1].",
+      "hits": {
+        "1": {
+          "reporter_cites": ["921 U.S. 62201", "2099 WL 62202", "861 S. Ct. 62203"],
+          "span": {"start": 100, "text": "The fictitious harbor had painted markers."},
+          "page_facts": {
+            "rows": [
+              {"label": "62205", "char_start": 100, "char_end": 142}
+            ],
+            "scheme_count": 1,
+            "lowest_numeric_label": 62205
+          }
+        }
+      },
+      "quotations": [],
+      "expected": [{"state": "unpinciteable", "cause": "unbound", "basis": "passage", "pages": null}]
+    },
+    {
+      "name": "fictitious parallel starts on the lowest label",
+      "sentence": "The fictitious boats followed the channel [SRC:1].",
+      "hits": {
+        "1": {
+          "reporter_cites": ["922 U.S. 62301", "862 S. Ct. 62304"],
+          "span": {"start": 100, "text": "The fictitious harbor had painted markers."},
+          "page_facts": {
+            "rows": [
+              {"label": "62304", "char_start": 100, "char_end": 142}
+            ],
+            "scheme_count": 1,
+            "lowest_numeric_label": 62304
+          }
+        }
+      },
+      "quotations": [],
+      "expected": [{"state": "unpinciteable", "cause": "unbound", "basis": "passage", "pages": null}]
+    },
+    {
+      "name": "fictitious parallel leads by the full page-fit window",
+      "sentence": "The fictitious boats followed the channel [SRC:1].",
+      "hits": {
+        "1": {
+          "reporter_cites": ["923 U.S. 62461", "863 S. Ct. 62401"],
+          "span": {"start": 100, "text": "The fictitious harbor had painted markers."},
+          "page_facts": {
+            "rows": [
+              {"label": "62461", "char_start": 100, "char_end": 142}
+            ],
+            "scheme_count": 1,
+            "lowest_numeric_label": 62461
+          }
+        }
+      },
+      "quotations": [],
+      "expected": [{"state": "unpinciteable", "cause": "unbound", "basis": "passage", "pages": null}]
+    },
+    {
+      "name": "fictitious curly apostrophe appendix cite follows an unlisted reporter",
+      "sentence": "The fictitious boats followed the channel [SRC:1].",
+      "hits": {
+        "1": {
+          "reporter_cites": ["864 Harb. 92501", "924 F. App’x 62501"],
+          "span": {"start": 100, "text": "The fictitious harbor had painted markers."},
+          "page_facts": {
+            "rows": [
+              {"label": "62503", "char_start": 100, "char_end": 142}
+            ],
+            "scheme_count": 1,
+            "lowest_numeric_label": 62503
+          }
+        }
+      },
+      "quotations": [],
+      "expected": [{"state": "pinned", "cause": null, "basis": "passage", "pages": "62503"}]
+    },
+    {
+      "name": "fictitious empty passage inside a page row",
+      "sentence": "The fictitious boats followed the channel [SRC:1].",
+      "hits": {
+        "1": {
+          "reporter_cites": ["925 F.4th 62601"],
+          "span": {"start": 115, "text": ""},
+          "page_facts": {
+            "rows": [
+              {"label": "62603", "char_start": 100, "char_end": 142}
+            ],
+            "scheme_count": 1,
+            "lowest_numeric_label": 62603
+          }
+        }
+      },
+      "quotations": [],
+      "expected": [{"state": "unpinciteable", "cause": "uncovered", "basis": "passage", "pages": null}]
     }
   ]
 }

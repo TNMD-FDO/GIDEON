@@ -10,7 +10,8 @@ from typing import Final
 from .limits import REASON_CODES
 
 MAGIC: Final = b"GPRS"
-VERSION: Final = 1
+# exempt: parse protocol identity.
+VERSION: Final = 2
 READER_KEY_BYTES: Final = 64
 READER_KEY_PATTERN: Final = re.compile(rf"[a-z][a-z0-9_-]{{0,{READER_KEY_BYTES - 1}}}")
 _HEADER: Final = struct.Struct(f"!4sBB{READER_KEY_BYTES}sQ")

@@ -11,9 +11,10 @@ logged without its query string before the first response byte.
 
 Stage one turn by writing ``scripts/next.json`` with a unique ``name`` and
 ``expect`` fields for ``email``, ``user_id``, ``chat_id``, ``message_id``,
-``parent_message_id``, ``kb_ids``, ``history``, ``message``, and ``form_request``.
-Set ``parent_message_id``, ``kb_ids``, or ``form_request`` to null to require that
-field's absence. Give the script either a list of SSE strings in ``groups`` or a ``refusal``
+``parent_message_id``, ``kb_ids``, ``file_ids``, ``history``, ``message``, and
+``form_request``. Set ``parent_message_id``, ``kb_ids``, ``file_ids``, or ``form_request``
+to null to require that field's absence. Give the script either a list of SSE strings
+in ``groups`` or a ``refusal``
 with a ``status`` and JSON ``body``. A gate named ``<name>.<number>.gate`` in
 ``scripts`` releases each group, numbered from one. The stub writes the
 boolean request verdicts to ``verdicts/<name>.json`` before responding.
@@ -222,7 +223,7 @@ class StubHandler(BaseHTTPRequestHandler):
                 else:
                     verdicts[field] = received == [expected_value]
             verdicts["message_id"] = body.get("message_id") == expected["message_id"]
-            for field in ("parent_message_id", "kb_ids"):
+            for field in ("parent_message_id", "kb_ids", "file_ids"):
                 expected_value = expected[field]
                 verdicts[field] = field not in body if expected_value is None else body.get(field) == expected_value
             verdicts["history"] = body.get("history") == expected["history"]

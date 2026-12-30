@@ -3,8 +3,8 @@ release: "fixture"
 inputs:
   site_sha256: "de2d38a981ca6ced09b819a8768b836fe5fec1afc8d732048aeb95cc32dc42cf"
   host_lock_sha256: "1b6c3fa285f6fb12f872512d9ea48187ee6ffb9895a4d5536d6136ba3a947b13"
-  models_lock_sha256: "46d99b0acc7dc4dc0282f18b17690e72d13c416d2c4fe85d24d87d8cfbbaad6f"
-  egress_sha256: "d486349c92f7d29e57e1a7648f6c27d508dac6d6aac5c3b7d9ea001a9e5a65d9"
+  models_lock_sha256: "0113fab46ffaa5afbf37f76010f43dc4f23aec61b72ed645fb9c56361f51ae98"
+  egress_sha256: "6f4b13075743370010bc25d271bbaa7f6e3352e54c3965075e9cc405b179a571"
   hardware_profile: "2x96v-256d"
   images_lock_version: 1
   source_digests:
@@ -17,7 +17,7 @@ inputs:
   build_box: true
 files:
   compose.yaml:
-    sha256: "d3548ec7d1e4abdb2dd0baf043c819b88092617051ff22ae6c383dd11d9138b6"
+    sha256: "ccb4b3799da0fc4e21a3b203885878eef1ff55f728c5c1591b3e14361b68ee9a"
     mode: "0644"
     owners: []
   "prometheus/prometheus.yml":
@@ -36,7 +36,7 @@ files:
     owners:
       - "grafana"
   "grafana/provisioning/datasources/datasources.yaml":
-    sha256: "f7726b6251bcc2fa3600ed274703d6a3bd4fda70205b4593344bdf0cf3bf2ce9"
+    sha256: "60607efa3aaee912f57f27f3a954fcd0f32f3e2af575518e137688ccee930ba4"
     mode: "0644"
     owners:
       - "grafana"
@@ -136,7 +136,7 @@ files:
     owners:
       - "open-webui"
   "open-webui/manifest.yaml":
-    sha256: "681ca6b418feda7e355b217c8f9691f374ee0391172133d713c4c671a06cc4ff"
+    sha256: "fbee702c9daae28e8effd4ade515f8f4f398602372641e2e454defaddea9f1f8"
     mode: "0644"
     owners: []
   "gideon-api/instruction.txt":
@@ -332,7 +332,7 @@ services:
   caddy: "6606f766a269b0415f3f007f0fc39de61f21334193854ce6cfdc9c843032c1b6"
   prometheus: "ad513d0a933033e5af963ef5de8fde81c1440b83502b7c05144961812f75173f"
   node-exporter: "517fe4e1929ecfb5b5fe190450022386925a4da86c9b4ec110562439fa13664d"
-  grafana: "0c0c9ffc9aa84f748853f7da9e2072e2585aae8ce4b51b087eeb55a799512160"
+  grafana: "fdabb75736ca36a9526c2b2b6333ba4963f69e18ea3b61b4b580a97e8e7baa48"
   postgres: "a4801d489cec30ac3e0c029dc8e258450edd0d671d26c759f9033b059b5b873b"
   qdrant: "d8503702fb8c8eaffbeaf8cca3aea5983afa8820eea5b9e8f01d7757c8d01f51"
   opensearch: "f8289290eadf7d85e98819a09d6bf39c4ae88538639c381f463ba1f212733a87"
@@ -342,8 +342,8 @@ services:
   gideon-rerank-2: "e31c04e3c5cdaee681cd8ea984aa1e67f1fba124a751ccbce1369c24f0ac7aa8"
   gideon-api: "0c88de58e2734e36b9d4fee044d3e613eab09d2073c2b166030bff10b4dbf9ee"
   gideon-worker: "91960d22ee358ff1a91728280dbf662e0ea285e218dbb84c584a9f834a360b30"
-  gideon-parse-1: "57fcaa4b7ea8e91b404d620b24688584b6e8218aaaba107d107e8b722511cc8c"
-  gideon-parse-2: "73b7825c6ac0f3398a97ba1d3f14e3e26f00b1c88362ef11fd07146d26c1a469"
+  gideon-parse-1: "cce0ee43cbbc7f6709e8a2ed91b5180f95fd7cb504b4f4685e616bcec58c56ea"
+  gideon-parse-2: "6e485f9635869c15b8594eeb8c91b7a41096c486a373ea5aa10b2cdbc533a9d1"
   gideon-egress: "d961fa13530a157ee903e72d7e505dc032d5fa0e658054b6e698cbf11d35bae8"
   searxng: "a4f26a7f67d7b3093a5544861716df0768127e22091bf4c84c7b2bccb99644bf"
   dcgm-exporter: "8048bb2be7cfd75a6498d527c36fb75243296a47a1a64580158506e56e86002c"
@@ -351,7 +351,7 @@ services:
   cadvisor: "f90b9df1046a37e58323f6d01b31cebaadf146d1e4811925c098b469f61db707"
   blackbox-exporter: "acd167b25ec7a47b10f83a3c1c4e5445d8b24fe30134c7eaa6aed4b1a0299568"
   loki: "df39b6dcf21e89f79e83e5d65edc8554d2c0cc664d8484696d2601fa76060840"
-top_level: "791de3f2a21246d7f9d401e500518b1cbee05af6995a91988b19e7a8319e522e"
+top_level: "5caa0837339552d4982770ec455eafe7e5f5c65777ba7d3bed7eee294e523efa"
 top_level_parts:
   static: "9d8f1896c9ac3c179131b112cf67afcceeee7672c19635149ea32c986c4dcb6a"
   secrets:
@@ -372,11 +372,10 @@ top_level_parts:
       sha256: "4846da086aafafb7753cf184b212dad76c80579723b1fe60b0ebffeb44cef478"
       mounts:
         - "grafana"
-    postgres_gideon_ro_metrics_password:
-      sha256: "0c10c5ef6e7295d4020d9375ab656dbc55906a64fc24941d394f18430f69d26d"
+    postgres_gideon_ro_grafana_password:
+      sha256: "cdec76898387caebf55378b8116792bde4e19932ca76c6f401257626b752c971"
       mounts:
         - "grafana"
-        - "postgres-exporter"
     postgres_superuser_password:
       sha256: "1e5f8715568749fcabbf9434f6388683eb72421e22d36edf980a9dae5f57d652"
       mounts:
@@ -457,6 +456,10 @@ top_level_parts:
       sha256: "f69f5456f239bc0c62f1ac7371c4601767e908494013dc8fb88bba0f9944d697"
       mounts:
         - "gideon-worker"
+    postgres_gideon_ro_metrics_password:
+      sha256: "0c10c5ef6e7295d4020d9375ab656dbc55906a64fc24941d394f18430f69d26d"
+      mounts:
+        - "postgres-exporter"
   networks:
     gideon: "ca3d163bab055381827226140568f3bef7eaac187cebd76878e0b63e9e442356"
     internal: "cb59b295bf6f3c8c9ef5c9eb85c7281c911ece8f10d06b4274d03561e28f4aa8"

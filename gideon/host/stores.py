@@ -49,7 +49,7 @@ _MIGRATION_NAME = re.compile(r"^[0-9]{4}_[a-z0-9_]+\.sql$")
 
 @dataclass(frozen=True, slots=True)
 class RoleSpec:
-    """One role, its optional password file, memberships, and initial login attribute."""
+    """One role, its optional password file, memberships, login and function grants."""
 
     name: str
     secret_name: str | None = None
@@ -57,6 +57,7 @@ class RoleSpec:
     # runs as gideon, which may not grant a predefined role.
     memberships: tuple[str, ...] = ()
     no_login: bool = False
+    functions: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,8 +82,21 @@ ROLE_SPECS: Final[tuple[RoleSpec, ...]] = (
     RoleSpec("gideon_keeper", "postgres_gideon_keeper_password"),
     RoleSpec("gideon_upload", "postgres_gideon_upload_password"),
     RoleSpec("gideon_ro_sibling", "postgres_gideon_ro_sibling_password"),
+    RoleSpec("gideon_ro_grafana", "postgres_gideon_ro_grafana_password"),
     RoleSpec("gideon_retention"),
     RoleSpec("gideon_owners"),
+    RoleSpec(
+        "gideon_import",
+        functions=(
+            "public.import_begin(uuid, text, text)",
+            "public.import_find(text, text)",
+            "public.import_known(uuid)",
+            "public.import_put(uuid, jsonb)",
+            "public.import_seal(uuid)",
+            "public.import_list(uuid, boolean)",
+            "public.import_counts(uuid)",
+        ),
+    ),
     RoleSpec(owuiowner.CALLER, no_login=True),
     RoleSpec(owuiowner.DEFINER, no_login=True),
     RoleSpec(OWUI_READER_ROLE, "postgres_gideon_ro_owui_password", no_login=True),
@@ -96,7 +110,8 @@ DATABASE_SPECS: Final[tuple[DatabaseSpec, ...]] = (
         connect_roles=(
             "gideon_audit", "gideon_ro_metrics", "gideon_eval", "gideon_worker",
             "gideon_ro_turn", "gideon_ro_session", "gideon_keeper", "gideon_upload",
-            "gideon_ro_sibling", "gideon_retention", "gideon_owners",
+            "gideon_ro_sibling", "gideon_ro_grafana", "gideon_retention",
+            "gideon_owners", "gideon_import",
         ),
         temporary_roles=("gideon_worker",),
     ),
@@ -580,7 +595,36 @@ def converge(io: Host, rendered_dir: PathLike, root: PathLike | None = None) -> 
     if error is not None:
         return replace(report, problem=error, fix=_logs_fix(rendered_dir))
 
-    return _run_migrations(io, rendered_dir, checkout, report)
+    report = _run_migrations(io, rendered_dir, checkout, report)
+    if not report.ok:
+        return report
+
+    # A sibling may have recorded the migration before the grantee existed.
+    for spec in ROLE_SPECS:
+        if not spec.functions:
+            continue
+        grants = "".join(
+            f"    IF pg_catalog.to_regprocedure('{signature}') IS NOT NULL THEN\n"
+            f"        GRANT EXECUTE ON FUNCTION {signature} TO {spec.name};\n"
+            "    END IF;\n"
+            for signature in spec.functions
+        )
+        error = _statement(
+            io,
+            rendered_dir,
+            role=_SCHEMA_ROLE,
+            database=_SCHEMA_DATABASE,
+            sql=(
+                "DO $$\nBEGIN\n"
+                f"    GRANT USAGE ON SCHEMA public TO {spec.name};\n"
+                f"{grants}"
+                "END;\n$$;\n"
+            ),
+            action=f"grant functions to {spec.name}",
+        )
+        if error is not None:
+            return replace(report, problem=error, fix=_logs_fix(rendered_dir))
+    return report
 
 
 def _owui_catalog_sql(expected: str) -> str:

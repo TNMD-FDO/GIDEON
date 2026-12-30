@@ -4560,5 +4560,148 @@
       "stored": ":::source{subject=\"Fictitious directory http://ash.invalid https://elm.invalid ftp://oak.invalid www.pine.invalid clerk@fir.invalid <custom+form://bay.invalid> www\\.reed.invalid\"}\nThe fictitious directory lists the boathouse.[1]\n:::\n\n| Source | Citation | Notes |\n| --- | --- | --- |\n| [1] | Fictitious directory http\\://ash.invalid https\\://elm.invalid ftp\\://oak.invalid www\\.pine.invalid clerk\\@fir.invalid <custom+form\\://bay.invalid> www\\\\\\.reed.invalid [matter] | Matter document |",
       "history": "Fictitious directory http://ash.invalid https://elm.invalid ftp://oak.invalid www.pine.invalid clerk@fir.invalid <custom+form://bay.invalid> www\\.reed.invalid. The fictitious directory lists the boathouse.[1]\n"
     }
+  },
+  "attachments": {
+    "generate": true,
+    "passages": [
+      {
+        "number": 1,
+        "chunk_id": "fictitious-chunk-1",
+        "pool_rank": 1,
+        "name": "Fictitious Lantern [1]",
+        "citation": "Fictitious Lantern, folio 3 [1]",
+        "document": "Fictitious passage 1.",
+        "risk_state": null,
+        "risk_parenthetical": null,
+        "badges": [],
+        "bare_citation": "Fictitious Lantern, folio 3",
+        "writing_label": null,
+        "payload": {
+          "doc_id": "fictitious-lantern",
+          "section_type": "majority",
+          "case": "fictitious-lantern",
+          "writing": "majority"
+        }
+      }
+    ],
+    "texts": [
+      {
+        "text": "The fictitious record lists a departure.",
+        "sentences": [
+          {
+            "start": 0,
+            "end": 40,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 39,
+                "passage": 1,
+                "before": " ",
+                "text": "Fictitious Lantern, folio 3 [1]",
+                "form": "full",
+                "bare_text": "Fictitious Lantern, folio 3",
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "Fictitious Lantern, folio 3"
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          }
+        ]
+      }
+    ],
+    "answer": {
+      "text": "The fictitious record lists a departure.",
+      "end": "complete",
+      "timings_ms": {},
+      "sentences": [
+        {
+          "start": 0,
+          "end": 40,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 39,
+              "passage": 1,
+              "before": " ",
+              "text": "Fictitious Lantern, folio 3 [1]",
+              "form": "full",
+              "bare_text": "Fictitious Lantern, folio 3",
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "Fictitious Lantern, folio 3"
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        }
+      ],
+      "parts": [
+        {
+          "kind": "thin_support",
+          "text": "The fictitious search found little support."
+        },
+        {
+          "kind": "attachments",
+          "text": "1 attached file is still being prepared and was not searched for this answer. Ask again in a moment."
+        },
+        {
+          "kind": "reach",
+          "text": "The fictitious search covered the pier logs."
+        },
+        {
+          "kind": "footer",
+          "text": "The fictitious records describe the dock only."
+        }
+      ]
+    },
+    "inline": {
+      "streamed": [
+        "The fictitious record lists a departure Fictitious Lantern, folio 3 [1]."
+      ],
+      "stored": "The fictitious record lists a departure Fictitious Lantern, folio 3 [1].\n\nThe fictitious search found little support.\n\n> [!WARNING]\n> 1 attached file is still being prepared and was not searched for this answer. Ask again in a moment.\n\nThe fictitious search covered the pier logs.\n\nThe fictitious records describe the dock only.",
+      "history": "The fictitious record lists a departure Fictitious Lantern, folio 3 [1].\n\nThe fictitious search found little support.\n\nThe fictitious search covered the pier logs.\n\nThe fictitious records describe the dock only."
+    },
+    "cards": {
+      "streamed": [
+        ":::source{subject=\"Fictitious Lantern\"}\nThe fictitious record lists a departure.[1]\n:::"
+      ],
+      "stored": "> [!WARNING]\n> The fictitious search found little support.\n\n> [!WARNING]\n> 1 attached file is still being prepared and was not searched for this answer. Ask again in a moment.\n\n:::source{subject=\"Fictitious Lantern\"}\nThe fictitious record lists a departure.[1]\n:::\n\n| Source | Citation | Notes |\n| --- | --- | --- |\n| [1] | Fictitious Lantern, folio 3 | Published |\n\n> [!NOTE]\n> The fictitious search covered the pier logs.\n\n> [!IMPORTANT]\n> The fictitious records describe the dock only.",
+      "history": "Fictitious Lantern. The fictitious record lists a departure.[1]\n"
+    }
+  },
+  "attachments-replaced": {
+    "generate": false,
+    "passages": [],
+    "texts": [],
+    "answer": {
+      "text": "The fictitious search found no supporting records.\n\nTry a different fictitious docket.",
+      "end": "abstained",
+      "timings_ms": {},
+      "sentences": [],
+      "parts": [
+        {
+          "kind": "attachments",
+          "text": "1 attached file is still being prepared and was not searched for this answer. Ask again in a moment."
+        }
+      ]
+    },
+    "inline": {
+      "streamed": [],
+      "stored": "The fictitious search found no supporting records.\n\nTry a different fictitious docket.\n\n> [!WARNING]\n> 1 attached file is still being prepared and was not searched for this answer. Ask again in a moment.",
+      "history": "The fictitious search found no supporting records.\n\nTry a different fictitious docket.\n"
+    },
+    "cards": {
+      "streamed": [],
+      "stored": "> [!NOTE]\n> The fictitious search found no supporting records.\n>\n> Try a different fictitious docket.\n>\n> 1 attached file is still being prepared and was not searched for this answer. Ask again in a moment.",
+      "history": ""
+    }
   }
 }

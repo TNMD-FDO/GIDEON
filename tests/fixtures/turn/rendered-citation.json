@@ -1173,6 +1173,22 @@
     "suffix opposite an abbreviated title": {
       "hit": {"case_name": "Kirk Alford, Sr. v. Det. James Vernier"},
       "expected": "Alford (6th Cir. 2020) [1]"
+    },
+    "matter file with a listed extension": {
+      "hit": {"number": 3, "authority_tier": "matter", "section_type": "table", "case_name": "Inventory.txt"},
+      "expected": "Inventory [3]"
+    },
+    "matter file with a second extension": {
+      "hit": {"authority_tier": "matter", "section_type": "body", "case_name": "Fictitious notes.txt.PdF"},
+      "expected": "Fictitious notes.txt [1]"
+    },
+    "matter file with an unlisted extension": {
+      "hit": {"authority_tier": "matter", "section_type": "body", "case_name": "Fictitious notes.moon"},
+      "expected": "Fictitious notes.moon [1]"
+    },
+    "matter name consisting of an extension": {
+      "hit": {"authority_tier": "matter", "section_type": "body", "case_name": ".txt"},
+      "expected": ".txt [1]"
     }
   },
   "reserved": {

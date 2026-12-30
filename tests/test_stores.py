@@ -3,9 +3,12 @@
 import ast
 import os
 import re
+import sqlite3
 import subprocess
 import unittest
 from collections.abc import Callable, Mapping
+from contextlib import closing
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import call, patch
@@ -19,7 +22,16 @@ from gideon.evaluation import (
     span_grounding,
 )
 from gideon.guardrail.writer import TRIP_CHAT_ID_PATTERN
-from gideon.host import keptturns, models, owuiowner, owuitables, report, tablesread
+from gideon.host import (
+    keptturns,
+    matterimport,
+    models,
+    owuiowner,
+    owuitables,
+    report,
+    stores,
+    tablesread,
+)
 from gideon.host.index import header, sample
 from gideon.host.render import api, worker
 from gideon.host.secrets import read_secret
@@ -41,6 +53,7 @@ from gideon.host.stores import (
 )
 from gideon.host.sysio import Command, PathLike
 from gideon.improvement import keptfeedback
+from gideon.parse import encoding
 from gideon.parse.allowlist import RECHECKED_REASONS, REFUSAL_REASONS
 from gideon.parse.limits import BOUND_REASONS
 from gideon.parse.members import MEMBER_REASONS
@@ -48,6 +61,7 @@ from gideon.worker import (
     binding,
     latercopies,
     pdflayout,
+    regroup,
     room,
     sectionauthors,
     sheets,
@@ -67,6 +81,7 @@ SECRETS = {
     "/etc/gideon/secrets/postgres_gideon_keeper_password": "fixture-keeper-pw\n",
     "/etc/gideon/secrets/postgres_gideon_upload_password": "fixture-upload-pw\n",
     "/etc/gideon/secrets/postgres_gideon_ro_sibling_password": "fixture-sibling-reader-pw\n",
+    "/etc/gideon/secrets/postgres_gideon_ro_grafana_password": "fixture-grafana-reader-pw\n",
     "/etc/gideon/secrets/postgres_gideon_ro_owui_password": "fixture-frontend-reader-pw\n",
 }
 MIGRATIONS = {
@@ -180,6 +195,22 @@ MIGRATIONS = {
     f"{ROOT}/migrations/0089_document_citations.sql": (ROOT / "migrations/0089_document_citations.sql").read_text(),
     f"{ROOT}/migrations/0090_word_paragraphs.sql": (ROOT / "migrations/0090_word_paragraphs.sql").read_text(),
     f"{ROOT}/migrations/0091_member_bindings.sql": (ROOT / "migrations/0091_member_bindings.sql").read_text(),
+    f"{ROOT}/migrations/0092_grafana_reader.sql": (ROOT / "migrations/0092_grafana_reader.sql").read_text(),
+    f"{ROOT}/migrations/0093_grafana_reader_matter_owners.sql": (
+        ROOT / "migrations/0093_grafana_reader_matter_owners.sql"
+    ).read_text(),
+    f"{ROOT}/migrations/0094_grafana_reader_upload_deadline_hits.sql": (
+        ROOT / "migrations/0094_grafana_reader_upload_deadline_hits.sql"
+    ).read_text(),
+    f"{ROOT}/migrations/0095_grafana_reader_search_room.sql": (
+        ROOT / "migrations/0095_grafana_reader_search_room.sql"
+    ).read_text(),
+    f"{ROOT}/migrations/0096_matter_regroup.sql": (ROOT / "migrations/0096_matter_regroup.sql").read_text(),
+    f"{ROOT}/migrations/0097_slide_anchors.sql": (ROOT / "migrations/0097_slide_anchors.sql").read_text(),
+    f"{ROOT}/migrations/0098_session_ends.sql": (ROOT / "migrations/0098_session_ends.sql").read_text(),
+    f"{ROOT}/migrations/0099_text_encodings.sql": (ROOT / "migrations/0099_text_encodings.sql").read_text(),
+    f"{ROOT}/migrations/0100_matter_imports.sql": (ROOT / "migrations/0100_matter_imports.sql").read_text(),
+    f"{ROOT}/migrations/0101_document_file_types.sql": (ROOT / "migrations/0101_document_file_types.sql").read_text(),
     f"{ROOT}/migrations/README.md": "not a migration",
 }
 
@@ -202,10 +233,13 @@ RETENTION_PASSWORD_RESET = (
 OWNERS_PASSWORD_RESET = (
     f"ALTER ROLE gideon_owners PASSWORD NULL VALID UNTIL '{_PASSWORDLESS_VALID_UNTIL}';\n"
 )
+IMPORT_PASSWORD_RESET = (
+    f"ALTER ROLE gideon_import PASSWORD NULL VALID UNTIL '{_PASSWORDLESS_VALID_UNTIL}';\n"
+)
 CONNECT_GRANT = (
     "GRANT CONNECT ON DATABASE gideon TO gideon_audit, gideon_ro_metrics, "
     "gideon_eval, gideon_worker, gideon_ro_turn, gideon_ro_session, gideon_keeper, gideon_upload, "
-    "gideon_ro_sibling, gideon_retention, gideon_owners;\n"
+    "gideon_ro_sibling, gideon_ro_grafana, gideon_retention, gideon_owners, gideon_import;\n"
 )
 OWNER_ROLES = (owuiowner.CALLER, owuiowner.DEFINER)
 OWNER_RESETS = [
@@ -386,7 +420,8 @@ class Converge(unittest.TestCase):
             (
                 "openwebui", "gideon", "gideon_audit", "gideon_ro_metrics", "gideon_eval",
                 "gideon_worker", "gideon_ro_turn", "gideon_ro_session", "gideon_keeper", "gideon_upload",
-                "gideon_ro_sibling", "gideon_retention", "gideon_owners", *OWNER_ROLES, OWUI_READER_ROLE,
+                "gideon_ro_sibling", "gideon_ro_grafana", "gideon_retention", "gideon_owners", "gideon_import", *OWNER_ROLES,
+                OWUI_READER_ROLE,
             ),
         )
         self.assertEqual(report.created_databases, ("openwebui", "gideon"))
@@ -477,6 +512,16 @@ class Converge(unittest.TestCase):
                 "0089_document_citations",
                 "0090_word_paragraphs",
                 "0091_member_bindings",
+                "0092_grafana_reader",
+                "0093_grafana_reader_matter_owners",
+                "0094_grafana_reader_upload_deadline_hits",
+                "0095_grafana_reader_search_room",
+                "0096_matter_regroup",
+                "0097_slide_anchors",
+                "0098_session_ends",
+                "0099_text_encodings",
+                "0100_matter_imports",
+                "0101_document_file_types",
             ),
         )
 
@@ -497,16 +542,24 @@ class Converge(unittest.TestCase):
         self.assertIn("\\set pw 'gid''eon-pw'\n", gideon_sql)
         self.assertIn("CREATE ROLE gideon LOGIN PASSWORD :'pw';", gideon_sql)
         self.assertEqual(
-            role_statements[-6],
+            role_statements[-8],
             (admin_statement, "\\set pw 'fixture-sibling-reader-pw'\nCREATE ROLE gideon_ro_sibling LOGIN PASSWORD :'pw';\n"),
         )
         self.assertEqual(
-            role_statements[-5],
+            role_statements[-7],
+            (admin_statement, "\\set pw 'fixture-grafana-reader-pw'\nCREATE ROLE gideon_ro_grafana LOGIN PASSWORD :'pw';\n"),
+        )
+        self.assertEqual(
+            role_statements[-6],
             (admin_statement, f"CREATE ROLE gideon_retention LOGIN VALID UNTIL '{_PASSWORDLESS_VALID_UNTIL}';\n"),
         )
         self.assertEqual(
-            role_statements[-4],
+            role_statements[-5],
             (admin_statement, f"CREATE ROLE gideon_owners LOGIN VALID UNTIL '{_PASSWORDLESS_VALID_UNTIL}';\n"),
+        )
+        self.assertEqual(
+            role_statements[-4],
+            (admin_statement, f"CREATE ROLE gideon_import LOGIN VALID UNTIL '{_PASSWORDLESS_VALID_UNTIL}';\n"),
         )
         self.assertEqual(
             role_statements[-3:-1],
@@ -529,6 +582,7 @@ class Converge(unittest.TestCase):
             self.assertNotIn("fixture-keeper-pw", joined)
             self.assertNotIn("fixture-upload-pw", joined)
             self.assertNotIn("fixture-sibling-reader-pw", joined)
+            self.assertNotIn("fixture-grafana-reader-pw", joined)
             self.assertNotIn("fixture-frontend-reader-pw", joined)
         last_role = host.calls.index(role_statements[-1])
         migration_setup = argvs.index(psql("gideon", "gideon", *STATEMENT))
@@ -537,6 +591,7 @@ class Converge(unittest.TestCase):
             (admin_statement, SESSION_PASSWORD_RESET),
             (admin_statement, RETENTION_PASSWORD_RESET),
             (admin_statement, OWNERS_PASSWORD_RESET),
+            (admin_statement, IMPORT_PASSWORD_RESET),
             *((admin_statement, sql) for sql in OWNER_RESETS),
             (psql("postgres", "postgres", *QUERY), "SELECT datname FROM pg_database ORDER BY datname;\n"),
             (admin_statement, "CREATE DATABASE openwebui OWNER openwebui;\n"),
@@ -564,12 +619,44 @@ class Converge(unittest.TestCase):
         # the pg_monitor membership is the superuser's, re-granted every run.
         self.assertNotIn("GRANT pg_monitor", metrics_migration)
         self.assertTrue(metrics_migration.endswith("INSERT INTO schema_migrations (version) VALUES ('0002_metrics_reader');\n"))
-        for (_, applied_sql), stem in zip(migration_runs[-2:], report.applied_migrations[-2:], strict=True):
+        for (_, applied_sql), stem in zip(migration_runs[-3:], report.applied_migrations[-3:], strict=True):
             self.assertEqual(
                 applied_sql,
                 MIGRATIONS[f"{ROOT}/migrations/{stem}.sql"] + f"INSERT INTO schema_migrations (version) VALUES ('{stem}');\n",
             )
         self.assertLess(argvs.index(psql("gideon", "gideon", *STATEMENT)), argvs.index(psql("gideon", "gideon", *QUERY)))
+        self.assert_import_grants(host)
+
+    def assert_import_grants(self, host: FakeHost) -> None:
+        command, sql = host.calls[-1]
+        self.assertEqual(command, psql("gideon", "gideon", *STATEMENT))
+        self.assertIn("GRANT USAGE ON SCHEMA public TO gideon_import;", sql or "")
+        role, = (spec for spec in ROLE_SPECS if spec.name == "gideon_import")
+        for signature in role.functions:
+            self.assertIn(
+                f"IF pg_catalog.to_regprocedure('{signature}') IS NOT NULL THEN "
+                f"GRANT EXECUTE ON FUNCTION {signature} TO {role.name}; END IF;",
+                " ".join((sql or "").split()),
+            )
+
+    def test_role_created_after_the_migration_receives_the_grants(self) -> None:
+        host = FakeHost(FreshServer(), {**SECRETS, **MIGRATIONS})
+        older_roles = tuple(spec for spec in ROLE_SPECS if spec.name != "gideon_import")
+        older_databases = tuple(
+            replace(db, connect_roles=tuple(role for role in db.connect_roles if role != "gideon_import"))
+            for db in DATABASE_SPECS
+        )
+        with patch.object(stores, "ROLE_SPECS", older_roles), patch.object(stores, "DATABASE_SPECS", older_databases):
+            first = converge(host, RENDERED, root=ROOT)
+        self.assertTrue(first.ok, first.problem)
+        self.assertNotIn("gideon_import", first.created_roles)
+        self.assertIn("0100_matter_imports", first.applied_migrations)
+        host.calls.clear()
+        second = converge(host, RENDERED, root=ROOT)
+        self.assertTrue(second.ok, second.problem)
+        self.assertEqual(second.created_roles, ("gideon_import",))
+        self.assertEqual(second.applied_migrations, ())
+        self.assert_import_grants(host)
 
     def test_second_pass_only_reasserts_roles_and_database_access(self) -> None:
         server = FreshServer()
@@ -582,12 +669,14 @@ class Converge(unittest.TestCase):
         self.assertEqual((report.created_roles, report.created_databases, report.applied_migrations), ((), (), ()))
         admin_statement = psql("postgres", "postgres", *STATEMENT)
         admin_query = psql("postgres", "postgres", *QUERY)
-        self.assertEqual(host.calls, [
+        self.assert_import_grants(host)
+        self.assertEqual(host.calls[:-1], [
             (admin_query, "SELECT rolname FROM pg_roles ORDER BY rolname;\n"),
             (admin_statement, "GRANT pg_monitor TO gideon_ro_metrics;\n"),
             (admin_statement, SESSION_PASSWORD_RESET),
             (admin_statement, RETENTION_PASSWORD_RESET),
             (admin_statement, OWNERS_PASSWORD_RESET),
+            (admin_statement, IMPORT_PASSWORD_RESET),
             *((admin_statement, sql) for sql in OWNER_RESETS),
             (admin_query, "SELECT datname FROM pg_database ORDER BY datname;\n"),
             *owner_closures(host),
@@ -607,8 +696,8 @@ class Converge(unittest.TestCase):
         server = FreshServer()
         server.roles.extend((
             "gideon", "gideon_ro_metrics", "gideon_eval", "gideon_worker", "gideon_ro_turn",
-            "gideon_ro_session", "gideon_keeper", "gideon_upload", "gideon_ro_sibling", "gideon_retention",
-            "gideon_owners", *OWNER_ROLES, OWUI_READER_ROLE,
+            "gideon_ro_session", "gideon_keeper", "gideon_upload", "gideon_ro_sibling", "gideon_ro_grafana",
+            "gideon_retention", "gideon_owners", "gideon_import", *OWNER_ROLES, OWUI_READER_ROLE,
         ))
         host = FakeHost(server, {**SECRETS, **MIGRATIONS})
         report = converge(host, RENDERED, root=ROOT)
@@ -616,7 +705,7 @@ class Converge(unittest.TestCase):
         self.assertEqual(report.created_roles, ("openwebui", "gideon_audit"))
         self.assertEqual(
             [sql for _, sql in host.calls if sql and sql.startswith("ALTER ROLE")],
-            [SESSION_PASSWORD_RESET, RETENTION_PASSWORD_RESET, OWNERS_PASSWORD_RESET, *OWNER_RESETS,
+            [SESSION_PASSWORD_RESET, RETENTION_PASSWORD_RESET, OWNERS_PASSWORD_RESET, IMPORT_PASSWORD_RESET, *OWNER_RESETS,
              *(f"ALTER ROLE {role} NOLOGIN;\n" for role in OWNER_ROLES)],
         )
 
@@ -628,6 +717,8 @@ class Converge(unittest.TestCase):
             ("ALTER ROLE gideon_retention", "ALTER ROLE gideon_retention"),
             ("CREATE ROLE gideon_owners", "CREATE ROLE gideon_owners"),
             ("ALTER ROLE gideon_owners", "ALTER ROLE gideon_owners"),
+            ("CREATE ROLE gideon_import", "CREATE ROLE gideon_import"),
+            ("ALTER ROLE gideon_import", "ALTER ROLE gideon_import"),
             (OWUI_CONNECT_GRANT, OWUI_CONNECT_GRANT.removesuffix(";\n")),
             (CONNECT_GRANT, CONNECT_GRANT.removesuffix(";\n")),
             (TEMPORARY_GRANT, TEMPORARY_GRANT.removesuffix(";\n")),
@@ -862,6 +953,16 @@ class Converge(unittest.TestCase):
                 "0089_document_citations",
                 "0090_word_paragraphs",
                 "0091_member_bindings",
+                "0092_grafana_reader",
+                "0093_grafana_reader_matter_owners",
+                "0094_grafana_reader_upload_deadline_hits",
+                "0095_grafana_reader_search_room",
+                "0096_matter_regroup",
+                "0097_slide_anchors",
+                "0098_session_ends",
+                "0099_text_encodings",
+                "0100_matter_imports",
+                "0101_document_file_types",
             ),
         )
 
@@ -1748,6 +1849,87 @@ class SessionReaderGrants(unittest.TestCase):
         self.assertEqual(tuple(sorted(name.lower() for name in reads[session])), tablesread.READABLE_TABLES)
         spec = next(spec for spec in ROLE_SPECS if spec.name == session.lower())
         self.assertEqual(spec.memberships, ())
+
+
+# The one function the Grafana reader runs, for the "Search room low" rule:
+# it reads only the search room row it is handed, which the reader can read.
+_GRAFANA_FUNCTIONS = ("public.room_left(public.search_room)",)
+
+
+class GrafanaReaderGrants(unittest.TestCase):
+    def test_reader_logins_have_separate_secrets_and_only_metrics_has_pg_monitor(self) -> None:
+        grafana, = (spec for spec in ROLE_SPECS if spec.name == "gideon_ro_grafana")
+        metrics, = (spec for spec in ROLE_SPECS if spec.name == "gideon_ro_metrics")
+        self.assertEqual(grafana.secret_name, "postgres_gideon_ro_grafana_password")
+        self.assertEqual(grafana.memberships, ())
+        self.assertFalse(grafana.no_login)
+        self.assertEqual(metrics.secret_name, "postgres_gideon_ro_metrics_password")
+        self.assertEqual(metrics.memberships, ("pg_monitor",))
+        self.assertFalse(metrics.no_login)
+
+    def _assert_grants(self, migrations: Mapping[str, str]) -> None:
+        grafana = "gideon_ro_grafana"
+        metrics = "gideon_ro_metrics"
+        reads: dict[str, set[str]] = {grafana: set(), metrics: set()}
+        executes: set[str] = set()
+        schema_usage = False
+        grant = re.compile(r"\b(alter default privileges(?: [^;]+?)? )?grant ([^;]+?) to ([^;]+);")
+        table_grant = re.compile(r"([\w, ]+) on (?:table )?((?:[\w.]+\s*,\s*)*[\w.]+)")
+        for migration, text in migrations.items():
+            sql = re.sub(r"--[^\n]*|/\*.*?\*/", " ", text, flags=re.S)
+            sql = " ".join(sql.replace('"', "").lower().split())
+            for default, privilege, grantees in grant.findall(sql):
+                names = re.split(r" with | granted by ", grantees, maxsplit=1)[0]
+                roles = {name.strip().removeprefix("group ") for name in names.split(",")}
+                match = table_grant.fullmatch(privilege)
+                if grafana in roles or "public" in roles:
+                    detail = f"{migration}: {privilege} to {grantees}"
+                    self.assertFalse(default, detail)
+                    self.assertEqual(grantees, names, detail)
+                    if privilege == "usage on schema public":
+                        schema_usage = schema_usage or grafana in roles
+                        continue
+                    function = privilege.removeprefix("execute on function ")
+                    if function != privilege and function in _GRAFANA_FUNCTIONS and grafana in roles:
+                        executes.add(function)
+                        continue
+                    self.assertTrue(match and match[1] == "select", detail)
+                    self.assertIn(grafana, roles, detail)
+                if not default and match and "select" in {item.strip() for item in match[1].split(",")}:
+                    tables = {name.strip().removeprefix("public.") for name in match[2].split(",")}
+                    for role in roles.intersection(reads):
+                        reads[role].update(tables)
+            self.assertNotRegex(sql, r"\brevoke [^;]+ from [^;]*\bgideon_ro_grafana\b", migration)
+
+        self.assertTrue(schema_usage, "public: missing Grafana schema USAGE")
+        self.assertEqual(executes, set(_GRAFANA_FUNCTIONS), "room_left: missing Grafana EXECUTE")
+        self.assertEqual(reads[grafana], reads[metrics])
+        self.assertEqual(tuple(sorted(reads[grafana])), tablesread.READABLE_TABLES)
+
+    def test_grafana_reads_exactly_the_metrics_readers_tables(self) -> None:
+        self._assert_grants({
+            path.name: path.read_text(encoding="utf-8")
+            for path in sorted((ROOT / "migrations").glob("*.sql"))
+        })
+
+    def test_each_unapproved_grant_fails_naming_its_target(self) -> None:
+        for target, sql in (
+            ("fixture_table", "GRANT SELECT ON TABLE public.fixture_table TO gideon_ro_grafana;"),
+            ("kept_turns", "GRANT SELECT (turn_id) ON TABLE kept_turns TO gideon_ro_grafana;"),
+            ("tables", "ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO gideon_ro_grafana;"),
+            ("documents", "GRANT SELECT ON documents TO gideon_ro_grafana WITH GRANT OPTION;"),
+            ("fixture_function", "GRANT EXECUTE ON FUNCTION fixture_function() TO gideon_ro_grafana;"),
+            ("room_read", "GRANT EXECUTE ON FUNCTION public.room_read(bigint) TO gideon_ro_grafana;"),
+            ("room_left", "GRANT EXECUTE ON FUNCTION public.room_left(public.search_room) TO PUBLIC;"),
+            ("fixture_sequence", "GRANT SELECT ON SEQUENCE fixture_sequence TO gideon_ro_grafana;"),
+            ("documents", "GRANT SELECT, UPDATE ON TABLE documents TO gideon_ro_grafana;"),
+            ("documents", "GRANT INSERT ON TABLE documents TO gideon_worker, gideon_ro_grafana;"),
+            ("pg_monitor", "GRANT pg_monitor TO gideon_ro_grafana;"),
+            ("public", "GRANT CREATE ON SCHEMA public TO gideon_ro_grafana;"),
+            ("chunks", "REVOKE SELECT ON TABLE chunks FROM gideon_ro_grafana;"),
+        ):
+            with self.subTest(sql=sql), self.assertRaisesRegex(AssertionError, target):
+                self._assert_grants({**MIGRATIONS, "fixture.sql": sql})
 
 
 class TurnReaderTableGrants(unittest.TestCase):
@@ -3056,7 +3238,8 @@ class Migration0066(unittest.TestCase):
 
     def test_anchor_kind_and_required_attributes(self) -> None:
         kinds = [*self._original_values("0012_anchors.sql", "kind"), "sheet_row"]
-        self.assertEqual(tuple(kinds), tuple(kind for kind in worker.ANCHOR_KINDS if kind != "paragraph"))
+        original = tuple(kind for kind in worker.ANCHOR_KINDS if kind not in {"paragraph", "slide"})
+        self.assertEqual(tuple(kinds), original)
         names = ", ".join(f"'{kind}'" for kind in kinds)
         self.assertEqual(self.statements[0], (
             "ALTER TABLE anchors DROP CONSTRAINT IF EXISTS anchors_kind_check, "
@@ -3604,6 +3787,10 @@ class Migration0068(unittest.TestCase):
         allowed_grants = {
             "grant execute on function public.operational_partition_drop(text, text, uuid, text) to gideon_retention;",
             "grant usage on schema public to gideon_retention;",
+            "grant execute on function public.session_file_claim(text, text[]) to gideon_retention;",
+            "grant execute on function public.session_tenants() to gideon_retention;",
+            "grant execute on function public.session_end(text, jsonb, uuid, text) to gideon_retention;",
+            "grant execute on function public.session_settle(text, jsonb, uuid, text, text[]) to gideon_retention;",
         }
         tables = re.search(r"\bARRAY\[(.*?)\]", self.sql)
         assert tables is not None
@@ -3842,6 +4029,26 @@ class Migration0075(unittest.TestCase):
         self.assertEqual(self.sql.count("CREATE OR REPLACE FUNCTION public.room_read("), 1)
         self.assertNotIn("p_other_points bigint", self.functions["room_read"])
         self.assertNotIn("room_read(bigint, bigint, bigint, bigint, integer)", self.sql)
+
+    def test_unbound_home_fits_inside_its_reservation_in_room_left(self) -> None:
+        expression = self.functions["room_left"].split(" THEN ", 1)[1].split(" END;", 1)[0]
+        query = "SELECT " + expression.replace("(p_room).", ":")
+        chunks = ("fictional first", "fictional first", "fictional last")
+        home = len(set(chunks))
+        with closing(sqlite3.connect(":memory:")) as database:
+            database.create_function("greatest", 2, max)
+
+            def left(matters: int, other: int = 0) -> int:
+                return database.execute(query, {
+                    "ceiling_chunks": 100, "margin_chunks": 10, "held_chunks": 5,
+                    "reserved_chunks": len(chunks), "matters_points": matters, "other_points": other,
+                }).fetchone()[0]
+
+            reserved = left(0)
+            self.assertEqual(reserved, 100 - 10 - 5 - len(chunks))
+            self.assertEqual(left(home), reserved)
+            self.assertEqual(left(len(chunks)), reserved)
+            self.assertEqual(left(0, home), reserved - home)
 
     def test_sort_counts_missing_holders_and_only_writes_points_for_a_reading(self) -> None:
         check = self.functions["room_counts_check"]
@@ -4422,6 +4629,82 @@ class Migration0082(unittest.TestCase):
         ])
 
 
+class Migration0100(unittest.TestCase):
+    def setUp(self) -> None:
+        self.sql = Migration0064._sql(MIGRATIONS[f"{ROOT}/migrations/0100_matter_imports.sql"])
+
+    def test_list_and_counts_share_the_outcomes_and_walk_reasons(self) -> None:
+        listing = self.sql.split("FUNCTION public.import_list(")[1].split("$function$;")[0]
+        counts = self.sql.split("FUNCTION public.import_counts(")[1].split("$function$;")[0]
+        for body in (listing, counts):
+            self.assertLess(body.index("IF p_import_id IS NULL"), body.index("RETURN QUERY"))
+        self.assertLess(listing.index("IF p_all IS NULL"), listing.index("RETURN QUERY"))
+        self.assertIn("LEFT JOIN public.documents AS d ON d.doc_id = f.doc_id", listing)
+        self.assertIn("LEFT JOIN public.kb_documents AS b ON b.kb_id = i.kb_id AND b.doc_id = f.doc_id", listing)
+        self.assertIn("d.failure_reason", listing)
+        self.assertIn("ORDER BY rows.path, rows.position", listing)
+        self.assertIn("FROM public.import_list(p_import_id, true) AS l GROUP BY l.outcome, l.reason", counts)
+        outcomes = re.findall(r"THEN '([^']+)'", listing.split("END AS outcome")[0])
+        self.assertCountEqual(matterimport.OUTCOMES, outcomes)
+        reasons = self.sql.split("reason text CHECK (reason IN (")[1].split(")")[0]
+        self.assertCountEqual(matterimport.REASONS, re.findall(r"'([^']+)'", reasons))
+
+    def test_name_claim_and_batch_validation(self) -> None:
+        for fragment in (
+            "ON CONFLICT (name) DO NOTHING",
+            "jsonb_typeof(p_rows) IS DISTINCT FROM 'array'",
+            "item->>'path_key' !~ '^[0-9a-f]{64}$'",
+            "item->>'sha256' !~ '^[0-9a-f]{64}$'",
+            "FROM public.matter_imports WHERE import_id = p_import_id FOR UPDATE",
+        ):
+            self.assertIn(fragment, self.sql)
+        self.assertLess(self.sql.index("RAISE EXCEPTION 'invalid import file'"), self.sql.index("INSERT INTO public.matter_import_files"))
+
+    def test_file_identity_and_seal(self) -> None:
+        for table in ("matter_imports", "matter_import_files"):
+            self.assertIn(f"CREATE TABLE IF NOT EXISTS {table} (", self.sql)
+        for fragment in (
+            "PRIMARY KEY (import_id, position)",
+            "UNIQUE (import_id, path_key)",
+            "CHECK ((sha256 IS NULL) <> (reason IS NULL))",
+            "CHECK ((sha256 IS NULL) = (doc_id IS NULL))",
+            "CREATE INDEX IF NOT EXISTS matter_import_files_doc_id ON public.matter_import_files (doc_id)",
+            "ON CONFLICT (import_id, path_key) DO NOTHING",
+            "IF inserted > 0 THEN UPDATE public.matter_imports SET walked_at = NULL",
+            "SET walked_at = clock_timestamp()",
+        ):
+            self.assertIn(fragment, self.sql)
+        upload = MIGRATIONS[f"{ROOT}/migrations/0076_pdf_pages.sql"]
+        expression = upload.split("v_doc_id := ")[1].split(";")[0]
+        self.assertIn(expression.replace("p_sha256", "(item->>'sha256')"), self.sql)
+        known = self.sql.split("FUNCTION public.import_known(")[1].split("$function$;")[0]
+        self.assertNotRegex(known, r"\bpath\b")
+
+    def test_only_the_guarded_definers_are_granted_and_reasserted(self) -> None:
+        role, = (spec for spec in ROLE_SPECS if spec.name == "gideon_import")
+        self.assertIsNone(role.secret_name)
+        self.assertEqual(role.memberships, ())
+        self.assertEqual([spec.name for spec in ROLE_SPECS if spec.functions], [role.name])
+        guard = self.sql.split("IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'gideon_import') THEN ")[1]
+        grants = guard.split("END IF;")[0]
+        self.assertIn("GRANT USAGE ON SCHEMA public TO gideon_import;", grants)
+        signatures = re.findall(r"GRANT EXECUTE ON FUNCTION (.*?) TO gideon_import;", grants)
+        self.assertEqual(role.functions, tuple(signatures))
+        self.assertEqual(
+            [signature.split("(")[0] for signature in signatures],
+            [
+                "public.import_begin", "public.import_find", "public.import_known", "public.import_put",
+                "public.import_seal", "public.import_list", "public.import_counts",
+            ],
+        )
+        self.assertEqual(self.sql.count("GRANT "), len(signatures) + 1)
+        self.assertEqual(self.sql.count("SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp"), len(signatures))
+        for signature in signatures:
+            self.assertIn(f"ALTER FUNCTION {signature} OWNER TO gideon;", self.sql)
+            self.assertIn(f"REVOKE ALL ON FUNCTION {signature} FROM PUBLIC;", self.sql)
+            self.assertIn(f"CREATE OR REPLACE FUNCTION {signature.split('(')[0]}(", self.sql)
+
+
 class Migration0083(unittest.TestCase):
     def setUp(self) -> None:
         text = MIGRATIONS[f"{ROOT}/migrations/0083_matter_owners.sql"]
@@ -4696,6 +4979,8 @@ class Migration0087(unittest.TestCase):
             "SELECT b.doc_id, b.state FROM public.kb_documents AS b "
             "WHERE b.kb_id = 'session:' || p_chat_id AND b.doc_id = ANY(p_doc_ids); $function$;", self.sql,
         )
+
+
 class Migration0088(unittest.TestCase):
     execute = f"GRANT EXECUTE ON FUNCTION public.room_left(public.search_room) TO {worker.METRICS_ROLE};"
 
@@ -4707,6 +4992,8 @@ class Migration0088(unittest.TestCase):
         ])
 
     def test_only_metrics_can_execute_room_left_across_migrations(self) -> None:
+        # The Grafana reader also runs it, for the "Search room low" rule.
+        allowed = {self.execute.lower(), self.execute.replace(worker.METRICS_ROLE, "gideon_ro_grafana").lower()}
         for path in (ROOT / "migrations").glob("*.sql"):
             with self.subTest(migration=path.name):
                 sql = re.sub(r"--[^\n]*|/\*.*?\*/", " ", path.read_text(encoding="utf-8"), flags=re.S)
@@ -4714,7 +5001,7 @@ class Migration0088(unittest.TestCase):
                 for grant in re.findall(r"\bgrant [^;]+;", sql):
                     self.assertNotRegex(grant, r"\bon all functions in schema public\b")
                     if re.search(r"\broom_left\b", grant):
-                        self.assertEqual(grant, self.execute.lower())
+                        self.assertIn(grant, allowed)
 
 
 class Migration0089(unittest.TestCase):
@@ -4777,7 +5064,7 @@ class Migration0090(unittest.TestCase):
         match = re.search(r"kind IN \(([^)]+)\)", previous)
         assert match is not None
         kinds = [*re.findall(r"'([^']+)'", match[1]), "paragraph"]
-        self.assertEqual(tuple(kinds), worker.ANCHOR_KINDS)
+        self.assertEqual(tuple(kinds), tuple(kind for kind in worker.ANCHOR_KINDS if kind != "slide"))
         names = ", ".join(f"'{kind}'" for kind in kinds)
         text = MIGRATIONS[f"{ROOT}/migrations/0090_word_paragraphs.sql"]
         sql = " ".join(re.sub(r"--[^\n]*", "", text).split())
@@ -4983,3 +5270,243 @@ class Migration0091(unittest.TestCase):
             f"ROW('{worker.BINDING_QUEUE}', '{worker.UNBIND_TASK}', {worker.BINDING_PRIORITY}, v_id, NULL, v_args, NULL)",
             body,
         )
+
+
+def _grants(migration: str) -> str:
+    text = MIGRATIONS[f"{ROOT}/migrations/{migration}.sql"]
+    return " ".join(re.sub(r"--[^\n]*", "", text).split())
+
+
+# The relations granted to the Grafana reader by a migration of their own,
+# written after the first migration had been applied and so left unedited.
+_GRAFANA_LATER_RELATIONS = {
+    "0093_grafana_reader_matter_owners": ("unowned_matters",),
+    "0094_grafana_reader_upload_deadline_hits": ("upload_deadline_hits",),
+    "0095_grafana_reader_search_room": ("citation_picks", "search_room"),
+}
+_GRAFANA_LATER_TABLES = {name for names in _GRAFANA_LATER_RELATIONS.values() for name in names}
+
+
+class Migration0092(unittest.TestCase):
+    def test_only_schema_usage_and_select_on_the_readable_tables_in_order(self) -> None:
+        tables = [name for name in tablesread.READABLE_TABLES if name not in _GRAFANA_LATER_TABLES]
+        self.assertEqual(
+            _grants("0092_grafana_reader"),
+            "GRANT USAGE ON SCHEMA public TO gideon_ro_grafana; "
+            f"GRANT SELECT ON TABLE {', '.join(tables)} TO gideon_ro_grafana;",
+        )
+
+
+class Migration0093To0095(unittest.TestCase):
+    def test_each_grants_the_grafana_reader_select_on_its_relations(self) -> None:
+        for migration, relations in _GRAFANA_LATER_RELATIONS.items():
+            with self.subTest(migration=migration):
+                self.assertLessEqual(set(relations), set(tablesread.READABLE_TABLES))
+                select = (
+                    f"GRANT SELECT ON TABLE {', '.join(f'public.{name}' for name in relations)} "
+                    "TO gideon_ro_grafana;"
+                )
+                executes = "".join(
+                    f" GRANT EXECUTE ON FUNCTION {function} TO gideon_ro_grafana;"
+                    for function in _GRAFANA_FUNCTIONS
+                    if migration == "0095_grafana_reader_search_room"
+                )
+                self.assertEqual(_grants(migration), select + executes)
+
+
+class Migration0096(unittest.TestCase):
+    """Every change to a matter's indexed set leaves a job able to see its commit."""
+
+    def setUp(self) -> None:
+        text = MIGRATIONS[f"{ROOT}/migrations/0096_matter_regroup.sql"]
+        self.sql = " ".join(re.sub(r"--[^\n]*", "", text).split())
+        self.functions = dict(re.findall(r"CREATE OR REPLACE FUNCTION public\.(\w+)\((.*?)\$function\$;", self.sql))
+
+    def test_only_the_worker_can_ask_and_both_definers_have_a_fixed_path(self) -> None:
+        self.assertEqual(set(self.functions), {"matter_regroup_ask", "matter_regroup_changed"})
+        for name, arguments, result in (("matter_regroup_ask", "p_kb_id text", "void"), ("matter_regroup_changed", "", "trigger")):
+            signature = f"public.{name}({'text' if arguments else ''})"
+            self.assertTrue(self.functions[name].startswith(
+                f"{arguments}) RETURNS {result} LANGUAGE plpgsql SECURITY DEFINER "
+                "SET search_path = pg_catalog, public, pg_temp AS $function$",
+            ))
+            self.assertIn(f"ALTER FUNCTION {signature} OWNER TO gideon;", self.sql)
+            self.assertIn(f"REVOKE ALL ON FUNCTION {signature} FROM PUBLIC;", self.sql)
+        self.assertEqual(re.findall(r"GRANT [^;]+;", self.sql), [
+            f"GRANT EXECUTE ON FUNCTION public.matter_regroup_ask(text) TO {worker.WORKER_ROLE};",
+        ])
+        self.assertIn(f"IF p_kb_id IS NULL OR p_kb_id !~ '^{binding.TENANT_PATTERN}$' THEN RAISE EXCEPTION",
+                      self.functions["matter_regroup_ask"])
+
+    def test_only_a_locked_waiting_job_covers_the_ask(self) -> None:
+        ask = self.functions["matter_regroup_ask"]
+        self.assertNotIn("kb_documents", ask)
+        self.assertNotIn("interval", self.sql.lower())
+        self.assertEqual(self.sql.count("procrastinate_defer_jobs_v1"), 1)
+        self.assertEqual(ask.count("procrastinate_defer_jobs_v1"), 1)
+        self.assertIn(
+            "v_args := jsonb_build_object('kb_id', p_kb_id); PERFORM 1 FROM public.procrastinate_jobs AS j "
+            f"WHERE j.status = 'todo' AND j.task_name = '{regroup.REGROUP_TASK}' AND j.args = v_args "
+            "ORDER BY j.id LIMIT 1 FOR UPDATE SKIP LOCKED; IF FOUND THEN RETURN; END IF; "
+            "v_job_id := (public.procrastinate_defer_jobs_v1(ARRAY[ "
+            f"ROW('{regroup.REGROUP_QUEUE}', '{regroup.REGROUP_TASK}', {regroup.REGROUP_PRIORITY}, "
+            f"'{regroup.REGROUP_LOCK_PREFIX}' || p_kb_id, NULL, v_args, NULL) "
+            "]::public.procrastinate_job_to_defer_v1[]))[1]; IF v_job_id IS NULL THEN RAISE EXCEPTION", ask,
+        )
+
+    def test_indexing_and_deletion_ask_in_the_binding_transaction_on_every_install(self) -> None:
+        indexed = binding.BINDING_STATES[1]
+        self.assertIn(
+            "IF TG_OP = 'DELETE' THEN PERFORM public.matter_regroup_ask(OLD.kb_id); "
+            f"ELSIF OLD.state IS DISTINCT FROM '{indexed}' AND NEW.state = '{indexed}' THEN "
+            "PERFORM public.matter_regroup_ask(NEW.kb_id); END IF;",
+            self.functions["matter_regroup_changed"],
+        )
+        self.assertIn(
+            "DROP TRIGGER IF EXISTS matter_regroup_changed ON public.kb_documents; "
+            "CREATE TRIGGER matter_regroup_changed AFTER UPDATE OR DELETE ON public.kb_documents "
+            "FOR EACH ROW EXECUTE FUNCTION public.matter_regroup_changed();", self.sql,
+        )
+
+
+class Migration0097(unittest.TestCase):
+    """Slide anchors carry the numbering rule and file position."""
+
+    def test_only_the_kind_and_slide_checks_are_replaced_in_full(self) -> None:
+        previous = MIGRATIONS[f"{ROOT}/migrations/0090_word_paragraphs.sql"]
+        match = re.search(r"kind IN \(([^)]+)\)", previous)
+        assert match is not None
+        kinds = [*re.findall(r"'([^']+)'", match[1]), "slide"]
+        self.assertEqual(tuple(kinds), worker.ANCHOR_KINDS)
+        names = ", ".join(f"'{kind}'" for kind in kinds)
+        text = MIGRATIONS[f"{ROOT}/migrations/0097_slide_anchors.sql"]
+        sql = " ".join(re.sub(r"--[^\n]*", "", text).split())
+        self.assertEqual(sql, (
+            "ALTER TABLE anchors DROP CONSTRAINT IF EXISTS anchors_kind_check, "
+            "DROP CONSTRAINT IF EXISTS anchors_slide_attrs_check, "
+            f"ADD CONSTRAINT anchors_kind_check CHECK (kind IN ( {names} )), "
+            "ADD CONSTRAINT anchors_slide_attrs_check CHECK ( "
+            "kind <> 'slide' OR COALESCE( jsonb_typeof(attrs -> 'scheme') = 'string' AND "
+            "jsonb_typeof(attrs -> 'rule') = 'number' AND "
+            "jsonb_typeof(attrs -> 'position') = 'number', false ) );"
+        ))
+
+
+class Migration0098(unittest.TestCase):
+    """The sweep can reach session ids and outcomes only through its four entry points."""
+
+    def test_definers_have_fixed_paths_and_exact_execute_grants(self) -> None:
+        sql = Migration0064._sql(MIGRATIONS[f"{ROOT}/migrations/0098_session_ends.sql"])
+        retention = (
+            "public.session_file_claim(text, text[])",
+            "public.session_tenants()",
+            "public.session_end(text, jsonb, uuid, text)",
+            "public.session_settle(text, jsonb, uuid, text, text[])",
+        )
+        bind = "public.session_bind(text, text, text)"
+        check = "public.session_check_outcomes(text, jsonb, uuid, text)"
+        for signature in (*retention, bind, check):
+            with self.subTest(signature=signature):
+                name = signature.partition("(")[0]
+                self.assertRegex(
+                    sql, rf"CREATE OR REPLACE FUNCTION {re.escape(name)}\([^$]+? "
+                    r"SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS \$function\$",
+                )
+                self.assertIn(f"ALTER FUNCTION {signature} OWNER TO gideon;", sql)
+                self.assertIn(f"REVOKE ALL ON FUNCTION {signature} FROM PUBLIC;", sql)
+        self.assertCountEqual(re.findall(r"GRANT [^;]+;", sql), [
+            f"GRANT EXECUTE ON FUNCTION {bind} TO {api.UPLOAD_ROLE};",
+            *(f"GRANT EXECUTE ON FUNCTION {signature} TO gideon_retention;" for signature in retention),
+        ])
+
+    def test_end_reads_waiting_unbinds_once_and_closes_attached_rows_first(self) -> None:
+        sql = Migration0064._sql(MIGRATIONS[f"{ROOT}/migrations/0098_session_ends.sql"])
+        body = sql.split("FUNCTION public.session_end(")[1].split("$function$;")[0]
+        removing = worker.BINDING_STATES[2]
+        waiting = (
+            "SELECT coalesce(jsonb_object_agg(j.args->>'doc_id', true), '{}'::jsonb) INTO v_waiting "
+            f"FROM public.procrastinate_jobs AS j WHERE j.status = 'todo' AND j.task_name = '{worker.UNBIND_TASK}' "
+            "AND j.args->>'doc_id' IS NOT NULL "
+            "AND j.args = jsonb_build_object('kb_id', v_kb_id, 'doc_id', j.args->>'doc_id');"
+        )
+        loop = "FROM public.kb_documents WHERE kb_id = v_kb_id ORDER BY own DESC, doc_id LOOP"
+        self.assertEqual(body.count("FROM public.procrastinate_jobs"), 1)
+        self.assertLess(body.index(waiting), body.index(loop))
+        self.assertIn(
+            f"IF NOT FOUND THEN CONTINUE; ELSIF v_state <> '{removing}' THEN "
+            "PERFORM public.binding_close(v_kb_id, v_row.doc_id); "
+            f"ELSIF v_row.state = '{removing}' AND NOT (v_waiting ? v_row.doc_id) THEN "
+            "v_requeue := array_append(v_requeue, v_row.doc_id); END IF; END LOOP;", body,
+        )
+        # Rows an earlier unbind left removing are queued again in one batch.
+        self.assertEqual(body.count("procrastinate_defer_jobs_v1("), 1)
+        self.assertIn(
+            f"SELECT ROW('{worker.BINDING_QUEUE}', '{worker.UNBIND_TASK}', {worker.BINDING_PRIORITY}, r.doc_id, NULL, "
+            "jsonb_build_object('kb_id', v_kb_id, 'doc_id', r.doc_id), NULL )::public.procrastinate_job_to_defer_v1 "
+            "FROM unnest(v_requeue) AS r(doc_id) ORDER BY r.doc_id", body,
+        )
+        self.assertIn("RAISE EXCEPTION 'unbinding defer refused'", body)
+
+
+class Migration0099(unittest.TestCase):
+    def setUp(self) -> None:
+        text = MIGRATIONS[f"{ROOT}/migrations/0099_text_encodings.sql"]
+        self.sql = " ".join(re.sub(r"--[^\n]*", "", text).split())
+
+    def test_the_three_nullable_columns_have_one_complete_shape_check(self) -> None:
+        grammar = re.search(r"text_encoding ~ '([^']+)'", self.sql)
+        assert grammar is not None
+        self.assertEqual(self.sql.split(";", 1)[0], (
+            "ALTER TABLE documents ADD COLUMN IF NOT EXISTS text_encoding text, "
+            "ADD COLUMN IF NOT EXISTS text_encoding_assumed boolean, ADD COLUMN IF NOT EXISTS text_replaced integer, "
+            "DROP CONSTRAINT IF EXISTS documents_text_encoding_check, "
+            "ADD CONSTRAINT documents_text_encoding_check CHECK ( "
+            "(text_encoding IS NULL AND text_encoding_assumed IS NULL AND text_replaced IS NULL) OR ( "
+            f"profile = 'matter' AND text_encoding IS NOT NULL AND text_encoding ~ '{grammar[1]}' "
+            "AND text_encoding_assumed IS NOT NULL AND text_replaced IS NOT NULL AND text_replaced >= 0 ) )"
+        ))
+        for word in encoding.WORDS:
+            self.assertRegex(word, grammar[1])
+        for invalid in ("", "UTF-8", "two words", "x" * 1000):
+            self.assertNotRegex(invalid, grammar[1])
+
+    def test_only_the_worker_can_call_the_guarded_finish_step(self) -> None:
+        self.assertIn(
+            "CREATE OR REPLACE FUNCTION public.upload_text_encoding( "
+            "p_doc_id text, p_job_id bigint, p_encoding text, p_assumed boolean, p_replaced integer "
+            ") RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp "
+            "AS $function$ BEGIN UPDATE public.documents AS d SET text_encoding = p_encoding, "
+            "text_encoding_assumed = p_assumed, text_replaced = p_replaced "
+            "WHERE d.doc_id = p_doc_id AND d.profile = 'matter' AND d.status = 'ready' AND d.job_id = p_job_id; "
+            "IF NOT FOUND THEN RAISE EXCEPTION 'upload text encoding refused'; END IF; END; $function$;",
+            self.sql,
+        )
+        signature = "public.upload_text_encoding(text, bigint, text, boolean, integer)"
+        self.assertIn(f"ALTER FUNCTION {signature} OWNER TO gideon;", self.sql)
+        self.assertIn(f"REVOKE ALL ON FUNCTION {signature} FROM PUBLIC;", self.sql)
+        self.assertEqual(re.findall(r"GRANT [^;]+;", self.sql), [
+            f"GRANT EXECUTE ON FUNCTION {signature} TO {worker.WORKER_ROLE};",
+        ])
+
+
+class Migration0101(unittest.TestCase):
+    def test_both_ready_signatures_grant_execute_only_to_the_worker(self) -> None:
+        text = MIGRATIONS[f"{ROOT}/migrations/0101_document_file_types.sql"]
+        sql = " ".join(re.sub(r"--[^\n]*", "", text).split())
+        grants = []
+        for suffix, language in ((", p_file_type text", "plpgsql"), ("", "sql")):
+            parameters = (
+                "p_doc_id text, p_job_id bigint, p_sha256 text, p_canonical_text_sha256 text, "
+                f"p_at timestamptz{suffix}"
+            )
+            self.assertIn(
+                f"CREATE OR REPLACE FUNCTION public.upload_finish_ready( {parameters} ) RETURNS void "
+                f"LANGUAGE {language} SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $function$",
+                sql,
+            )
+            types = ", ".join(parameter.split()[1] for parameter in parameters.split(", "))
+            signature = f"public.upload_finish_ready({types})"
+            self.assertIn(f"ALTER FUNCTION {signature} OWNER TO gideon;", sql)
+            self.assertIn(f"REVOKE ALL ON FUNCTION {signature} FROM PUBLIC;", sql)
+            grants.append(f"GRANT EXECUTE ON FUNCTION {signature} TO {worker.WORKER_ROLE};")
+        self.assertEqual(re.findall(r"GRANT [^;]+;", sql), grants)

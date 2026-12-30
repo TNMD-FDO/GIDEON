@@ -305,5 +305,25 @@
       "html": "<div style=\"font-family: Calibri, sans-serif\"><p><b>Fictitious directory http://ash.invalid https://elm.invalid ftp://oak.invalid www.pine.invalid clerk@fir.invalid &lt;custom+form://bay.invalid&gt; www\\.reed.invalid.</b> The fictitious directory lists the boathouse.[1]</p><table><thead><tr><th>Source</th><th>Citation</th><th>Notes</th></tr></thead><tbody><tr><td>[1]</td><td>Fictitious directory http://ash.invalid https://elm.invalid ftp://oak.invalid www.pine.invalid clerk@fir.invalid &lt;custom+form://bay.invalid&gt; www\\.reed.invalid [matter]</td><td>Matter document</td></tr></tbody></table></div>",
       "plain": "Fictitious directory http://ash.invalid https://elm.invalid ftp://oak.invalid www.pine.invalid clerk@fir.invalid <custom+form://bay.invalid> www\\.reed.invalid. The fictitious directory lists the boathouse.[1]\n\nSources\n[1] Fictitious directory http://ash.invalid https://elm.invalid ftp://oak.invalid www.pine.invalid clerk@fir.invalid <custom+form://bay.invalid> www\\.reed.invalid [matter]. Matter document."
     }
+  },
+  "attachments": {
+    "cards": {
+      "html": "<div style=\"font-family: Calibri, sans-serif\"><p><b>Warning:</b> The fictitious search found little support.</p><p><b>Warning:</b> 1 attached file is still being prepared and was not searched for this answer. Ask again in a moment.</p><p><b>Fictitious Lantern.</b> The fictitious record lists a departure.[1]</p><table><thead><tr><th>Source</th><th>Citation</th><th>Notes</th></tr></thead><tbody><tr><td>[1]</td><td>Fictitious Lantern, folio 3</td><td>Published</td></tr></tbody></table><p><b>Note:</b> The fictitious search covered the pier logs.</p><p><b>Important:</b> The fictitious records describe the dock only.</p></div>",
+      "plain": "Warning:\n    The fictitious search found little support.\n\nWarning:\n    1 attached file is still being prepared and was not searched for this answer. Ask again in a moment.\n\nFictitious Lantern. The fictitious record lists a departure.[1]\n\nSources\n[1] Fictitious Lantern, folio 3. Published.\n\nNote:\n    The fictitious search covered the pier logs.\n\nImportant:\n    The fictitious records describe the dock only."
+    },
+    "inline": {
+      "html": "<div style=\"font-family: Calibri, sans-serif\"><p>The fictitious record lists a departure Fictitious Lantern, folio 3 [1].</p><p>The fictitious search found little support.</p><p><b>Warning:</b> 1 attached file is still being prepared and was not searched for this answer. Ask again in a moment.</p><p>The fictitious search covered the pier logs.</p><p>The fictitious records describe the dock only.</p></div>",
+      "plain": "The fictitious record lists a departure Fictitious Lantern, folio 3 [1].\n\nThe fictitious search found little support.\n\nWarning:\n    1 attached file is still being prepared and was not searched for this answer. Ask again in a moment.\n\nThe fictitious search covered the pier logs.\n\nThe fictitious records describe the dock only."
+    }
+  },
+  "attachments-replaced": {
+    "cards": {
+      "html": "<div style=\"font-family: Calibri, sans-serif\"><p><b>Note:</b> The fictitious search found no supporting records.</p><p>Try a different fictitious docket.</p><p>1 attached file is still being prepared and was not searched for this answer. Ask again in a moment.</p></div>",
+      "plain": "Note:\n    The fictitious search found no supporting records.\n    Try a different fictitious docket.\n    1 attached file is still being prepared and was not searched for this answer. Ask again in a moment."
+    },
+    "inline": {
+      "html": "<div style=\"font-family: Calibri, sans-serif\"><p>The fictitious search found no supporting records.</p><p>Try a different fictitious docket.</p><p><b>Warning:</b> 1 attached file is still being prepared and was not searched for this answer. Ask again in a moment.</p></div>",
+      "plain": "The fictitious search found no supporting records.\n\nTry a different fictitious docket.\n\nWarning:\n    1 attached file is still being prepared and was not searched for this answer. Ask again in a moment."
+    }
   }
 }

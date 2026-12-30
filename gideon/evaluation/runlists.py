@@ -7,10 +7,12 @@ from typing import Final
 from gideon.evaluation import cross_judge
 from gideon.host.report import Problem
 
-# Every registered suite once, shortest first, so an early refusal costs
+# Each candidate suite once, shortest first, so an early refusal costs
 # minutes. The composites smoke and build-gates and their parts gold-drop and
 # count-gates run on the same sibling by their own triggers; the kept suite
-# runs alone, so its graded answers are written once.
+# runs alone, so its graded answers are written once. The screen and narrow
+# stage kits start long-context, long-context-128k, long-context-512k and
+# long-context-1m by hand.
 CANDIDATE: Final = (
     "extraction",
     "segmenter-300",

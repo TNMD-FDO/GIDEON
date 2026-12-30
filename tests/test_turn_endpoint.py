@@ -48,6 +48,7 @@ from test_turn_canonical import (
     CHUNKS_QUERY,
     DOCUMENT_PAGES_QUERY,
     FICTITIOUS_PIPELINE,
+    FILE_TYPES_QUERY,
     NAMES_QUERY,
     PAGE_ROWS_QUERY,
     CanonicalRow,
@@ -59,6 +60,15 @@ from test_turn_generator import generator_pin
 from test_turn_history import finding_at
 from test_turn_hold import empty_citation_finder
 from test_turn_legs import FIXTURES, turn_fixture
+from test_turn_notice import (
+    GIVE_CITE,
+    KEPT,
+    MISSING,
+    NAMED,
+    NONE_RECOGNIZED,
+    PAST_CAP,
+    PLAIN,
+)
 from test_turn_objectleg import invalid_msearch_replies
 from test_turn_prompt import fictitious_instruction
 
@@ -98,6 +108,7 @@ from gideon.turn import (
     lean,
     lexical,
     links,
+    matterfacts,
     measures,
     messagebound,
     notice,
@@ -497,6 +508,8 @@ class TurnEndpointFixture(unittest.TestCase):
         self.matter_rows: list[dict[str, Any]] = []
         self.upload_rows: list[CanonicalRow] = []
         self.upload_names: list[tuple[str, str | None]] = []
+        self.upload_file_type: str | None = None
+        self.upload_anchors: list[tuple[object, ...]] = []
         self.upload_cursor: AsyncMock
         self.bound = record_with_rows(())
         self.section_rows: Sequence[tuple[
@@ -585,6 +598,8 @@ class TurnEndpointFixture(unittest.TestCase):
             body = json.loads(request.content)
             if "collapse" in body:
                 return "matter_carry" if "dupe_cluster" in body["_source"] else "matter_passages"
+            if "aggs" in body:
+                return "matter_copies"
             kb, = body["query"]["bool"]["filter"][0]["terms"]["kb_id"]
             return f"matter_lexical:{kb}"
         # The mock keeps the dense limit fixed and allows the controlling reservation to vary.
@@ -610,6 +625,38 @@ class TurnEndpointFixture(unittest.TestCase):
             return f"{kind}_{index}"
         return path
 
+    def matter_copies(self, body: dict[str, Any]) -> dict[str, object]:
+        """Answer the copies request from the matter hits this fake already served."""
+        sources: list[dict[str, Any]] = []
+        for key in self.requests:
+            reply: Any = self.upstream_replies.get(key) or self.upstream_replies.get(self.requests[key].url.path)
+            if key == self.matter_dense_path or key.startswith(("matter_dense", "matter_lexical")):
+                vector = "result" in reply
+                rows = reply["result"]["points"] if vector else reply["hits"]["hits"]
+                sources.extend(row["payload"] if vector else row["_source"] for row in rows)
+        members: dict[tuple[str, str], dict[str, str]] = {}
+        for source in sources:
+            members.setdefault((source["kb_id"], source["dupe_cluster"]), {})[source["chunk_id"]] = source["doc_id"]
+        seats = body["aggs"]["by_kb"]["aggs"]["clusters"]["aggs"]["seats"]["terms"]["include"]
+        tenants = []
+        for asked in body["query"]["bool"]["should"]:
+            kb = asked["bool"]["filter"][0]["term"]["kb_id"]
+            clusters = []
+            for name in asked["bool"]["filter"][1]["terms"]["dupe_cluster"]:
+                chunks = sorted(members.get((kb, name), {}).items())
+                clusters.append({
+                    "key": name, "doc_count": len(chunks),
+                    "seats": {"buckets": [{"key": chunk, "doc_count": 1} for chunk, _ in chunks if chunk in seats]},
+                    "members": {"hits": {"hits": [
+                        {"_source": {"kb_id": kb, "dupe_cluster": name, "chunk_id": chunk, "doc_id": doc}}
+                        for chunk, doc in chunks
+                    ]}},
+                })
+            tenants.append({"key": kb, "doc_count": sum(cluster["doc_count"] for cluster in clusters),
+                            "clusters": {"buckets": clusters}})
+        return {"timed_out": False, "_shards": {"total": 1, "failed": 0}, "hits": {"hits": []},
+                "aggregations": {"by_kb": {"buckets": tenants}}}
+
     def upstream(self, request: httpx.Request) -> httpx.Response:
         key = self.store_key(request)
         self.assertNotIn(key, self.requests)
@@ -619,6 +666,8 @@ class TurnEndpointFixture(unittest.TestCase):
                 self.carried_docs.get(doc["_id"], {"_id": doc["_id"], "found": False})
                 for doc in json.loads(request.content)["docs"]
             ]})
+        if key == "matter_copies" and key not in self.upstream_replies:
+            return httpx.Response(200, json=self.matter_copies(json.loads(request.content)))
         if key == self.mget_path and key not in self.upstream_replies:
             docs = [
                 {**self.passage_doc, "_index": self.generation, "_id": item["_id"]}
@@ -828,9 +877,13 @@ class TurnEndpointFixture(unittest.TestCase):
             async def execute(query: str, params: tuple[list[str], ...]) -> None:
                 if query == CHUNKS_QUERY:
                     cursor.fetchall.return_value = [row for row in self.upload_rows if row[0] in params[0]]
-                else:
-                    self.assertEqual(query, NAMES_QUERY)
+                elif query == NAMES_QUERY:
                     cursor.fetchall.return_value = self.upload_names
+                elif query == FILE_TYPES_QUERY:
+                    cursor.fetchall.return_value = [(doc_id, self.upload_file_type) for doc_id in params[0]]
+                else:
+                    self.assertEqual(query, canonical._MATTER_ANCHORS_SQL)
+                    cursor.fetchall.return_value = self.upload_anchors
 
             cursor.execute.side_effect = execute
             return connection, cursor
@@ -1128,6 +1181,13 @@ class TurnEndpointFixture(unittest.TestCase):
                 self.assertTrue(key)
             if hit["seat"] == "frozen":
                 self.assertEqual(case, hit["doc_id"])
+            payload = {**hit, "section_type": source["section_type"], "case": case, "writing": writing}
+            if hit["authority_tier"] == "matter":
+                file_type, facts = data["payload"]["file_type"], data["payload"]["source_facts"]
+                self.assertIn(file_type, (None, *matterfacts.FILE_TYPES))
+                self.assertIsInstance(facts, list)
+                self.assertEqual(facts, [key for key in matterfacts.SOURCE_FACTS if key in facts])
+                payload |= {"file_type": file_type, "source_facts": facts}
             expected = {
                 "number": hit["number"], "chunk_id": hit["chunk_id"], "pool_rank": hit["pool_rank"],
                 "name": name, "citation": rendered, "document": source["text"],
@@ -1136,7 +1196,7 @@ class TurnEndpointFixture(unittest.TestCase):
                 "badges": badges, "bare_citation": bare_citation,
                 "writing_label": writing_label,
                 "treatment_panel": treatment_panel,
-                "payload": {**hit, "section_type": source["section_type"], "case": case, "writing": writing},
+                "payload": payload,
             }
             self.assertEqual(list(data), list(expected))
             self.assertEqual(data, expected)
@@ -2481,8 +2541,10 @@ class TurnEndpoint(TurnEndpointFixture):
             SESSION_ROUTE, *(KNOWLEDGE_ROUTE + kb for kb in ids),
         ])
         self.assertEqual({key for key in self.requests if key.startswith("matter_")}, {
-            "matter_passages", *(f"matter_{leg}:{kb}" for kb in ids for leg in ("dense", "lexical")),
+            "matter_passages", "matter_copies", *(f"matter_{leg}:{kb}" for kb in ids for leg in ("dense", "lexical")),
         })
+        copies = json.loads(self.requests["matter_copies"].content)
+        self.assertEqual(copies["query"]["bool"]["filter"], [{"terms": {"kb_id": sorted(ids)}}])
         for kb in ids:
             vector = json.loads(self.requests[f"matter_dense:{kb}"].content)
             self.assertEqual(vector["filter"], {"must": [{"key": "kb_id", "match": {"any": [kb]}}]})
@@ -2526,7 +2588,7 @@ class TurnEndpoint(TurnEndpointFixture):
         })
         self.assertEqual(provenance["matters"], {
             "gen_id": self.matters_generation, "reservation": overrides["reservations.matter"],
-            "by_kb": {KB_ID: {"dense": len(points), "lexical": len(hits), "pool_seats": 1, "final_hits": 1}},
+            "by_kb": {KB_ID: {"dense": len(points), "lexical": len(hits), "pool_seats": 1, "final_hits": 1, "copies": {}}},
         })
         self.assertEqual(set(provenance["legs"]), {"dense", "lexical", "controlling", "objects"})
         self.assertGreater(body["timings_ms"]["matters"], 0)
@@ -2568,7 +2630,7 @@ class TurnEndpoint(TurnEndpointFixture):
         self.assertEqual(provenance["matters"]["by_kb"], {
             kb: {
                 "dense": len(self.matter_points[kb]), "lexical": len(self.matter_hits[kb]),
-                "pool_seats": 1, "final_hits": 1,
+                "pool_seats": 1, "final_hits": 1, "copies": {},
             } for kb in ids
         })
         self.assertEqual(provenance["final_set"]["matter_seated"], 1)
@@ -3650,8 +3712,16 @@ class TurnEndpoint(TurnEndpointFixture):
                 self.assertEqual(retrieval["provenance"]["out_of_corpus_objects"], [
                     {"index": index, **entry, "citing_hits": 0} for index, entry in enumerate(expected)
                 ])
+                public_events = response.text
+                if end == "abstained":
+                    _, first, second, *_ = private_values
+                    references = f"{first} and {second}"
+                    paragraph = f"Looked for: {references}. Not found in GIDEON's corpus: {references}."
+                    self.assertEqual(answer["text"].split("\n\n")[1], paragraph)
+                    self.assertEqual(response.text.count(paragraph), 1)
+                    public_events = response.text.replace(paragraph, "")
                 for value in private_values:
-                    self.assertNotIn(value, response.text)
+                    self.assertNotIn(value, public_events)
                     self.assertNotIn(value, repr((row, audit, logged.output)))
 
     def test_failed_snapshot_read_preserves_court_and_verdicts_that_need_no_volume(self) -> None:
@@ -4904,13 +4974,21 @@ class TurnEndpoint(TurnEndpointFixture):
         stored = self.upload_names[0][1]
         assert stored is not None
         shown = "Fixture (private) / Ledger.xlsx"
+        self.upload_file_type = "excel"
+        self.upload_anchors = [
+            (chunk_id, "sheet_row", 0, len(source["text"]), {
+                "hidden": True, "cells": [{"start": 0, "end": len(source["text"]), "hidden": True}],
+            }),
+        ]
         response = self.request(payload=fields, answer_values=(stored, shown, source["text"]))
         emitted = self.read_events(response)
         row = self.assert_answer_row(emitted, "complete")
         passage, = (data for kind, data in emitted if kind == "passage")
         self.assertEqual(passage["payload"]["authority_tier"], "matter")
         self.assertEqual(passage["payload"]["seat"], "matter")
-        self.assertEqual(passage["name"], f"{shown} [1]")
+        self.assertEqual(passage["name"], "Fixture (private) / Ledger [1]")
+        self.assertEqual(passage["payload"]["file_type"], self.upload_file_type)
+        self.assertEqual(passage["payload"]["source_facts"], ["hidden_row", "hidden_column"])
         self.assertEqual(passage["citation"], f"{shown} [matter] [1]")
         self.assertEqual(passage["bare_citation"], f"{shown} [matter]")
         self.assertEqual(passage["attribution"], f"{shown} | Matter document | Heading")
@@ -4922,6 +5000,7 @@ class TurnEndpoint(TurnEndpointFixture):
         self.assertEqual((placed["passage"], placed["text"]), (passage["number"], passage["citation"]))
         self.assertEqual(self.upload_cursor.execute.await_args_list, [
             call(CHUNKS_QUERY, ([chunk_id],)), call(NAMES_QUERY, ([KB_ID], [doc_id])),
+            call(FILE_TYPES_QUERY, ([doc_id],)), call(canonical._MATTER_ANCHORS_SQL, ([chunk_id],)),
         ])
         timings = json.loads(row["timings_ms"])
         self.assertIn("canonical", timings)
@@ -4943,16 +5022,21 @@ class TurnEndpoint(TurnEndpointFixture):
         passages = [data for kind, data in emitted if kind == "passage"]
         matter, = (data for data in passages if data["payload"]["authority_tier"] == "matter")
         self.assertEqual(matter["payload"]["seat"], "score")
+        self.assertIsNone(matter["payload"]["file_type"])
+        self.assertEqual(matter["payload"]["source_facts"], [])
         self.assertEqual(matter["name"], f"Matter document [{matter['number']}]")
         self.assertEqual(matter["document"], source["text"])
         self.assertEqual(matter["citation"], f"Matter document [matter] [{matter['number']}]")
         self.assertEqual(matter["attribution"], "Matter document | Heading")
         opinion, = (data for data in passages if data["payload"]["authority_tier"] != "matter")
+        self.assertNotIn("file_type", opinion["payload"])
+        self.assertNotIn("source_facts", opinion["payload"])
         self.assertEqual(self.canonical_cursor.execute.await_args_list, [
             call(query, ([opinion["chunk_id"]],)) for query in (CHUNKS_QUERY, PAGE_ROWS_QUERY, DOCUMENT_PAGES_QUERY)
         ])
         self.assertEqual(self.upload_cursor.execute.await_args_list, [
             call(CHUNKS_QUERY, ([source["chunk_id"]],)), call(NAMES_QUERY, ([KB_ID], [source["doc_id"]])),
+            call(FILE_TYPES_QUERY, ([source["doc_id"]],)), call(canonical._MATTER_ANCHORS_SQL, ([source["chunk_id"]],)),
         ])
         self.assertEqual(self.opinion_cursor.execute.await_args_list[0].args[1][0], [opinion["payload"]["doc_id"]])
         assert self.treatment_cursor is not None
@@ -5551,6 +5635,118 @@ class TurnEndpoint(TurnEndpointFixture):
                 if key == self.msearch_path:
                     self.assertEqual(self.later_copy_reads, [])
 
+    def assert_fixed_references(
+        self, emitted: list[tuple[str, dict[str, Any]]], message: str, *, paragraph: str | None, closing: str,
+        end: str = "abstained",
+    ) -> None:
+        self.assertEqual([kind for kind, _ in emitted if kind != "phase"], ["answer"])
+        retrieval, = (body["retrieval"] for kind, body in emitted if kind == "phase" and body["stage"] == "retrieve")
+        self.assertEqual((retrieval["support_level"], retrieval["final_set"]), ("none", []))
+        answer = emitted[-1][1]
+        self.assertEqual((answer["end"], answer["sentences"], answer["parts"]), (end, [], []))
+        self.assertNotIn("generation", answer["timings_ms"])
+        text = answer["text"]
+        blocks = text.split("\n\n")
+        self.assertEqual(blocks[-1], closing)
+        for block in blocks:
+            self.assertIsNotNone(re.fullmatch(notice.FIXED_PARAGRAPH_PATTERN, block))
+        shown = [block for block in blocks if re.fullmatch(notice.LOOKED_FOR_PATTERN, block)]
+        self.assertEqual(shown, [paragraph] if paragraph else [])
+        if paragraph:
+            self.assertEqual(blocks[1], paragraph)
+        # The examples use normalized spellings. Every displayed form, including
+        # those repeated in the miss list, must occur in the question itself.
+        for reference in extract(text):
+            self.assertIn(reference.text, message)
+        for cite in re.findall(r"\b[0-9]+ F\.[0-9]+th [0-9]+\b", text):
+            self.assertIn(cite, message)
+        row = self.assert_answer_row(emitted, end)
+        self.assertEqual(json.loads(row["evidence"]), [])
+
+    def test_missing_indexed_cite_and_statute_are_the_questions_own_forms(self) -> None:
+        self.empty_retrieval_legs()
+        cite = "999 F.9th 9999"
+        statute = "18 U.S.C. § 9901"
+        message = f"{cite} and {statute} on the fictitious harbor?"
+        exact = ExactObject("case_cite", 0, len(cite), cite)
+        self.case_extractor = Mock(return_value=CaseCiteExtraction(((exact, cite),), ()))
+        empty = turn_fixture("objects-msearch-empty.json")["responses"]
+        self.upstream_replies[self.msearch_path] = {"responses": [*empty, empty[0]]}
+        emitted = self.read_events(self.request(payload={"message": message}))
+        self.assert_fixed_references(
+            emitted, message, paragraph=f"Looked for: {cite} and {statute}. Not found in GIDEON's corpus: {cite} and {statute}.",
+            closing=f"{MISSING} {KEPT}",
+        )
+
+    def test_missing_statute_and_unrecognized_words_offer_different_suggestions(self) -> None:
+        statute = "18 U.S.C. § 9901"
+        for message, paragraph, suggestion in (
+            (f"{MESSAGE} under {statute}", f"Looked for: {statute}. Not found in GIDEON's corpus: {statute}.", MISSING),
+            (f"{MESSAGE} under {statute} in the Eleventh Circuit",
+             f"Looked for: {statute}. Not found in the courts searched: {statute}.", f"{MISSING} {NAMED}"),
+            (MESSAGE, NONE_RECOGNIZED, GIVE_CITE),
+            (f"{MESSAGE} in the Eleventh Circuit", NONE_RECOGNIZED, f"{NAMED} {GIVE_CITE}"),
+        ):
+            with self.subTest(message=message):
+                self.empty_retrieval_legs()
+                empty = turn_fixture("objects-msearch-empty.json")["responses"][0]
+                self.upstream_replies[self.msearch_path] = {"responses": [empty]}
+                emitted = self.read_events(self.request(payload={"message": message}))
+                self.assert_fixed_references(emitted, message, paragraph=paragraph, closing=f"{suggestion} {KEPT}")
+
+    def test_past_cap_statute_stays_out_of_both_lists_and_gets_a_separate_suggestion(self) -> None:
+        self.empty_retrieval_legs()
+        empty = turn_fixture("objects-msearch-empty.json")["responses"][0]
+        self.upstream_replies[self.msearch_path] = {"responses": [empty]}
+        first = "18 U.S.C. § 9901"
+        later = "18 U.S.C. § 9902"
+        message = f"{MESSAGE} under {first} or {later}"
+        emitted = self.read_events(self.request(payload={"message": message, "overrides": {"exact_object_cap": 1}}))
+        self.assert_fixed_references(
+            emitted, message, paragraph=f"Looked for: {first}. Not found in GIDEON's corpus: {first}.",
+            closing=f"{MISSING} {PAST_CAP} {KEPT}",
+        )
+        self.assertNotIn(later, emitted[-1][1]["text"])
+
+    def test_state_code_section_alone_is_recognized_and_left_unsearched(self) -> None:
+        self.empty_retrieval_legs()
+        message = "Fictitious State Code § 9988"
+        state = ExactObject("state_code", 0, len(message), message)
+        extracted = objects.TurnExtraction((objects.TurnObject(0, state, None),), ())
+        with patch.object(objects, "extract_objects", AsyncMock(return_value=extracted)):
+            emitted = self.read_events(self.request(payload={"message": message}))
+        self.assert_fixed_references(
+            emitted, message, paragraph="Recognized and not searched by name: a state code section.", closing=f"{PLAIN} {KEPT}",
+        )
+        self.assertNotIn(message, emitted[-1][1]["text"])
+
+    def test_empty_existence_result_names_the_missing_statute_without_suggestions(self) -> None:
+        self.empty_retrieval_legs()
+        self.plan_reply = httpx.Response(200, json=planner_completion(intent="existence"))
+        empty = turn_fixture("objects-msearch-empty.json")["responses"][0]
+        self.upstream_replies[self.msearch_path] = {"responses": [empty]}
+        statute = "18 U.S.C. § 9901"
+        message = f"Is there a fictitious holding under {statute}?"
+        emitted = self.read_events(self.request(
+            payload={"message": message, "overrides": {"query_plan": "on"}}, numbered_legs=True,
+        ))
+        self.assert_fixed_references(
+            emitted, message, end="complete", closing=notice.EXISTENCE_SCOPE,
+            paragraph=f"Looked for: {statute}. Not found in GIDEON's corpus: {statute}.",
+        )
+        self.assertNotIn(MISSING, emitted[-1][1]["text"])
+
+    def test_frozen_turn_without_support_uses_the_plain_close_and_states_no_search_facts(self) -> None:
+        # The wire requires at least one passage. Supply an empty frozen set at the evidence boundary.
+        evidence = frozen_evidence_fixture()
+        carried = replace(frozen.read(evidence), passages=())
+        message = "Fictitious question under 18 U.S.C. § 9901"
+        with patch.object(frozen, "read", return_value=carried):
+            emitted = self.read_events(self.request(payload={"message": message, "evidence": evidence}))
+        self.assert_fixed_references(emitted, message, paragraph=None, closing=f"{PLAIN} {KEPT}")
+        self.assertNotIn("Looked for:", emitted[-1][1]["text"])
+        self.assertNotIn(NONE_RECOGNIZED, emitted[-1][1]["text"])
+
     def test_healthy_empty_retrieval_abstains_and_counts_overlapping_guard_reads_once(self) -> None:
         citation = self.empty_retrieval_with_citation()
         upstream = self.upstream
@@ -5592,7 +5788,11 @@ class TurnEndpoint(TurnEndpointFixture):
                     self.assertEqual(phase["stage"], "retrieve")
                     retrieval = phase["retrieval"]
                     self.assertEqual((retrieval["pool"], retrieval["final_set"], retrieval["support_level"]), ([], [], "none"))
-                    self.assertEqual(answer["text"], notice.abstention_notice(self.searched_fixture_corpus((self.lockfile,)), ()))
+                    cite = notice.LookedForItem("case_cite")
+                    self.assertEqual(answer["text"], notice.abstention_notice(
+                        self.searched_fixture_corpus((self.lockfile,)), (),
+                        facts=notice.LookedForFacts(True, (cite,), not_found=(cite,)),
+                    ))
                     self.assertEqual(set(retrieval["timings_ms"]), timing_keys)
                     self.assertEqual(set(answer["timings_ms"]), timing_keys)
                     self.assertEqual(retrieval["timings_ms"]["later_copies"], 0)
@@ -5708,8 +5908,9 @@ class TurnEndpoint(TurnEndpointFixture):
         self.assertEqual(answer, {
             "text": (
                 "Legal found nothing in GIDEON's corpus that supports an answer to this question.\n\n"
+                f"{NONE_RECOGNIZED}\n\n"
                 f"Searched: {supreme} and {circuit}, case law as of December 31, 2098.\n\n"
-                "Rephrasing may help. A question about a source GIDEON does not hold cannot be answered here."
+                f"{GIVE_CITE} {KEPT}"
             ),
             "end": "abstained", "timings_ms": {**retrieval["timings_ms"], "total": total},
             "sentences": [], "parts": [],
@@ -5821,9 +6022,10 @@ class TurnEndpoint(TurnEndpointFixture):
         supreme, = self.searched_fixture_corpus((self.lockfile,), court_ids=self.settings.courts_scotus).court_names
         ordinary_notice = (
             "Legal found nothing in GIDEON's corpus that supports an answer to this question.\n\n"
+            f"{NONE_RECOGNIZED}\n\n"
             f"Searched: {supreme}, case law as of December 31, 2098.\n\n"
             f"The court you named, {court_name}, is outside GIDEON's corpus.\n\n"
-            "Rephrasing may help. A question about a source GIDEON does not hold cannot be answered here."
+            f"{NAMED} {GIVE_CITE} {KEPT}"
         )
 
         for rule, expected_notice, final_piece in (
@@ -5899,6 +6101,7 @@ class TurnEndpoint(TurnEndpointFixture):
                 outside = tuple(f"The court you named, {name}, is outside GIDEON's corpus." for name in court_names)
                 self.assertEqual(answer["text"], "\n\n".join((
                     "Legal found no holding on this in GIDEON's corpus.",
+                    NONE_RECOGNIZED,
                     f"Searched: {searched_names}, case law as of December 31, 2098.",
                     *outside,
                     "Not finding a holding here is not evidence that none exists.",
@@ -5961,7 +6164,9 @@ class TurnEndpoint(TurnEndpointFixture):
         self.assertGreater(provenance["final_set"]["budget_dropped"], 0)
         self.assertIsNone(provenance["support"]["exemption"])
         self.assertEqual(phase["line"], f"Searched {self.lockfile} · the passages found were too long to use")
-        self.assertEqual(answer["text"], notice.abstention_notice(self.searched_fixture_corpus((self.lockfile,)), ()))
+        self.assertEqual(answer["text"], notice.abstention_notice(
+            self.searched_fixture_corpus((self.lockfile,)), (), facts=notice.LookedForFacts(False),
+        ))
         request, = self.engine_requests
         self.assertTrue(is_plan_request(request))
         row = self.assert_answer_row(emitted, "abstained")
@@ -6096,7 +6301,9 @@ class TurnEndpoint(TurnEndpointFixture):
                 self.assertIsNone(provenance["support"]["exemption"])
                 fallback = " · search plan failed, searched as written" if mode == "fallback" else ""
                 self.assertEqual(phase["line"], f"Searched {self.lockfile}{fallback} · no passage met the bar")
-                self.assertEqual(answer["text"], notice.abstention_notice(self.searched_fixture_corpus((self.lockfile,)), ()))
+                self.assertEqual(answer["text"], notice.abstention_notice(
+                    self.searched_fixture_corpus((self.lockfile,)), (), facts=notice.LookedForFacts(False),
+                ))
                 self.assertEqual(self.engine_paths(), [] if mode == "off" else [COMPLETIONS_ROUTE])
                 self.assertEqual(self.answer_requests(), [])
                 row = self.assert_answer_row(emitted, "abstained")
@@ -10647,7 +10854,7 @@ class AttachmentTurns(TurnEndpointFixture):
         self.bind_cursor.execute.assert_awaited_once_with(attachments._BIND_SQL, (CHAT_ID, FILE_ID, USER_ID))
         self.assertIn(UPLOAD_ROLE, [item.kwargs["user"] for item in self.connect.await_args_list])
         self.assertEqual({key for key in self.requests if key.startswith("matter_")}, {
-            f"matter_dense:{self.tenant}", f"matter_lexical:{self.tenant}", "matter_passages",
+            f"matter_dense:{self.tenant}", f"matter_lexical:{self.tenant}", "matter_passages", "matter_copies",
         })
         dense = json.loads(self.requests[f"matter_dense:{self.tenant}"].content)
         self.assertEqual(dense["filter"], {"must": [
@@ -10656,10 +10863,13 @@ class AttachmentTurns(TurnEndpointFixture):
         filters = [{"terms": {"kb_id": [self.tenant]}}, {"terms": {"doc_id": [self.document]}}]
         lexical = json.loads(self.requests[f"matter_lexical:{self.tenant}"].content)
         self.assertEqual(lexical["query"]["bool"]["filter"], filters)
+        copies = json.loads(self.requests["matter_copies"].content)
+        self.assertEqual(copies["query"]["bool"]["filter"], filters)
         passages = json.loads(self.requests["matter_passages"].content)
         self.assertEqual(passages["query"]["bool"]["filter"], [*filters, {"terms": {"chunk_id": [chunk]}}])
         self.assertEqual(self.upload_cursor.execute.await_args_list, [
             call(CHUNKS_QUERY, ([chunk],)), call(NAMES_QUERY, ([self.tenant], [self.document])),
+            call(FILE_TYPES_QUERY, ([self.document],)), call(canonical._MATTER_ANCHORS_SQL, ([chunk],)),
         ])
         audit = self.audit_row()
         self.assertEqual((audit["chat_id"], audit["user_id"], audit["kb_ids"]), (CHAT_ID, USER_ID, [self.tenant]))
@@ -10769,13 +10979,14 @@ class AttachmentTurns(TurnEndpointFixture):
 
     def test_missing_or_malformed_chat_refuses_before_caller_admission(self) -> None:
         fields = self.attached()
-        for chat in (None, "", "fixture:outside", "x" * 129):
+        for chat in (None, "", "local:fixture-draft", "fixture:outside", "x" * 129):
             with self.subTest():
                 response = self.request(payload=fields, chat_id=chat)
                 self.assert_refused(response, 400, "invalid_request", "file_ids")
                 self.assertFalse(self.frontend_requests)
                 self.connect.assert_not_called()
                 self.audit_connect.assert_not_called()
+                self.bind_cursor.execute.assert_not_awaited()
 
     def test_frozen_evidence_excludes_file_reads_and_binding(self) -> None:
         fields = {**FULL_TURN, "evidence": frozen_evidence_fixture(), "file_ids": [FILE_ID]}
@@ -10906,7 +11117,10 @@ class CarryTurns(TurnEndpointFixture):
         binding = call(NAMES_QUERY, ([KB_ID], [source["doc_id"]]))
         self.assertEqual(self.bound[1].execute.await_args_list, [binding])
         self.bound[0].close.assert_awaited_once()
-        self.assertEqual(self.upload_cursor.execute.await_args_list, [call(CHUNKS_QUERY, ([identifier],)), binding])
+        self.assertEqual(self.upload_cursor.execute.await_args_list, [
+            call(CHUNKS_QUERY, ([identifier],)), binding,
+            call(FILE_TYPES_QUERY, ([source["doc_id"]],)), call(canonical._MATTER_ANCHORS_SQL, ([identifier],)),
+        ])
         own, carried = reply["final_set"]
         self.assertEqual(own["chunk_id"], self.own_id)
         self.assertEqual((carried["chunk_id"], carried["authority_tier"], carried["seat"]), (identifier, "matter", "carried"))
@@ -10915,6 +11129,7 @@ class CarryTurns(TurnEndpointFixture):
         passage, = (data for kind, data in emitted if kind == "passage" and data["chunk_id"] == identifier)
         self.assertEqual(passage["citation"], f"Fixture (private) / Ledger.xlsx [matter] [{carried['number']}]")
         self.assertEqual(passage["document"], source["text"])
+        self.assertEqual((passage["payload"]["file_type"], passage["payload"]["source_facts"]), (None, []))
         self.assertIn(f"{passage['attribution']} | Cited earlier in this conversation", self.legal_request_messages()[-1]["content"])
 
     def test_another_grant_returns_no_chunk_and_skips_the_binding_read(self) -> None:

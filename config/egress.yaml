@@ -3,7 +3,7 @@
 # An entry's optional `expect` lists HTTP statuses that count as the host
 # answering, beyond the global rule (2xx/3xx, 401, 404) — e.g. signed-URL
 # CDNs answer 403 to every unsigned probe.
-version: 10
+version: 11
 
 groups:
   host-provisioning:
@@ -101,7 +101,7 @@ groups:
   # Probed by `python3 -m tools.imagebuild` before a build, never by preflight:
   # an office never builds. The base image needs no egress (it comes from the
   # release registry); these serve apt, Python packages, the OpenSearch
-  # plugin zip, and PyTorch's CPU wheels inside builds.
+  # plugin zip, PyTorch's CPU wheels, and OCR model files inside builds.
   image-build:
     - host: apt.postgresql.org
       probe_url: https://apt.postgresql.org/pub/repos/apt/
@@ -123,6 +123,15 @@ groups:
       probe_url: https://download.pytorch.org/whl/cpu/
     - host: download-r2.pytorch.org
       probe_url: https://download-r2.pytorch.org/whl/cpu/
+    # The parse image fetches the OCR engine's model files from ModelScope.
+    # Each download URL answers with a 302 to its storage host. Live-verified
+    # 2026-12-29 with the preflight wget argv and no proxy: the first root
+    # answers 200, and the storage host answers 403 to every unsigned request.
+    - host: www.modelscope.cn
+      probe_url: https://www.modelscope.cn/
+    - host: cdn-lfs-cn-1.modelscope.cn
+      probe_url: https://cdn-lfs-cn-1.modelscope.cn/
+      expect: [403]
 
   # The build box's archive push alone probes these before any copy;
   # preflight never does, since an office has no archive. Live-verified

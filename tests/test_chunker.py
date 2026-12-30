@@ -161,6 +161,26 @@ class Chunking(unittest.TestCase):
         self.assertTrue(all(not (citation[0] < edge < citation[1])
                             for row in rows for edge in (row.char_start, row.char_end)))
 
+    def test_overlapping_nested_touching_and_empty_spans_hold_every_edge(self) -> None:
+        text = "\n\n".join(f"Pier {index} holds." for index in range(12))
+        starts = [match.start() for match in re.finditer("Pier", text)]
+        spans = (
+            (starts[5], starts[7] + 2), (starts[1], starts[3] + 2), (starts[2], starts[2] + 3),
+            (starts[3] + 2, starts[4] + 2), (starts[9], starts[9]), (starts[10] + 4, starts[9]),
+        )
+        pipeline = sizes(4, 40)
+        rows = chunk("document", pipeline, text, one_section(text), spans, words_and_separators)
+        self.check_tiles(text, rows, one_section(text))
+        edges = {edge for row in rows for edge in (row.char_start, row.char_end)}
+        for position in range(len(text) + 1):
+            blocked = any(start < position < end for start, end in spans)
+            with self.subTest(position=position):
+                self.assertFalse(blocked and position in edges)
+        # A paragraph start between two touching ranges, or under an empty or inverted one, stays an edge.
+        self.assertTrue({starts[9], starts[10], starts[11]} <= edges)
+        self.assertEqual(rows, chunk("document", pipeline, text, one_section(text), spans[::-1],
+                                     words_and_separators))
+
     def test_single_citation_over_maximum_refuses(self) -> None:
         text = "abcdefghij"
         pipeline = sizes(2, 3)

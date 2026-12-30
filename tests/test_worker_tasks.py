@@ -49,6 +49,7 @@ from gideon.worker import (
     lexical,
     overruled,
     reconcile,
+    regroup,
     room,
     settings,
     staging,
@@ -150,7 +151,7 @@ class RecoveryTask(unittest.TestCase):
             {tasks.VERIFY_TASK, tasks.RECOVERY_TASK, room.ROOM_TASK, fetch.FETCH_TASK,
              staging.STAGE_TASK, caselaw.CASELAW_TASK, agreement.AGREEMENT_TASK,
              lexical.LEXICAL_TASK, dense.DENSE_TASK, worker.OVERRULED_TASK, dupes.DUPES_TASK,
-             upload.UPLOAD_TASK, binding.BIND_TASK, binding.UNBIND_TASK, binding.FILL_TASK, reconcile.RECONCILE_TASK},
+             upload.UPLOAD_TASK, binding.BIND_TASK, binding.UNBIND_TASK, binding.FILL_TASK, regroup.REGROUP_TASK, reconcile.RECONCILE_TASK},
         )
         reading = app.tasks[room.ROOM_TASK]
         self.assertEqual(reading.queue, tasks.RECOVERY_QUEUE)
@@ -216,6 +217,82 @@ class RecoveryTask(unittest.TestCase):
             self.assertIsNone(registered_binding.retry_strategy)
             self.assertIs(registered_binding.func, function)
             self.assertFalse(inspect.iscoroutinefunction(function))
+
+    def test_only_regroup_retries_and_only_for_transient_failures(self) -> None:
+        app = procrastinate.App(connector=InMemoryConnector())
+        tasks.register_tasks(app)
+        task = app.tasks[regroup.REGROUP_TASK]
+        self.assertEqual((task.name, task.queue, task.priority),
+                         (regroup.REGROUP_TASK, regroup.REGROUP_QUEUE, regroup.REGROUP_PRIORITY))
+        self.assertLess(task.priority, min(upload.UPLOAD_PRIORITY, binding.BINDING_PRIORITY))
+        self.assertIs(task.func, tasks.regroup)
+        self.assertFalse(inspect.iscoroutinefunction(task.func))
+        self.assertTrue(task.pass_context)
+        self.assertIsNone(task.lock)
+        self.assertIsNone(task.queueing_lock)
+        strategy = task.retry_strategy
+        assert isinstance(strategy, procrastinate.RetryStrategy)
+        self.assertIsNone(strategy.max_attempts)
+        self.assertEqual(strategy.wait, regroup.RETRY_WAIT)
+        self.assertEqual(strategy.retry_exceptions, {regroup.TransientRegroupFailure})
+        job = task.configure(lock=regroup.REGROUP_LOCK_PREFIX + "invented-tenant").job
+        now = datetime.datetime(2101, 1, 1, tzinfo=datetime.UTC)
+        for attempts in (0, 100):
+            attempt = job.evolve(attempts=attempts)
+            with patch("procrastinate.utils.utcnow", return_value=now):
+                decision = strategy.get_retry_decision(exception=regroup.TransientRegroupFailure("store"), job=attempt)
+                assert decision is not None
+                self.assertEqual(decision.retry_at, now + datetime.timedelta(seconds=regroup.RETRY_WAIT))
+                self.assertIsNone(decision.lock, "A retry keeps the tenant lock on the queued job.")
+            for failure in (regroup.RegroupFailure("store"), regroup.RegroupFailure("text-mismatch"), ValueError()):
+                self.assertIsNone(strategy.get_retry_decision(exception=failure, job=attempt))
+        for name, other in app.tasks.items():
+            if name.startswith("gideon.worker.tasks.") and name != regroup.REGROUP_TASK:
+                self.assertIsNone(other.retry_strategy, name)
+
+    def test_regroup_closes_each_open_client_on_success_failure_and_partial_setup(self) -> None:
+        tenant = "invented-tenant"
+        context = procrastinate.JobContext(
+            app=procrastinate.App(connector=InMemoryConnector()),
+            job=procrastinate.jobs.Job(id=17, queue=regroup.REGROUP_QUEUE, lock=regroup.REGROUP_LOCK_PREFIX + tenant,
+                                      queueing_lock=None, task_name=regroup.REGROUP_TASK),
+            start_timestamp=0.0, abort_reason=lambda: None,
+        )
+        configuration = SimpleNamespace(embed_space="invented-space")
+        for failure in (None, regroup.TransientRegroupFailure("store"), regroup.RegroupFailure("store"),
+                        lexical.LexicalFailure("local", error="PRIVATE_DETAIL")):
+            setup_failed = isinstance(failure, lexical.LexicalFailure)
+            with (
+                self.subTest(failure=type(failure).__name__),
+                patch.object(settings, "load_settings", return_value=configuration),
+                patch.object(regroup, "PsycopgRegroupRecord") as record,
+                patch.object(dense, "HttpxVectorStore") as vectors,
+                patch.object(lexical, "HttpxStore", side_effect=failure if setup_failed else None) as index,
+                patch.object(dense, "HttpxEmbedder") as embedder,
+                patch.object(regroup, "regroup", side_effect=None if setup_failed else failure) as run,
+            ):
+                if failure is None:
+                    tasks.regroup(context, tenant)
+                else:
+                    with self.assertRaises(regroup.RegroupFailure) as raised:
+                        tasks.regroup(context, tenant)
+                    if setup_failed:
+                        self.assertEqual(str(raised.exception), "local")
+                    else:
+                        self.assertIs(raised.exception, failure)
+                record.assert_called_once_with(worker_settings=configuration)
+                vectors.assert_called_once_with(configuration)
+                index.assert_called_once_with(configuration)
+                embedder.assert_not_called()
+                if setup_failed:
+                    run.assert_not_called()
+                    index.return_value.close.assert_not_called()
+                else:
+                    run.assert_called_once_with(configuration, tenant, context.job.id, record.return_value,
+                                                vectors.return_value, index.return_value)
+                    index.return_value.close.assert_called_once_with()
+                vectors.return_value.close.assert_called_once_with()
+                record.return_value.close.assert_called_once_with()
 
     def test_reconcile_is_always_registered_and_only_scheduled_with_a_reader(self) -> None:
         for configured in (False, True):

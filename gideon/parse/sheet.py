@@ -7,7 +7,8 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Final
 
-from . import delimited, sheet_formats, sheet_values, table, text
+from . import delimited, sheet_formats, sheet_values, table
+from .encoding import settle
 from .filetype import ZIP_SIGNATURES
 from .limits import SHEET_OUTPUT_BYTES, Limits, ReaderRefusal
 from .package import ElementPath, Package, related
@@ -341,14 +342,18 @@ def read_path(input_path: Path, output_path: Path, limits: Limits) -> None:
     with input_path.open("rb") as source:
         signature = source.read(max(map(len, ZIP_SIGNATURES)))
         source.seek(0)
-        workbook = signature.startswith(ZIP_SIGNATURES)
-        rows = None if workbook else delimited.records(text.decode(source.read()))
-        if not workbook and rows is None:
-            raise ValueError("text is not delimited")
+        rows = None
+        facts = None
+        if not signature.startswith(ZIP_SIGNATURES):
+            reading = settle(source.read())
+            rows = delimited.records(reading.text)
+            if rows is None:
+                raise ValueError("text is not delimited")
+            facts = reading.facts
         try:
             with output_path.open("wb") as output:
                 writer = table.TableWriter(output, SHEET_OUTPUT_BYTES)
-                writer.write(table.Header())
+                writer.write(table.Header(facts=facts))
                 if rows is None:
                     with zipfile.ZipFile(source) as archive:
                         counts = _write_workbook(writer, archive)

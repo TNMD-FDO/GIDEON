@@ -12,6 +12,7 @@ from test_turn_citation import FIXTURE
 
 from gideon.turn import chip, citation, panel, research, risk
 from gideon.turn.finalset import FinalHit
+from gideon.turn.matterfacts import MatterFacts
 from gideon.turn.passages import Passage
 from gideon.turn.passagevalue import MatterPassage
 
@@ -70,29 +71,42 @@ class SourceChips(unittest.TestCase):
         """Uploaded evidence carries no opinion treatment or status."""
         hits = tuple(
             replace(hit, authority_tier="matter", seat="score", doc_id=doc_id)
-            for hit, doc_id in zip(self.hits[:4], ("fixture-ledger", "fixture-ledger", "fixture-a", "fixture-b"), strict=True)
+            for hit, doc_id in zip(
+                self.hits[:5], ("fixture-ledger", "fixture-ledger", "fixture-book", "fixture-a", "fixture-b"), strict=True,
+            )
         )
         passages = tuple(
             MatterPassage(hit.chunk_id, hit.pool_rank, section, "Fictitious upload text.", hit.doc_id, hit.tokens)
-            for hit, section in zip(hits, ("heading", "table", "body", "unknown"), strict=True)
+            for hit, section in zip(hits, ("heading", "table", "table", "body", "unknown"), strict=True)
         )
-        names = ("Fictitious inventory.csv", "Fictitious inventory.csv", None, None)
+        names = ("Fictitious inventory.csv", "Fictitious inventory.csv", "Fictitious inventory.xlsx", None, None)
         cited = tuple(
             replace(base, authority_tier="matter", case_name=name, case_key=None, doc_id=hit.doc_id,
                     section_type=passage.section_type, risk=None)
-            for base, hit, passage, name in zip(self.citation_hits[:4], hits, passages, names, strict=True)
+            for base, hit, passage, name in zip(self.citation_hits[:5], hits, passages, names, strict=True)
         )
-        sources = chip.build_chips(hits, passages, cited, (None,) * len(hits), research.RESEARCH_CONFIG)
+        facts = {
+            hits[0].chunk_id: MatterFacts("delimited", ()),
+            hits[1].chunk_id: MatterFacts("delimited", ("hidden_column",)),
+            hits[2].chunk_id: MatterFacts("excel", ("hidden_row", "hidden_column", "hidden_sheet")),
+            hits[3].chunk_id: MatterFacts(None, ()),
+            hits[4].chunk_id: MatterFacts("pdf", ("scanned_text",)),
+        }
+        sources = chip.build_chips(
+            hits, passages, cited, (None,) * len(hits), research.RESEARCH_CONFIG, matter_facts=facts,
+        )
         self.assertEqual(len({source.name for source in sources}), len(hits))
         self.assertEqual(len({(source.payload["case"], source.payload["writing"]) for source in sources[:2]}), 1)
         for source, hit, passage, name in zip(sources, hits, passages, names, strict=True):
             lead = name or "Matter document"
-            self.assertEqual(source.name, f"{lead} [{hit.number}]")
+            short = "Fictitious inventory" if name else lead
+            self.assertEqual(source.name, f"{short} [{hit.number}]")
             self.assertEqual(source.citation, f"{lead} [matter] [{hit.number}]")
             self.assertEqual(source.bare_citation, f"{lead} [matter]")
             self.assertEqual(source.document, passage.text)
             self.assertEqual(source.payload, hit.to_wire() | {
                 "case": hit.doc_id, "writing": "document", "section_type": passage.section_type,
+                "file_type": facts[hit.chunk_id].file_type, "source_facts": list(facts[hit.chunk_id].source_facts),
             })
             self.assertEqual(source.badge_keys, ())
             self.assertIsNone(source.risk_state)
@@ -102,6 +116,24 @@ class SourceChips(unittest.TestCase):
             for private in (lead, passage.text):
                 self.assertNotIn(private, repr(source))
                 self.assertNotIn(private, repr(source.payload))
+
+        for missing in (None, {}, {hits[0].chunk_id: facts[hits[0].chunk_id]}):
+            with self.subTest(missing=missing), self.assertRaisesRegex(ValueError, "missing matter facts"):
+                chip.build_chips(
+                    hits, passages, cited, (None,) * len(hits), research.RESEARCH_CONFIG, matter_facts=missing,
+                )
+
+    def test_matter_names_cut_one_display_extension_only_with_a_nonblank_stem(self) -> None:
+        base = replace(self.citation_hits[0], authority_tier="matter", section_type="body")
+        for extension in chip.MATTER_EXTENSIONS:
+            for suffix in (extension, extension.upper()):
+                with self.subTest(suffix=suffix):
+                    hit = replace(base, case_name=f"Fictitious.txt{suffix}")
+                    self.assertEqual(chip.render_name(hit), f"Fictitious.txt [{hit.number}]")
+                    self.assertEqual(citation.render_citation(hit), f"Fictitious.txt{suffix} [matter] [{hit.number}]")
+        for name in ("Fictitious", "Fictitious.txt.other", "  .pdf", ".PDF", "Fictitious.tſv"):
+            with self.subTest(name=name):
+                self.assertEqual(chip.render_name(replace(base, case_name=name)), f"{name} [{base.number}]")
 
     def test_recorded_names(self) -> None:
         for form, hit, expected in recorded_names():
@@ -113,7 +145,12 @@ class SourceChips(unittest.TestCase):
         citation_hit = replace(citation_hit, case_name="United States v. John Bureau",
                                family_names=("States", "Bureau"), reporter_cites=("999 F.3d 42",), en_banc=False,
                                court_form="6th Cir.", decided_date=date(2099, 3, 4))
-        source, = chip.build_chips((hit,), (passage,), (citation_hit,), (None,), research.RESEARCH_CONFIG)
+        source, = chip.build_chips(
+            (hit,), (passage,), (citation_hit,), (None,), research.RESEARCH_CONFIG,
+            matter_facts={hit.chunk_id: MatterFacts("text", ())},
+        )
+        self.assertNotIn("file_type", source.payload)
+        self.assertNotIn("source_facts", source.payload)
         self.assertEqual(source.name, f"Bureau (6th Cir. 2099) [{hit.number}]")
         self.assertEqual(source.bare_citation, "United States v. Bureau, 999 F.3d 42 (6th Cir. 2099)")
         self.assertEqual(source.citation, f"{source.bare_citation} [{hit.number}]")

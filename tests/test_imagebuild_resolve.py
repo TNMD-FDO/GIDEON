@@ -55,6 +55,10 @@ images:
         resolved_with: DOCLING_VERSION
       requirements-torch.txt:
         resolved_with: DOCLING_VERSION
+      model-files.txt:
+        resolved_with: DOCLING_VERSION
+      fetch-models.py:
+        resolved_with: DOCLING_VERSION
     inputs_digest: {INPUTS_DIGEST}
     digest: {BUILT_DIGEST}
 """
@@ -102,15 +106,23 @@ class WheelIndex(FakeFetcher):
 
 class ResolveContracts(unittest.TestCase):
     def test_resolves_both_files_and_reports_the_second_run_unchanged(self) -> None:
-        host = FakeHost(files=files(lock_text=LOCK))
+        carried = {
+            str(BUILD / name): f"fictitious {name} original\n"
+            for name in RESOLUTIONS["gideon-parse"].carried
+        }
+        host = FakeHost(files={**files(lock_text=LOCK), **carried})
         index = WheelIndex()
         with patch.object(host, "run", return_value=done([], stdout=REPORT)) as docker:
             for state in ("changed", "unchanged"):
                 with self.subTest(state=state):
                     code, out, err = run_tool(host, index, ARGS)
                     self.assertEqual((code, err), (0, ""))
-                    self.assertEqual(out.count("gideon-parse: note"), 1)
+                    self.assertEqual(out.count("gideon-parse: note"), 2)
                     self.assertIn("note — fictitious-render", out)
+                    self.assertIn("note — If the RapidOCR pin moved, re-read model-files.txt, fetch-models.py", out)
+                    for path, original in carried.items():
+                        self.assertEqual(host.files[path], original)
+                        self.assertNotIn(path, host.writes)
                     self.assertIn(f"requirements.txt: 5 packages, {state}", out)
                     self.assertIn(f"requirements-torch.txt: 2 packages, {state}", out)
                     self.assertIn("2 ordinary packages from the CPU index", out)
@@ -273,6 +285,16 @@ class ResolveContracts(unittest.TestCase):
             "postgres has no registered resolution", "gideon-parse",
             lock=test_imagebuild.LOCK_TEXT, args=["postgres", "--resolve"], before_container=True,
         )
+
+    def test_missing_carried_file_refuses_before_docker(self) -> None:
+        """The lock must carry every model input alongside the generated files."""
+        for name in RESOLUTIONS["gideon-parse"].carried:
+            with self.subTest(name=name):
+                self.assert_refused(
+                    "no registered resolution matching", "registered build files",
+                    lock=LOCK.replace(f"      {name}:\n        resolved_with: DOCLING_VERSION\n", ""),
+                    before_container=True,
+                )
 
     def test_check_and_resolve_are_mutually_exclusive(self) -> None:
         host = FakeHost(files=files(lock_text=LOCK))
@@ -512,10 +534,10 @@ class ResolutionArtifacts(unittest.TestCase):
         for name, pin in pins.items():
             with self.subTest(name=name):
                 resolution = RESOLUTIONS[name]
-                self.assertEqual(pin.build_files, {
-                    resolution.ordinary.filename: resolution.argument,
-                    resolution.named.filename: resolution.argument,
-                })
+                self.assertEqual(pin.build_files, dict.fromkeys(
+                    (resolution.ordinary.filename, resolution.named.filename, *resolution.carried),
+                    resolution.argument,
+                ))
                 self.assertIn(resolution.argument, pin.build_args)
 
     def test_committed_build_files_round_trip_as_bytes(self) -> None:

@@ -7,7 +7,7 @@ import time
 from collections import Counter
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import partial
 from http import HTTPStatus
 from typing import Any, Final, Literal, cast
@@ -98,6 +98,7 @@ from gideon.turn.generator import GeneratorSampling, request_body, sampling_for
 from gideon.turn.history import ASSISTANT_ROLE, USER_ROLE, HistoryCounts, HistoryEntry
 from gideon.turn.hold import ParagraphHold
 from gideon.turn.kinds import read_user_details
+from gideon.turn.matterfacts import MatterFacts
 from gideon.turn.opinions import SECTION_READ_TYPES, read_opinions
 from gideon.turn.passagevalue import MatterPassage
 from gideon.turn.provenance import (
@@ -111,6 +112,7 @@ from gideon.turn.provenance import (
     RequestSpan,
     TurnTimings,
     frozen_reply_body,
+    looked_for_facts,
     out_of_corpus_case_cites,
     plan_provenance,
     prompt_provenance,
@@ -186,6 +188,7 @@ class _AnswerEvidence:
     citation_hits: tuple[CitationHit, ...]
     passages: tuple[passages.Passage | MatterPassage, ...]
     treatment_panels: tuple[panel.Panel | None, ...]
+    matter_facts: Mapping[str, MatterFacts] = field(default_factory=dict)
 
 
 async def _cancel_pending(*tasks: asyncio.Task[Any]) -> None:
@@ -571,15 +574,19 @@ class TurnEndpoint:
                             # Neither sends an answer request, though the turn may have planned earlier.
                             exempt = exemption == "existence"
                             end: events.EndWord = "complete" if exempt else "abstained"
+                            # A frozen turn searched nothing, so it states no looked-for facts.
+                            looked_for = None if frozen is not None else looked_for_facts(
+                                objects=extracted, object_leg=object_leg, stated_scope=stated_scope,
+                            )
                             if exempt:
                                 text = notice.empty_result(
-                                    searched_corpus, facts.out_of_corpus_courts, overflow=facts.overflow,
+                                    searched_corpus, facts.out_of_corpus_courts, overflow=facts.overflow, facts=looked_for,
                                 )
                             elif facts.scope_emptied:
                                 text = notice.scope_notice(self._searched_corpus(lockfiles, None), facts.out_of_corpus_courts)
                             else:
                                 text = notice.abstention_notice(
-                                    searched_corpus, facts.out_of_corpus_courts, overflow=facts.overflow,
+                                    searched_corpus, facts.out_of_corpus_courts, overflow=facts.overflow, facts=looked_for,
                                 )
                             turn_log.outcome = end
                             stream = self._fixed_answer(
@@ -1583,7 +1590,10 @@ class TurnEndpoint:
                 family_names=case.family_names,
             ))
         final_set = replace(retrieval.final_set, hits=tuple(hits))
-        return final_set, _AnswerEvidence(tuple(prompt_hits), tuple(citation_hits), retrieval.selected, tuple(treatment_panels))
+        return final_set, _AnswerEvidence(
+            tuple(prompt_hits), tuple(citation_hits), retrieval.selected, tuple(treatment_panels),
+            matter_facts=matter.matter_facts if matter is not None else {},
+        )
 
     def _frozen_answer_evidence(
         self, frozen: FrozenEvidence, config: RetrievalConfig,
@@ -1656,6 +1666,7 @@ class TurnEndpoint:
         try:
             chips = chip.build_chips(
                 final_set.hits, evidence.passages, evidence.citation_hits, evidence.treatment_panels, research_config,
+                matter_facts=evidence.matter_facts,
             )
         except ValueError:
             # Carried passages can collide in their chip names; the request, not the service, caused it.

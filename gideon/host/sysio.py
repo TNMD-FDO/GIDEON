@@ -31,6 +31,7 @@ from collections.abc import (
     MutableMapping,
     Sequence,
 )
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, Protocol, runtime_checkable
 
@@ -117,6 +118,48 @@ class LchownHost(Host, Protocol):
     """Re-own a symbolic link itself without touching its referent."""
 
     def lchown(self, path: PathLike, uid: int, gid: int) -> None: ...
+
+
+@dataclass(frozen=True, slots=True)
+class WalkDirectory:
+    descriptor: int
+    stat: os.stat_result
+    mount_id: int
+
+
+@dataclass(frozen=True, slots=True)
+class WalkEntry:
+    name: bytes = field(repr=False)
+    stat: os.stat_result
+    mount_id: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class WalkFile:
+    stat: os.stat_result
+    mount_id: int
+    pieces: Iterator[bytes] = field(repr=False)
+
+
+class WalkHost(LstatHost, Protocol):
+    """Walk from a pinned folder. The caller checks each open before listing or reading."""
+
+    def access_acl(self, path: PathLike) -> bytes | None: ...
+
+    def open_directory(self, path: PathLike) -> WalkDirectory: ...
+
+    def open_directory_at(self, parent: WalkDirectory, name: bytes) -> WalkDirectory: ...
+
+    def list_directory(
+        self, directory: WalkDirectory, *, stopped: Callable[[], bool] | None = None,
+    ) -> list[WalkEntry]:
+        """List every entry, or return early with a partial list once *stopped* answers true."""
+
+    def open_file_at(
+        self, parent: WalkDirectory, name: bytes, piece_size: int,
+    ) -> contextlib.AbstractContextManager[WalkFile]: ...
+
+    def close_directory(self, directory: WalkDirectory) -> None: ...
 
 
 class LockingHost(Host, Protocol):
@@ -648,6 +691,87 @@ class RealHost:
     def lstat(self, path: PathLike) -> os.stat_result:
         return os.lstat(path)
 
+    def access_acl(self, path: PathLike) -> bytes | None:
+        """Read the access ACL without following a link.
+
+        Absence is the kernel's ENODATA, or EOPNOTSUPP from a file system that
+        holds no ACL at all; any other error is unknown and is raised.
+        """
+
+        try:
+            return os.getxattr(path, "system.posix_acl_access", follow_symlinks=False)
+        except OSError as error:
+            if error.errno in (errno.ENODATA, errno.EOPNOTSUPP):
+                return None
+            raise OSError(error.errno, "cannot inspect the access ACL") from None
+
+    def open_directory(self, path: PathLike) -> WalkDirectory:
+        # O_NOFOLLOW covers only the final component of each open.
+        if not os.fspath(path):
+            raise ValueError("empty folder name")
+        parts = Path(path).parts or (".",)
+        with contextlib.ExitStack() as parents:
+            parent = None
+            for part in parts[:-1]:
+                parent = _walk_open(part, os.O_PATH | os.O_DIRECTORY, parent)
+                parents.callback(os.close, parent)
+            return _walk_directory(parts[-1], parent)
+
+    def open_directory_at(self, parent: WalkDirectory, name: bytes) -> WalkDirectory:
+        _check_walk_name(name)
+        return _walk_directory(name, parent.descriptor)
+
+    def list_directory(
+        self, directory: WalkDirectory, *, stopped: Callable[[], bool] | None = None,
+    ) -> list[WalkEntry]:
+        entries = []
+        for decoded in os.listdir(directory.descriptor):
+            if stopped is not None and stopped():
+                break
+            name = os.fsencode(decoded)
+            # O_PATH with O_NOFOLLOW pins even a link itself. Its fstat is
+            # the lstat and refers to the same object as the mount reading.
+            try:
+                descriptor = _walk_open(name, os.O_PATH, directory.descriptor)
+            except FileNotFoundError:
+                continue  # removed since the listing: nothing is left to record
+            try:
+                info = os.fstat(descriptor)
+                mount_id = None if stat.S_ISLNK(info.st_mode) else _mount_id(descriptor)
+                entries.append(WalkEntry(name, info, mount_id))
+            finally:
+                os.close(descriptor)
+        return entries
+
+    @contextlib.contextmanager
+    def open_file_at(self, parent: WalkDirectory, name: bytes, piece_size: int) -> Iterator[WalkFile]:
+        _check_walk_name(name)
+        if piece_size <= 0:
+            raise ValueError("invalid read piece size")
+        # The entry may have become a device or a pipe since the listing, and
+        # opening one for reading can act on it, so only a regular file is
+        # reopened for reading, through the pinned descriptor itself.
+        pinned = _walk_open(name, os.O_PATH, parent.descriptor)
+        try:
+            info = os.fstat(pinned)
+            if stat.S_ISLNK(info.st_mode):
+                raise OSError(errno.ELOOP, "unable to open walk entry")
+            mount_id = _mount_id(pinned)
+            if not stat.S_ISREG(info.st_mode):
+                yield WalkFile(info, mount_id, iter(()))
+                return
+            descriptor = _walk_reopen(pinned)
+            try:
+                with contextlib.closing(_walk_pieces(descriptor, piece_size)) as pieces:
+                    yield WalkFile(info, mount_id, pieces)
+            finally:
+                os.close(descriptor)
+        finally:
+            os.close(pinned)
+
+    def close_directory(self, directory: WalkDirectory) -> None:
+        os.close(directory.descriptor)
+
     def chmod(self, path: PathLike, mode: int) -> None:
         os.chmod(path, mode)
 
@@ -696,6 +820,59 @@ class RealHost:
         descriptor = self._lock_descriptors.pop(os.fspath(path), None)
         if descriptor is not None:
             os.close(descriptor)
+
+
+def _check_walk_name(name: bytes) -> None:
+    if name in (b"", b".", b"..") or b"/" in name or b"\x00" in name:
+        raise ValueError("invalid directory entry")
+
+
+def _walk_open(path: PathLike | bytes, flags: int, parent: int | None = None) -> int:
+    try:
+        return os.open(path, flags | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
+    except OSError as exc:
+        # os.open includes the client's name in both str and repr.
+        raise OSError(exc.errno, "unable to open walk entry") from None
+    except ValueError:
+        raise ValueError("invalid walk entry") from None
+
+
+def _walk_reopen(pinned: int) -> int:
+    # The descriptor's own entry names the pinned inode, never a path again.
+    try:
+        return os.open(f"/proc/self/fd/{pinned}", os.O_RDONLY | os.O_NOCTTY | os.O_CLOEXEC)
+    except OSError as exc:
+        raise OSError(exc.errno, "unable to open walk entry") from None
+
+
+def _walk_directory(path: PathLike | bytes, parent: int | None) -> WalkDirectory:
+    descriptor = _walk_open(path, os.O_RDONLY | os.O_DIRECTORY, parent)
+    try:
+        return WalkDirectory(descriptor, os.fstat(descriptor), _mount_id(descriptor))
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
+def _mount_id(descriptor: int) -> int:
+    """Linux distinguishes same-device bind mounts by the open descriptor's mount id."""
+
+    try:
+        with open(f"/proc/self/fdinfo/{descriptor}", "rb", opener=_walk_open) as info:
+            for line in info:
+                if line.startswith(b"mnt_id:"):
+                    value = line.removeprefix(b"mnt_id:").strip()
+                    if value.isdigit():
+                        return int(value)
+                    break
+    except OSError as exc:
+        raise OSError(exc.errno, "cannot read mount identity") from None
+    raise OSError(errno.EIO, "missing mount identity")
+
+
+def _walk_pieces(descriptor: int, piece_size: int) -> Generator[bytes, None, None]:
+    while piece := os.read(descriptor, piece_size):
+        yield piece
 
 
 @contextlib.contextmanager

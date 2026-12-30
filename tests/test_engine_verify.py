@@ -1659,6 +1659,61 @@ class CommandTests(unittest.TestCase):
                     "eval_width": eval_width,
                 })
 
+    def test_running_window_reads_the_last_generator_flag(self) -> None:
+        host = self.make_host()
+        argv = tuple(exec_argv(RENDERED, GENERATOR.service_name, "cat", "/proc/1/cmdline"))
+        for flags, expected in (
+            ("--max-model-len\0" "97", 97),
+            ("--max-model-len=43", 43),
+            ("--max-model-len=43\0--max-model-len\0" "97", 97),
+            ("--max-model-len\0" "97\0--max-model-len=43", 43),
+        ):
+            with self.subTest(flags=flags), patch.object(
+                host, "run", return_value=completed(argv, stdout=f"fixture-engine\0{flags}\0")
+            ) as run:
+                self.assertEqual(engine.running_window(host, RENDERED), expected)
+                self.assertEqual(tuple(run.call_args.args[0]), argv)
+
+    def test_running_window_refuses_missing_or_unusable_values_without_argv(self) -> None:
+        host = self.make_host()
+        for flags in (
+            "", "--max-model-len", "--max-model-len=", "--max-model-len=0",
+            "--max-model-len=-3", "--max-model-len=2.5", "--max-model-len=1_000",
+            "--max-model-len=97\0--max-model-len=fixture-private",
+        ):
+            reply = completed(("fixture-engine",), stdout=f"fixture-private\0{flags}")
+            with self.subTest(flags=flags), patch.object(host, "run", return_value=reply):
+                problem = engine.running_window(host, RENDERED)
+                assert isinstance(problem, Problem)
+                self.assertIn("max-model-len", problem.problem)
+                self.assertNotIn("fixture-private", repr(problem))
+                self.assertEqual(problem.fix, report.apply_fix())
+
+    def test_running_window_propagates_each_failed_read(self) -> None:
+        for host, reason in (
+            (self.make_host(cmdline_returncode=7), "non-zero exit 7"),
+            (self.make_host(cmdline_error=OSError("fixture private argv")), "OSError"),
+            (self.make_host(cmdline_error=subprocess.TimeoutExpired(["fixture private argv"], 1)), "TimeoutExpired"),
+        ):
+            with self.subTest(reason=reason):
+                problem = engine.running_window(host, RENDERED)
+                self.assertEqual(problem, Problem(
+                    f"{GENERATOR.words} argv read failed: {reason}", report.apply_fix(),
+                ))
+
+    def test_tokenize_default_and_explicit_request_bounds(self) -> None:
+        host = self.make_host()
+        extended = engine.TOKENIZE_TIMEOUT_SECONDS * 2
+        for options, bound in (({}, engine.TOKENIZE_TIMEOUT_SECONDS), ({"max_time": extended}, extended)):
+            with self.subTest(bound=bound):
+                result = engine.tokenize(
+                    host, RENDERED, served_name="fixture-engine",
+                    messages=[{"role": "user", "content": "fixture prompt"}],
+                    engine_fix="fixture fix", **options,
+                )
+                self.assertEqual(result, (2, None))
+                self.assertEqual(host.runs[-1][0][-2], str(bound))
+
     def test_sequence_cap_argv_reader_forms_and_last_occurrence(self) -> None:
         first, last = 11, 23
         cases = (

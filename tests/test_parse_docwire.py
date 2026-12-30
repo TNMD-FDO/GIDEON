@@ -32,7 +32,7 @@ _BODY = Block(
         Mark("comment", "aside", 6, unreferenced=True),
     ),
     references=(Reference("footnotes", 1, 6), Reference("endnotes", 1, 0)),
-    textbox=True, numbered=True, outline_only=True,
+    textbox=True, numbered=True, outline_only=True, numbers=((0, 2), (3, 4)), uncomputed=1,
     pictures=1, symbols=2, nested_tables=3, cell_changes=4,
 )
 _ROW = Block("row", cells=("", "a", "b "), table=1, row=1, hidden=((3, 5),))
@@ -40,6 +40,7 @@ _END = StoryEnd(pictures=2, symbols=3, nested_tables=4, cell_changes=5, parts_no
 _COUNTS = Closing(
     paragraphs=3, headings=1, tables=1, rows=2, footnotes=1, endnotes=1,
     comments=2, deletions=1, insertions=1, moves=1, hidden=2, textboxes=1,
+    numbers=2, numbers_not_computed=1, custom_marks=0,
     pictures=3, numbered=1, outline_only=1, placeholders=2, parts_not_imported=1,
     symbols=5, nested_tables=7, cell_changes=9, unreferenced_comments=1,
 )
@@ -50,6 +51,23 @@ _RECORDS: tuple[Record, ...] = (
     Block("paragraph", "more", ordinal=1), StoryEnd(),
     Story("endnotes"), StoryEnd(empty_notes=(1,)),
     Story("furniture"), StoryEnd(placeholders=2), _COUNTS,
+)
+
+
+_DECK = Header(form="presentation", first_slide_number=0)
+_SLIDE = Story("slide", 1, hidden=True)
+_NOTES = Story("notes", 1)
+_COMMENTS = Story("comments", 1)
+_COMMENT = Block("paragraph", marks=(Mark("comment", "Invented remark", 0),))
+_DECK_COUNTS = Closing(
+    slides=2, hidden_slides=1, notes_pages=1, media=2, objects=3, charts=4, diagrams=5,
+    paragraphs=2, comments=1, hidden=1, placeholders=1,
+)
+_PRESENTATION: tuple[Record, ...] = (
+    _DECK, _SLIDE, StoryEnd(), _NOTES, StoryEnd(), _COMMENTS, _COMMENT, StoryEnd(),
+    Story("slide", 2), Block("paragraph", "Banner", hidden=((0, 6),)),
+    StoryEnd(media=1, objects=3), Story("furniture"),
+    StoryEnd(media=1, charts=4, diagrams=5, placeholders=1), _DECK_COUNTS,
 )
 
 
@@ -99,6 +117,10 @@ class Wire(unittest.TestCase):
         self.assertEqual(writer.closing(), _COUNTS)
         writer.write(writer.closing())
         document = _read(output.getvalue())
+        self.assertEqual(document.form, "document")
+        self.assertIsNone(document.first_slide_number)
+        self.assertIsNone(document.stories[0].position)
+        self.assertFalse(document.stories[0].hidden)
         self.assertEqual(document.counts, _COUNTS)
         self.assertEqual(tuple(story.name for story in document.stories), docwire.STORIES)
         self.assertEqual(document.stories[0].blocks, _RECORDS[2:6])
@@ -110,11 +132,107 @@ class Wire(unittest.TestCase):
         self.assertNotIn(_BODY.marks[0].text, repr(document))
 
     def test_every_closing_count_checked_both_ways(self) -> None:
-        for item in fields(Closing):
-            for delta in (-1, 1):
-                with self.subTest(count=item.name, delta=delta):
-                    changed = replace(_COUNTS, **{item.name: getattr(_COUNTS, item.name) + delta})
-                    self.refuse(*_RECORDS[:-1], changed)
+        for records, counts in ((_RECORDS, _COUNTS), (_PRESENTATION, _DECK_COUNTS)):
+            for item in fields(Closing):
+                for delta in (-1, 1):
+                    with self.subTest(count=item.name, delta=delta):
+                        changed = replace(counts, **{item.name: getattr(counts, item.name) + delta})
+                        self.refuse(*records[:-1], changed)
+
+    def test_presentation_round_trip_and_empty_pages(self) -> None:
+        for first in (0, 9999):
+            header = replace(_DECK, first_slide_number=first)
+            document = _read(_write((header, *_PRESENTATION[1:])))
+            self.assertEqual(document.form, "presentation")
+            self.assertEqual(document.first_slide_number, first)
+            self.assertEqual(document.counts, _DECK_COUNTS)
+            self.assertEqual(
+                [(story.name, story.position, story.hidden) for story in document.stories],
+                [("slide", 1, True), ("notes", 1, False), ("comments", 1, False),
+                 ("slide", 2, False), ("furniture", None, False)],
+            )
+            self.assertEqual(document.stories[0].blocks, ())
+            self.assertEqual(document.stories[1].blocks, ())
+            self.assertEqual(document.stories[2].blocks, (_COMMENT,))
+
+    def refuse_deck(self, *records: Record) -> None:
+        # Supply matching totals so the closing check cannot mask a shape or order error.
+        output = BytesIO()
+        writer = DocumentWriter(output, 1_000_000)
+        writer.write(_DECK)
+        for record in records:
+            writer.write(record)
+        writer.write(writer.closing())
+        with self.assertRaises(DocumentWireError) as raised:
+            _read(output.getvalue())
+        self.assertEqual(raised.exception.args, ())
+
+    def test_form_and_story_fields(self) -> None:
+        for header in (
+            Header(form="other"), Header(first_slide_number=1), Header(form="presentation"),
+            *(replace(_DECK, first_slide_number=value) for value in (-1, 10000, True)),
+        ):
+            with self.subTest(header=header):
+                self.refuse(header, Closing())
+        for story in (_SLIDE, _NOTES, _COMMENTS):
+            self.refuse(Header(), story, StoryEnd(pictures=1), Closing(pictures=1))
+        for name in docwire.STORIES:
+            for invalid in (Story(name, 1), Story(name, hidden=True)):
+                self.refuse(Header(), invalid, StoryEnd(pictures=1), Closing(pictures=1))
+        for position in (None, 0, -1, True):
+            self.refuse_deck(Story("slide", position), StoryEnd())
+        wire = _write(_PRESENTATION)
+        for field in (b'"first_slide_number":0', b'"position":1', b'"hidden":true', b'"charts":4'):
+            with self.subTest(field=field), self.assertRaises(DocumentWireError):
+                _read(wire.replace(field, field.split(b":")[0] + b":1.0", 1))
+        self.refuse_deck(_SLIDE, StoryEnd(), replace(_NOTES, hidden=True), StoryEnd())
+        self.refuse_deck(_SLIDE, StoryEnd(), replace(_COMMENTS, hidden=True), _COMMENT, StoryEnd())
+
+    def test_presentation_story_order(self) -> None:
+        end = StoryEnd()
+        furniture = Story("furniture")
+        banner = StoryEnd(placeholders=1)
+        for stories in (
+            (_NOTES, end), (_COMMENTS, _COMMENT, end), (Story("slide", 2), end),
+            (_SLIDE, end, _SLIDE, end), (_SLIDE, end, Story("slide", 3), end),
+            (_SLIDE, end, Story("notes", 2), end), (_SLIDE, end, Story("comments", 2), _COMMENT, end),
+            (_SLIDE, end, _NOTES, end, _NOTES, end),
+            (_SLIDE, end, _COMMENTS, _COMMENT, end, _NOTES, end),
+            (_SLIDE, end, _COMMENTS, _COMMENT, end, _COMMENTS, _COMMENT, end),
+            (furniture, banner, _SLIDE, end), (furniture, banner, furniture, banner),
+            (_SLIDE, end, furniture, end),
+        ):
+            with self.subTest(stories=stories):
+                self.refuse_deck(*stories)
+        for name in ("body", "footnotes", "endnotes"):
+            self.refuse_deck(Story(name), StoryEnd(pictures=1))
+
+    def test_comments_require_one_empty_paragraph_of_slide_comments(self) -> None:
+        mark = _COMMENT.marks[0]
+        for blocks in (
+            (), (_COMMENT, _COMMENT), (replace(_COMMENT, text="extra"),),
+            (replace(_COMMENT, type="heading", level=1),),
+            (replace(_COMMENT, marks=(replace(mark, kind="deleted"),)),),
+            (replace(_COMMENT, marks=(replace(mark, end=0),)),),
+            (replace(_COMMENT, marks=(replace(mark, unreferenced=True),)),),
+        ):
+            with self.subTest(blocks=blocks):
+                self.refuse_deck(_SLIDE, StoryEnd(), _COMMENTS, *blocks, StoryEnd())
+
+    def test_presentation_block_restrictions(self) -> None:
+        block = Block("paragraph", "Invented")
+        for invalid in (
+            replace(block, ordinal=1), replace(block, references=_BODY.references),
+            replace(block, inserted=((0, 1),)), replace(block, moved=((0, 1),)),
+            replace(block, textbox=True), replace(block, numbered=True), replace(block, outline_only=True),
+            replace(block, marks=_COMMENT.marks),
+            Block("heading", level=1, marks=_COMMENT.marks),
+        ):
+            with self.subTest(block=invalid):
+                self.refuse_deck(_SLIDE, invalid, StoryEnd())
+        for story in (_NOTES, Story("furniture")):
+            with self.subTest(story=story.name):
+                self.refuse_deck(_SLIDE, StoryEnd(), story, replace(block, marks=_COMMENT.marks), StoryEnd())
 
     def test_stories_may_be_omitted_and_mark_alone_writes_a_block(self) -> None:
         only = Block("paragraph", marks=(Mark("deleted", "gone", 0),))
@@ -131,6 +249,7 @@ class Wire(unittest.TestCase):
         for records in (
             (), valid[1:], valid[:-1], (*valid, close), (Header(), Header(), close),
             (Header(version=Header().version + 1), Closing()),
+            (Header(version=Header().version - 1), Closing()),
             (Header(), start, close), (Header(), end, close),
             (Header(), start, StoryEnd(), Closing()),
             (Header(), start, start, end, close),
@@ -160,6 +279,33 @@ class Wire(unittest.TestCase):
         ):
             with self.subTest(length=len(bad)), self.assertRaises(DocumentWireError):
                 _read(bad)
+
+    def test_number_fields(self) -> None:
+        self.refuse(Header(version=1), Closing())
+        for spans in (
+            ((-1, 1),), ((0, 7),), ((0, 0),), ((True, 2),), ((0, 3), (2, 4)), ((3, 4), (0, 2)),
+        ):
+            with self.subTest(spans=spans):
+                self.refuse(*_RECORDS[:3], replace(_BODY, numbers=spans), *_RECORDS[4:-1],
+                            replace(_COUNTS, numbers=len(spans)))
+        wire = _write(_RECORDS)
+        for value in (b"-1", b"true", b"1.0"):
+            with self.subTest(value=value), self.assertRaises(DocumentWireError):
+                _read(wire.replace(b'"uncomputed":1', b'"uncomputed":' + value))
+
+    def test_unsettled_note_placeholder_never_enters_the_wire(self) -> None:
+        for block in (
+            Block("paragraph", "\uffff"), Block("row", cells=("Pier", "\uffff"), table=1, row=1),
+            Block("paragraph", "Bay", marks=(Mark("deleted", "Old\uffff", 0),)),
+            Block("paragraph", "Bay", marks=(Mark("comment", "Check", 0, author="\uffff"),)),
+        ):
+            with self.subTest(block=block):
+                output = BytesIO()
+                writer = DocumentWriter(output, 1_000_000)
+                with self.assertRaises(DocumentWireError) as raised:
+                    writer.write(block)
+                self.assertEqual(raised.exception.args, ())
+                self.assertEqual(output.getvalue(), b"")
 
     def test_block_shapes_and_text(self) -> None:
         for block in (

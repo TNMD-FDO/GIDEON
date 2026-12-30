@@ -93,7 +93,7 @@ class FirstPass(unittest.TestCase):
     def run_upload(self, depth: int = 1) -> str:
         def parse(sockets: tuple[Path, ...], client: Path, reader: str, source: object,
                   destination: Path, **kwargs: Any) -> None:
-            destination.write_bytes({"filetype": b"zip", "zip": self.wire}[reader])
+            destination.write_bytes({"detect": b"zip", "zip": self.wire}[reader])
 
         with (
             patch.object(cas, "get", return_value=b"Invented outer archive."),

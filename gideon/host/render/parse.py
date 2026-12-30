@@ -28,6 +28,16 @@ SCRATCH_ROOT_ENV: Final = "GIDEON_PARSE_SCRATCH_ROOT"
 WRITABLE_LOCATIONS_ENV: Final = "GIDEON_PARSE_WRITABLE_LOCATIONS"
 MODEL_SNAPSHOTS_ENV: Final = "GIDEON_PARSE_MODEL_SNAPSHOTS"
 PARSE_MODEL_NAMES: Final = ("docling-layout", "docling-tables")
+# Docling looks for RapidOCR under this folder in its model view.
+OCR_MODEL_VIEW_FOLDER: Final = "RapidAI--RapidOCR"
+# The parse image carries the verified files here.
+OCR_MODEL_DIRECTORY: Final = Path("/opt/gideon-parse/models") / OCR_MODEL_VIEW_FOLDER
+# Detection, recognition, then direction classification.
+OCR_MODEL_FILES: Final = (
+    "PP-OCRv6_det_small.onnx",
+    "PP-OCRv6_rec_small.onnx",
+    "ch_ppocr_mobile_v2.0_cls_mobile.onnx",
+)
 PARSE_WRITABLE_LOCATIONS: Final = (
     str(PARSE_SCRATCH_ROOT), str(PARSE_SPOOL_MOUNT), "/dev/shm", "/dev/mqueue",
 )
@@ -57,7 +67,7 @@ def view_folder_name(repo: str) -> str:
 
 
 def render_model_snapshots(unserved: tuple[UnservedPin, ...]) -> str:
-    """Write the parse models in service order and their files in lock order."""
+    """List Docling's two lock snapshots followed by the image's OCR files in pin order."""
 
     # The disk step imported by weights reads this module's spool constants.
     from gideon.host import weights
@@ -75,6 +85,7 @@ def render_model_snapshots(unserved: tuple[UnservedPin, ...]) -> str:
         entries.append(
             (view_folder_name(pin.repo), str(snapshot), [file.path for file in pin.files])
         )
+    entries.append((OCR_MODEL_VIEW_FOLDER, str(OCR_MODEL_DIRECTORY), list(OCR_MODEL_FILES)))
     return json.dumps(entries, separators=(",", ":"))
 
 

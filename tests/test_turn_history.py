@@ -161,6 +161,25 @@ class TurnHistory(unittest.TestCase):
                 self.assertEqual(result.text, text)
                 self.assertEqual(result.citations_removed, 0)
 
+    def test_looked_for_references_leave_together_and_only_the_answers_own_cite_counts(self) -> None:
+        answer = "The fictitious panel followed Kestrel, 999 F.3d 246 (2098)."
+        cite = "999 F.9th 9999"
+        items = (notice.LookedForItem("case_cite", cite), notice.LookedForItem("docket"))
+        facts = notice.LookedForFacts(True, items, not_found=items)
+        corpus = SearchedCorpus((), "2099-09-07")
+        stored = notice.abstention_notice(corpus, (), facts=facts)
+        opening, paragraph, close = stored.split("\n\n")
+        self.assertIn("a docket number", paragraph)
+        text = f"{answer}\n\n{stored}"
+        findings = (
+            finding_at(text, "999 F.3d 246", "full"),
+            finding_at(text, cite, "full"),
+            finding_at(text, cite, "full", after=text.index(cite) + len(cite)),
+        )
+        result = counted_name_only(text, findings)
+        self.assertEqual(result.text, f"The fictitious panel followed Kestrel (2098).\n\n{opening}\n\n{close}")
+        self.assertEqual(result.citations_removed, 1)
+
     def test_empty_result_loses_the_searched_sentence_and_keeps_its_scope_sentence(self) -> None:
         corpus = SearchedCorpus(("Western Court of Example",), "2099-09-07")
         outside = ("Eastern Court of Example",)

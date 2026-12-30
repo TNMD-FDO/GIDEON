@@ -17,9 +17,10 @@ import re
 import sys
 import time
 import uuid
-from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Iterable, Mapping, Set
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Final, Literal, Protocol
 from urllib.parse import quote
@@ -37,6 +38,7 @@ from gideon.host import (
     partitiondrops,
     report,
     secrets,
+    sessionends,
     site,
     stack,
     tls,
@@ -97,6 +99,7 @@ class SweepReport:
     feedback_held: int = 0
     feedback_gone: int = 0
     feedback_failed: int = 0
+    sessions: sessionends.SessionResult = field(default_factory=sessionends.SessionResult)
     audit_written: int = 0
     chats_problem: Problem | None = None
     files_problem: Problem | None = None
@@ -249,11 +252,43 @@ def _chat_record(client: owui.Client, chat_id: str, boundary: int) -> _ChatRecor
     return _ChatRecord(expired, tuple(sorted(identifiers)))
 
 
-def _file_detail(identifier: str, outcome: str) -> Mapping[str, object]:
-    result: dict[str, object] = {"id": identifier, "outcome": outcome}
-    if outcome.startswith("kept:"):
-        result.update(outcome="kept", reason=outcome.partition(":")[2])
-    return result
+def _act_file(
+    client: owui.Client, owner_id: str, identifier: str, references: Callable[[], set[str] | Problem],
+    knowledge_files: set[str], ending_chat_ids: Set[str], claim: Callable[[str, Set[str]], str | Problem],
+) -> str | Problem:
+    """Claim a file only after the frontend reads establish that it can be deleted."""
+
+    try:
+        path = f"/api/v1/files/{quote(identifier, safe='')}"
+        response = client.request("GET", path)
+        if response.status == 404:
+            return "gone"
+        body = _body(response)
+        if not isinstance(body, Mapping):
+            raise _invalid()
+        if _identifier(body.get("user_id")) != owner_id:
+            return "kept:other-owner"
+        protected = references()
+        if isinstance(protected, Problem):
+            return protected
+        if identifier in protected:
+            return "kept:still-named"
+        if identifier in knowledge_files:
+            return "kept:knowledge"
+        decision = claim(identifier, ending_chat_ids)
+        if isinstance(decision, Problem):
+            return decision
+        if decision == "held":
+            return "kept:session"
+        if decision != "claimed":
+            return "failed"
+        response = client.request("DELETE", path)
+        if response.status == 404:
+            return "gone"
+        _body(response)
+        return "deleted"
+    except (owui.OwuiError, OSError):
+        return "failed"
 
 
 class _Sweep:
@@ -282,9 +317,10 @@ class _Sweep:
         self.knowledge_files: set[str] = set()
         self.chats_complete = False
         self.knowledge_complete = False
+        self.claim = partial(sessionends.claim_file, io, rendered_dir)
 
     def fail(
-        self, stage: Literal["chats", "files", "feedback", "audit"], problem: str
+        self, stage: Literal["chats", "files", "feedback", "sessions", "audit"], problem: str
     ) -> None:
         failure = Problem(problem, _audit_fix() if stage == "audit" else _frontend_fix())
         if stage == "chats":
@@ -302,6 +338,10 @@ class _Sweep:
                 self.summary, feedback_failed=self.summary.feedback_failed + 1,
                 feedback_problem=self.summary.feedback_problem or failure,
             )
+        elif stage == "sessions":
+            self.summary = replace(self.summary, sessions=replace(
+                self.summary.sessions, problem=self.summary.sessions.problem or failure,
+            ))
         else:
             self.summary = replace(self.summary, audit_problem=self.summary.audit_problem or failure)
 
@@ -524,7 +564,7 @@ class _Sweep:
                 self.row(
                     "chat_swept", user_id=chat.owner_id, chat_id=chat.chat_id,
                     detail={
-                        "files": [_file_detail(identifier, outcome) for identifier, outcome in chat.files],
+                        "files": [sessionends.file_detail(identifier, outcome) for identifier, outcome in chat.files],
                         "feedback": list(chat.feedback),
                     },
                 ) for chat in swept
@@ -550,7 +590,9 @@ class _Sweep:
 
         targets = sorted({identifier for files in swept.values() for identifier in files})
         self.summary = replace(self.summary, files_named=self.summary.files_named + len(targets))
-        outcomes = {identifier: self.sweep_file(owner_id, identifier, protected) for identifier in targets}
+        outcomes = {
+            identifier: self.sweep_file(owner_id, identifier, protected, swept.keys()) for identifier in targets
+        }
         return tuple(
             SweptChat(owner_id, chat_id, tuple((identifier, outcomes[identifier]) for identifier in files), ())
             for chat_id, files in swept.items()
@@ -603,37 +645,74 @@ class _Sweep:
             return None
         return candidates, protected
 
-    def sweep_file(self, owner_id: str, identifier: str, protected: set[str]) -> str:
-        try:
-            path = f"/api/v1/files/{quote(identifier, safe='')}"
-            response = self.client.request("GET", path)
-            if response.status == 404:
-                self.summary = replace(self.summary, files_gone=self.summary.files_gone + 1)
-                return "gone"
-            body = _body(response)
-            if not isinstance(body, Mapping):
-                raise _invalid()
-            file_owner = _identifier(body.get("user_id"))
-            reason = None
-            if file_owner != owner_id:
-                reason = "other-owner"
-            elif identifier in protected:
-                reason = "still-named"
-            elif identifier in self.knowledge_files:
-                reason = "knowledge"
-            if reason is not None:
-                self.summary = replace(self.summary, files_kept=self.summary.files_kept + 1)
-                return f"kept:{reason}"
-            response = self.client.request("DELETE", path)
-            if response.status == 404:
-                self.summary = replace(self.summary, files_gone=self.summary.files_gone + 1)
-                return "gone"
-            _body(response)
-            self.summary = replace(self.summary, files_deleted=self.summary.files_deleted + 1)
-            return "deleted"
-        except (owui.OwuiError, OSError):
-            self.fail("files", "Open WebUI upload read or deletion failed.")
+    def _surviving_files(self, owner_id: str, ending_chat_ids: Set[str]) -> set[str] | Problem:
+        """Include expired chats that survived deletion because they can still name uploads."""
+
+        if not self.knowledge_complete:
+            return Problem("Open WebUI knowledge file listing was incomplete.", _frontend_fix())
+        protected: set[str] = set()
+        for chat in self.chats.get(owner_id, ()):
+            if chat.chat_id in ending_chat_ids:
+                continue
+            try:
+                record = _chat_record(self.client, chat.chat_id, self.boundary)
+            except (owui.OwuiError, OSError):
+                return Problem("Open WebUI surviving chat could not be read.", _frontend_fix())
+            if record is not None:
+                protected.update(record.files)
+        return protected
+
+    def sessions(self, *, sleep: Callable[[float], None], clock: Callable[[], float]) -> None:
+        """End only chats whose absence can be checked against a complete listing."""
+
+        if not self.chats_complete or self.actor_user_id is None:
+            self.fail("sessions", "Open WebUI chat listing was incomplete.")
+            return
+        listed = {chat.chat_id for chats in self.chats.values() for chat in chats if not chat.expired}
+
+        by_owner: dict[str, set[str] | Problem] = {}
+
+        def act_file(added_by: str, identifier: str, ending_chat_ids: Set[str]) -> str | Problem:
+            def references() -> set[str] | Problem:
+                # Cache failures too so every upload uses the same reading for this owner.
+                if added_by not in by_owner:
+                    by_owner[added_by] = self._surviving_files(added_by, ending_chat_ids)
+                return by_owner[added_by]
+
+            return _act_file(
+                self.client, added_by, identifier, references, self.knowledge_files,
+                ending_chat_ids, self.claim,
+            )
+
+        result = sessionends.run(
+            self.io, self.rendered_dir, self.client, run_id=self.run_id, actor_user_id=self.actor_user_id,
+            start_second=self.start_second, listed_chat_ids=listed, act_file=act_file, sleep=sleep, clock=clock,
+        )
+        self.summary = replace(
+            self.summary, sessions=result, audit_written=self.summary.audit_written + result.audit_written,
+            audit_problem=self.summary.audit_problem or result.audit_problem,
+        )
+
+    def sweep_file(self, owner_id: str, identifier: str, protected: set[str], ending_chat_ids: Set[str]) -> str:
+        outcome = _act_file(
+            self.client, owner_id, identifier, lambda: protected, self.knowledge_files,
+            ending_chat_ids, self.claim,
+        )
+        if isinstance(outcome, Problem):
+            self.summary = replace(
+                self.summary, files_failed=self.summary.files_failed + 1,
+                files_problem=self.summary.files_problem or outcome,
+            )
             return "failed"
+        if outcome == "gone":
+            self.summary = replace(self.summary, files_gone=self.summary.files_gone + 1)
+        elif outcome == "deleted":
+            self.summary = replace(self.summary, files_deleted=self.summary.files_deleted + 1)
+        elif outcome.startswith("kept:"):
+            self.summary = replace(self.summary, files_kept=self.summary.files_kept + 1)
+        else:
+            self.fail("files", "Open WebUI upload read or deletion failed.")
+        return outcome
 
     def _feedback_unconfirmed(self, item: _Feedback) -> bool:
         if not self.keeping or item.model_id != LEGAL_PIPE_ID:
@@ -797,6 +876,7 @@ def _print_report(summary: SweepReport) -> int:
             f"swept-chat-deleted={summary.feedback_chat_deleted}, held={summary.feedback_held}, "
             f"gone={summary.feedback_gone}, failed={summary.feedback_failed}"
         )),
+        ("sessions", summary.sessions.problem, sessionends.counts_text(summary.sessions)),
         ("audit", summary.audit_problem, f"written={summary.audit_written}"),
     )
     for name, problem, counts in rows:
@@ -815,7 +895,7 @@ def run_retention_sweep(
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.time,
 ) -> int:
-    """Sweep expired partitions, archives, chats, uploads, feedback, and kept turns.
+    """Sweep expired partitions, archives, chats, uploads, feedback, session bindings, and kept turns.
 
     The partitions and archives stages run after capture and before sign-in.
     The sweep finds omitted ratings through the ids route and reads them by id.
@@ -927,6 +1007,7 @@ def run_retention_sweep(
         sweep.select()
         exits = sweep.exits(kept_interval, kept_boundary)
         sweep.apply(config.retention.chats)
+        sweep.sessions(sleep=sleep, clock=clock)
         sweep_status = _print_report(sweep.summary)
         return int(
             sweep_status != 0 or capture.problem is not None or partitions.problem is not None

@@ -1428,6 +1428,7 @@ class ComposeShape(unittest.TestCase):
                 "grafana_admin_password",
                 "ldap_bind_password",
                 "postgres_gideon_ro_metrics_password",
+                "postgres_gideon_ro_grafana_password",
                 "postgres_gideon_audit_password",
                 "postgres_gideon_worker_password",
                 "postgres_gideon_ro_owui_password",

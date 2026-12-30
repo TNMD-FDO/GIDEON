@@ -608,6 +608,9 @@ def _remove_directory(host: LstatHost, path: Path) -> None:
 
 def _git(host: Host, cwd: Path, words: Sequence[str], *, index: Path | None = None, bounded: bool = False) -> str:
     env = dict(releasetag.ROOT_GIT_ENV)
+    # The staging fetch would start a detached maintenance run that still writes
+    # in the private repository while the staging directory is removed.
+    env.update(siblingtree.NO_AUTO_MAINTENANCE)
     if index is not None:
         env["GIT_INDEX_FILE"] = str(index)
     argv = ["/usr/bin/git", *words]

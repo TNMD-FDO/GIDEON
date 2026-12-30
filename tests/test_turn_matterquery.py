@@ -130,9 +130,9 @@ class QueryBuilders(unittest.TestCase):
     def test_every_public_builder_uses_its_store_filter_and_never_reads_grants_directly(self) -> None:
         tree = ast.parse(inspect.getsource(matterquery))
         for node in tree.body:
-            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) or node.name.startswith("_"):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) or node.name.startswith("_") or node.name == "point_id":
                 continue
-            expected = "_dense_filter" if node.name == "dense_body" else "_lexical_filter"
+            expected = "_dense_filter" if node.name in ("dense_body", "seat_names_body") else "_lexical_filter"
             calls = [ast.unparse(call) for call in ast.walk(node) if isinstance(call, ast.Call)]
             self.assertIn(f"{expected}(tenants)", calls, node.name)
             for attribute in ast.walk(node):
@@ -165,9 +165,130 @@ class QueryBuilders(unittest.TestCase):
                 "filter": [*expected_lexical, {"terms": {"chunk_id": ["fixture"]}}],
             }})
 
+    def test_copies_and_seat_names_limit_the_chat_documents_without_limiting_the_whole_matter(self) -> None:
+        chat, matter = IDS[:2]
+        tenants = matterquery.Tenants.of((chat, matter), restriction=(chat, DOCS))
+        groups = {chat: {"chat-group": "shared"}, matter: {"whole-group": "shared"}}
+        chunks = {kb: set(names.values()) for kb, names in groups.items()}
+        copies = matterquery.copies_body(groups, tenants=tenants)
+        self.assertEqual(copies["query"], {"bool": {
+            "filter": [{"bool": {"should": [
+                {"terms": {"kb_id": [matter]}},
+                {"bool": {"filter": [{"terms": {"kb_id": [chat]}}, {"terms": {"doc_id": list(DOCS)}}]}},
+            ], "minimum_should_match": 1}}],
+            "should": [
+                {"bool": {"filter": [{"term": {"kb_id": chat}}, {"terms": {"dupe_cluster": ["chat-group"]}}]}},
+                {"bool": {"filter": [{"term": {"kb_id": matter}}, {"terms": {"dupe_cluster": ["whole-group"]}}]}},
+            ], "minimum_should_match": 1,
+        }})
+        names = matterquery.seat_names_body(chunks, tenants=tenants)
+        self.assertEqual(names["filter"], {
+            "must": [
+                {"should": [
+                    {"key": "kb_id", "match": {"any": [matter]}},
+                    {"must": [{"key": "kb_id", "match": {"any": [chat]}},
+                              {"key": "doc_id", "match": {"any": list(DOCS)}}]},
+                ]},
+                {"has_id": sorted(binding.point_id("shared", kb) for kb in chunks)},
+            ],
+            "should": [
+                {"must": [{"key": "kb_id", "match": {"value": kb}},
+                          {"key": "chunk_id", "match": {"any": ["shared"]}}]}
+                for kb in (chat, matter)
+            ],
+        })
+        self.assertIn("doc_id", matterslayout.PAYLOAD_KEYS)
+        self.assertEqual(names["with_payload"], ["kb_id", "chunk_id", "dupe_cluster", "doc_id"])
+        for builder in (matterquery.copies_body, matterquery.seat_names_body):
+            with self.subTest(builder=builder.__name__), self.assertRaises(matterquery.TenantsRefused):
+                builder({"invented-foreign": {"group": "shared"}}, tenants=tenants)
+
     def assert_body(self, actual: dict[str, object], expected: dict[str, object]) -> None:
         self.assertEqual(actual, expected)
         self.assertEqual(json.dumps(actual).encode(), json.dumps(expected).encode())
+
+    def test_point_ids_equal_the_bind_jobs(self) -> None:
+        for chunk, kb in (("chunk-a", "fixture-a"), ("chunk-a", "session:fixture-b"), ("chunk-b", "fixture-a")):
+            with self.subTest(chunk=chunk, kb=kb):
+                self.assertEqual(matterquery.point_id(chunk, kb), binding.point_id(chunk, kb))
+
+    def test_dense_seat_names_require_grants_and_pair_each_tenant_with_its_chunks(self) -> None:
+        signature = inspect.signature(matterquery.seat_names_body)
+        parameter = signature.parameters["tenants"]
+        self.assertIs(parameter.kind, inspect.Parameter.KEYWORD_ONLY)
+        self.assertIs(parameter.default, inspect.Parameter.empty)
+        tenants = matterquery.Tenants.of(IDS)
+        first, second, _empty = tenants.ids
+        chunks = {first: {"shared", "alpha"}, second: {"shared"}}
+        with self.assertRaises(TypeError):
+            signature.bind(chunks)
+        with self.assertRaises(matterquery.TenantsRefused):
+            matterquery.seat_names_body(chunks, tenants=cast(matterquery.Tenants, IDS))
+        refused: tuple[dict[str, set[str]], ...] = (
+            {}, {first: {"alpha"}, second: set()}, {"invented-foreign": {"alpha"}},
+        )
+        for invalid in refused:
+            with self.subTest(chunks=invalid), self.assertRaises(matterquery.TenantsRefused):
+                matterquery.seat_names_body(invalid, tenants=tenants)
+        fields = ["kb_id", "chunk_id", "dupe_cluster"]
+        self.assertLessEqual(set(fields), set(matterslayout.PAYLOAD_KEYS))
+        self.assert_body(matterquery.seat_names_body(chunks, tenants=tenants), {
+            "filter": {
+                "must": [{"key": "kb_id", "match": {"any": list(tenants.ids)}}, {"has_id": sorted(
+                    binding.point_id(chunk, kb) for kb, names in chunks.items() for chunk in names
+                )}],
+                "should": [
+                    {"must": [{"key": "kb_id", "match": {"value": first}},
+                              {"key": "chunk_id", "match": {"any": ["alpha", "shared"]}}]},
+                    {"must": [{"key": "kb_id", "match": {"value": second}},
+                              {"key": "chunk_id", "match": {"any": ["shared"]}}]},
+                ],
+            },
+            "limit": sum(map(len, chunks.values())),
+            "with_payload": fields,
+            "with_vector": False,
+        })
+
+    def test_copies_require_grants_and_pair_each_name_with_its_own_tenant(self) -> None:
+        signature = inspect.signature(matterquery.copies_body)
+        parameter = signature.parameters["tenants"]
+        self.assertIs(parameter.kind, inspect.Parameter.KEYWORD_ONLY)
+        self.assertIs(parameter.default, inspect.Parameter.empty)
+        tenants = matterquery.Tenants.of(IDS)
+        first, second, _empty = tenants.ids
+        groups = {first: {"group-a": "shared", "solo-a": "alpha"}, second: {"group-b": "shared"}}
+        with self.assertRaises(TypeError):
+            signature.bind(groups)
+        with self.assertRaises(matterquery.TenantsRefused):
+            matterquery.copies_body(groups, tenants=cast(matterquery.Tenants, IDS))
+        refused: tuple[dict[str, dict[str, str]], ...] = ({}, {first: {}}, {"invented-foreign": {"group-a": "shared"}})
+        for invalid in refused:
+            with self.subTest(groups=invalid), self.assertRaises(matterquery.TenantsRefused):
+                matterquery.copies_body(invalid, tenants=tenants)
+        fields = ["kb_id", "dupe_cluster", "chunk_id", "doc_id"]
+        self.assertLessEqual(set(fields), set(matterslayout.LEXICAL_FIELDS))
+        self.assert_body(matterquery.copies_body(groups, tenants=tenants), {
+            "size": 0,
+            "query": {"bool": {
+                "filter": [{"terms": {"kb_id": list(tenants.ids)}}],
+                "should": [
+                    {"bool": {"filter": [{"term": {"kb_id": first}}, {"terms": {"dupe_cluster": ["group-a", "solo-a"]}}]}},
+                    {"bool": {"filter": [{"term": {"kb_id": second}}, {"terms": {"dupe_cluster": ["group-b"]}}]}},
+                ], "minimum_should_match": 1,
+            }},
+            "aggs": {"by_kb": {
+                "terms": {"field": "kb_id", "size": len(groups)},
+                "aggs": {"clusters": {
+                    "terms": {"field": "dupe_cluster", "size": len(groups[first])},
+                    "aggs": {
+                        "seats": {"terms": {"field": "chunk_id", "include": ["alpha", "shared"], "size": 2}},
+                        "members": {"top_hits": {
+                            "size": matterquery.COPY_LIMIT + 1, "sort": [{"chunk_id": "asc"}], "_source": fields,
+                        }},
+                    },
+                }},
+            }},
+        })
 
     def test_passage_read_requires_tenants_and_collapses_shared_chunks(self) -> None:
         signature = inspect.signature(matterquery.passages_body)

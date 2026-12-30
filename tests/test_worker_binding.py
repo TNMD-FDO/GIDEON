@@ -18,7 +18,7 @@ from test_worker_lexical import configuration
 from gideon.host import cas
 from gideon.host.index import header, matterslayout
 from gideon.host.render import worker
-from gideon.worker import binding, chunker, dense, lexical
+from gideon.worker import binding, chunker, dense, lexical, upload
 from gideon.worker.pipeline import PIPELINE_VERSION
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -75,6 +75,22 @@ class FakeVectorStore:
         self.events.append("dense count")
         return sum(gen == name and all(point.payload.get(key) == value for key, value in terms.items())
                    for (gen, _), point in self.rows.items())
+
+    def keyless_ids(self, name: str, doc_id: str, *, absent: bool = False) -> dict[str, str | None]:
+        self.events.append("list homes")
+        if not absent and not any(gen == name for gen, _ in self.rows):
+            raise dense.DenseFailure("store")
+        points: dict[str, str | None] = {}
+        for (gen, identifier), point in self.rows.items():
+            if gen == name and point.payload.get("doc_id") == doc_id and "kb_id" not in point.payload:
+                digest = point.payload.get("dupe_cluster")
+                points[identifier] = digest if isinstance(digest, str) and binding.HASH_PATTERN.fullmatch(digest) else None
+        return points
+
+    def delete_ids(self, name: str, ids: Sequence[str], *, absent: bool = False) -> None:
+        self.events.append("delete homes")
+        for identifier in ids:
+            self.rows.pop((name, identifier), None)
 
     def delete_matching(self, name: str, terms: Mapping[str, str], *, absent: bool = False) -> None:
         self.events.append("dense delete")
@@ -162,6 +178,19 @@ class FakeRecord:
             if current is not None and self.homes[current.gen_id] == (matterslayout.COLLECTION_NAME, space):
                 self.ledger[key] = row
 
+    def settle_homes(self, homes: binding.ListedHomes, target: binding.Generation, copies: Mapping[str, str]) -> None:
+        self.events.append("settle homes")
+        for key, row in list(self.ledger.items()):
+            if row.header_hash != header.BARE_HEADER_HASH or homes.get(row.gen_id, {}).get(row.point_id) != row.content_hash:
+                continue
+            if key[0] == target.embedding_space and row.content_hash in copies:
+                self.ledger[key] = replace(row, gen_id=target.gen_id, point_id=copies[row.content_hash])
+            else:
+                del self.ledger[key]
+
+    def wait_for_writer(self, doc_id: str) -> None:
+        self.events.append("wait writer")
+
     def mark_indexed(self, kb_id: str, doc_id: str) -> bool:
         self.events.append("mark")
         key = (kb_id, doc_id)
@@ -170,14 +199,15 @@ class FakeRecord:
         self.states[key] = "indexed"
         return True
 
-    def survivors(self, kb_id: str, doc_id: str) -> tuple[str, ...]:
-        self.events.append("survivors")
-        return tuple(sorted(tenant for (tenant, document), state in self.states.items()
-                            if document == doc_id and tenant != kb_id and state == "indexed"))
-
-    def settle(self, space: str, kb_id: str, doc_id: str, chunks: Sequence[chunker.NewChunk]) -> None:
+    def settle(
+        self, space: str, kb_id: str, doc_id: str, chunks: Sequence[chunker.NewChunk],
+        homes: binding.ListedHomes | None = None,
+    ) -> bool:
         self.settled.append(space)
-        survivors = self.survivors(kb_id, doc_id)
+        self.events.append("survivors")
+        holders = sorted((tenant, state) for (tenant, document), state in self.states.items()
+                         if document == doc_id and tenant != kb_id and state in ("pending", "indexed"))
+        survivors = [tenant for tenant, state in holders if state == "indexed"]
         departing = {binding.point_id(chunk.chunk_id, kb_id): chunk.chunk_id for chunk in chunks}
         for key, row in list(self.ledger.items()):
             if (key[0] != space or row.header_hash != header.BARE_HEADER_HASH
@@ -189,7 +219,13 @@ class FakeRecord:
                 self.ledger[key] = replace(row, point_id=survivor_id)
             else:
                 del self.ledger[key]
+        last = homes is not None and not holders
+        if homes and last:
+            for key, row in list(self.ledger.items()):
+                if row.header_hash == header.BARE_HEADER_HASH and homes.get(row.gen_id, {}).get(row.point_id) == row.content_hash:
+                    del self.ledger[key]
         self.events.append("settle commit")
+        return last
 
     def delete_binding(self, kb_id: str, doc_id: str) -> bool:
         self.events.append("delete binding")
@@ -218,6 +254,16 @@ class FakeEmbedder:
 
 
 class Identity(unittest.TestCase):
+    def test_home_word_is_outside_the_tenant_grammar_and_ids_follow_distinct_texts(self) -> None:
+        self.assertIsNone(re.fullmatch(binding.TENANT_PATTERN, binding.HOME_WORD))
+        chunks = chunks_for()
+        ids = binding.home_point_ids(DOC_ID, chunks)
+        self.assertEqual(len(ids), len(set(SLICES)))
+        for chunk in chunks:
+            key = hashlib.sha256(f"{DOC_ID}\n{chunk.content_hash}\n{binding.HOME_WORD}".encode()).hexdigest()
+            self.assertEqual(binding.home_point_key(DOC_ID, chunk.content_hash), key)
+            self.assertEqual(ids[chunk.content_hash], str(uuid.UUID(hex=key[:32])))
+
     def test_queue_identity_and_document_lock_match_the_migration(self) -> None:
         sql = (ROOT / "migrations" / f"{worker.BINDING_MIGRATION_STEM}.sql").read_text()
         rows = re.findall(r"ROW\('([^']+)', '([^']+)', (\d+), (\w+), (\w+), v_args, NULL\)", sql)
@@ -290,6 +336,112 @@ class BindJob(unittest.TestCase):
         for secret in (TENANT, SLICES[0], "FICTITIOUS_STORE_ERROR"):
             self.assertNotIn(secret, output.output[0])
 
+    def plant_upload(self, name: str = NAME, space: str = SPACE, *, ledger: bool = True) -> None:
+        self.record.homes[name] = (matterslayout.COLLECTION_NAME, space)
+        for digest, identifier in binding.home_point_ids(DOC_ID, self.record.chunk_rows).items():
+            payload: dict[str, str | bool] = {"doc_id": DOC_ID, "profile": "matter", "dupe_cluster": digest, "boilerplate": False}
+            self.vectors.rows[name, identifier] = dense.Point(identifier, (0.7, 0.8, 0.9), payload)
+            if ledger:
+                self.record.ledger[space, digest, header.BARE_HEADER_HASH] = dense.LedgerRow(
+                    digest, header.BARE_HEADER_HASH, name, identifier,
+                )
+
+    def assert_consumed(self) -> None:
+        self.assertEqual(self.record.states[TENANT, DOC_ID], "indexed")
+        self.assertEqual(self.vectors.keyless_ids(NAME, DOC_ID), {})
+        self.assertEqual(len(self.record.ledger), len(set(SLICES)))
+        for chunk in self.record.chunk_rows:
+            point = self.vectors.rows[NAME, binding.point_id(chunk.chunk_id, TENANT)]
+            self.assertEqual(point.vector, (0.7, 0.8, 0.9))
+            first = next(item for item in self.record.chunk_rows if item.content_hash == chunk.content_hash)
+            row = self.record.ledger[SPACE, chunk.content_hash, header.BARE_HEADER_HASH]
+            self.assertEqual((row.gen_id, row.point_id), (NAME, binding.point_id(first.chunk_id, TENANT)))
+
+    def test_first_bind_consumes_the_uploaded_home_after_both_counts(self) -> None:
+        self.plant_upload()
+        counts = self.run_bind()
+        assert counts is not None
+        self.assertEqual((counts.copied, counts.embedded, counts.texts), (len(SLICES), 0, 0))
+        self.assertFalse(self.embedder.calls)
+        self.assertEqual(self.events[-7:], ["lexical count", "wait writer", "list homes", "settle homes", "delete homes", "list homes", "mark"])
+        self.assert_consumed()
+
+    def test_uncommitted_home_repairs_the_ledger_for_the_second_tenant(self) -> None:
+        self.plant_upload(ledger=False)
+        with patch.object(self.embedder, "embed", side_effect=dense.DenseFailure("embed")):
+            for tenant in (TENANT, OTHER):
+                counts = self.run_bind(tenant)
+                assert counts is not None
+                self.assertEqual((counts.copied, counts.embedded), (len(SLICES), 0))
+                self.assert_consumed()
+        self.assertEqual(self.vectors.retrievals[-1], (NAME, tuple(row.point_id for row in self.record.ledger.values())))
+        self.assertLess(self.events.index("upsert"), self.events.index("ledger commit"))
+
+    def test_home_by_id_replaces_a_missing_ledger_point_in_the_same_generation(self) -> None:
+        self.plant_upload()
+        chunk = self.record.chunk_rows[0]
+        old = self.plant_home(chunk, NAME, matterslayout.COLLECTION_NAME)
+        del self.vectors.rows[NAME, old.point_id]
+        self.run_bind()
+        self.assertEqual(self.record.commits, [((), (replace(old, point_id=binding.point_id(chunk.chunk_id, TENANT)),))])
+        self.assertFalse(self.embedder.calls)
+        self.assert_consumed()
+
+    def test_retry_after_settlement_before_delete(self) -> None:
+        self.plant_upload()
+        with patch.object(self.vectors, "delete_ids", side_effect=dense.DenseFailure("store", error="FICTITIOUS_STORE_ERROR")):
+            self.assert_refused("store")
+        self.assertTrue(self.vectors.keyless_ids(NAME, DOC_ID))
+        for row in self.record.ledger.values():
+            self.assertEqual(self.vectors.rows[row.gen_id, row.point_id].payload["kb_id"], TENANT)
+        self.run_bind()
+        self.assertFalse(self.embedder.calls)
+        self.assert_consumed()
+
+    def test_retry_after_delete_before_mark(self) -> None:
+        self.plant_upload()
+        with patch.object(self.record, "mark_indexed", side_effect=binding.BindingFailure("database")):
+            self.assert_refused("database")
+        self.assertFalse(self.vectors.keyless_ids(NAME, DOC_ID))
+        self.run_bind()
+        self.assertFalse(self.embedder.calls)
+        self.assert_consumed()
+
+    def test_remaining_keyless_point_refuses_the_mark(self) -> None:
+        self.plant_upload()
+        with patch.object(self.vectors, "delete_ids"):
+            self.assert_refused("count-mismatch")
+        self.assertNotIn("mark", self.events)
+
+    def test_unknown_hash_leaves_the_ledger_for_check_but_deletes_the_point(self) -> None:
+        self.plant_upload()
+        digest = hashlib.sha256(b"fictional unverifiable text").hexdigest()
+        identifier = binding.home_point_id(DOC_ID, digest)
+        self.vectors.rows[NAME, identifier] = dense.Point(identifier, (0.4, 0.5, 0.6), {"doc_id": DOC_ID})
+        key = (SPACE, digest, header.BARE_HEADER_HASH)
+        row = dense.LedgerRow(digest, header.BARE_HEADER_HASH, NAME, identifier)
+        self.record.ledger[key] = row
+        self.assertIsNotNone(self.run_bind())
+        self.assertNotIn((NAME, identifier), self.vectors.rows)
+        self.assertEqual(self.record.ledger[key], row)
+        self.assertEqual(self.record.states[TENANT, DOC_ID], "indexed")
+
+    def test_consume_discards_other_spaces_and_an_earlier_attempts_text(self) -> None:
+        other_space = "fictional-old-space"
+        old = replace(PREVIOUS, embedding_space=other_space, gen_id=PREVIOUS.gen_id.replace(SPACE, other_space), state="retired")
+        self.record.generation_rows.extend((old, replace(PREVIOUS, state="retired")))
+        self.plant_upload(old.gen_id, other_space)
+        self.plant_upload()
+        stale = hashlib.sha256(b"fictional earlier attempt").hexdigest()
+        identifier = binding.home_point_id(DOC_ID, stale)
+        self.vectors.rows[NAME, identifier] = dense.Point(identifier, (0.4, 0.5, 0.6), {"doc_id": DOC_ID, "dupe_cluster": stale})
+        self.record.ledger[SPACE, stale, header.BARE_HEADER_HASH] = dense.LedgerRow(stale, header.BARE_HEADER_HASH, NAME, identifier)
+        self.run_bind()
+        self.assertEqual(self.events.count("delete homes"), 2)
+        self.assertEqual(self.events.count("list homes"), len(self.record.generation_rows) + 1)
+        self.assert_consumed()
+        self.assertEqual(len(self.vectors.rows), len(SLICES))
+
     def test_two_tenants_have_distinct_points_and_embed_distinct_texts_once(self) -> None:
         self.record.states.pop((OTHER, DOC_ID))
         for tenant in (TENANT, OTHER):
@@ -328,11 +480,13 @@ class BindJob(unittest.TestCase):
         self.assertEqual(len(self.record.ledger), len(set(SLICES)))
         self.assertEqual(self.events.count("generations"), 2)
         self.assertEqual(self.events.count("mark"), 2)
-        self.assertEqual(self.events[:13], ["state", "document", "generations", "chunks", "present", "ledger read", "embed", "upsert",
-                                            "ledger commit", "lexical index", "dense count", "lexical count", "mark"])
+        self.assertEqual(self.events[:17], ["state", "document", "generations", "chunks", "present", "ledger read", "retrieve", "embed",
+                                            "upsert", "ledger commit", "lexical index", "dense count", "lexical count",
+                                            "wait writer", "list homes", "list homes", "mark"])
         pairs = tuple(dict.fromkeys((chunk.content_hash, header.BARE_HEADER_HASH) for chunk in self.record.chunk_rows))
         self.assertEqual(self.record.ledger_reads, [(SPACE, pairs)] * 2)
-        self.assertEqual(self.vectors.retrievals, [(NAME, tuple(row.point_id for row in self.record.ledger.values()))])
+        self.assertEqual(self.vectors.retrievals, [(NAME, tuple(binding.home_point_ids(DOC_ID, self.record.chunk_rows).values())),
+                                                   (NAME, tuple(row.point_id for row in self.record.ledger.values()))])
         for row in self.record.ledger.values():
             self.assertEqual(row.header_hash, header.BARE_HEADER_HASH)
             first = next(chunk for chunk in self.record.chunk_rows if chunk.content_hash == row.content_hash)
@@ -420,7 +574,8 @@ class BindJob(unittest.TestCase):
         counts = self.run_bind()
         assert counts is not None
         self.assertEqual((counts.copied, counts.embedded), (0, len(SLICES)))
-        self.assertEqual(self.vectors.retrievals, [(home, (old.point_id,))])
+        self.assertEqual(self.vectors.retrievals, [(home, (old.point_id,)),
+                                                   (NAME, tuple(binding.home_point_ids(DOC_ID, self.record.chunk_rows).values()))])
         self.assertEqual(self.embedder.calls, [tuple(dict.fromkeys(SLICES))])
         new = replace(old, gen_id=NAME, point_id=binding.point_id(chunk.chunk_id, TENANT))
         self.assertEqual(self.record.ledger[SPACE, old.content_hash, old.header_hash], new)
@@ -454,7 +609,7 @@ class BindJob(unittest.TestCase):
         counts = self.run_bind()
         assert counts is not None
         self.assertEqual((counts.copied, counts.embedded), (0, len(SLICES)))
-        self.assertFalse(self.vectors.retrievals)
+        self.assertEqual(self.vectors.retrievals, [(NAME, tuple(binding.home_point_ids(DOC_ID, self.record.chunk_rows).values()))])
         self.assertEqual(self.record.ledger[SPACE, row.content_hash, row.header_hash], row)
         self.assertEqual(self.record.commits[0][1], ())
         counts = self.run_bind(OTHER)
@@ -559,6 +714,8 @@ class BindJob(unittest.TestCase):
                     self.assertEqual(self.lexical.rows[NAME, key], self.lexical.rows[PREVIOUS.gen_id, key])
         self.assertFalse(self.embedder.calls)
         self.assertNotIn("mark", self.events)
+        for operation in ("list homes", "settle homes", "delete homes"):
+            self.assertNotIn(operation, self.events)
         self.assertEqual([name for name, _ in self.vectors.retrievals], [PREVIOUS.gen_id, NAME])
         self.assertEqual({row.gen_id for row in self.record.ledger.values()}, {NAME})
 
@@ -666,7 +823,7 @@ class BindJob(unittest.TestCase):
         self.assertEqual(self.record.ledger[SPACE, old.content_hash, old.header_hash], old)
         self.assertEqual(self.record.ledger[space, old.content_hash, old.header_hash].gen_id, target)
         self.assertEqual(self.record.ledger_reads[0][0], space)
-        self.assertFalse(self.vectors.retrievals)
+        self.assertEqual(self.vectors.retrievals, [(target, tuple(binding.home_point_ids(DOC_ID, self.record.chunk_rows).values()))])
         self.assertEqual(self.record.states[TENANT, DOC_ID], "pending")
         self.assertNotIn("generations", self.events)
         self.assertNotIn("mark", self.events)
@@ -681,6 +838,101 @@ class BindJob(unittest.TestCase):
         self.assertIn(f"reason={reason}", output.output[0])
         for secret in (TENANT, SLICES[0], "FICTITIOUS_PRIVATE_ERROR"):
             self.assertNotIn(secret, output.output[0])
+
+    def test_ending_one_chat_preserves_the_second_chat_and_matter_in_both_stores(self) -> None:
+        ending = "session:fixture-expired"
+        self.record.states[ending, DOC_ID] = "pending"
+        for tenant in (ending, OTHER, TENANT):
+            self.assertIsNotNone(self.run_bind(tenant))
+
+        # The first chat owns the reusable vectors, so its departure requires a surviving home.
+        departing = {binding.point_id(chunk.chunk_id, ending) for chunk in self.record.chunk_rows}
+        self.assertTrue({row.point_id for row in self.record.ledger.values()} <= departing)
+        survivors = (OTHER, TENANT)
+        expected_vectors = {
+            (NAME, binding.point_id(chunk.chunk_id, tenant)) for tenant in survivors for chunk in self.record.chunk_rows
+        }
+        expected_lexical = {
+            (NAME, binding.point_key(chunk.chunk_id, tenant)) for tenant in survivors for chunk in self.record.chunk_rows
+        }
+        vectors = {key: self.vectors.rows[key] for key in expected_vectors}
+        lexical = {key: self.lexical.rows[key] for key in expected_lexical}
+        ledger = set(self.record.ledger)
+        self.assertTrue(ledger)
+        self.record.states[ending, DOC_ID] = "removing"
+
+        self.assertTrue(self.run_unbind(ending))
+
+        self.assertEqual(self.record.states, {(tenant, DOC_ID): "indexed" for tenant in survivors})
+        self.assertEqual(self.vectors.rows, vectors)
+        self.assertEqual(self.lexical.rows, lexical)
+        self.assertEqual(set(self.record.ledger), ledger)
+        for row in self.record.ledger.values():
+            self.assertIn((row.gen_id, row.point_id), vectors)
+            self.assertEqual(self.vectors.rows[row.gen_id, row.point_id].payload["doc_id"], DOC_ID)
+
+    def test_first_bind_then_last_unbind_leaves_no_point_or_ledger_row(self) -> None:
+        self.plant_upload()
+        del self.record.states[OTHER, DOC_ID]
+        self.assertIsNotNone(self.run_bind())
+        self.assert_consumed()
+        points = [point for point in self.vectors.rows.values() if point.payload.get("doc_id") == DOC_ID]
+        self.assertEqual(len(points), len(self.record.chunk_rows))
+        self.assertTrue(all(point.payload.get("kb_id") == TENANT for point in points))
+        self.record.states[TENANT, DOC_ID] = "removing"
+        self.assertTrue(self.run_unbind())
+        self.assertFalse(self.vectors.rows)
+        self.assertFalse(self.lexical.rows)
+        self.assertFalse(self.record.ledger)
+        self.assertFalse(self.record.states)
+
+    def test_last_unbind_before_bind_clears_listed_pairs_in_all_spaces(self) -> None:
+        old_space = "fictional-old-space"
+        previous = replace(PREVIOUS, embedding_space=old_space, state="retired")
+        self.record.generation_rows.append(previous)
+        self.plant_upload()
+        self.plant_upload(previous.gen_id, old_space)
+        self.record.states[TENANT, DOC_ID] = "removing"
+        self.record.states[OTHER, DOC_ID] = "removing"
+        self.assertTrue(self.run_unbind())
+        self.assertFalse(self.vectors.rows)
+        self.assertFalse(self.record.ledger)
+        self.assertNotIn((TENANT, DOC_ID), self.record.states)
+        self.assertEqual(self.record.states[OTHER, DOC_ID], "removing")
+        self.assertEqual(self.record.settled, [SPACE, old_space])
+        self.assertEqual(self.events.count("list homes"), 2 * len(self.record.generation_rows))
+        self.assertEqual(self.events.count("delete homes"), len(self.record.generation_rows))
+        self.assertLess(self.events.index("list homes"), self.events.index("settle commit"))
+        self.assertLess(self.events.index("settle commit"), self.events.index("dense delete"))
+        self.assertLess(max(i for i, event in enumerate(self.events) if event == "lexical count"), self.events.index("delete homes"))
+        self.assertEqual(self.events[-3:], ["list homes", "list homes", "delete binding"])
+
+    def test_pending_or_indexed_binding_keeps_keyless_points_and_their_ledger_rows(self) -> None:
+        self.plant_upload()
+        listed = self.vectors.rows.copy()
+        rows = self.record.ledger.copy()
+        for state in ("pending", "indexed"):
+            with self.subTest(state=state):
+                self.record.states[OTHER, DOC_ID] = state
+                self.record.states[TENANT, DOC_ID] = "removing"
+                self.assertTrue(self.run_unbind())
+                self.assertEqual(self.record.ledger, rows)
+                self.assertEqual(self.vectors.rows, listed)
+                self.assertNotIn("delete homes", self.events)
+
+    def test_last_unbind_requires_zero_keyless_points_before_deleting_the_row(self) -> None:
+        self.start_build()
+        self.plant_upload(PREVIOUS.gen_id)
+        self.record.states[TENANT, DOC_ID] = "removing"
+        del self.record.states[OTHER, DOC_ID]
+        listed = self.vectors.keyless_ids(PREVIOUS.gen_id, DOC_ID)
+        with patch.object(self.vectors, "delete_ids") as delete:
+            self.assert_unbind_refused("count-mismatch")
+        delete.assert_called_once_with(PREVIOUS.gen_id, list(listed), absent=True)
+        self.assertNotIn("delete binding", self.events)
+        self.assertFalse(self.record.ledger)
+        self.assertTrue(self.run_unbind())
+        self.assertFalse(self.vectors.rows)
 
     def test_unbind_each_tenant_leaves_the_other_points_and_settles_the_ledger(self) -> None:
         for tenant in (TENANT, OTHER):
@@ -703,8 +955,9 @@ class BindJob(unittest.TestCase):
                 self.assertNotIn((tenant, DOC_ID), self.record.states)
                 self.assertEqual(self.vectors.rows, expected_vectors)
                 self.assertEqual(self.lexical.rows, expected_lexical)
-                self.assertEqual(self.events, ["state", "generations", "chunks", "survivors", "settle commit", "dense delete",
-                                               "lexical delete", "dense count", "lexical count", "delete binding"])
+                self.assertEqual(self.events, ["state", "generations", "chunks", "wait writer", "list homes", "survivors", "settle commit",
+                                               "dense delete", "lexical delete", "dense count", "lexical count",
+                                               *([] if tenant == TENANT else ["list homes"]), "delete binding"])
                 self.assertEqual(len(output.output), 1)
                 self.assertIn("dense=0 lexical=0 removed=True", output.output[0])
                 for secret in (tenant, SLICES[0], self.record.chunk_rows[0].chunk_id, "(0.1, 0.2, 0.3)"):
@@ -948,6 +1201,15 @@ class RecordAdapter(unittest.TestCase):
         self.record = binding.PsycopgBindingRecord(connect=connect, worker_settings=self.configuration)
         self.addCleanup(self.record.close)
 
+    def test_writer_wait_takes_the_uploads_document_lock_for_one_transaction(self) -> None:
+        before = self.connection.commits
+        self.record.wait_for_writer(DOC_ID)
+        self.assertEqual(self.connection.statements, [(binding.WRITER_WAIT_SQL, (binding.WRITER_LOCK_CLASS, DOC_ID))])
+        self.assertEqual(self.connection.commits, before + 1)
+        self.assertIn("pg_advisory_xact_lock", binding.WRITER_WAIT_SQL)
+        self.assertEqual(upload.LOCK_CLASS, binding.WRITER_LOCK_CLASS)
+        self.assertEqual(upload.LOCK_SQL.replace("pg_try_advisory_lock", "pg_advisory_xact_lock"), binding.WRITER_WAIT_SQL)
+
     def test_reads_and_ledger_and_guarded_mark_use_committed_record_transactions(self) -> None:
         self.connection.rows = [("pending",)]
         self.assertEqual(self.record.state(TENANT, DOC_ID), "pending")
@@ -991,6 +1253,31 @@ class RecordAdapter(unittest.TestCase):
         with self.assertRaisesRegex(binding.BindingFailure, "invalid"):
             self.record.chunks(DOC_ID)
 
+    def test_home_settlement_matches_pairs_and_commits_once_or_rolls_back(self) -> None:
+        chunk = chunks_for()[0]
+        identifier = binding.home_point_id(DOC_ID, chunk.content_hash)
+        tenant_id = binding.point_id(chunk.chunk_id, TENANT)
+        homes: binding.ListedHomes = {
+            NAME: {identifier: chunk.content_hash, "unreadable": None}, PREVIOUS.gen_id: {identifier: chunk.content_hash},
+        }
+        copies = {chunk.content_hash: tenant_id}
+        self.record.settle_homes(homes, CANDIDATE, copies)
+        self.assertEqual(self.connection.commits, 1)
+        self.assertEqual(self.connection.statements, [
+            (binding.HOME_REHOME_SQL, (NAME, list(homes), [identifier] * 2, [chunk.content_hash] * 2,
+                                      [tenant_id] * 2, header.BARE_HEADER_HASH, SPACE)),
+            (binding.HOME_DELETE_SQL, (list(homes), [identifier] * 2, [chunk.content_hash] * 2, header.BARE_HEADER_HASH)),
+        ])
+        for statement, _ in self.connection.statements:
+            self.assertIn("e.content_hash = points.content_hash AND e.header_hash = %s", statement)
+            self.assertIn("e.gen_id = points.gen_id AND e.point_id = points.old_id", statement)
+        self.connection.fail_commit = True
+        with self.assertRaises(binding.BindingFailure) as raised:
+            self.record.settle_homes(homes, CANDIDATE, copies)
+        self.assertEqual(raised.exception.reason, "database")
+        self.assertEqual((self.connection.commits, self.connection.rollbacks), (1, 1))
+        self.assertNotIn("private database detail", str(raised.exception))
+
     def test_survivor_lock_and_rehome_or_delete_share_one_transaction(self) -> None:
         chunks = chunks_for()
         hashes = [chunk.content_hash for chunk in chunks]
@@ -998,7 +1285,7 @@ class RecordAdapter(unittest.TestCase):
         survivor = "another-fictitious-tenant"
         replacements = [binding.point_id(chunk.chunk_id, survivor) for chunk in chunks]
         for rows, statement in (
-            ([(survivor,), (OTHER,)], (binding.SETTLE_REHOME_SQL, (
+            ([(survivor, "indexed"), (OTHER, "indexed")], (binding.SETTLE_REHOME_SQL, (
                 hashes, departing, replacements, header.BARE_HEADER_HASH, SPACE, matterslayout.COLLECTION_NAME,
             ))),
             ([], (binding.SETTLE_DELETE_SQL, (
@@ -1012,7 +1299,7 @@ class RecordAdapter(unittest.TestCase):
                 self.record.settle(SPACE, TENANT, DOC_ID, chunks)
                 self.assertEqual(self.connection.statements, [(binding.SURVIVORS_SQL, (DOC_ID, TENANT)), statement])
                 self.assertEqual(self.connection.commits, before + 1)
-        self.assertIn("doc_id = %s AND kb_id <> %s AND state = 'indexed'", binding.SURVIVORS_SQL)
+        self.assertIn("doc_id = %s AND kb_id <> %s AND state IN ('pending', 'indexed')", binding.SURVIVORS_SQL)
         self.assertIn('ORDER BY kb_id COLLATE "C" FOR SHARE', binding.SURVIVORS_SQL)
         self.assertNotIn("gen_id =", binding.SETTLE_REHOME_SQL.split(" FROM ")[0])
         for sql in (binding.SETTLE_REHOME_SQL, binding.SETTLE_DELETE_SQL):
@@ -1021,8 +1308,49 @@ class RecordAdapter(unittest.TestCase):
             self.assertIn("e.point_id = points.old_id AND e.gen_id = home.gen_id AND home.collection = %s", sql)
             self.assertIn("home.embedding_space = e.embedding_space", sql)
 
+    def test_last_unbind_deletes_listed_pairs_under_the_holder_lock(self) -> None:
+        chunks = chunks_for()
+        points = {identifier: digest for digest, identifier in binding.home_point_ids(DOC_ID, chunks).items()}
+        first = next(iter(points))
+        homes = {NAME: points, PREVIOUS.gen_id: {first: points[first]}}
+        for holders in ([(OTHER, "pending")], [(OTHER, "indexed")], []):
+            with self.subTest(holders=holders):
+                self.connection.rows = list(holders)
+                self.connection.statements.clear()
+                before = self.connection.commits
+                self.assertEqual(self.record.settle(SPACE, TENANT, DOC_ID, chunks, homes), not holders)
+                self.assertEqual(self.connection.commits, before + 1)
+                calls = self.connection.statements
+                self.assertEqual(calls[0], (binding.SURVIVORS_SQL, (DOC_ID, TENANT)))
+                expected = binding.SETTLE_REHOME_SQL if holders == [(OTHER, "indexed")] else binding.SETTLE_DELETE_SQL
+                self.assertEqual(calls[1][0], expected)
+                if holders:
+                    self.assertEqual(len(calls), 2)
+                else:
+                    self.assertIn("e.content_hash = points.content_hash AND e.header_hash = %s", calls[2][0])
+                    self.assertEqual(calls[2:], [(binding.HOME_DELETE_SQL, (
+                        [NAME] * len(points) + [PREVIOUS.gen_id], [*points, first],
+                        [*points.values(), points[first]], header.BARE_HEADER_HASH,
+                    ))])
+
+    def test_home_delete_failure_rolls_back_the_entire_departure(self) -> None:
+        execute = self.connection.execute
+
+        def refused(statement: str, parameters: tuple[object, ...]) -> None:
+            if statement == binding.HOME_DELETE_SQL:
+                raise psycopg.OperationalError(SLICES[0])
+            execute(statement, parameters)
+
+        chunks = chunks_for()
+        homes = {NAME: {identifier: digest for digest, identifier in binding.home_point_ids(DOC_ID, chunks).items()}}
+        with patch.object(self.connection, "execute", side_effect=refused), self.assertRaises(binding.BindingFailure) as raised:
+            self.record.settle(SPACE, TENANT, DOC_ID, chunks, homes)
+        self.assertEqual(raised.exception.reason, "database")
+        self.assertNotIn(SLICES[0], repr(raised.exception))
+        self.assertEqual((self.connection.commits, self.connection.rollbacks), (0, 1))
+
     def test_settlement_failure_rolls_back_the_survivor_lock_and_ledger_write(self) -> None:
-        self.connection.rows = [(OTHER,)]
+        self.connection.rows = [(OTHER, "indexed")]
         execute = self.connection.execute
 
         def refused(statement: str, parameters: tuple[object, ...]) -> None:

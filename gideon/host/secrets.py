@@ -118,6 +118,7 @@ SECRET_REGISTRY: Final[tuple[GeneratedSecret, ...]] = (
     GeneratedSecret("gideon_eval_password", "password", False, "GIDEON evaluation identity", "account"),
     GeneratedSecret("grafana_admin_password", "password", True, "break-glass Grafana administrator", "seeded"),
     GeneratedSecret("postgres_gideon_ro_metrics_password", "password", False, "metrics reader database role", "role"),
+    GeneratedSecret("postgres_gideon_ro_grafana_password", "password", False, "Grafana rows data source database role", "role"),
     GeneratedSecret("postgres_gideon_eval_password", "password", False, "eval-run writer database role", "role"),
     GeneratedSecret("postgres_gideon_worker_password", "password", False, "queue worker database role", "role"),
     GeneratedSecret("postgres_gideon_ro_turn_password", "password", False, "turn's record reader database role", "role"),

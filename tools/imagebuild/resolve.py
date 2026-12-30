@@ -44,13 +44,14 @@ class BuildFile:
 
 @dataclass(frozen=True, slots=True)
 class Resolution:
-    """A watched argument and the two build inputs resolved with it."""
+    """A watched argument, its two generated files and the files carried unchanged."""
 
     argument: str
     project: str
     extras: tuple[str, ...]
     ordinary: BuildFile
     named: BuildFile
+    carried: tuple[str, ...]
 
 
 RESOLUTIONS: Final[Mapping[str, Resolution]] = {
@@ -61,6 +62,7 @@ RESOLUTIONS: Final[Mapping[str, Resolution]] = {
             "requirements-torch.txt", "https://download.pytorch.org/whl/cpu",
             "PyTorch's CPU index", frozenset({"torch", "torchvision"}), "cpu",
         ),
+        carried=("model-files.txt", "fetch-models.py"),
     ),
 }
 

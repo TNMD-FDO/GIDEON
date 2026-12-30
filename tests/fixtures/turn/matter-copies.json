@@ -1,0 +1,50 @@
+{
+  "timed_out": false,
+  "_shards": {"total": 1, "successful": 1, "failed": 0},
+  "hits": {"hits": []},
+  "aggregations": {
+    "by_kb": {
+      "buckets": [
+        {
+          "key": "fixture-b",
+          "doc_count": 2,
+          "clusters": {
+            "buckets": [
+              {
+                "key": "hash-shared",
+                "doc_count": 2,
+                "seats": {"buckets": [{"key": "shared", "doc_count": 1}]},
+                "members": {"hits": {"hits": [
+                  {"_id": "point-copy", "_source": {
+                    "chunk_id": "copy", "doc_id": "doc-copy", "kb_id": "fixture-b", "dupe_cluster": "hash-shared"
+                  }},
+                  {"_id": "point-shared-b", "_source": {
+                    "chunk_id": "shared", "doc_id": "doc-shared", "kb_id": "fixture-b", "dupe_cluster": "hash-shared"
+                  }}
+                ]}}
+              }
+            ]
+          }
+        },
+        {
+          "key": "fixture-a",
+          "doc_count": 1,
+          "clusters": {
+            "buckets": [
+              {
+                "key": "invented-singleton",
+                "doc_count": 1,
+                "seats": {"buckets": [{"key": "shared", "doc_count": 1}]},
+                "members": {"hits": {"hits": [
+                  {"_id": "point-shared-a", "_source": {
+                    "chunk_id": "shared", "doc_id": "doc-shared", "kb_id": "fixture-a", "dupe_cluster": "invented-singleton"
+                  }}
+                ]}}
+              }
+            ]
+          }
+        }
+      ]
+    }
+  }
+}

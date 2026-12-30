@@ -24,6 +24,7 @@ from gideon.host.render.api import (
 from gideon.host.render.consumers import SecretConsumers, consumers_of, secret_consumers
 from gideon.host.render.egress import EGRESS_SERVICE_NAME
 from gideon.host.render.facts import HostFacts
+from gideon.host.render.grafana import ROWS_SECRET_NAME
 from gideon.host.render.opensearch import (
     OPENSEARCH_SERVICE_NAME,
     OPENSEARCH_TURN_SECRET_NAME,
@@ -36,6 +37,7 @@ from gideon.host.render.pgbackrest import (
 from gideon.host.render.searxng import SearxngEnvArtifact
 from gideon.host.render.services import declared_sources
 from gideon.host.render.worker import (
+    METRICS_SECRET_NAME,
     READER_SECRET_NAME,
     WORKER_SECRET_NAME,
     WORKER_SERVICE_NAME,
@@ -160,7 +162,9 @@ class ConsumerMap(unittest.TestCase):
         self.assertEqual(
             no_gpu[OPENSEARCH_TURN_SECRET_NAME], SecretConsumers((OPENSEARCH_SERVICE_NAME,), ()),
         )
-        self.assertEqual(gpu["postgres_gideon_ro_metrics_password"], SecretConsumers(("grafana", "postgres-exporter"), ()))
+        for consumers in (gpu, second, no_gpu):
+            self.assertEqual(consumers[ROWS_SECRET_NAME], SecretConsumers(("grafana",), ()))
+            self.assertEqual(consumers[METRICS_SECRET_NAME], SecretConsumers(("postgres-exporter",), ()))
         self.assertEqual(consumers_of(inputs(), "postgres_gideon_eval_password"), SecretConsumers((), ()))
         self.assertEqual(consumers_of(inputs(), "postgres_gideon_keeper_password"), SecretConsumers((), ()))
         self.assertEqual(gpu["tls_key"], SecretConsumers(("caddy",), ()))

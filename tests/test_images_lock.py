@@ -239,9 +239,9 @@ class CommittedLock(unittest.TestCase):
         self.assertEqual(set(pin.build_args), {"DOCLING_VERSION"})
         argument, = pin.build_args
         self.assertEqual(dict(pin.watch), {argument: PypiWatch(project="docling")})
-        self.assertEqual(dict(pin.build_files), {
-            "requirements.txt": argument, "requirements-torch.txt": argument,
-        })
+        self.assertEqual(dict(pin.build_files), dict.fromkeys(
+            ("requirements.txt", "requirements-torch.txt", "model-files.txt", "fetch-models.py"), argument,
+        ))
         egress = load_egress_allowlist(ROOT / "config/egress.yaml")
         self.assertTrue(egress.ok, egress.errors)
         assert egress.allowlist is not None
@@ -249,7 +249,7 @@ class CommittedLock(unittest.TestCase):
         assert group is not None
         allowed = {entry.host for entry in group.hosts}
         packages: dict[str, str] = {}
-        for filename in pin.build_files:
+        for filename in ("requirements.txt", "requirements-torch.txt"):
             with self.subTest(file=filename):
                 torch_file = filename == "requirements-torch.txt"
                 names = []

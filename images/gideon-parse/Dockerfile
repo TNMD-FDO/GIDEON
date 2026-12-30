@@ -1,5 +1,6 @@
 # GIDEON's parse image carries the pinned Python interpreter, service user,
-# and Docling's resolved package set, including PyTorch's CPU wheels.
+# Docling's resolved package set including PyTorch's CPU wheels, and the
+# OCR engine's model files, fetched and verified against model-files.txt.
 # The only build is `python3 -m tools.imagebuild gideon-parse` on the box.
 # The service bind-mounts the GIDEON package from the applying checkout.
 ARG BASE
@@ -21,6 +22,12 @@ RUN set -eux; \
         echo "installed docling $installed differs from DOCLING_VERSION $DOCLING_VERSION" >&2; \
         exit 1; \
     fi
+COPY model-files.txt fetch-models.py /opt/gideon-parse/
+RUN set -eu; \
+    chmod 0644 /opt/gideon-parse/model-files.txt /opt/gideon-parse/fetch-models.py; \
+    python /opt/gideon-parse/fetch-models.py /opt/gideon-parse/model-files.txt \
+        /opt/gideon-parse/models/RapidAI--RapidOCR; \
+    chmod 0755 /opt/gideon-parse/models
 RUN groupadd --gid 10001 gideon && \
     useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin gideon
 ENV PYTHONDONTWRITEBYTECODE=1 \

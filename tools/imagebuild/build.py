@@ -14,6 +14,7 @@ from typing import Final
 
 from gideon.host import report
 from gideon.host.images import DIGEST, BuiltImagePin, RegistryTarget, reference
+from gideon.host.render.parse import OCR_MODEL_DIRECTORY
 from gideon.host.report import Problem, command_detail, one_line
 from gideon.host.sysio import Host, ReadBytesHost
 from tools.pinwatch.patch import PatchError, apply_bump
@@ -69,6 +70,8 @@ _GIDEON_SMOKE_SCRIPT: Final[str] = (
 
 
 _PARSE_REQUIREMENTS_DIR: Final[str] = "/opt/gideon-parse/requirements"
+_PARSE_MODEL_PINS: Final = "/opt/gideon-parse/model-files.txt"
+_PARSE_FETCH_SCRIPT: Final = "/opt/gideon-parse/fetch-models.py"
 
 _PARSE_SMOKE_SCRIPT: Final[str] = (
     "import ctypes\n"
@@ -133,6 +136,81 @@ _PARSE_SMOKE_SCRIPT: Final[str] = (
     "extra = sorted(f'{name}=={version}' for name, version in installed.items() - expected.items())\n"
     "if missing or extra:\n"
     "    raise SystemExit(f'installed distributions differ from build files: missing={missing}, extra={extra}')\n"
+    "import hashlib\n"
+    "import runpy\n"
+    "import stat\n"
+    "import yaml\n"
+    f"script = Path({_PARSE_FETCH_SCRIPT!r})\n"
+    f"pins = Path({_PARSE_MODEL_PINS!r})\n"
+    f"directory = Path({str(OCR_MODEL_DIRECTORY)!r})\n"
+    """
+try:
+    fetch = runpy.run_path(str(script))
+except OSError as exc:
+    raise SystemExit(f'cannot read {script} ({type(exc).__name__})') from exc
+try:
+    _, models = fetch['read_pins'](pins)
+except fetch['Refusal'] as exc:
+    raise SystemExit(f'{pins}: {exc}') from exc
+except (OSError, UnicodeError) as exc:
+    raise SystemExit(f'cannot read {pins} ({type(exc).__name__})') from exc
+expected_names = sorted(model.name for model in models)
+try:
+    found_names = sorted(path.name for path in directory.iterdir())
+except OSError as exc:
+    raise SystemExit(f'{directory}: expected {expected_names}, found {type(exc).__name__}') from exc
+if found_names != expected_names:
+    raise SystemExit(f'{directory}: expected {expected_names}, found {found_names}')
+for model in models:
+    path = directory / model.name
+    try:
+        mode = path.lstat().st_mode
+        if not stat.S_ISREG(mode):
+            raise SystemExit(f'{path}: expected regular file, found {stat.filemode(mode)}')
+        data = path.read_bytes()
+    except OSError as exc:
+        raise SystemExit(f'{path}: expected readable file for uid {uid}, found {type(exc).__name__}') from exc
+    if len(data) != model.size:
+        raise SystemExit(f'{path}: expected {model.size} bytes, found {len(data)}')
+    digest = hashlib.sha256(data).hexdigest()
+    if digest != model.digest:
+        raise SystemExit(f'{path}: expected sha256 {model.digest}, found {digest}')
+    print(model.name, len(data), digest)
+
+try:
+    package = importlib.metadata.distribution('rapidocr')
+except importlib.metadata.PackageNotFoundError as exc:
+    raise SystemExit('missing rapidocr distribution') from exc
+record = 'rapidocr/default_models.yaml'
+entry = next((file for file in package.files or () if str(file) == record), None)
+if entry is None:
+    raise SystemExit(f'missing {record} in rapidocr distribution')
+try:
+    document = yaml.safe_load(package.locate_file(entry).read_text(encoding='utf-8'))
+except (OSError, UnicodeError, yaml.YAMLError) as exc:
+    raise SystemExit(f'cannot read {record} ({type(exc).__name__})') from exc
+if not isinstance(document, dict) or 'onnxruntime' not in document:
+    raise SystemExit(f'missing onnxruntime section in {record}')
+
+def collect(node):
+    if isinstance(node, dict):
+        if 'model_dir' in node and 'SHA256' in node:
+            yield node['model_dir'], node['SHA256']
+        for child in node.values():
+            yield from collect(child)
+    elif isinstance(node, list):
+        for child in node:
+            yield from collect(child)
+
+digests = dict(collect(document['onnxruntime']))
+for model in models:
+    if model.url not in digests:
+        raise SystemExit(f'{model.name}: expected model_dir {model.url} in {record} onnxruntime, found none')
+    found = digests[model.url]
+    if found != model.digest:
+        raise SystemExit(f'{model.name}: expected SHA256 {model.digest}, found {found} in {record}')
+    print(model.name, 'matches rapidocr', model.url, found)
+"""
 )
 
 

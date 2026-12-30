@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+from derivedstores_fake import LayoutStores
 from test_host_import_boundary import violations
 from test_index_level import FakeHost
 from test_index_matters import RENDERED, ROOT, SITE_PATH, MattersHost
@@ -28,9 +29,33 @@ KB = "invented-tenant"
 PAYLOAD = {"kb_id": KB, "doc_id": DOC}
 
 
+class CensusStores(LayoutStores):
+    """Apply scoped empty-field conditions to the in-memory point payloads."""
+
+    def _dense_match(self, body: dict[str, Any], *, delete: bool) -> dict[str, object]:
+        selector = body["filter"]
+        assert "should" not in selector
+        if not any("is_empty" in condition for condition in selector["must"]):
+            return super()._dense_match(body, delete=delete)
+        terms: dict[str, Any] = {}
+        for condition in selector["must"]:
+            if "is_empty" in condition:
+                terms[condition["is_empty"]["key"]] = None
+            else:
+                terms[condition["key"]] = condition["match"]["value"]
+        count = self._matching(QDRANT_SERVICE_NAME, self.points, terms, unkeyed=True, delete=delete)
+        if delete:
+            return {"status": "ok", "result": {"status": "completed"}}
+        assert body["exact"] is True
+        return {"status": "ok", "result": {"count": count}}
+
+
 class CensusHost(MattersHost):
     def __init__(self) -> None:
         super().__init__()
+        self.stores = CensusStores()
+        self.documents: dict[str, tuple[str, str]] = {}
+        self.home_batches: list[list[str]] = []
         self.rows_by_read: dict[str, list[object]] = {
             "bindings": [], "jobs": [], "selection": [None], "outstanding": [0], "recorded": [False],
         }
@@ -69,6 +94,18 @@ class CensusHost(MattersHost):
                             row[2] = "pending"
                         changed += 1
                 values: list[object] = [changed]
+            elif "FROM public.documents AS d" in input and input.startswith("\\set doc_ids "):
+                step = "held"
+                first = input.splitlines()[0]
+                payload = first.removeprefix("\\set doc_ids '").removesuffix("'")
+                assert first == worker.bind("doc_ids", payload)
+                ids = json.loads(payload)
+                self.home_batches.append(ids)
+                indexed = {row[1] for row in self.rows_by_read["bindings"] if isinstance(row, list) and row[2] == "indexed"}
+                values = self.rows_by_read.get("held", [
+                    doc for doc in ids if self.documents.get(doc) in (("matter", "processing"), ("matter", "ready"))
+                    and doc not in indexed
+                ])
             elif "binding_ask(" in input:
                 step = "ask"
                 tenant = input.splitlines()[0].removeprefix("\\set tenant '").removesuffix("'")
@@ -210,6 +247,71 @@ class Reads(unittest.TestCase):
         self.assertEqual((reading.dense.unkeyed, reading.lexical.unkeyed), (3, 3))
         self.assertEqual(sum(event.endswith("/scroll") for event in host.stores.events), 3)
         self.assertEqual(sum(event.endswith("/_search") for event in host.stores.events), 4)
+
+    def test_held_read_follows_jobs_and_batches_distinct_ids_on_worker_stdin(self) -> None:
+        host = CensusHost()
+        ids = [f"{number:064x}" for number in range(5)]
+        host.stores.points = [{"doc_id": doc} for doc in [*ids, *ids]]
+        host.documents = dict.fromkeys(ids, ("matter", "ready"))
+        with patch.object(bindingcheck, "REOPEN_BATCH", 2), patch.object(bindingcheck, "PAGE_SIZE", 3):
+            reading = scan(host)
+        self.assertEqual(host.home_batches, [ids[:2], ids[2:4], ids[4:]])
+        self.assertEqual(host.stores.events[-4:], ["jobs", "held", "held", "held"])
+        self.assertEqual(reading.held, frozenset(ids))
+        self.assertEqual(reading.dense.keyless, Counter(dict.fromkeys(ids, 2)))
+        self.assertFalse(reading.lexical.keyless)
+        for sql, batch in zip(host.statements[2:], host.home_batches, strict=True):
+            self.assertTrue(sql.startswith(worker.bind("doc_ids", json.dumps(batch, separators=(",", ":"))) + "\n"))
+            self.assertIn("jsonb_array_elements_text(:'doc_ids'::jsonb)", sql)
+            self.assertIn("d.profile = 'matter' AND d.status IN ('processing', 'ready')", sql)
+            self.assertIn("NOT EXISTS", sql)
+            self.assertIn("FROM public.kb_documents AS b WHERE b.doc_id = d.doc_id AND b.state = 'indexed'", sql)
+            self.assertNotIn("SELECT *", sql)
+
+    def test_scoped_scan_never_asks_about_keyless_points(self) -> None:
+        host = CensusHost()
+        host.stores.points = [{"doc_id": DOC}, PAYLOAD, {"kb_id": KB}]
+        host.stores.documents = [{"doc_id": OTHER}]
+        reading = scan(host, KB)
+        self.assertFalse(reading.dense.keyless)
+        self.assertFalse(reading.lexical.keyless)
+        self.assertFalse(reading.held)
+        self.assertEqual(host.home_batches, [])
+        self.assertEqual(len(host.statements), 2)
+
+    def test_bad_or_unasked_held_id_refuses_before_any_repair(self) -> None:
+        for rows in ([DOC, DOC], [OTHER], [DOC.upper()], [None], [[DOC]], [{"doc_id": DOC}], [True]):
+            host = CensusHost()
+            host.stores.points = [{"doc_id": DOC}, PAYLOAD]
+            host.rows_by_read["held"] = list(rows)
+            with self.subTest(rows=rows):
+                result = bindingcheck.repair(host, RENDERED, NAME, command_path="apply")
+                assert isinstance(result, Problem), result
+                self.assertEqual(result.problem, "invalid binding record reply")
+                self.assertNotIn(DOC, repr(result))
+                self.assertNotIn(OTHER, repr(result))
+                self.assertFalse(host.stores.writes)
+        host = CensusHost()
+        host.stores.points = [{"doc_id": DOC}, {"doc_id": OTHER}]
+        host.rows_by_read["held"] = [OTHER]
+        with patch.object(bindingcheck, "REOPEN_BATCH", 1):
+            self.assertIsInstance(bindingcheck.read(host, RENDERED, NAME, command_path="apply"), Problem)
+        self.assertEqual(host.home_batches, [[DOC]])
+
+    def test_held_read_command_or_json_failure_stops_before_any_write(self) -> None:
+        for failure in ("exit", "invalid-json"):
+            host = CensusHost()
+            host.stores.points = [{"doc_id": DOC}, {}]
+            if failure == "exit":
+                host.fail = "held"
+            else:
+                host.bad["held"] = "invented"
+            with self.subTest(failure=failure):
+                result = bindingcheck.repair(host, RENDERED, NAME, command_path="apply")
+                assert isinstance(result, Problem), result
+                self.assertIn("logs", result.fix)
+                self.assertNotIn(DOC, repr(result))
+                self.assertFalse(host.stores.writes)
 
     def test_tenant_filters_and_record_arguments(self) -> None:
         host = CensusHost()
@@ -404,6 +506,112 @@ def repair(host: CensusHost, tenant: str | None = None) -> bindingcheck.BindingR
 
 
 class Repair(unittest.TestCase):
+    def test_held_points_have_no_verdict_count_or_delete_in_either_pass(self) -> None:
+        host = CensusHost()
+        host.documents = {DOC: ("matter", "processing"), OTHER: ("matter", "ready")}
+        points = [{"doc_id": DOC}, {"doc_id": OTHER}, {"doc_id": OTHER}]
+        host.stores.points = list(points)
+        reading = scan(host)
+        self.assertEqual(reading.held, {DOC, OTHER})
+        self.assertEqual(reading.dense.keyless, {DOC: 1, OTHER: 2})
+        self.assertEqual(reading.dense.unkeyed, 0)
+        result = bindingcheck.judge(reading)
+        self.assertEqual((result.verdicts, result.strays, result.dense_unkeyed), ({}, {}, 0))
+        host.stores.events.clear()
+        confirmed = confirm(host)
+        self.assertTrue(confirmed.agrees)
+        self.assertEqual(host.stores.events.count("held"), 1)
+        self.assertEqual(repair(host), confirmed)
+        candidate = bindingcheck.check_candidate(host, RENDERED, NAME, command_path="apply")
+        assert isinstance(candidate, bindingcheck.CandidatePass), candidate
+        self.assertTrue(candidate.whole)
+        self.assertEqual(candidate.report, confirmed)
+        self.assertFalse(any(bindingcheck.fill_figures(candidate).values()))
+        self.assertEqual(host.stores.points, points)
+        self.assertEqual(host.stores.writes, [])
+        self.assertFalse(host.fills)
+        for value in (reading, result, confirmed, bindingcheck.binding_audit(confirmed), bindingcheck.binding_clause(confirmed),
+                      bindingcheck.matter_lines(confirmed), candidate):
+            self.assertNotIn(DOC, repr(value))
+            self.assertNotIn(OTHER, repr(value))
+
+    def test_pending_binding_keeps_the_document_home_through_repair_and_fill(self) -> None:
+        host = CensusHost()
+        host.documents[DOC] = ("matter", "ready")
+        host.rows_by_read["bindings"] = [[KB, DOC, "pending", 2]]
+        host.rows_by_read["jobs"] = [[KB, DOC, BIND_TASK]]
+        host.stores.points = [{"doc_id": DOC}, {"doc_id": DOC}]
+        result = repair(host)
+        self.assertEqual((result.in_flight, result.dense_unkeyed, result.dense_deleted), (1, 0, 0))
+        candidate = bindingcheck.check_candidate(host, RENDERED, NAME, command_path="apply")
+        assert isinstance(candidate, bindingcheck.CandidatePass), candidate
+        self.assertFalse(candidate.whole)
+        self.assertEqual(candidate.jobs, 1)
+        self.assertEqual(host.stores.points, [{"doc_id": DOC}] * 2)
+        self.assertFalse(host.stores.writes)
+
+    def test_unheld_documents_are_deleted_and_verified_by_document_without_touching_serving_points(self) -> None:
+        for state in ("absent", "failed", "indexed", "other-profile"):
+            host = CensusHost()
+            host.stores.points = [{"doc_id": DOC}, {"doc_id": DOC}]
+            keep: list[dict[str, str]] = []
+            if state != "absent":
+                host.documents[DOC] = ("matter", "failed" if state == "failed" else "ready")
+            if state == "other-profile":
+                host.documents[DOC] = ("fictional", "ready")
+            if state == "indexed":
+                host.rows_by_read["bindings"] = [[KB, DOC, "indexed", 1]]
+                keep.append(PAYLOAD)
+                host.stores.points.extend(keep)
+                host.stores.documents.extend(keep)
+            with self.subTest(state=state):
+                result = repair(host)
+                self.assertEqual((result.dense_unkeyed, result.dense_deleted, result.lexical_deleted), (2, 2, 0))
+                self.assertEqual(host.stores.points, keep)
+                self.assertEqual(host.stores.documents, keep)
+                self.assertEqual([event.split("/")[-1] for event in host.stores.events[-3:]], ["held", "delete?wait=true", "count"])
+                self.assertEqual(host.stores.writes, [(QDRANT_SERVICE_NAME, "POST", f"/collections/{NAME}/points/delete?wait=true", {
+                    "filter": {"must": [{"key": "doc_id", "match": {"value": DOC}}, {"is_empty": {"key": "kb_id"}}]},
+                })])
+                self.assertNotIn(DOC, repr(bindingcheck.binding_audit(result)))
+                self.assertNotIn(DOC, repr(bindingcheck.matter_lines(result)))
+
+    def test_delete_of_stray_and_missing_document_leaves_a_home_written_after_the_scan(self) -> None:
+        host = CensusHost()
+        host.stores.points = [{}, {"doc_id": DOC}]
+        host.documents[OTHER] = ("matter", "processing")
+        host.arrivals = [{"doc_id": OTHER}]
+        result = repair(host)
+        self.assertEqual(host.home_batches, [[DOC]])
+        self.assertEqual(host.stores.points, host.arrivals)
+        self.assertEqual((result.dense_unkeyed, result.dense_deleted), (2, 2))
+        self.assertEqual(len(host.stores.writes), 2)
+        self.assertNotIn(OTHER, repr(host.stores.writes))
+        self.assertIn({"filter": {"must": [{"is_empty": {"key": "doc_id"}}]}}, [request[-1] for request in host.stores.writes])
+
+    def test_stray_retries_discount_survivors_and_a_second_miss_blocks_reopen(self) -> None:
+        for misses in (1, 2):
+            host = CensusHost()
+            host.stores.ignored_deletes[QDRANT_SERVICE_NAME] = misses
+            host.stores.points = [{"doc_id": DOC}] * 3
+            host.rows_by_read["bindings"] = [[KB, OTHER, "indexed", 1]]
+            with self.subTest(misses=misses):
+                result = bindingcheck.repair(host, RENDERED, NAME, command_path="apply")
+                self.assertEqual(len(host.stores.writes), 2)
+                self.assertEqual(host.stores.writes[0], host.stores.writes[1])
+                self.assertEqual(sum(event.endswith("/count") for event in host.stores.events), 2)
+                if misses == 1:
+                    assert isinstance(result, bindingcheck.BindingReport), result
+                    self.assertEqual((result.dense_deleted, result.reopened), (3, 1))
+                    self.assertFalse(host.stores.points)
+                else:
+                    assert isinstance(result, Problem), result
+                    self.assertIn("still have points after two deletes", result.problem)
+                    self.assertIn("deleted qdrant 0", result.problem)
+                    self.assertNotIn(DOC, repr(result))
+                    self.assertIn(report.command("apply"), result.fix)
+                    self.assertFalse(host.reopens)
+
     def test_one_scan_deletes_then_counts_then_reopens_only_short_and_over(self) -> None:
         host = CensusHost()
         over = {**PAYLOAD, "doc_id": OTHER}
@@ -460,10 +668,12 @@ class Repair(unittest.TestCase):
                     left = [] if tenant is None else [item for item in absent if item.get("kb_id") != tenant]
                     self.assertEqual(host.stores.points, left if vectors else [])
                     self.assertEqual(host.stores.documents, left if documents else [])
-                    self.assertEqual(len(host.stores.writes), int(vectors) + int(documents))
+                    stray = vectors and tenant is None
+                    self.assertEqual(len(host.stores.writes), int(vectors) + int(stray) + int(documents))
                     self.assertEqual(result.dense_deleted, len(absent) - len(left) if vectors else 0)
                     self.assertEqual(result.lexical_deleted, len(absent) - len(left) if documents else 0)
-                    self.assertFalse(any(event.endswith("count") for event in host.stores.events))
+                    self.assertFalse(any(event.endswith("/_count") for event in host.stores.events))
+                    self.assertEqual(sum(event.endswith("/count") for event in host.stores.events), int(stray))
 
     def test_other_tenant_and_other_document_survive_one_matter_repair(self) -> None:
         host = CensusHost()
@@ -635,6 +845,17 @@ class Candidate(unittest.TestCase):
         assert isinstance(result, bindingcheck.CandidatePass), result
         return result
 
+    def test_stray_requires_another_pass_beside_a_held_home(self) -> None:
+        host = CensusHost()
+        host.documents[DOC] = ("matter", "ready")
+        host.stores.points = [{"doc_id": DOC}, {"doc_id": OTHER}, {"doc_id": OTHER}]
+        first = self.check(host)
+        self.assertFalse(first.whole)
+        self.assertEqual((first.report.dense_unkeyed, first.report.dense_deleted), (2, 2))
+        self.assertEqual(host.stores.points, [{"doc_id": DOC}])
+        self.assertTrue(self.check(host).whole)
+        self.assertEqual(len(host.stores.writes), 1)
+
     def test_deletes_and_reads_back_before_batched_fills_without_reopening(self) -> None:
         host = CensusHost()
         over = {**PAYLOAD, "doc_id": OTHER}
@@ -729,7 +950,7 @@ class Candidate(unittest.TestCase):
 
 class Ask(unittest.TestCase):
     def test_switch_asks_once_per_promotion_even_within_the_same_second(self) -> None:
-        """The mark and the pending and removing asks commit together."""
+        """The mark, binding jobs and tenant regroups commit together."""
         host = CensusHost()
         stamp = "2099-02-03T12:00:00.000001+00:00"
         marks: set[tuple[str, str]] = set()
@@ -750,13 +971,21 @@ class Ask(unittest.TestCase):
             self.assertIn("FROM public.kb_documents AS b", input)
             self.assertIn("b.state IN ('pending', 'removing')", input)
             self.assertIn("binding_ask(b.kb_id, b.doc_id) = 'asked'", input)
-            self.assertNotIn("tenant", input)
+            self.assertNotIn(":'tenant'", input)
+            self.assertIn(
+                "), regrouped AS ( SELECT count(public.matter_regroup_ask(t.kb_id)) AS tenants "
+                "FROM (SELECT DISTINCT kb_id FROM public.kb_documents WHERE state = 'indexed') AS t "
+                "WHERE EXISTS (SELECT 1 FROM inserted) ) SELECT CASE",
+                " ".join(input.split()),
+            )
+            self.assertEqual(input.count("matter_regroup_ask("), 1)
+            self.assertTrue(input.strip().endswith("FROM live, regrouped;\nCOMMIT;"))
             self.assertNotIn("FOR UPDATE", input)
             self.assertNotIn("FOR SHARE", input)
             self.assertNotIn("LOCK TABLE", input)
             self.assertLess(input.index("BEGIN;"), input.index("INSERT INTO"))
             self.assertLess(input.index("INSERT INTO"), input.index("binding_ask("))
-            self.assertTrue(input.strip().endswith("COMMIT;"))
+            self.assertLess(input.index("INSERT INTO"), input.index("matter_regroup_ask("))
             key = NAME, stamp
             if key in marks:
                 return subprocess.CompletedProcess(list(argv), 0, "null\n", "")

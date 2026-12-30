@@ -9,19 +9,21 @@ from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from typing import Any, cast
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 from test_turn_generation import record_with_rows
 from test_turn_legs import LIMIT, MESSAGE, VECTOR, turn_fixture
 
 from gideon.api.settings import RecordCoordinates
+from gideon.parse import encoding, textwire
 from gideon.turn import matterlegs, matterquery
 from gideon.turn.embedder import EmbeddedQuery, EmbeddingSpace
 from gideon.turn.fusion import PoolEntry
 from gideon.turn.generation import MATTERS_COLLECTION, matters_generation_name
 from gideon.turn.matterquery import Tenants
 from gideon.turn.passagevalue import MatterPassage
+from gideon.turn.provenance import MatterCopies, RequestSpan
 from gideon.turn.states import CREDENTIAL_EMPTY, StageWord, State, TurnFailure
 from gideon.worker import pdflayout, sheets, upload
 
@@ -29,9 +31,11 @@ SPACE = EmbeddingSpace("fixture-embed", "fixture-repository", "fixture-space", l
 QUERY = EmbeddedQuery(SPACE.repository, (tuple(VECTOR), (0.7, 0.8)))
 INDEX = matters_generation_name(SPACE.space_id)
 A, B = "fixture-a", "fixture-b"
+CHAT = "session:fixture-chat"
 BOTH = Tenants.of((B, A))
 SINGLE = Tenants.of([A])
 USER = "fixture-reader"
+SCROLL = f"/collections/{INDEX}/points/scroll"
 
 
 def _entry(chunk_id: str, pool_rank: int) -> PoolEntry:
@@ -39,6 +43,25 @@ def _entry(chunk_id: str, pool_rank: int) -> PoolEntry:
 
 
 ENTRIES = (_entry("shared", 5), _entry("beta", 9))
+
+
+def singleton_reply(body: dict[str, Any]) -> dict[str, Any]:
+    """Serve one ungrouped fixture chunk per requested name for the ordering cases."""
+    buckets = []
+    for clause in body["query"]["bool"]["should"]:
+        tenant, groups = clause["bool"]["filter"]
+        kb = tenant["term"]["kb_id"]
+        clusters = []
+        for name in groups["terms"]["dupe_cluster"]:
+            chunk = "shared" if name == "invented-singleton" else name.removeprefix("hash-")
+            source = {"chunk_id": chunk, "doc_id": f"doc-{chunk}", "kb_id": kb, "dupe_cluster": name}
+            clusters.append({
+                "key": name, "doc_count": 1, "seats": {"buckets": [{"key": chunk, "doc_count": 1}]},
+                "members": {"hits": {"hits": [{"_source": source}]}},
+            })
+        buckets.append({"key": kb, "doc_count": len(clusters), "clusters": {"buckets": clusters}})
+    return {"timed_out": False, "_shards": {"failed": 0}, "hits": {"hits": []},
+            "aggregations": {"by_kb": {"buckets": buckets}}}
 
 
 class MatterLegs(unittest.IsolatedAsyncioTestCase):
@@ -52,6 +75,9 @@ class MatterLegs(unittest.IsolatedAsyncioTestCase):
         self.replies: dict[str, Any] = {
             "matter_dense": turn_fixture("matter-dense.json"),
             "matter_lexical": turn_fixture("matter-lexical.json"),
+            "scroll": {"status": "ok", "result": {"next_page_offset": None, "points": [
+                {"payload": {"kb_id": A, "chunk_id": "beta", "dupe_cluster": "hash-beta"}},
+            ]}},
             "passages": turn_fixture("matter-passages.json"),
         }
         self.failures: dict[str, httpx.Response | Exception] = {}
@@ -62,10 +88,14 @@ class MatterLegs(unittest.IsolatedAsyncioTestCase):
     async def respond(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
         body = json.loads(request.content)
-        if "query" in body and "filter" in body:
+        if request.url.path == SCROLL:
+            word = "scroll"
+        elif request.url.path == f"/collections/{INDEX}/points/query":
             word = "matter_dense"
         elif "collapse" in body:
             word = "passages"
+        elif "aggs" in body:
+            word = "matter_copies"
         else:
             word = "matter_lexical"
         failure = self.failures.get(word)
@@ -73,11 +103,18 @@ class MatterLegs(unittest.IsolatedAsyncioTestCase):
             raise failure
         if failure is not None:
             return failure
+        if word == "matter_copies":
+            reply = self.replies[word] if word in self.replies else singleton_reply(body)
+            return httpx.Response(200, json=reply)
         reply = self.replies[word]
-        if word != "passages":
+        if word not in ("passages", "scroll"):
             kb = (body["filter"]["must"][0]["match"]["any"] if word == "matter_dense"
                   else body["query"]["bool"]["filter"][0]["terms"]["kb_id"])
-            if kb == [B]:
+            if kb in ([B], [CHAT]):
+                if word == "matter_dense" and "second_dense" in self.replies:
+                    return httpx.Response(200, json=self.replies["second_dense"])
+                if word == "matter_lexical" and "second_lexical" in self.replies:
+                    return httpx.Response(200, json=self.replies["second_lexical"])
                 # A second binding of the shared chunk and another chunk with its content hash.
                 reply = json.loads(json.dumps(reply))
                 if word == "matter_dense":
@@ -85,11 +122,27 @@ class MatterLegs(unittest.IsolatedAsyncioTestCase):
                     points[:] = [points[1], points[0], points[2]]
                     for point, chunk in zip(points, ("shared", "copy", "delta"), strict=True):
                         point["payload"].update(kb_id=B, chunk_id=chunk, doc_id=f"doc-{chunk}")
-                    points[1]["payload"]["dupe_cluster"] = "hash-shared"
+                    points[0]["payload"]["dupe_cluster"] = points[1]["payload"]["dupe_cluster"] = "hash-shared"
                     points[2]["payload"]["dupe_cluster"] = "hash-delta"
                 else:
                     reply["hits"]["hits"] = []
         return httpx.Response(200, json=reply)
+
+    def rename_shared_in_a(self, name: str) -> None:
+        """Give the shared chunk one name in both of the first grant's stores."""
+        for row in (*self.replies["matter_dense"]["result"]["points"], *self.replies["matter_lexical"]["hits"]["hits"]):
+            source = row.get("payload", row.get("_source"))
+            if source["chunk_id"] == "shared":
+                source["dupe_cluster"] = name
+
+    async def test_a_chunk_the_two_stores_name_apart_refuses_before_the_copies_read(self) -> None:
+        self.replies["matter_lexical"]["hits"]["hits"][0]["_source"]["dupe_cluster"] = "invented-mid-write"
+        with self.assertRaises(TurnFailure) as raised:
+            await self.search(tenants=BOTH, collapse=True, reservation=1)
+        self.assertEqual((raised.exception.state, raised.exception.word), (State.STORE_REPLY_INVALID, "matter_copies"))
+        self.assertEqual(len(self.requests), 4)
+        self.requests.clear()
+        self.assertTrue((await self.search(tenants=BOTH, collapse=False, reservation=1)).seats)
 
     async def search(
         self, *, tenants: Tenants = SINGLE, collapse: bool = False, reservation: int = 9,
@@ -143,7 +196,11 @@ class MatterLegs(unittest.IsolatedAsyncioTestCase):
         ):
             for reservation in (0, 1, 3, 9):
                 with self.subTest(collapse=collapse, reservation=reservation):
+                    self.requests.clear()
                     result = await self.search(tenants=BOTH, collapse=collapse, reservation=reservation)
+                    scroll = collapse and "beta" in order[:reservation]
+                    self.assertEqual(len(self.requests), 4 + int(collapse and bool(result.seats)) + int(scroll))
+                    self.assertEqual(sum(request.url.path == SCROLL for request in self.requests), int(scroll))
                     self.assertEqual(result.counts, {A: {"dense": 3, "lexical": 2}, B: {"dense": 3, "lexical": 0}})
                     self.assertEqual([seat.chunk_id for seat in result.seats], order[:reservation])
                     self.assertEqual([seat.matter_rank for seat in result.seats], list(range(1, len(result.seats) + 1)))
@@ -155,6 +212,275 @@ class MatterLegs(unittest.IsolatedAsyncioTestCase):
                                          ("doc-shared", "heading", "hash-shared"))
                     for private in (MESSAGE, "heading", "hash-shared", self.secret.read_text()):
                         self.assertNotIn(private, repr(result))
+
+    async def test_lexical_only_seat_keeps_its_copies_when_the_dense_name_agrees(self) -> None:
+        # The shared chunk ranks in B's dense leg alone and A's lexical leg alone.
+        points = self.replies["matter_dense"]["result"]["points"]
+        shared = points[1]
+        points.clear()
+        shared["payload"]["kb_id"] = B
+        self.replies["second_dense"] = {"status": "ok", "result": {"points": [shared]}}
+        self.replies["matter_lexical"]["hits"]["hits"].pop()
+        self.rename_shared_in_a("invented-singleton")
+        self.replies["matter_copies"] = turn_fixture("matter-copies.json")
+        self.replies["scroll"]["result"]["points"] = [
+            {"payload": {"kb_id": A, "chunk_id": "shared", "dupe_cluster": "invented-singleton"}},
+        ]
+        result = await self.search(tenants=BOTH, collapse=True, reservation=1)
+        seat, = result.seats
+        self.assertEqual(seat.copies, {A: MatterCopies(0, ()), B: MatterCopies(1, (("copy", "doc-copy"),))})
+        self.assertEqual(len(self.requests), 6)
+        request = self.requests[-1]
+        self.assertEqual((request.method, request.url.path), ("POST", SCROLL))
+        self.assertEqual(request.headers["api-key"], self.secret.read_text())
+        self.assertEqual(json.loads(request.content), matterquery.seat_names_body({A: {"shared"}}, tenants=BOTH))
+        self.assertEqual(result.spans[-2:], (RequestSpan(8, 9), RequestSpan(10, 11)))
+
+    async def test_restricted_chat_checks_the_other_member_and_the_dense_seat_beside_a_whole_matter(self) -> None:
+        shared, copy, outside = "cafefeed" * 8, "feedface" * 8, "badc0ffe" * 8
+        tenants = Tenants.of((A, CHAT), restriction=(CHAT, (shared, copy)))
+        points = self.replies["matter_dense"]["result"]["points"]
+        points[:] = [points[1]]
+        self.replies["matter_lexical"]["hits"]["hits"].clear()
+        self.rename_shared_in_a("invented-singleton")
+        self.replies["second_dense"] = {"status": "ok", "result": {"points": []}}
+        lexical = turn_fixture("matter-lexical.json")
+        hits = lexical["hits"]["hits"]
+        hits.pop()
+        hits[0]["_source"].update(kb_id=CHAT, doc_id=shared)
+        self.replies["second_lexical"] = lexical
+        reply = turn_fixture("matter-copies.json")
+        self.replies["matter_copies"] = reply
+        chat, whole = reply["aggregations"]["by_kb"]["buckets"]
+        chat["key"] = CHAT
+        members = chat["clusters"]["buckets"][0]["members"]["hits"]["hits"]
+        members[0]["_source"].update(kb_id=CHAT, doc_id=copy)
+        members[1]["_source"].update(kb_id=CHAT, doc_id=shared)
+        whole["clusters"]["buckets"][0]["members"]["hits"]["hits"][0]["_source"]["doc_id"] = shared
+        points[0]["payload"]["doc_id"] = shared
+        payload = {"kb_id": CHAT, "chunk_id": "shared", "dupe_cluster": "hash-shared", "doc_id": shared}
+        self.replies["scroll"]["result"]["points"] = [{"payload": payload}]
+
+        seat, = (await self.search(tenants=tenants, collapse=True)).seats
+        self.assertEqual(seat.copies, {A: MatterCopies(0, ()), CHAT: MatterCopies(1, (("copy", copy),))})
+        for label, row, value in (
+            ("unconfirmed member", members[0]["_source"], outside),
+            ("unconfirmed dense name", payload, outside),
+            ("missing dense document", payload, None),
+        ):
+            with self.subTest(label=label), patch.dict(row, {"doc_id": value}):
+                with self.assertRaises(TurnFailure) as raised:
+                    await self.search(tenants=tenants, collapse=True)
+                self.assertEqual((raised.exception.state, raised.exception.word), (State.STORE_REPLY_INVALID, "matter_copies"))
+
+    async def test_one_scroll_checks_both_tenants_even_when_their_chunks_overlap(self) -> None:
+        self.replies["matter_dense"]["result"]["points"].clear()
+        self.replies["second_dense"] = {"status": "ok", "result": {"points": []}}
+        second = turn_fixture("matter-lexical.json")
+        second["hits"]["hits"].pop()
+        second["hits"]["hits"][0]["_source"]["kb_id"] = B
+        self.replies["second_lexical"] = second
+        rows = self.replies["scroll"]["result"]["points"]
+        for kb in BOTH.ids:
+            rows.append({"payload": {"kb_id": kb, "chunk_id": "shared", "dupe_cluster": "hash-shared"}})
+        result = await self.search(tenants=BOTH, collapse=True)
+        self.assertEqual([seat.chunk_id for seat in result.seats], ["shared", "beta"])
+        scroll, = [request for request in self.requests if request.url.path == SCROLL]
+        self.assertEqual(json.loads(scroll.content), matterquery.seat_names_body(
+            {A: {"shared", "beta"}, B: {"shared"}}, tenants=BOTH,
+        ))
+
+    async def test_either_invalid_copies_reply_cancels_the_other_read_before_returning(self) -> None:
+        for fail_scroll in (False, True):
+            with self.subTest(fail_scroll=fail_scroll):
+                await self.check_copy_cancellation(fail_scroll)
+
+    async def check_copy_cancellation(self, fail_scroll: bool) -> None:
+        waiting = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        async def overlap(request: httpx.Request) -> httpx.Response:
+            scroll = request.url.path == SCROLL
+            if not scroll and "aggs" not in json.loads(request.content):
+                return await self.respond(request)
+            if scroll == fail_scroll:
+                await waiting.wait()
+                return httpx.Response(200, json={})
+            waiting.set()
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+            raise AssertionError("The other store never answered.")
+
+        async with httpx.AsyncClient(base_url="https://store.example.invalid", transport=httpx.MockTransport(overlap)) as client:
+            self.client = client
+            with self.assertRaises(TurnFailure) as raised:
+                await self.search(collapse=True)
+            self.assertEqual((raised.exception.state, raised.exception.word), (State.STORE_REPLY_INVALID, "matter_copies"))
+            self.assertTrue(cancelled.is_set())
+
+    async def test_dense_seat_names_refuse_stale_missing_extra_duplicate_and_partial_rows(self) -> None:
+        reply = self.replies["scroll"]
+        result = reply["result"]
+        rows = result["points"]
+        source = rows[0]["payload"]
+        for label, target, key, bad in (
+            ("name differs", source, "dupe_cluster", "invented-mid-write"),
+            ("foreign tenant", source, "kb_id", "invented-foreign"),
+            ("wrong tenant", source, "kb_id", B),
+            ("missing", result, "points", []),
+            ("extra", result, "points", rows + [{"payload": {**source, "chunk_id": "alpha"}}]),
+            ("duplicate", result, "points", rows * 2),
+            ("no payload", result, "points", [{}]),
+            ("more pages", result, "next_page_offset", 0),
+            ("status", reply, "status", "error"),
+            ("no points", result, "points", {}),
+        ):
+            with self.subTest(label=label), patch.dict(target, {key: bad}):
+                self.requests.clear()
+                with self.assertRaises(TurnFailure) as raised:
+                    await self.search(tenants=BOTH, collapse=True)
+                self.assertEqual((raised.exception.state, raised.exception.word), (State.STORE_REPLY_INVALID, "matter_copies"))
+                self.assertEqual(len(self.requests), 6)
+
+    async def test_shared_seat_covers_the_second_tenants_group_before_its_first_pick(self) -> None:
+        # Only the second tenant groups the copy; the first names the shared chunk by its own text.
+        self.rename_shared_in_a("invented-singleton")
+        shared = self.replies["matter_lexical"]["hits"]["hits"][0]["_source"]
+        for collapse, second in ((True, "delta"), (False, "copy")):
+            with self.subTest(collapse=collapse):
+                result = await self.search(tenants=BOTH, collapse=collapse, reservation=2)
+                self.assertEqual([seat.chunk_id for seat in result.seats], ["shared", second])
+                first = result.seats[0]
+                self.assertEqual(first.dupe_cluster, shared["dupe_cluster"])
+                other_name = result.legs[B].dense[0].dupe_cluster
+                self.assertNotEqual(other_name, first.dupe_cluster)
+                self.assertEqual(first.clusters_by_kb, {A: shared["dupe_cluster"], B: other_name})
+                for name in first.clusters_by_kb.values():
+                    self.assertNotIn(name, repr(first))
+
+    async def test_copies_use_each_grants_name_for_one_shared_seat_and_add_one_span(self) -> None:
+        reply = turn_fixture("matter-copies.json")
+        self.replies["matter_copies"] = reply
+        self.rename_shared_in_a("invented-singleton")
+        result = await self.search(tenants=BOTH, collapse=True, reservation=1)
+        shared, = result.seats
+        self.assertEqual(shared.copies, {A: MatterCopies(0, ()), B: MatterCopies(1, (("copy", "doc-copy"),))})
+        self.assertEqual(result.provenance(1).copies, {shared.chunk_id: shared.copies})
+        self.assertEqual(len(self.requests), 5)
+        self.assertEqual(len(result.spans), len(self.requests))
+        self.assertEqual(result.spans[-1], RequestSpan(8, 9))
+        request = self.requests[-1]
+        self.assertEqual((request.method, request.url.path), ("POST", f"/{INDEX}/_search"))
+        self.assertTrue(request.headers["authorization"].startswith("Basic "))
+        self.assertEqual(json.loads(request.content), matterquery.copies_body({
+            A: {"invented-singleton": shared.chunk_id}, B: {"hash-shared": shared.chunk_id},
+        }, tenants=BOTH))
+        for secret in ("doc-copy", "invented-singleton", "hash-shared"):
+            self.assertNotIn(secret, repr(shared))
+        # A file seated through one grant may also be grouped under this seat's name in the other.
+        group = reply["aggregations"]["by_kb"]["buckets"][0]["clusters"]["buckets"][0]
+        group["seats"]["buckets"].append({"key": "invented-other-seat", "doc_count": 1})
+        again, = (await self.search(tenants=BOTH, collapse=True, reservation=1)).seats
+        self.assertEqual(again.copies, shared.copies)
+
+    async def test_one_group_takes_one_seat_and_collapse_off_skips_the_read(self) -> None:
+        points = self.replies["matter_dense"]["result"]["points"]
+        points[0]["payload"]["dupe_cluster"] = points[1]["payload"]["dupe_cluster"]
+        points.pop()
+        self.replies["matter_lexical"]["hits"]["hits"].pop()
+        grouped = turn_fixture("matter-copies.json")
+        buckets = grouped["aggregations"]["by_kb"]["buckets"]
+        buckets[:] = [buckets[0]]
+        buckets[0]["key"] = A
+        rows = buckets[0]["clusters"]["buckets"][0]["members"]["hits"]["hits"]
+        for row, point in zip(rows, points, strict=True):
+            row["_source"] = point["payload"]
+        self.replies["matter_copies"] = grouped
+        result = await self.search(collapse=True)
+        first, = result.seats
+        self.assertEqual(first.chunk_id, "shared")
+        self.assertEqual(first.copies, {A: MatterCopies(1, (("alpha", "doc-alpha"),))})
+        self.requests.clear()
+        ungrouped = await self.search(collapse=False)
+        self.assertEqual([seat.chunk_id for seat in ungrouped.seats], ["shared", "alpha"])
+        self.assertTrue(all(not seat.copies for seat in ungrouped.seats))
+        self.assertEqual(ungrouped.provenance(2).copies, {})
+        self.assertEqual(len(self.requests), 2)
+
+    async def test_different_chunks_under_separate_grants_have_no_copies(self) -> None:
+        # The two similar chunks now live in disjoint grants, each under its own name.
+        self.replies["matter_lexical"]["hits"]["hits"] = []
+        points = self.replies["matter_dense"]["result"]["points"]
+        first, second = points[:2]
+        second["payload"]["kb_id"] = B
+        points[:] = [first]
+        self.replies["second_dense"] = {"status": "ok", "result": {"points": [second]}}
+        result = await self.search(tenants=BOTH, collapse=True)
+        self.assertEqual([(seat.chunk_id, seat.kb_ids) for seat in result.seats], [("alpha", (A,)), ("shared", (B,))])
+        self.assertEqual([seat.copies for seat in result.seats], [{A: MatterCopies(0, ())}, {B: MatterCopies(0, ())}])
+
+    async def test_a_large_group_checks_the_seat_outside_the_bounded_member_list(self) -> None:
+        reply = turn_fixture("matter-copies.json")
+        self.replies["matter_copies"] = reply
+        self.rename_shared_in_a("invented-singleton")
+        tenant = reply["aggregations"]["by_kb"]["buckets"][0]
+        cluster = tenant["clusters"]["buckets"][0]
+        total = matterquery.COPY_LIMIT + 4
+        tenant["doc_count"] = cluster["doc_count"] = total
+        rows = cluster["members"]["hits"]["hits"]
+        source = rows[0]["_source"]
+        rows[:] = [{"_source": {**source, "chunk_id": f"invented-{i}", "doc_id": f"doc-{i}"}}
+                   for i in range(matterquery.COPY_LIMIT + 1)]
+        result = await self.search(tenants=BOTH, collapse=True, reservation=1)
+        copies = result.seats[0].copies[B]
+        self.assertEqual(copies.count, total - 1)
+        self.assertEqual(copies.members, tuple((f"invented-{i}", f"doc-{i}") for i in range(matterquery.COPY_LIMIT)))
+        cluster["seats"]["buckets"].clear()
+        await self.invalid_copies()
+
+    async def invalid_copies(self) -> None:
+        self.requests.clear()
+        with self.assertRaises(TurnFailure) as raised:
+            await self.search(tenants=BOTH, collapse=True, reservation=1)
+        self.assertEqual((raised.exception.state, raised.exception.word), (State.STORE_REPLY_INVALID, "matter_copies"))
+        self.assertEqual(len(self.requests), 5)
+
+    async def test_copies_refuse_partial_foreign_stale_and_malformed_groups(self) -> None:
+        self.rename_shared_in_a("invented-singleton")
+        reply = turn_fixture("matter-copies.json")
+        tenants = reply["aggregations"]["by_kb"]["buckets"]
+        tenant = tenants[0]
+        groups = tenant["clusters"]["buckets"]
+        group = groups[0]
+        seats = group["seats"]["buckets"]
+        members = group["members"]["hits"]["hits"]
+        source = members[0]["_source"]
+        self.replies["matter_copies"] = reply
+        for aggregation in (reply["aggregations"]["by_kb"], tenant["clusters"], group["seats"]):
+            for key in ("sum_other_doc_count", "doc_count_error_upper_bound"):
+                with self.subTest(partial=key), patch.dict(aggregation, {key: 1}):
+                    await self.invalid_copies()
+        for label, target, key, bad in (
+            ("timeout", reply, "timed_out", True), ("failed", reply["_shards"], "failed", 1),
+            ("absent aggregations", reply, "aggregations", None), ("missing tenant", reply["aggregations"]["by_kb"], "buckets", tenants[:1]),
+            ("foreign tenant", tenant, "key", "invented-foreign"), ("duplicate tenant", tenant, "key", A),
+            ("wrong name", group, "key", "invented-singleton"), ("missing group", tenant["clusters"], "buckets", []),
+            ("duplicate group", tenant["clusters"], "buckets", groups * 2), ("fraction", group, "doc_count", 1.5),
+            ("boolean", group, "doc_count", True), ("no members", group, "doc_count", 0),
+            ("wrong sum", tenant, "doc_count", tenant["doc_count"] + 1),
+            ("seat missing", group["seats"], "buckets", []), ("other seat", seats[0], "key", "copy"),
+            ("seat repeated", seats[0], "doc_count", 2), ("missing list", group, "members", {}),
+            ("short list", group["members"]["hits"], "hits", members[:1]),
+            ("duplicate hit", group["members"]["hits"], "hits", [members[0], members[0]]),
+            ("foreign member", source, "kb_id", "invented-foreign"), ("wrong grant", source, "kb_id", A),
+            ("wrong group", source, "dupe_cluster", "invented-singleton"), ("missing chunk", source, "chunk_id", ""),
+            ("missing document", source, "doc_id", None), ("wrong seat document", members[1]["_source"], "doc_id", "other"),
+            ("seat absent from complete list", members[1]["_source"], "chunk_id", "other"),
+        ):
+            with self.subTest(label=label), patch.dict(target, {key: bad}):
+                await self.invalid_copies()
 
     async def test_rrf_k_decides_when_two_lower_ranks_beat_a_first_place(self) -> None:
         hits = self.replies["matter_lexical"]["hits"]["hits"]
@@ -171,10 +497,12 @@ class MatterLegs(unittest.IsolatedAsyncioTestCase):
     async def test_empty_indexes_return_no_seats_and_start_no_other_read(self) -> None:
         self.replies["matter_dense"]["result"]["points"] = []
         self.replies["matter_lexical"]["hits"]["hits"] = []
-        result = await self.search()
-        self.assertEqual(result.seats, ())
-        self.assertEqual(result.counts, {A: {"dense": 0, "lexical": 0}})
-        self.assertEqual(len(self.requests), 2)
+        for collapse in (False, True):
+            self.requests.clear()
+            result = await self.search(collapse=collapse)
+            self.assertEqual(result.seats, ())
+            self.assertEqual(result.counts, {A: {"dense": 0, "lexical": 0}})
+            self.assertEqual(len(self.requests), 2)
 
     async def test_record_and_space_refusals_precede_every_store_request(self) -> None:
         self.cursor.fetchall.return_value = []
@@ -258,7 +586,7 @@ class MatterLegs(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((raised.exception.state, raised.exception.word), ("store_reply_invalid", leg))
 
     async def test_each_store_failure_aborts_without_retry_and_keeps_only_the_cause(self) -> None:
-        for word in ("matter_dense", "matter_lexical", "passages"):
+        for word in ("matter_dense", "matter_lexical", "passages", "matter_copies", "scroll"):
             for failure, state, cause in (
                 (httpx.Response(404), State.NO_LIVE_GENERATION, None),
                 (httpx.Response(503, text=MESSAGE), State.STORE_UNAVAILABLE, "503"),
@@ -273,11 +601,12 @@ class MatterLegs(unittest.IsolatedAsyncioTestCase):
                         if word == "passages":
                             await self.fetch()
                         else:
-                            await self.search()
+                            await self.search(collapse=word in ("matter_copies", "scroll"))
                     error = raised.exception
-                    self.assertEqual((error.state, error.word, error.cause), (state, word, cause))
+                    expected = "matter_copies" if word == "scroll" else word
+                    self.assertEqual((error.state, error.word, error.cause), (state, expected, cause))
                     self.assertNotIn(MESSAGE, repr(error))
-                    self.assertEqual(len(self.requests), 1 if word == "passages" else 2)
+                    self.assertEqual(len(self.requests), {"passages": 1, "matter_copies": 4, "scroll": 4}.get(word, 2))
 
     async def test_deadline_cancels_outstanding_requests_before_returning(self) -> None:
         completed: list[str] = []
@@ -397,7 +726,9 @@ class MatterLegs(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((caught.exception.state, caught.exception.word), (State.STORE_REPLY_INVALID, "carry"))
 
     def test_section_vocabulary_matches_both_upload_builders(self) -> None:
-        _, sections, _, _, _ = upload._text_output(self.secret, None, Mock(), Mock())
+        note = self.secret.with_name("note")
+        note.write_bytes(textwire.write_text(encoding.settle(b"Invented note.")))
+        sections = upload._text_output(note, None, Mock(), Mock())[1]
         self.assertEqual(matterlegs.UPLOAD_SECTION_TYPES, {
             *sheets.UPLOAD_SECTION_TYPES, *(s.section_type for s in sections), *pdflayout.PDF_SECTION_TYPES,
         })

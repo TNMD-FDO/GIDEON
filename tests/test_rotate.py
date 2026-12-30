@@ -1774,6 +1774,9 @@ class RefusalClasses(RealStack):
             ("postgres_gideon_ro_sibling_password", (
                 "Postgres role gideon_ro_sibling", "ALTER ROLE gideon_ro_sibling PASSWORD",
             )),
+            ("postgres_gideon_ro_grafana_password", (
+                "Postgres role gideon_ro_grafana", "ALTER ROLE gideon_ro_grafana PASSWORD",
+            )),
             ("postgres_gideon_ro_owui_password", (
                 "Postgres role gideon_ro_owui", "ALTER ROLE gideon_ro_owui PASSWORD",
             )),

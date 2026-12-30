@@ -2,7 +2,7 @@
 
 The service composes this product text from fixed sentences, the search word
 bound, the pinned generation's lockfile labels, the court file's names, the
-gate's removal reasons and counts, the statute sections read from the turn, and their
+gate's removal reasons and counts, validated references, the statute sections and their
 cited opinions' year. No other word comes from the message or a model's output.
 The closing paragraphs are labelled parts, so a reader can show each apart from the answer.
 The corpus notes close a checked answer that shows an authority or has a closing sentence.
@@ -43,6 +43,37 @@ _STATUTES_CHECK_ONE: Final = "Check the statute's text before you rely on this a
 _STATUTES_CHECK_MANY: Final = "Check each statute's text before you rely on this answer."
 # exempt: display bound for the statute notice.
 STATUTE_SECTION_CAP: Final = 3
+# exempt: display bound for the looked-for paragraph.
+LOOKED_FOR_CAP: Final = 5
+_LOOKED_FOR: Final = "Looked for: {items}."
+_NOT_FOUND: Final = "Not found in GIDEON's corpus: {items}."
+_NOT_FOUND_SCOPED: Final = "Not found in the courts searched: {items}."
+_NOT_SEARCHED: Final = "Recognized and not searched by name: {items}."
+_NONE_RECOGNIZED: Final = (
+    "Legal recognized no case citation, statute, rule, or docket number in your question and searched by its words."
+)
+# Keyed by object type, or by rule set where one type has several forms.
+REFERENCE_FORMS: Final[dict[str, str]] = {
+    "statute": _STATUTE_SECTION,
+    "guideline": "U.S.S.G. § {id}",
+    "Crim": "Fed. R. Crim. P. {number}",
+    "Civil": "Fed. R. Civ. P. {number}",
+    "App": "Fed. R. App. P. {number}",
+    "Evid": "Fed. R. Evid. {number}",
+    "regulation": "{title} C.F.R. § {regulation}",
+    "2254": "Rule {number} of the Rules Governing Section 2254 Cases",
+    "2255": "Rule {number} of the Rules Governing Section 2255 Proceedings",
+    "scotus_rule": "Sup. Ct. R. {integer}",
+    "case_cite": "{cite}",
+}
+_KIND_PHRASES: Final = {
+    "case_cite": ("a case citation", "{count} case citations"),
+    "docket": ("a docket number", "{count} docket numbers"),
+    "bare_section": ("a section number with no title", "{count} section numbers with no title"),
+    "bare_rule": ("a rule number with no rule set", "{count} rule numbers with no rule set"),
+    "state_code": ("a state code section", "{count} state code sections"),
+    "appendix_statute": ("a statute in a title's appendix", "{count} statutes in a title's appendix"),
+}
 _FOOTER: Final = (
     "Quotes and pincites verified against GIDEON's corpus text ({labels}). "
     "GIDEON does not check whether a source supports the proposition it is cited for, "
@@ -64,7 +95,23 @@ _SCOPE_REASON_ONE: Final = "Legal does not answer a question about that court fr
 _SCOPE_REASON_MANY: Final = "Legal does not answer a question about those courts from other courts' case law."
 _SCOPE_HOLDINGS: Final = "GIDEON holds: {courts}, case law as of {case_law_date}."
 _SCOPE_CLOSING: Final = "To search what GIDEON holds, ask the question again without naming a court."
-_CLOSING: Final = "Rephrasing may help. A question about a source GIDEON does not hold cannot be answered here."
+_SUGGEST_NOT_FOUND: Final = (
+    "Legal found no match for a reference in your question. "
+    "Check how it is typed, or ask about the point of law without it."
+)
+_SUGGEST_NAMED_COURT: Final = (
+    "Your question named a court, so Legal searched only the courts listed above. "
+    "To search every court GIDEON holds, ask again without naming a court."
+)
+_SUGGEST_PAST_CAP: Final = (
+    "To have Legal search for the references beyond its search limit, ask about them in a separate question."
+)
+_SUGGEST_PLAIN: Final = "Asking the question in different words may find passages."
+_SUGGEST_NONE_RECOGNIZED: Final = (
+    f"{_SUGGEST_PLAIN} To have Legal search for a case, statute, or rule by name, "
+    "give its citation or its section or rule number."
+)
+_KEPT_SENTENCE: Final = "A question about a source GIDEON does not hold cannot be answered here."
 _EMPTY_RESULT_OPENING: Final = "Legal found no holding on this in GIDEON's corpus."
 SEARCH_UNAVAILABLE: Final = "Legal's search is unavailable right now. Try again later."
 # exempt: a starting bound, the developer's ruling of 2026-12-27; the pinned frontend's longest label is 24 characters.
@@ -191,6 +238,59 @@ STATUTES_PATTERN: Final = "(?:" + "|".join(
         (_STATUTES_MANY_PATTERN, _STATUTES_YEAR_MANY, _STATUTES_CHECK_MANY),
     )
 ) + ")"
+_FORM_FIELDS = {
+    "title": _STATUTE_TITLE_PATTERN,
+    "section": _STATUTE_NUMBER_PATTERN,
+    "id": r"[0-9][A-Z][0-9]{1,3}\.[0-9]{1,3}",
+    "number": r"[0-9]{1,4}(?:\.[0-9]{1,2})?",
+    "integer": r"[0-9]{1,4}",
+    "regulation": r"[0-9]{1,6}\.[0-9]{1,6}(?:(?i:[a-z]{1,2})(?:[-–][0-9]{1,6})?)?",
+    # Bound the reporter and admit only single spaces between its words.
+    "cite": r"[0-9]+ [A-Za-z0-9.'](?: ?[A-Za-z0-9.']){0,39} [0-9]+",
+}
+
+
+def _form_pattern(template: str) -> str:
+    pattern = re.escape(template)
+    for name, value in _FORM_FIELDS.items():
+        pattern = pattern.replace(re.escape("{" + name + "}"), value)
+    return pattern
+
+
+_FORM_PATTERNS = {name: _form_pattern(template) for name, template in REFERENCE_FORMS.items()}
+_KIND_PATTERNS = {
+    kind: rf"(?:{re.escape(one)}|{re.escape(many).replace(re.escape('{count}'), _PLURAL_COUNT_PATTERN)})"
+    for kind, (one, many) in _KIND_PHRASES.items()
+}
+_ITEM_PATTERN = "(?:" + "|".join((
+    *_FORM_PATTERNS.values(), *(pattern for kind, pattern in _KIND_PATTERNS.items() if kind != "state_code"),
+)) + ")"
+_ITEMS_PATTERN = "(?:" + "|".join((
+    *(_join_names((_ITEM_PATTERN,) * count) for count in range(1, LOOKED_FOR_CAP + 1)),
+    _join_names((*(_ITEM_PATTERN,) * LOOKED_FOR_CAP, re.escape(_STATUTES_OTHERS))),
+)) + ")"
+_LOOKED_FOR_SENTENCE = re.escape(_LOOKED_FOR).replace(re.escape("{items}"), _ITEMS_PATTERN)
+_NOT_FOUND_SENTENCE = "(?:" + "|".join(
+    re.escape(template).replace(re.escape("{items}"), _ITEMS_PATTERN)
+    for template in (_NOT_FOUND, _NOT_FOUND_SCOPED)
+) + ")"
+_NOT_SEARCHED_SENTENCE = re.escape(_NOT_SEARCHED).replace(re.escape("{items}"), _KIND_PATTERNS["state_code"])
+LOOKED_FOR_PATTERN: Final = (
+    rf"(?:{_LOOKED_FOR_SENTENCE}(?: {_NOT_FOUND_SENTENCE})?(?: {_NOT_SEARCHED_SENTENCE})?"
+    rf"|{_NOT_SEARCHED_SENTENCE}|{re.escape(_NONE_RECOGNIZED)})"
+)
+# A miss needs a recognized reference. The plain suggestion stands alone.
+_SUGGESTION_PATTERN = "(?:" + "|".join(
+    re.escape(first) + "".join(rf"(?: {re.escape(later)})?" for later in following)
+    for first, following in (
+        (_SUGGEST_NOT_FOUND, (_SUGGEST_NAMED_COURT, _SUGGEST_PAST_CAP)),
+        (_SUGGEST_NAMED_COURT, (_SUGGEST_PAST_CAP, _SUGGEST_NONE_RECOGNIZED)),
+        (_SUGGEST_PAST_CAP, (_SUGGEST_NONE_RECOGNIZED,)),
+        (_SUGGEST_NONE_RECOGNIZED, ()),
+        (_SUGGEST_PLAIN, ()),
+    )
+) + ")"
+_ABSTENTION_CLOSE_PATTERN = rf"{_SUGGESTION_PATTERN} {re.escape(_KEPT_SENTENCE)}"
 FOOTER_PATTERN: Final = re.escape(_FOOTER).replace(re.escape("{labels}"), LOCKFILE_LABELS_PATTERN)
 RETIRED_FOOTER_PATTERN: Final = re.escape(_RETIRED_FOOTER).replace(re.escape("{labels}"), LOCKFILE_LABELS_PATTERN)
 _OUT_OF_CORPUS_COURT_PATTERN = re.escape(_OUT_OF_CORPUS_COURT).replace(re.escape("{court}"), r"[^\r\n]+")
@@ -198,6 +298,7 @@ FIXED_PARAGRAPH_PATTERN: Final = "|".join((
     THIN_SUPPORT_PATTERN,
     REACH_PATTERN,
     STATUTES_PATTERN,
+    LOOKED_FOR_PATTERN,
     FOOTER_PATTERN,
     _OUT_OF_CORPUS_COURT_PATTERN,
     _OUT_OF_CORPUS_COURT_PATTERN + re.escape(f" {_SCOPE_REASON_ONE}"),
@@ -206,7 +307,8 @@ FIXED_PARAGRAPH_PATTERN: Final = "|".join((
     .replace(re.escape("{courts}"), _COURT_NAMES_PATTERN)
     .replace(re.escape("{case_law_date}"), _DATE_PATTERN),
     re.escape(_SCOPE_CLOSING),
-    *(re.escape(text) for text in (_OPENING, _CLOSING, _EMPTY_RESULT_OPENING, EXISTENCE_SCOPE, NOTHING_SURVIVES_NOTICE)),
+    _ABSTENTION_CLOSE_PATTERN,
+    *(re.escape(text) for text in (_OPENING, _EMPTY_RESULT_OPENING, EXISTENCE_SCOPE, NOTHING_SURVIVES_NOTICE)),
 ))
 
 
@@ -228,6 +330,63 @@ class OverflowCounts:
 
 
 _NO_OVERFLOW: Final = OverflowCounts()
+
+
+@dataclass(frozen=True, slots=True)
+class LookedForItem:
+    """A validated reference form or a counted kind of reference."""
+
+    form: str
+    text: str | None = field(default=None, repr=False)
+    count: int = 1
+
+    def __post_init__(self) -> None:
+        if type(self.count) is not int or self.count < 1:
+            raise ValueError("invalid reference count")
+        if self.text is None:
+            if self.form not in _KIND_PHRASES:
+                raise ValueError("invalid reference kind")
+        elif (
+            self.count != 1 or self.form not in _FORM_PATTERNS
+            or not isinstance(self.text, str) or not re.fullmatch(_FORM_PATTERNS[self.form], self.text)
+        ):
+            raise ValueError("invalid reference form")
+
+    def render(self) -> str:
+        """Display a validated form or the kind in its singular or plural phrase."""
+
+        if self.text is not None:
+            return self.text
+        one, many = _KIND_PHRASES[self.form]
+        return one if self.count == 1 else many.format(count=self.count)
+
+
+@dataclass(frozen=True, slots=True)
+class LookedForFacts:
+    """The question's own references, with each list in message order."""
+
+    recognized: bool
+    items: tuple[LookedForItem, ...] = ()
+    others: bool = False
+    not_found: tuple[LookedForItem, ...] = ()
+    not_found_others: bool = False
+    not_searched: tuple[LookedForItem, ...] = ()
+    scoped: bool = False
+
+    def __post_init__(self) -> None:
+        for items, others in ((self.items, self.others), (self.not_found, self.not_found_others)):
+            if len(items) > LOOKED_FOR_CAP or (others and len(items) != LOOKED_FOR_CAP):
+                raise ValueError("invalid reference list length")
+            if any(item.form == "state_code" for item in items):
+                raise ValueError("state code sections have no search")
+        if self.not_found and not self.items:
+            raise ValueError("a missing reference requires a search")
+        if any(item.text is not None or item.form != "state_code" for item in self.not_searched):
+            raise ValueError("invalid unsearched kind")
+        if len(self.not_searched) > 1:
+            raise ValueError("unsearched kinds must be counted together")
+        if not self.recognized and (self.items or self.not_searched):
+            raise ValueError("items require a recognized reference")
 
 
 @dataclass(frozen=True, slots=True)
@@ -466,12 +625,69 @@ def message_too_long(bound_words: int) -> str:
     return _MESSAGE_TOO_LONG.format(words=bound_words)
 
 
+def _reference_list(items: Sequence[LookedForItem], others: bool = False) -> str:
+    names = [item.render() for item in items]
+    if others:
+        names.append(_STATUTES_OTHERS)
+    return _join_names(names)
+
+
+def looked_for_paragraph(facts: LookedForFacts) -> str:
+    """Describe the searches and misses, leaving past-cap references to the overflow sentence."""
+
+    if not facts.recognized:
+        return _NONE_RECOGNIZED
+    sentences = []
+    if facts.items:
+        sentences.append(_LOOKED_FOR.format(items=_reference_list(facts.items, facts.others)))
+    if facts.not_found:
+        template = _NOT_FOUND_SCOPED if facts.scoped else _NOT_FOUND
+        sentences.append(template.format(items=_reference_list(facts.not_found, facts.not_found_others)))
+    if facts.not_searched:
+        sentences.append(_NOT_SEARCHED.format(items=_reference_list(facts.not_searched)))
+    return " ".join(sentences)
+
+
+def _abstention_close(facts: LookedForFacts | None, past_cap: int) -> str:
+    """Give each applicable suggestion in order and keep the corpus limit last."""
+
+    suggestions = []
+    if facts is not None:
+        if facts.not_found:
+            suggestions.append(_SUGGEST_NOT_FOUND)
+        if facts.scoped:
+            suggestions.append(_SUGGEST_NAMED_COURT)
+        if past_cap > 0:
+            suggestions.append(_SUGGEST_PAST_CAP)
+        if not facts.recognized:
+            suggestions.append(_SUGGEST_NONE_RECOGNIZED)
+    if not suggestions:
+        suggestions.append(_SUGGEST_PLAIN)
+    return " ".join((*suggestions, _KEPT_SENTENCE))
+
+
+def _search_notice(
+    corpus: _SearchedCorpus, out_of_corpus_courts: Sequence[str], *, opening: str, close: str,
+    overflow: OverflowCounts, facts: LookedForFacts | None,
+) -> str:
+    paragraphs = [opening]
+    if facts is not None and (paragraph := looked_for_paragraph(facts)):
+        paragraphs.append(paragraph)
+    paragraphs.extend(_search_paragraphs(corpus, out_of_corpus_courts, overflow))
+    paragraphs.append(close)
+    return "\n\n".join(paragraphs)
+
+
 def abstention_notice(
     corpus: _SearchedCorpus, out_of_corpus_courts: Sequence[str], *, overflow: OverflowCounts = _NO_OVERFLOW,
+    facts: LookedForFacts | None = None,
 ) -> str:
-    """Render the abstention with the courts and any references skipped at the cap."""
+    """Render the abstention with the supplied references and search details."""
 
-    return "\n\n".join((_OPENING, *_search_paragraphs(corpus, out_of_corpus_courts, overflow), _CLOSING))
+    return _search_notice(
+        corpus, out_of_corpus_courts, opening=_OPENING, close=_abstention_close(facts, overflow.past_cap),
+        overflow=overflow, facts=facts,
+    )
 
 
 def scope_notice(corpus: _SearchedCorpus, out_of_corpus_courts: Sequence[str]) -> str:
@@ -495,7 +711,11 @@ def scope_notice(corpus: _SearchedCorpus, out_of_corpus_courts: Sequence[str]) -
 
 def empty_result(
     corpus: _SearchedCorpus, out_of_corpus_courts: Sequence[str], *, overflow: OverflowCounts = _NO_OVERFLOW,
+    facts: LookedForFacts | None = None,
 ) -> str:
-    """Render an empty existence result with the courts and references skipped at the cap."""
+    """Render an empty existence result with the supplied references and search details."""
 
-    return "\n\n".join((_EMPTY_RESULT_OPENING, *_search_paragraphs(corpus, out_of_corpus_courts, overflow), EXISTENCE_SCOPE))
+    return _search_notice(
+        corpus, out_of_corpus_courts, opening=_EMPTY_RESULT_OPENING, close=EXISTENCE_SCOPE,
+        overflow=overflow, facts=facts,
+    )

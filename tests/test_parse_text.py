@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from gideon.parse import text
+from gideon.parse import encoding, text, textwire
 from gideon.parse.limits import Limits, ReaderRefusal
 from gideon.parse.readers import READERS, Reader, load_reader
 
@@ -14,9 +14,15 @@ READABLE = (
     (codecs.BOM_UTF8 + b"An invented note.", "An invented note."),
     (b"  A\r\nB\rC\fD\n  ", "  A\nB\nC\nD\n  "),
     ("Cafe\u0301".encode(), "Caf\u00e9"),
+    ("Café — €".encode("windows-1252"), "Café — €"),
+    (codecs.BOM_UTF16_LE + "Cafe\u0301\r\n".encode("utf-16-le"), "Café\n"),
+    (codecs.BOM_UTF16_BE + "Café\f".encode("utf-16-be"), "Café\n"),
+    (b"fiction\xff", "fictionÿ"),
+    (b"fiction\x81\r\n", "fiction\ufffd\n"),
 )
 REFUSED = (
-    (b"fiction\xff", "undecodable"),
+    (codecs.BOM_UTF8 + b"fiction\xff", "undecodable"),
+    (codecs.BOM_UTF16_LE + b"fiction", "undecodable"),
     (b"fiction\x00", "undecodable"),
     (b"", "empty"),
     (codecs.BOM_UTF8, "empty"),
@@ -28,7 +34,16 @@ class ParseText(unittest.TestCase):
     def test_reader_normalizes_and_preserves_text(self) -> None:
         for data, expected in READABLE:
             with self.subTest(data=data):
-                self.assertEqual(text.read_text(data), expected)
+                reading = text.read_text(data)
+                self.assertEqual(reading.text, expected)
+                self.assertEqual(reading.facts, encoding.settle(data).facts)
+
+    def test_assumed_encoding_counts_replacements_before_normalization(self) -> None:
+        self.assertEqual(encoding.settle(b"fiction\x81\r\n").text, "fiction\ufffd\r\n")
+        self.assertEqual(text.read_text(b"fiction\xff").facts,
+                         textwire.EncodingFacts("windows-1252", True, 0))
+        self.assertEqual(text.read_text(b"fiction\x81\r\n").facts,
+                         textwire.EncodingFacts("windows-1252", True, 1))
 
     def test_reader_refuses_invalid_and_empty_text(self) -> None:
         for data, reason in REFUSED:
@@ -48,7 +63,9 @@ class ParseText(unittest.TestCase):
                 with self.subTest(data=data):
                     source.write_bytes(data)
                     reader(source, output, Limits())
-                    self.assertEqual(output.read_bytes(), expected.encode("utf-8"))
+                    reading = textwire.read_text(output.read_bytes())
+                    self.assertEqual(reading.text, expected)
+                    self.assertEqual(reading.facts, text.read_text(data).facts)
                     output.unlink()
             for data, reason in REFUSED:
                 with self.subTest(data=data):

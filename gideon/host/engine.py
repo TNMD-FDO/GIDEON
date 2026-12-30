@@ -455,6 +455,19 @@ def _last_flag_value(argv: list[str], flag: str) -> tuple[bool, str | None]:
     return False, None
 
 
+def running_window(io: Host, rendered_dir: PathLike) -> int | Problem:
+    """Read the running generator's effective context window from its last flag."""
+
+    cmdline = _read_model_argv(io, rendered_dir, GENERATOR)
+    if isinstance(cmdline, Problem):
+        return cmdline
+    _, value = _last_flag_value(cmdline.split("\0"), "--max-model-len")
+    invalid = Problem("running generator has no usable max-model-len flag", _apply_fix())
+    if not value or not value.isascii() or not value.isdecimal() or int(value) <= 0:
+        return invalid
+    return int(value)
+
+
 def _max_num_seqs_from_cmdline(cmdline: str) -> int | None:
     """Read the last sequence-cap flag from a NUL-separated process argv."""
 
@@ -567,13 +580,14 @@ def _status_only_request_problem(
     return reply.problem
 
 
-def _tokenize(
+def tokenize(
     io: Host,
     rendered_dir: PathLike,
     *,
     served_name: str,
     messages: list[dict[str, str]],
     engine_fix: str,
+    max_time: int = TOKENIZE_TIMEOUT_SECONDS,
 ) -> tuple[int | None, Problem | None]:
     """Return the engine's exact chat-template token count for *messages*."""
 
@@ -589,7 +603,7 @@ def _tokenize(
         GENERATOR,
         path="/tokenize",
         body=body,
-        max_time=TOKENIZE_TIMEOUT_SECONDS,
+        max_time=max_time,
     )
     if reply.problem is not None:
         return None, reply.problem
@@ -678,7 +692,7 @@ def _size_needle(
     for rounds in range(1, NEEDLE_SIZING_ROUNDS + 1):
         candidate_blocks = blocks
         messages = enginesample.build_needle_prompt(case, blocks)
-        count, problem = _tokenize(
+        count, problem = tokenize(
             io, rendered_dir, served_name=served_name, messages=messages, engine_fix=engine_fix
         )
         if problem is not None:
@@ -824,7 +838,7 @@ def _needle_estimates(
     counts: list[int] = []
     for blocks in (1, 2):
         messages = enginesample.build_needle_prompt(sample.needle, blocks)
-        count, problem = _tokenize(
+        count, problem = tokenize(
             io,
             rendered_dir,
             served_name=served_name,

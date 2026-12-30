@@ -13,6 +13,7 @@ from procrastinate.exceptions import UniqueViolation
 import gideon.host.cas
 import gideon.worker.dense
 import gideon.worker.dupes
+import gideon.worker.regroup
 import gideon.worker.upload
 
 from . import agreement as citation_agreement
@@ -231,6 +232,31 @@ def unbind(context: procrastinate.JobContext, kb_id: str, doc_id: str) -> None:
 
     if _binding_task(context, kb_id, doc_id, "unbind") is True:
         reconcile.report_removal(kb_id, doc_id)
+
+
+def regroup(context: procrastinate.JobContext, kb_id: str) -> None:
+    """Recompute one tenant's groups outside the worker's event loop."""
+
+    job_id = context.job.id
+    clients: list[gideon.worker.regroup.RegroupRecord | gideon.worker.regroup.MatterStore] = []
+    try:
+        try:
+            configuration = settings.load_settings()
+            record = gideon.worker.regroup.PsycopgRegroupRecord(worker_settings=configuration)
+            clients.append(record)
+            vector_store = gideon.worker.dense.HttpxVectorStore(configuration)
+            clients.append(vector_store)
+            lexical_store = lexical_build.HttpxStore(configuration)
+            clients.append(lexical_store)
+        except (settings.WorkerSettingsError, gideon.worker.dense.DenseFailure, lexical_build.LexicalFailure) as exc:
+            failure = gideon.worker.regroup.failure_of(exc)
+            _LOGGER.info("regroup job_id=%s reason=%s", job_id if type(job_id) is int else "-", failure.reason)
+            raise failure from None
+        gideon.worker.regroup.regroup(configuration, kb_id, job_id, record, vector_store, lexical_store)
+    finally:
+        for client in reversed(clients):
+            with suppress(Exception):
+                client.close()
 
 
 def _binding_task(
@@ -495,3 +521,14 @@ def register_tasks(app: procrastinate.App, *, reader_configured: bool = False) -
         pass_context=True,
         retry=False,
     )(unbind)
+    # The defer supplies the execution lock for this tenant.
+    app.task(
+        name=gideon.worker.regroup.REGROUP_TASK,
+        queue=gideon.worker.regroup.REGROUP_QUEUE,
+        priority=gideon.worker.regroup.REGROUP_PRIORITY,
+        pass_context=True,
+        retry=procrastinate.RetryStrategy(
+            wait=gideon.worker.regroup.RETRY_WAIT,
+            retry_exceptions={gideon.worker.regroup.TransientRegroupFailure},
+        ),
+    )(regroup)

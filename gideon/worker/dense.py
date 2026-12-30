@@ -14,7 +14,7 @@ from contextlib import suppress
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, date, datetime
 from pathlib import Path
-from typing import Any, Final, Protocol, cast
+from typing import Any, Final, Literal, Protocol, cast
 
 import httpx
 import psycopg
@@ -98,10 +98,13 @@ logger = logging.getLogger(__name__)
 class DenseFailure(Exception):
     """A content-free refusal from the closed dense failure vocabulary."""
 
-    def __init__(self, reason: str, *, error: str | None = None) -> None:
+    def __init__(
+        self, reason: str, *, error: str | None = None,
+        kind: Literal["transport", "timeout", "busy", "rejected"] = "rejected",
+    ) -> None:
         if reason not in DENSE_FAILURE_REASONS:
             raise ValueError("unknown dense failure reason")
-        self.reason, self.error = reason, error
+        self.reason, self.error, self.kind = reason, error, kind
         super().__init__(reason)
 
 
@@ -449,13 +452,30 @@ def _vector(value: object, reason: str, *, dimensions: int | None = None) -> tup
         raise DenseFailure(reason, error="InvalidVector") from exc
 
 
+def _remaining(cutoff: float, monotonic: Callable[[], float], reason: str, wait: float = 0.0) -> float:
+    left = cutoff - monotonic()
+    if left <= wait:
+        raise DenseFailure(reason, error="Deadline")
+    return left
+
+
+def _timeout(bounds: httpx.Timeout, left: float) -> httpx.Timeout:
+    def cap(seconds: float | None) -> float:
+        return left if seconds is None else min(left, seconds)
+
+    return httpx.Timeout(
+        connect=cap(bounds.connect), read=cap(bounds.read),
+        write=cap(bounds.write), pool=cap(bounds.pool),
+    )
+
+
 class HttpxVectorStore:
     """Bounded Qdrant requests with endpoint-specific completion checks."""
 
     def __init__(
         self, worker_settings: settings.Settings | None = None, *,
         transport: httpx.BaseTransport | None = None, sleep: Callable[[float], None] = time.sleep,
-        monotonic: Callable[[], float] = time.monotonic,
+        monotonic: Callable[[], float] = time.monotonic, cutoff: float | None = None,
     ) -> None:
         try:
             configuration = worker_settings or settings.load_settings()
@@ -465,20 +485,27 @@ class HttpxVectorStore:
             )
         except settings.WorkerSettingsError as exc:
             raise DenseFailure("local", error=type(exc).__name__) from exc
-        self._sleep, self._monotonic = sleep, monotonic
+        self._sleep, self._monotonic, self._cutoff = sleep, monotonic, cutoff
 
     def _request(self, method: str, path: str, *, absent: bool = False, **kwargs: Any) -> httpx.Response:
         for attempt in range(len(RETRY_WAITS) + 1):
+            if self._cutoff is not None:
+                kwargs["timeout"] = _timeout(HTTP_TIMEOUT, _remaining(self._cutoff, self._monotonic, "store"))
             try:
                 response = self._client.request(method, path, **kwargs)
             except httpx.HTTPError as exc:
-                raise DenseFailure("store", error=type(exc).__name__) from exc
-            if response.status_code in {429, 503} and attempt < len(RETRY_WAITS):
+                raise DenseFailure("store", error=type(exc).__name__, kind=lexical.transport_kind(exc)) from exc
+            busy = response.status_code in {429, 503}
+            if busy and attempt < len(RETRY_WAITS):
                 response.close()
+                if self._cutoff is not None:
+                    _remaining(self._cutoff, self._monotonic, "store", RETRY_WAITS[attempt])
                 self._sleep(RETRY_WAITS[attempt])
                 continue
             if not (200 <= response.status_code < 300 or absent and response.status_code == 404):
-                raise DenseFailure("store", error=f"HttpStatus{response.status_code // 100}xx")
+                raise DenseFailure(
+                    "store", error=f"HttpStatus{response.status_code // 100}xx", kind="busy" if busy else "rejected",
+                )
             return response
         raise AssertionError("bounded request loop ended without a response")
 
@@ -656,12 +683,88 @@ class HttpxVectorStore:
             raise DenseFailure("store", error="InvalidCount")
         return count
 
+    def matter_points(self, name: str, kb_id: str, size: int) -> Iterator[lexical.MatterPoint]:
+        """Scroll one tenant by point id with only its grouping fields."""
+
+        if size <= 0:
+            raise ValueError("page size must be positive")
+        body: dict[str, Any] = {
+            "filter": self._filter({"kb_id": kb_id}), "limit": size,
+            "with_payload": lexical.MATTER_FIELDS, "with_vector": False,
+        }
+        previous = ""
+        while True:
+            result = self._result(self._request("POST", f"/collections/{name}/points/scroll", json=body))
+            if (not isinstance(result, dict) or "next_page_offset" not in result
+                    or not isinstance(result.get("points"), list) or len(result["points"]) > size):
+                raise DenseFailure("store", error="InvalidScrollReply")
+            for row in result["points"]:
+                if not isinstance(row, dict):
+                    raise DenseFailure("store", error="InvalidScrollReply")
+                try:
+                    point = lexical.MatterPoint.parse(_canonical_id(row.get("id")), row.get("payload"), kb_id)
+                except ValueError as exc:
+                    raise DenseFailure("store", error="InvalidScrollReply") from exc
+                if point.point_id <= previous:
+                    raise DenseFailure("store", error="InvalidScrollReply")
+                previous = point.point_id
+                yield point
+            offset = result["next_page_offset"]
+            if offset is None:
+                return
+            cursor = _canonical_id(offset)
+            if not result["points"] or cursor <= previous:
+                raise DenseFailure("store", error="InvalidScrollReply")
+            body["offset"] = cursor
+
     def delete_matching(self, name: str, terms: Mapping[str, str], *, absent: bool = False) -> None:
         """Delete matching points and wait for the operation to complete."""
 
         response = self._request("POST", f"/collections/{name}/points/delete", absent=absent,
                                  params={"wait": "true"}, json={"filter": self._filter(terms)})
         if response.status_code != 404:
+            self._completed(self._result(response))
+
+    def keyless_ids(self, name: str, doc_id: str, *, absent: bool = False) -> dict[str, str | None]:
+        """Read keyless points in id order, retaining even those with an unusable hash."""
+
+        conditions = self._filter({"doc_id": doc_id})
+        conditions["must"].append({"is_empty": {"key": "kb_id"}})
+        body: dict[str, Any] = {
+            "filter": conditions, "limit": PRESENCE_BATCH, "with_payload": ["dupe_cluster"], "with_vector": False,
+        }
+        ids: dict[str, str | None] = {}
+        while True:
+            response = self._request("POST", f"/collections/{name}/points/scroll", absent=absent, json=body)
+            if response.status_code == 404:
+                return {}
+            result = self._result(response)
+            points = result.get("points") if isinstance(result, dict) else None
+            if not isinstance(points, list) or len(points) > PRESENCE_BATCH or "next_page_offset" not in result:
+                raise DenseFailure("store", error="InvalidPoints")
+            for point in points:
+                identifier = _canonical_id(point.get("id") if isinstance(point, dict) else None)
+                if (ids and identifier <= next(reversed(ids))) or identifier < body.get("offset", ""):
+                    raise DenseFailure("store", error="InvalidPoints")
+                payload = point.get("payload")
+                digest = payload.get("dupe_cluster") if isinstance(payload, dict) else None
+                ids[identifier] = digest if isinstance(digest, str) and re.fullmatch(staging.DIGEST_PATTERN, digest) else None
+            if result["next_page_offset"] is None:
+                return ids
+            offset = _canonical_id(result["next_page_offset"])
+            if not points or offset <= next(reversed(ids)):
+                raise DenseFailure("store", error="InvalidPoints")
+            body["offset"] = offset
+
+    def delete_ids(self, name: str, ids: Sequence[str], *, absent: bool = False) -> None:
+        """Wait for each bounded deletion by point id."""
+
+        for start in range(0, len(ids), PRESENCE_BATCH):
+            selected = [_canonical_id(identifier) for identifier in ids[start:start + PRESENCE_BATCH]]
+            response = self._request("POST", f"/collections/{name}/points/delete", absent=absent,
+                                     params={"wait": "true"}, json={"points": selected})
+            if response.status_code == 404:
+                return
             self._completed(self._result(response))
 
     def set_payload(self, name: str, ids: Sequence[str], payload: Mapping[str, str | bool]) -> None:
@@ -703,6 +806,8 @@ class HttpxEmbedder:
     def __init__(
         self, served_model: str, dimensions: int, worker_settings: settings.Settings | None = None, *,
         transport: httpx.BaseTransport | None = None, sleep: Callable[[float], None] = time.sleep,
+        retry_waits: Sequence[float] = EMBED_RETRY_WAITS,
+        monotonic: Callable[[], float] = time.monotonic, cutoff: float | None = None,
     ) -> None:
         if (
             not isinstance(served_model, str) or re.fullmatch(SERVED_MODEL_PATTERN, served_model) is None
@@ -717,24 +822,31 @@ class HttpxEmbedder:
             )
         except settings.WorkerSettingsError as exc:
             raise DenseFailure("local", error=type(exc).__name__) from exc
+        self._retry_waits, self._monotonic, self._cutoff = retry_waits, monotonic, cutoff
         self._served_model, self._dimensions, self._sleep = served_model, dimensions, sleep
 
     def embed(self, texts: Sequence[str]) -> EmbedReply:
         if not texts:
             return EmbedReply((), 0)
-        for attempt in range(len(EMBED_RETRY_WAITS) + 1):
+        for attempt in range(len(self._retry_waits) + 1):
+            if attempt:
+                wait = self._retry_waits[attempt - 1]
+                if self._cutoff is not None:
+                    _remaining(self._cutoff, self._monotonic, "embed", wait)
+                self._sleep(wait)
+            timeout = EMBED_TIMEOUT
+            if self._cutoff is not None:
+                timeout = _timeout(timeout, _remaining(self._cutoff, self._monotonic, "embed"))
             try:
-                response = self._client.post("/v1/embeddings", json={"model": self._served_model, "input": list(texts)})
+                response = self._client.post("/v1/embeddings", timeout=timeout, json={"model": self._served_model, "input": list(texts)})
             except httpx.TransportError as exc:
-                if attempt == len(EMBED_RETRY_WAITS):
+                if attempt == len(self._retry_waits):
                     raise DenseFailure("embed", error=type(exc).__name__) from exc
-                self._sleep(EMBED_RETRY_WAITS[attempt])
                 continue
             except httpx.HTTPError as exc:
                 raise DenseFailure("embed", error=type(exc).__name__) from exc
-            if response.status_code in {429, 503} and attempt < len(EMBED_RETRY_WAITS):
+            if response.status_code in {429, 503} and attempt < len(self._retry_waits):
                 response.close()
-                self._sleep(EMBED_RETRY_WAITS[attempt])
                 continue
             if not 200 <= response.status_code < 300:
                 raise DenseFailure("embed", error=f"HttpStatus{response.status_code // 100}xx")

@@ -12,13 +12,13 @@ datasources:
     uid: gideon-rows
     access: proxy
     url: postgres:5432
-    user: gideon_ro_metrics
+    user: $rows_role
     editable: false
     jsonData:
       database: gideon
       sslmode: disable
     secureJsonData:
-      password: "$$__file{/run/secrets/postgres_gideon_ro_metrics_password}"
+      password: "$$__file{/run/secrets/$rows_secret_name}"
   - name: $loki_name
     type: loki
     uid: $loki_uid

@@ -9,9 +9,10 @@ from itertools import pairwise
 from typing import BinaryIO, ClassVar, Final
 
 from .limits import LimitExceeded
+from .textwire import EncodingFacts, facts_object, read_facts
 
 # exempt: identity of the table wire and the stored number's plain decimal grammar.
-TABLE_WIRE_VERSION: Final = 2
+TABLE_WIRE_VERSION: Final = 3
 _STORED: Final = re.compile(r"0|-?(?:[1-9][0-9]*(?:\.[0-9]*[1-9])?|0\.[0-9]*[1-9])")
 CELL_TYPES: Final = frozenset({"text", "number", "date", "time", "datetime", "boolean", "error"})
 SHEET_STATES: Final = frozenset({"visible", "hidden", "very_hidden"})
@@ -27,6 +28,7 @@ class TableError(ValueError):
 class Header:
     kind: ClassVar[str] = "header"
     version: int = TABLE_WIRE_VERSION
+    facts: EncodingFacts | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,6 +118,7 @@ class Table:
     text: str = field(repr=False)
     sheets: tuple[SheetSpan, ...]
     counts: Closing
+    facts: EncodingFacts | None = None
 
 
 def cell_text(text: str) -> str:
@@ -169,7 +172,12 @@ class TableWriter:
         self._budget = _Budget(ceiling_bytes)
 
     def write(self, record: Record) -> None:
-        data = asdict(record)
+        if not isinstance(record, Header):
+            data = asdict(record)
+        else:
+            data = {"version": record.version}
+            if record.facts is not None:
+                data["facts"] = facts_object(record.facts)
         if isinstance(record, Row):
             for cell in data["cells"]:
                 if cell["stored"] is None:
@@ -222,6 +230,8 @@ def _decode(line: bytes) -> Record:
         data = json.loads(line.decode("utf-8"))
         kind = data.pop("kind")
         if kind == Header.kind:
+            if "facts" in data:
+                data["facts"] = read_facts(data["facts"])
             header = Header(**data)
             if (
                 "version" in data and type(header.version) is int
@@ -373,7 +383,8 @@ def assemble(source: BinaryIO, ceiling_bytes: int) -> Table:
     """Validate the wire and assemble its paragraphs and absolute code-point offsets."""
 
     records = _records(source, ceiling_bytes)
-    if not isinstance(next(records, None), Header):
+    header = next(records, None)
+    if not isinstance(header, Header):
         raise TableError
     text = _Text()
     sheets: list[SheetSpan] = []
@@ -385,7 +396,7 @@ def assemble(source: BinaryIO, ceiling_bytes: int) -> Table:
                                formulas_without_cache, sheets_not_read, drawings_not_read, formats_not_rendered)
             if record != expected or next(records, None) is not None:
                 raise TableError
-            return Table(_SEPARATOR.join(text.parts), tuple(sheets), record)
+            return Table(_SEPARATOR.join(text.parts), tuple(sheets), record, header.facts)
         if not isinstance(record, Sheet) or record.position != len(sheets) + 1:
             raise TableError
         name = None

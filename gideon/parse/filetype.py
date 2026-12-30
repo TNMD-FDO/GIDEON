@@ -1,4 +1,4 @@
-"""Identify an upload's byte format, including workbooks, Word documents and delimited text, and apply the allowlist."""
+"""Identify uploads by byte signatures, compound directories, member names and decoded text, then apply the allowlist."""
 
 import codecs
 import re
@@ -7,12 +7,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, Final
 
-from . import allowlist, delimited, text
+from . import allowlist, compound, compound_kinds, delimited, encoding
 from .limits import Limits, ReaderRefusal
 
 # exempt: the head bounds the search for marked text and structural signatures.
 SIGNATURE_WINDOW: Final = 4096
-# exempt: a bounded block for the whole-file zero and encoding checks.
+# exempt: a bounded block for the whole-file zero check.
 READ_BYTES: Final = 64 * 1024
 
 
@@ -25,8 +25,10 @@ class Signature:
 ZIP_SIGNATURES: Final = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08", b"PK00PK", b"PK\x06\x06", b"PK\x06\x08")
 
 # More specific container signatures precede their general signatures. Phone
-# reports precede workbooks, then Word documents within ZIPs. Marked text
-# precedes the delimited rule; weak signatures follow the text rules.
+# reports precede workbooks, then Word documents, then presentations within ZIPs.
+# A compound signature requires a walk of the root directory before any text rule.
+# Marked text precedes the delimited rule. An assumed reading yields to weak
+# signatures and binary tests.
 STRONG_SIGNATURES: Final = (
     Signature("avi", ((0, b"RIFF"), (8, b"AVI "))),
     Signature("wav", ((0, b"RIFF"), (8, b"WAVE"))),
@@ -172,9 +174,11 @@ MARKUP_CLOSING: Final = re.compile(
     rb"</[a-z][a-z0-9:_.-]*\s*>|<[a-z][a-z0-9:_.-]*(?:\s[^<>]*)?/>"
 )
 HTML_ELEMENTS: Final = frozenset({
-    b"a", b"article", b"b", b"body", b"div", b"em", b"form", b"h1", b"h2", b"h3", b"h4",
-    b"h5", b"h6", b"head", b"html", b"i", b"li", b"ol", b"p", b"pre", b"section", b"span",
-    b"strong", b"style", b"table", b"td", b"th", b"title", b"tr", b"u", b"ul",
+    b"a", b"article", b"aside", b"b", b"base", b"blockquote", b"body", b"br", b"center", b"div",
+    b"em", b"font", b"footer", b"form", b"h1", b"h2", b"h3", b"h4", b"h5", b"h6", b"head",
+    b"header", b"hr", b"html", b"i", b"img", b"li", b"link", b"main", b"meta", b"nav",
+    b"noscript", b"ol", b"p", b"pre", b"script", b"section", b"span", b"strong", b"style",
+    b"table", b"td", b"th", b"title", b"tr", b"u", b"ul",
 })
 
 
@@ -192,7 +196,7 @@ def _signature_format(source: BinaryIO, rows: tuple[Signature, ...]) -> str | No
 
 
 def _zip_format(source: BinaryIO) -> str:
-    """Distinguish reports, workbooks, Word documents and other packages by member names alone."""
+    """Distinguish reports, workbooks, Word documents, presentations and other packages by member names alone."""
     try:
         with zipfile.ZipFile(source) as archive:
             names = archive.namelist()
@@ -209,6 +213,8 @@ def _zip_format(source: BinaryIO) -> str:
         return "ooxml-sheet"
     if "[Content_Types].xml" in names and "word/document.xml" in names:
         return "ooxml-word"
+    if "[Content_Types].xml" in names and "ppt/presentation.xml" in names:
+        return "ooxml-presentation"
     if "[Content_Types].xml" in names:
         return "ooxml-package"
     if "mimetype" in names and "META-INF/manifest.xml" in names:
@@ -233,19 +239,31 @@ def _mail_header(body: bytes) -> bool:
     return False
 
 
+def _skip_comments(head: bytes) -> bytes:
+    start = head.lstrip()
+    while start.startswith(b"<!--"):
+        end = start.find(b"-->", 4)
+        if end < 0:
+            break
+        start = start[end + 3:].lstrip()
+    return start
+
+
 def _marked_text(head: bytes) -> str:
-    body = head.removeprefix(codecs.BOM_UTF8)
-    start = body.lstrip().lower()
+    start = _skip_comments(head.lower())
     if b"<!doctype plist" in start or start.startswith(b"<plist"):
         return "xml-plist"
     if start.startswith(b"<?xml"):
+        _, closed, root = start.partition(b"?>")
+        if closed and re.match(rb"(?:<!doctype html|<html)(?=[\s/>]|$)", _skip_comments(root)):
+            return "html"
         return "xml"
     if start.startswith((b"<!doctype html", b"<html")):
         return "html"
     opening = MARKUP_OPENING.match(start)
     if opening is not None and MARKUP_CLOSING.search(start, opening.end()):
         return "html" if opening.group(1) in HTML_ELEMENTS else "xml"
-    if _mail_header(body):
+    if _mail_header(head):
         return "mail-text"
     if start.startswith(b"begin:vcard"):
         return "vcard"
@@ -254,45 +272,40 @@ def _marked_text(head: bytes) -> str:
     return "text"
 
 
-def _text_format(source: BinaryIO, head: bytes) -> str | None:
-    if head.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
-        return "utf16-text"
+def _text_format(source: BinaryIO, head: bytes) -> tuple[str | None, bool]:
+    """Return the decoded format and whether it rests on an assumed encoding."""
+
+    utf16 = head.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE))
+    # Reject a binary opening before allocating the full file. UTF-16 uses
+    # zero bytes even in ordinary ASCII cells, so only a decoded NUL counts.
+    if not utf16 and b"\x00" in head:
+        return None, False
     source.seek(0)
-    # The BOM is itself valid UTF-8. A plain decoder also rejects a partial BOM
-    # at EOF, which the incremental utf-8-sig decoder can leave buffered.
-    decoder = codecs.getincrementaldecoder("utf-8")()
-    utf8 = True
-    other_text = True
-    while chunk := source.read(READ_BYTES):
-        if b"\x00" in chunk:
-            return None
-        if other_text and OTHER_TEXT_CONTROLS.search(chunk):
-            other_text = False
-        if utf8:
-            try:
-                decoder.decode(chunk)
-            except UnicodeDecodeError:
-                utf8 = False
-        if not utf8 and not other_text:
-            return None
-    if utf8:
-        try:
-            decoder.decode(b"", final=True)
-        except UnicodeDecodeError:
-            utf8 = False
-    if utf8:
-        marked = _marked_text(head)
-        if marked != "text":
-            return marked
-        source.seek(0)
-        # Delimiters are tested over the decoded bytes, before any line-break
-        # normalization, exactly as the sheet reader reads its records.
-        if delimited.records(text.decode(source.read())) is not None:
-            return "delimited"
-        return "text"
-    if other_text:
-        return "windows-1252-text"
-    return None
+    data = source.read()
+    declared = None
+    controls = False
+    if not utf16:
+        if b"\x00" in data:
+            return None, False
+        controls = OTHER_TEXT_CONTROLS.search(data) is not None
+        # A meta element quoted in a memo or CSV cannot declare its encoding.
+        declared = encoding.declared_label(head)
+        if declared and _marked_text(head.removeprefix(codecs.BOM_UTF8)) != "html":
+            declared = None
+    try:
+        reading = encoding.settle(data, declared)
+    except ReaderRefusal:
+        if utf16:
+            return "utf16-text", False
+        return None, False
+    assumed = reading.facts.assumed
+    if assumed and controls:
+        return None, False
+    marked = _marked_text(reading.text[:SIGNATURE_WINDOW].encode("utf-8"))
+    # Use the sheet reader's records before any line-break normalization.
+    if marked == "text" and delimited.records(reading.text) is not None:
+        return "delimited", assumed
+    return marked, assumed
 
 
 def _iso_media(head: bytes) -> str | None:
@@ -347,7 +360,7 @@ def _binary_format(head: bytes) -> str | None:
 
 
 def format_of(path: Path) -> str:
-    """Name the format by inspecting the file without using its name."""
+    """Name the format by bytes or refuse an unreadable compound structure as damaged."""
     with path.open("rb") as source:
         head = source.read(SIGNATURE_WINDOW)
         if not head:
@@ -359,10 +372,15 @@ def format_of(path: Path) -> str:
         matched = _signature_format(source, STRONG_SIGNATURES)
         if matched == "zip":
             return _zip_format(source)
+        if matched == "ole2":
+            try:
+                return compound_kinds.kind_of(source)
+            except compound.CompoundError:
+                raise ReaderRefusal("damaged") from None
         if matched is not None:
             return matched
-        text_format = _text_format(source, head)
-        if text_format is not None and text_format != "windows-1252-text":
+        text_format, assumed = _text_format(source, head)
+        if text_format is not None and not assumed:
             return text_format
         matched = (
             _signature_format(source, WEAK_SIGNATURES)
@@ -383,3 +401,13 @@ def read_path(input_path: Path, output_path: Path, limits: Limits) -> None:
     if isinstance(verdict, str):
         raise ReaderRefusal(verdict)
     output_path.write_bytes(verdict.key.encode("ascii"))
+
+
+def detect(input_path: Path, output_path: Path, limits: Limits) -> None:
+    """Write the accepted key and file type or refuse the upload by its reason."""
+    del limits
+    format_key = format_of(input_path)
+    verdict = allowlist.verdict_for(format_key)
+    if isinstance(verdict, str):
+        raise ReaderRefusal(verdict)
+    output_path.write_bytes(allowlist.typed_wire(format_key))

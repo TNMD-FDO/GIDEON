@@ -8,8 +8,14 @@ import math
 import re
 import secrets
 import time
-from collections.abc import Callable, Iterator, Mapping
-from contextlib import ExitStack, contextmanager, nullcontext, suppress
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import (
+    AbstractContextManager,
+    ExitStack,
+    contextmanager,
+    nullcontext,
+    suppress,
+)
 from datetime import UTC, datetime
 from pathlib import Path
 from types import MappingProxyType
@@ -18,15 +24,26 @@ from typing import Final
 import gideon.host.cas
 from gideon.host.report import Problem
 from gideon.host.sysio import RealHost
-from gideon.parse import allowlist, docwire, layoutwire, limits, pagewire, table
+from gideon.parse import (
+    allowlist,
+    blockwire,
+    docwire,
+    layoutwire,
+    limits,
+    pagewire,
+    table,
+    textwire,
+)
 from gideon.parse.client import ParseFailure
 from gideon.parse.members import MemberError
 
 from . import (
     assertions,
+    binding,
     chunker,
     dense,
     documents,
+    homes,
     members,
     parsing,
     pdfpages,
@@ -34,6 +51,8 @@ from . import (
     sections,
     settings,
     sheets,
+    slidedecks,
+    webpages,
     worddocs,
 )
 from .caselaw import MODELS_ROOT
@@ -43,6 +62,8 @@ from .tokens import Counter, TokenizerProblem, load_counter
 UPLOAD_TASK: Final = "gideon.worker.tasks.upload"
 UPLOAD_QUEUE: Final = "upload"
 UPLOAD_PRIORITY: Final = 1  # exempt: uploads precede the default-priority corpus jobs.
+LOCK_CLASS: Final = binding.WRITER_LOCK_CLASS
+LOCK_RETRY_SECONDS: Final = 1.0  # exempt: mechanics, a poll interval.
 # exempt: restates the five minutes E73 leaves for chunking, embedding and indexing.
 LAYOUT_RESERVE_SECONDS: Final = 300
 # exempt: the reader keys with a second pass over the same original.
@@ -69,12 +90,14 @@ START_STATES: Final = frozenset({"run", "skip", "closed"})
 RESERVE_STATES: Final = frozenset({"reserved", room.ROOM_REASON, "unread", "skip"})
 
 START_SQL: Final = "SELECT public.upload_start(%s, %s)"
+LOCK_SQL: Final = "SELECT pg_try_advisory_lock(%s, hashtext(%s))"
 SECONDS_LEFT_SQL: Final = (
     "SELECT EXTRACT(EPOCH FROM (deadline_at - clock_timestamp()))::double precision "
     "FROM public.documents WHERE doc_id = %s AND profile = 'matter' "
     "AND status = 'processing' AND job_id = %s"
 )
-FINISH_READY_SQL: Final = "SELECT public.upload_finish_ready(%s, %s, %s, %s, %s)"
+FINISH_READY_SQL: Final = "SELECT public.upload_finish_ready(%s, %s, %s, %s, %s, %s)"
+TEXT_ENCODING_SQL: Final = "SELECT public.upload_text_encoding(%s, %s, %s, %s, %s)"
 RESERVE_SQL: Final = "SELECT public.upload_reserve(%s, %s, %s)"
 SETTLE_SQL: Final = "SELECT public.upload_settle(%s, %s)"
 FINISH_FAILED_SQL: Final = "SELECT public.upload_finish_failed(%s, %s, %s, %s)"
@@ -82,10 +105,13 @@ EXPIRE_SQL: Final = "SELECT * FROM public.upload_expire(%s)"
 
 _LOGGER = logging.getLogger(__name__)
 
+type HomeFactory = Callable[
+    [str, int, Sequence[chunker.NewChunk], str, float, Callable[[], float]], AbstractContextManager[homes.Handle],
+]
 type _Rows = tuple[tuple[documents.NewSection, ...], tuple[documents.NewAnchor, ...], tuple[chunker.NewChunk, ...]]
 type _Output = tuple[
     str, tuple[documents.SectionSpan, ...], tuple[documents.AnchorSpan, ...], tuple[tuple[str, int], ...],
-    tuple[tuple[int, int], ...],
+    tuple[tuple[int, int], ...], textwire.EncodingFacts | None,
 ]
 
 
@@ -102,12 +128,13 @@ def _sheet_counts(counts: table.Closing) -> tuple[tuple[str, int], ...]:
 
 def _text_output(path: Path, layout: Path | None, pipeline: Pipeline, count: Counter) -> _Output:
     del layout, pipeline, count
-    return _plain_output(path.read_bytes().decode("utf-8"))
+    reading = textwire.read_text(path.read_bytes())
+    return _plain_output(reading.text, reading.facts)
 
 
-def _plain_output(text: str) -> _Output:
+def _plain_output(text: str, facts: textwire.EncodingFacts | None = None) -> _Output:
     section = sections.Section("unknown", "none", 0, len(text), None, None, None)
-    return text, (section,), (), _sheet_counts(table.Closing(0, 0, 0, 0, 0, 0, 0)), ()
+    return text, (section,), (), _sheet_counts(table.Closing(0, 0, 0, 0, 0, 0, 0)), (), facts
 
 
 def _sheet_output(path: Path, layout: Path | None, pipeline: Pipeline, count: Counter) -> _Output:
@@ -115,20 +142,34 @@ def _sheet_output(path: Path, layout: Path | None, pipeline: Pipeline, count: Co
     with path.open("rb") as source:
         assembled = table.assemble(source, limits.SHEET_OUTPUT_BYTES)
     text, section_spans, anchor_spans = sheets.build(assembled, pipeline, count)
-    return text, section_spans, anchor_spans, _sheet_counts(assembled.counts), ()
+    return text, section_spans, anchor_spans, _sheet_counts(assembled.counts), (), assembled.facts
 
 
 def _word_output(path: Path, layout: Path | None, pipeline: Pipeline, count: Counter) -> _Output:
     del layout
     with path.open("rb") as source:
         assembled = docwire.assemble(source, limits.WORD_OUTPUT_BYTES)
-    return worddocs.build(assembled, pipeline, count, ceiling_bytes=limits.WORD_OUTPUT_BYTES)
+    return *worddocs.build(assembled, pipeline, count, ceiling_bytes=limits.WORD_OUTPUT_BYTES), None
+
+
+def _html_output(path: Path, layout: Path | None, pipeline: Pipeline, count: Counter) -> _Output:
+    del layout
+    with path.open("rb") as source:
+        page = blockwire.assemble(source, limits.HTML_OUTPUT_BYTES)
+    return webpages.build(page, pipeline, count, ceiling_bytes=limits.HTML_OUTPUT_BYTES)
+
+
+def _presentation_output(path: Path, layout: Path | None, pipeline: Pipeline, count: Counter) -> _Output:
+    del layout
+    with path.open("rb") as source:
+        assembled = docwire.assemble(source, limits.PRESENTATION_OUTPUT_BYTES)
+    return *slidedecks.build(assembled, pipeline, count, ceiling_bytes=limits.PRESENTATION_OUTPUT_BYTES), None
 
 
 def _pdf_result(
     result: tuple[str, tuple[sections.Section, ...], tuple[pdfpages.PageAnchor, ...], tuple[tuple[str, int], ...]],
 ) -> _Output:
-    return *result, ()
+    return *result, (), None
 
 
 def _pdf_output(path: Path, layout: Path | None, pipeline: Pipeline, count: Counter) -> _Output:
@@ -144,6 +185,8 @@ OUTPUT_BUILDERS: Final[Mapping[str, Callable[[Path, Path | None, Pipeline, Count
     "sheet": _sheet_output,
     "pdf": _pdf_output,
     "word": _word_output,
+    "presentation": _presentation_output,
+    "html": _html_output,
 })
 
 
@@ -187,12 +230,25 @@ class PsycopgUploadRecord(room.PsycopgRoomRecord):
             raise documents.DocumentFailure("database")
         return rows[0][0]
 
+    def try_lock(self, doc_id: str) -> bool:
+        """Hold the document across commits until this record's session closes."""
+
+        rows = self._run(((LOCK_SQL, (LOCK_CLASS, doc_id)),), read=True)
+        if len(rows) != 1 or len(rows[0]) != 1 or type(rows[0][0]) is not bool:
+            raise documents.DocumentFailure("database")
+        return bool(rows[0][0])
+
     def seconds_left(self, doc_id: str, job_id: int) -> float:
-        """The attempt's time left by the database's clock, none once the row is not this job's."""
+        """Give the parser no time when the attempt has already closed."""
+
+        return self.time_left(doc_id, job_id) or 0.0
+
+    def time_left(self, doc_id: str, job_id: int) -> float | None:
+        """Distinguish a closed attempt from a processing row due for expiry."""
 
         rows = self._run(((SECONDS_LEFT_SQL, (doc_id, job_id)),), read=True)
         if not rows:
-            return 0.0
+            return None
         if len(rows) != 1 or len(rows[0]) != 1:
             raise documents.DocumentFailure("database")
         seconds = rows[0][0]
@@ -208,6 +264,11 @@ class PsycopgUploadRecord(room.PsycopgRoomRecord):
                 or not isinstance(rows[0][0], str) or rows[0][0] not in RESERVE_STATES):
             raise documents.DocumentFailure("database")
         return rows[0][0]
+
+    def home_writer(self) -> homes.Homes:
+        """Give the home its own clients over the upload's settings."""
+
+        return homes.Homes(self._settings or settings.load_settings())
 
     def read_room(self) -> None:
         """Refresh the reading using this record's connection and worker settings."""
@@ -263,6 +324,8 @@ def ingest(
     monotonic: Callable[[], float] = time.monotonic,
     reading: Callable[[], None] | None = None,
     finder: assertions.Finder | None = None,
+    home: HomeFactory | None = None,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> None:
     """Process one upload under its job's guarded document transitions."""
 
@@ -270,11 +333,13 @@ def ingest(
     started = time.monotonic()
     try:
         try:
-            _ingest(
-                store_root, parse_sockets, parse_client_directory, doc_id, sha256, job_id,
-                record, depth, attempt, parse_call, counter_loader, clock, monotonic, started,
-                record.read_room if reading is None else reading, finder,
-            )
+            # Keep the home open through both guarded outcomes, then release the session lock.
+            with ExitStack() as stack:
+                _ingest(
+                    store_root, parse_sockets, parse_client_directory, doc_id, sha256, job_id,
+                    record, depth, attempt, parse_call, counter_loader, clock, monotonic, started,
+                    record.read_room if reading is None else reading, finder, home, sleep, stack,
+                )
         except BaseException:
             with suppress(documents.DocumentFailure):
                 record.close()
@@ -298,23 +363,27 @@ def _finish_ready(
     host: RealHost, store_root: Path, record: PsycopgContainerRecord, doc_id: str, job_id: int,
     sha256: str, pipeline: Pipeline, text: str, rows: _Rows, clock: Callable[[], datetime],
     closing: tuple[tuple[str, tuple[object, ...]], ...] = (),
-    *, asserted: tuple[assertions.AssertedCitation, ...] | None = None,
+    *, file_type: str | None, asserted: tuple[assertions.AssertedCitation, ...] | None = None,
+    facts: textwire.EncodingFacts | None = None,
 ) -> None:
     """Store the canonical text and commit the reserved rows under the attempt's guarded update."""
 
     section_rows, anchor_rows, chunk_rows = rows
     canonical = documents.put(host, store_root, text)
     at = clock()
+    extra = assertions.statements(doc_id, asserted, at) if asserted is not None else ()
+    if facts is not None:
+        extra += ((TEXT_ENCODING_SQL, (doc_id, job_id, facts.word, facts.assumed, facts.replaced)),)
     record.finish_document_ready(
         doc_id, pipeline.version, sha256, canonical, at, section_rows, anchor_rows, chunk_rows,
-        update=(FINISH_READY_SQL, (doc_id, job_id, sha256, canonical, at)),
-        extra_statements=assertions.statements(doc_id, asserted, at) if asserted is not None else (),
+        update=(FINISH_READY_SQL, (doc_id, job_id, sha256, canonical, at, file_type)),
+        extra_statements=extra,
         closing_statements=((SETTLE_SQL, (doc_id, job_id)), *closing),
     )
 
 
 def _rows(doc_id: str, pipeline: Pipeline, count: Counter, output: _Output) -> _Rows:
-    text, section_spans, anchor_spans, _, protected = output
+    text, section_spans, anchor_spans, _, protected, _ = output
     section_rows = documents.section_rows(doc_id, pipeline.version, section_spans)
     anchor_rows = documents.anchor_rows(doc_id, pipeline.version, anchor_spans)
     chunks = documents.chunk_rows(doc_id, pipeline, text, section_rows, (), count, protected=protected)
@@ -329,16 +398,73 @@ def _default_finder() -> assertions.Finder:
     return find_citations
 
 
+def _lock(
+    record: PsycopgUploadRecord, doc_id: str, job_id: int, chunks: int | None,
+    sleep: Callable[[float], None],
+) -> bool:
+    """Serialize competing layouts from the first reservation through the guarded finish."""
+
+    while not record.try_lock(doc_id):
+        sleep(LOCK_RETRY_SECONDS)
+        left = record.time_left(doc_id, job_id)
+        if left is None:
+            _LOGGER.info("upload job_id=%d doc_id=%s state=busy chunks=%s", job_id, doc_id, chunks)
+            return False
+        if left <= 0:
+            record.expire(doc_id)
+            _LOGGER.info("upload job_id=%d doc_id=%s state=deadline chunks=%s", job_id, doc_id, chunks)
+            return False
+    return True
+
+
+def _home(
+    record: PsycopgUploadRecord, home: HomeFactory | None, doc_id: str, job_id: int,
+    rows: _Rows, text: str, deadline: float, monotonic: Callable[[], float],
+) -> AbstractContextManager[homes.Handle]:
+    """Build the writer only for a reservation, with a content-free settings refusal."""
+
+    if home is None:
+        try:
+            home = record.home_writer()
+        except Exception:  # noqa: BLE001 - a failed settings load or writer construction cannot fail the upload.
+            homes.logger.info("home job_id=%d doc_id=%s reason=local texts=0 embedded=0 held=0 points=0 seconds=0.000",
+                              job_id, doc_id)
+            return nullcontext(homes.Handle(homes.Counts(reason="local")))
+    return home(doc_id, job_id, rows[2], text, deadline, monotonic)
+
+
+def _finish_failed(
+    record: PsycopgUploadRecord, doc_id: str, job_id: int, reason: str, original: str | None,
+    written: homes.Handle | None,
+) -> bool:
+    """A waiter may have failed the row, or a concurrent finish may own its home."""
+
+    wrote = record.finish_upload_failed(doc_id, job_id, reason, original)
+    if written is None:
+        return wrote
+    if not wrote:
+        try:
+            status = record.expire(doc_id)
+        except documents.DocumentFailure:
+            homes.logger.info("home drop doc_id=%s reason=database", doc_id)
+            return False
+        if status is None or status[0] != "failed":
+            return False
+    written.drop()
+    return wrote
+
+
 def _ingest(
     store_root: Path, parse_sockets: tuple[Path, ...], parse_client_directory: Path,
     doc_id: str, sha256: str, job_id: int, record: PsycopgContainerRecord, depth: int,
     attempt: int | None, parse_call: parsing.ParseFileCall,
     counter_loader: Callable[[TokenizerPin, Path], Counter], clock: Callable[[], datetime],
     monotonic: Callable[[], float], started: float,
-    reading: Callable[[], None], finder: assertions.Finder | None,
+    reading: Callable[[], None], finder: assertions.Finder | None, home: HomeFactory | None,
+    sleep: Callable[[float], None], stack: ExitStack,
 ) -> None:
     if attempt is not None:
-        _close(store_root, doc_id, sha256, attempt, record, counter_loader, clock, started, reading)
+        _close(store_root, doc_id, sha256, attempt, record, counter_loader, clock, started, reading, monotonic, home, sleep, stack)
         return
     state = record.start(doc_id, job_id)
     if state != "run":
@@ -348,8 +474,10 @@ def _ingest(
 
     original_name = None
     parse_reason = None
+    written = None
     reserve_answer = None
     chunk_count = None
+    locked = False
     # The clock is read before the query, so this deadline never falls after the row's.
     deadline = monotonic()
     try:
@@ -379,12 +507,25 @@ def _ingest(
             finally:
                 destination.unlink(missing_ok=True)
 
-        with parsed("filetype", deadline) as type_destination:
-            try:
-                accepted = allowlist.ACCEPTED_TYPES[type_destination.read_bytes().decode("ascii")]
-                build = None if accepted.container else OUTPUT_BUILDERS[accepted.reader_key]
-            except (KeyError, UnicodeDecodeError):
-                raise documents.DocumentFailure("local") from None
+        typed = True
+        try:
+            with parsed("detect", deadline) as type_destination:
+                wire = type_destination.read_bytes()
+        except ParseFailure as exc:
+            if exc.reason != "invalid":
+                raise
+            # A server started with the older registry accepts only the bare-key reader.
+            typed = False
+            with parsed("filetype", deadline) as type_destination:
+                wire = type_destination.read_bytes()
+        try:
+            if typed:
+                accepted, file_type = allowlist.read_typed_wire(wire)
+            else:
+                accepted, file_type = allowlist.ACCEPTED_TYPES[wire.decode("ascii")], None
+            build = None if accepted.container else OUTPUT_BUILDERS[accepted.reader_key]
+        except (KeyError, ValueError):
+            raise documents.DocumentFailure("local") from None
         with parsed(accepted.reader_key, deadline) as destination, ExitStack() as extra:
             if build is None:
                 members.first_pass(host, store_root, destination, doc_id, sha256, job_id, depth, record, started)
@@ -418,18 +559,22 @@ def _ingest(
             if fallback is not None:
                 _LOGGER.info("upload job_id=%d doc_id=%s layout_fallback=%s", job_id, doc_id, fallback)
         rows = _rows(doc_id, pipeline, count, output)
+        text, _, _, counts, _, facts = output
         chunk_count = len(rows[2])
         if finder is None:
             finder = _default_finder()
         pass_started = time.monotonic()
-        asserted = assertions.build(doc_id, pipeline.version, output[0], rows[0], finder)
+        asserted = assertions.build(doc_id, pipeline.version, text, rows[0], finder)
         pass_seconds = time.monotonic() - pass_started
         by_type = collections.Counter(row.cite_type for row in asserted)
         counts_by_type = "".join(f" {name}={by_type[name]}" for name in sorted(by_type))
         _LOGGER.info(
             "upload job_id=%d doc_id=%s chars=%d citations=%d%s seconds=%.3f",
-            job_id, doc_id, len(output[0]), len(asserted), counts_by_type, pass_seconds,
+            job_id, doc_id, len(text), len(asserted), counts_by_type, pass_seconds,
         )
+        locked = _lock(record, doc_id, job_id, chunk_count, sleep)
+        if not locked:
+            return
         reserve_answer = record.reserve(doc_id, job_id, chunk_count)
         if reserve_answer == "unread":
             reading()
@@ -439,17 +584,20 @@ def _ingest(
                          job_id, doc_id, reserve_answer, chunk_count, time.monotonic() - started)
             return
         if reserve_answer == "reserved":
+            written = stack.enter_context(_home(record, home, doc_id, job_id, rows, output[0], deadline, monotonic))
             _finish_ready(
-                host, store_root, record, doc_id, job_id, sha256, pipeline, output[0], rows, clock,
-                asserted=asserted,
+                host, store_root, record, doc_id, job_id, sha256, pipeline, text, rows, clock,
+                file_type=file_type, asserted=asserted, facts=facts,
             )
-            counts = output[3]
+            encoding = ""
+            if facts is not None:
+                encoding = f" encoding={facts.word} assumed={facts.assumed} replaced={facts.replaced}"
             _LOGGER.info(
                 "upload job_id=%d doc_id=%s state=ready type=%s reserve=%s chars=%d sections=%d chunks=%d "
-                "anchors=%d %s seconds=%.3f",
-                job_id, doc_id, accepted.key, reserve_answer, len(output[0]), len(rows[0]), chunk_count,
-                len(rows[1]), " ".join(f"{name}={value}" for name, value in counts),
-                time.monotonic() - started,
+                "anchors=%d %s%s embedded=%d home_seconds=%.3f seconds=%.3f",
+                job_id, doc_id, accepted.key, reserve_answer, len(text), len(rows[0]), chunk_count,
+                len(rows[1]), " ".join(f"{name}={value}" for name, value in counts), encoding,
+                written.counts.embedded, written.counts.seconds, time.monotonic() - started,
             )
             return
         reason = room.ROOM_REASON if reserve_answer == room.ROOM_REASON else "interrupted"
@@ -458,17 +606,21 @@ def _ingest(
         reason = PARSE_ROW_REASONS[parse_reason]
         if parse_reason == "cancelled" and monotonic() >= deadline:
             reason = "deadline"
-    except worddocs.WordOutputError:
+    except (worddocs.WordOutputError, webpages.WebPageOutputError):
         reason = "written"
     except (
         documents.DocumentFailure, room.RoomFailure, OSError, UnicodeDecodeError,
-        table.TableError, pagewire.PageWireError, docwire.DocumentWireError, limits.LimitExceeded, MemberError,
+        table.TableError, pagewire.PageWireError, docwire.DocumentWireError, textwire.TextWireError,
+        blockwire.BlockWireError,
+        limits.LimitExceeded, MemberError,
     ) as exc:
         reason = "interrupted"
         _LOGGER.info("upload job_id=%d doc_id=%s reason=%s", job_id, doc_id,
                      exc.reason if isinstance(exc, (documents.DocumentFailure, room.RoomFailure)) else "local")
 
-    wrote = record.finish_upload_failed(doc_id, job_id, reason, original_name)
+    if not locked and not _lock(record, doc_id, job_id, chunk_count, sleep):
+        return
+    wrote = _finish_failed(record, doc_id, job_id, reason, original_name, written)
     _LOGGER.info("upload job_id=%d doc_id=%s state=%s requested_reason=%s parse_reason=%s reserve=%s chunks=%s seconds=%.3f",
                  job_id, doc_id, "failed" if wrote else "skip", reason, parse_reason,
                  reserve_answer, chunk_count, time.monotonic() - started)
@@ -477,12 +629,15 @@ def _ingest(
 def _close(
     store_root: Path, doc_id: str, sha256: str, attempt: int, record: PsycopgContainerRecord,
     counter_loader: Callable[[TokenizerPin, Path], Counter], clock: Callable[[], datetime],
-    started: float, reading: Callable[[], None],
+    started: float, reading: Callable[[], None], monotonic: Callable[[], float],
+    home: HomeFactory | None, sleep: Callable[[float], None], stack: ExitStack,
 ) -> None:
     """Write a container's listing once every member has settled, under its first pass's attempt."""
 
     reserve_answer = None
     chunk_count = None
+    locked = False
+    written = None
     try:
         host = RealHost()
         state, built = members.closing_pass(host, store_root, doc_id, sha256, attempt, record)
@@ -494,6 +649,9 @@ def _close(
         count = _counter(pipeline, counter_loader)
         rows = _rows(doc_id, pipeline, count, _plain_output(built.text))
         chunk_count = len(rows[2])
+        locked = _lock(record, doc_id, attempt, chunk_count, sleep)
+        if not locked:
+            return
         reserve_answer = record.reserve(doc_id, attempt, chunk_count)
         if reserve_answer == "unread":
             reading()
@@ -503,11 +661,19 @@ def _close(
                          attempt, doc_id, reserve_answer, chunk_count, time.monotonic() - started)
             return
         if reserve_answer == "reserved":
+            deadline = monotonic()
+            deadline += record.seconds_left(doc_id, attempt)
+            written = stack.enter_context(_home(record, home, doc_id, attempt, rows, built.text, deadline, monotonic))
             finish = (members.MEMBER_CLOSE_FINISH_SQL, (doc_id, attempt, built.starts, built.ends))
-            _finish_ready(host, store_root, record, doc_id, attempt, sha256, pipeline, built.text, rows, clock, (finish,))
+            _finish_ready(
+                host, store_root, record, doc_id, attempt, sha256, pipeline, built.text, rows, clock,
+                (finish,), file_type=None,
+            )
             _LOGGER.info(
-                "upload job_id=%d doc_id=%s state=ready type=zip members=%d chars=%d chunks=%d seconds=%.3f",
-                attempt, doc_id, len(built.starts), len(built.text), chunk_count, time.monotonic() - started,
+                "upload job_id=%d doc_id=%s state=ready type=zip members=%d chars=%d chunks=%d "
+                "embedded=%d home_seconds=%.3f seconds=%.3f",
+                attempt, doc_id, len(built.starts), len(built.text), chunk_count,
+                written.counts.embedded, written.counts.seconds, time.monotonic() - started,
             )
             return
         reason = room.ROOM_REASON if reserve_answer == room.ROOM_REASON else "interrupted"
@@ -516,7 +682,9 @@ def _close(
         _LOGGER.info("upload job_id=%d doc_id=%s reason=%s", attempt, doc_id,
                      exc.reason if isinstance(exc, (documents.DocumentFailure, room.RoomFailure)) else "local")
 
-    wrote = record.finish_upload_failed(doc_id, attempt, reason, sha256)
+    if not locked and not _lock(record, doc_id, attempt, chunk_count, sleep):
+        return
+    wrote = _finish_failed(record, doc_id, attempt, reason, sha256, written)
     _LOGGER.info("upload job_id=%d doc_id=%s state=%s requested_reason=%s reserve=%s chunks=%s seconds=%.3f",
                  attempt, doc_id, "failed" if wrote else "skip", reason,
                  reserve_answer, chunk_count, time.monotonic() - started)

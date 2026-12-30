@@ -55,6 +55,12 @@ class HeldSet:
         return HeldSet(next_seed(self.seed), self.values)
 
 
+def thinking_field(enable_thinking: bool) -> Mapping[str, object]:
+    """Return the chat-template field that turns the generator's reasoning on or off."""
+
+    return {"chat_template_kwargs": {"enable_thinking": enable_thinking}}
+
+
 def chat_request(
     served_model_name: str, *, system_text: str, user_text: str, max_tokens: int,
     schema_name: str, schema: Mapping[str, object], enable_thinking: bool,
@@ -78,7 +84,7 @@ def chat_request(
             "type": "json_schema",
             "json_schema": {"name": schema_name, "schema": schema},
         },
-        "chat_template_kwargs": {"enable_thinking": enable_thinking},
+        **thinking_field(enable_thinking),
         "priority": EVAL_PRIORITY,
     }
 
@@ -178,6 +184,12 @@ class CheckedTarget:
     end: datetime
 
 
+def no_gpu_fix(tool: str) -> str:
+    """Return the fix for work refused on a host the no-GPU marker names."""
+
+    return f"Run {tool} on the GPU box, then retry."
+
+
 def check_target(
     io: Host, rendered_dir: PathLike, site_path: PathLike, models_path: PathLike,
     *, tool: str, work: str, instant: datetime, force: bool, sleep: Callable[[float], None] = time.sleep,
@@ -185,7 +197,7 @@ def check_target(
     """Check the host mode, site, and quiet window before resolving the generator target."""
 
     if nogpu.is_no_gpu_host(io):
-        return report.Problem(f"the no-GPU marker refuses {work}", f"Run {tool} on the GPU box, then retry.")
+        return report.Problem(f"the no-GPU marker refuses {work}", no_gpu_fix(tool))
     site_result = site.load_site(Path(site_path), host=io)
     if site_result.errors or site_result.config is None:
         fix = site_result.errors[0].fix if site_result.errors else "Restore the site file, then retry."

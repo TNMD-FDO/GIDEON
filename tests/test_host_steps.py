@@ -33,10 +33,12 @@ from gideon.host import (
     backupset,
     dockerdaemon,
     egress,
+    importwalk,
     releasetag,
     report,
     sessionadapter,
     sessionhook,
+    siblingtree,
 )
 from gideon.host.browserenv import read_lock
 from gideon.host.checks import format_gb
@@ -1998,6 +2000,31 @@ def image_user_ids(image: str) -> tuple[int, int]:
 
 
 class DiskLayoutStepTests(unittest.TestCase):
+    def test_import_home_is_created_private_to_root_and_drift_is_repaired(self) -> None:
+        home = str(importwalk.IMPORT_HOME)
+        self.assertEqual(data_directory_permissions(home), (0, 0, 0o700))
+        step = DiskLayoutStep()
+        for state, detail in (
+            (None, "is missing"),
+            (directory_stat(0o750), "mode is not 0700"),
+            (directory_stat(0o700, _GIDEON_UID, _GIDEON_GID), "is not owned by root"),
+        ):
+            with self.subTest(detail=detail):
+                host = mounted_disk_host("/dev/office-data", "xfs", data_volume_floor_bytes())
+                populate_data_directories(host)
+                if state is None:
+                    del host.stats[home]
+                else:
+                    host.stats[home] = state
+                ctx = context(host)
+                drift = step.check(ctx)
+                self.assertEqual(drift.disposition, Disposition.DRIFT)
+                self.assertEqual(drift.detail, f"directory {home} {detail}")
+                step.apply(ctx)
+                self.assertIn(("mkdir", (home, 0o700, False, True)), host.calls)
+                self.assertIn(("chmod", (home, 0o700)), host.calls)
+                self.assertIn(("chown", (home, 0, 0)), host.calls)
+
     def test_opensearch_data_root_permissions_match_the_layout(self) -> None:
         row = next(directory for directory in _DATA_DIRS
                    if DATA_MOUNT / directory.relative_path == Path(OPENSEARCH_DATA_ROOT))
@@ -2062,8 +2089,8 @@ class DiskLayoutStepTests(unittest.TestCase):
         names = data_directories()
         self.assertEqual(
             names,
-            ("fast", "bulk", "work", parse.PARSE_SPOOL_ROOT.name, "models", "registry", "drill", "ci",
-             "backup-staging", "acceptance", "observability"),
+            ("fast", "bulk", "work", parse.PARSE_SPOOL_ROOT.name, "models", "registry",
+             importwalk.IMPORT_HOME.name, "drill", "ci", "backup-staging", "acceptance", "observability"),
         )
         self.assertEqual(len(names), len(set(names)))
         managed = tuple(directory.relative_path for directory in _DATA_DIRS)
@@ -2705,6 +2732,7 @@ class DiskLayoutStepTests(unittest.TestCase):
         stats[OWUI_DATA_DIR] = directory_stat(0o700)
         stats[backupset.STAGING] = directory_stat(0o750, _GIDEON_UID, _GIDEON_GID)
         stats[DRILL_ROOT] = directory_stat(0o700)
+        stats[str(importwalk.IMPORT_HOME)] = directory_stat(0o700)
         stats[CI_ROOT] = directory_stat(0o755)
         stats["/data/bulk/cas"] = os.stat_result(
             (0o42770, 0, 0, 0, 998, 998, 0, 0, 0, 0, 0)
@@ -10676,6 +10704,7 @@ class BaselineCheckPass(unittest.TestCase):
             }
         )
         host.stats[OWUI_DATA_DIR] = directory_stat(0o700)
+        host.stats[str(importwalk.IMPORT_HOME)] = directory_stat(0o700)
         host.stats[backupset.STAGING] = directory_stat(0o750, _GIDEON_UID, _GIDEON_GID)
         host.stats[DRILL_ROOT] = directory_stat(0o700)
         host.stats[CI_ROOT] = directory_stat(0o755)
@@ -10895,6 +10924,7 @@ class DevWrapperHost(FakeHost):
         self.runs.append((command, cwd, env))
         assert cwd is not None and Path(cwd).is_relative_to(self.home) and cwd != INSTALL_HOME
         assert env is not None and all(env[key] == value for key, value in releasetag.ROOT_GIT_ENV.items())
+        assert all(env.get(key) == value for key, value in siblingtree.NO_AUTO_MAINTENANCE.items())
         words = command[1:] if command[0] == "/usr/bin/git" else command[4:]
         tool = next(word for word in words if not word.startswith("-") and "=" not in word)
         if self.fail_tool == tool:

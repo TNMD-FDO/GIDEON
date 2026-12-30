@@ -184,6 +184,7 @@ class Workbook(_WorkbookReader):
         self.addCleanup(oracle.close)
         self.addCleanup(formulas.close)
         assembled = self.read_source()
+        self.assertIsNone(assembled.facts)
         total_rows = total_cells = total_uncached = 0
         uncached_per_sheet = []
         for position, (span, expected, formula_sheet) in enumerate(

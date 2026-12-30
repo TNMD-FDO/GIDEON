@@ -82,6 +82,8 @@ from gideon.host.render.grafana import (
     RECONCILE_RUNS_METRIC,
     RECONCILE_WINDOW_MINUTES,
     RERANK_TIMEOUTS_WINDOW_MINUTES,
+    ROWS_ROLE,
+    ROWS_SECRET_NAME,
     SEARCH_ROOM_LOW_PERCENT,
     SEARCH_UNAVAILABLE_WINDOW_MINUTES,
     START_HERE_TITLE,
@@ -126,6 +128,7 @@ from gideon.host.render.systemd import (
 from gideon.host.render.worker import DENSE_QUEUE, GENERATION_STATES, WORKER_JOB_NAME
 from gideon.host.site import load_site
 from gideon.host.steps.command import INSTALL_HOME
+from gideon.host.stores import ROLE_SPECS
 from gideon.host.tree import START_HERE_CARD
 from gideon.improvement import tally
 from gideon.status import attention
@@ -275,7 +278,10 @@ class Provisioning(unittest.TestCase):
         self.assertEqual([item["uid"] for item in datasources], ["prometheus", "gideon-rows", "loki"])
         self.assertTrue(all(item["editable"] is False for item in datasources))
         self.assertEqual(datasources[0]["url"], "http://prometheus:9090")
-        self.assertEqual(datasources[1]["user"], "gideon_ro_metrics")
+        reader, = (spec for spec in ROLE_SPECS if spec.name == "gideon_ro_grafana")
+        self.assertEqual(ROWS_ROLE, reader.name)
+        self.assertEqual(ROWS_SECRET_NAME, reader.secret_name)
+        self.assertEqual(datasources[1]["user"], ROWS_ROLE)
         # The browser's query path reads the database from jsonData alone and
         # refuses every panel without it; only the backend falls back to the
         # top-level key, so the alert rules never showed the gap.
@@ -283,7 +289,7 @@ class Provisioning(unittest.TestCase):
         self.assertNotIn("database", datasources[1])
         self.assertEqual(
             datasources[1]["secureJsonData"]["password"],
-            "$__file{/run/secrets/postgres_gideon_ro_metrics_password}",
+            f"$__file{{/run/secrets/{ROWS_SECRET_NAME}}}",
         )
         self.assertEqual(datasources[2], {
             "name": "Loki",

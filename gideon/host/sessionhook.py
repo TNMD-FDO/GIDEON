@@ -83,14 +83,32 @@ its hosted tools and MCP app calls, another hook's rewrite after the check, or
 a shell-startup file run before the hook; nor OpenCode's file mentions, its
 server's own shell and file routes, full Code Mode's file globals, a plugin
 that fails to load, or a session's own working directory under its experimental
-machines flag, which the adapter judges as the plugin's load directory. A harness
-can connect to servers at startup and read their tool lists and instructions
-before a call. An MCP skill reaches Skill under a name indistinguishable from a
-plugin skill's. A person's own prompt command or resource mention is the person's
-act. OpenCode's registry names (<namespace>_<name>) hide a tool's origin, so only
-names carrying mcp trigger the server check. Whether Codex and OpenCode resource
-tools carry either form is unverified. Names carrying neither go on to the command
-and path rules. For the sessions' account, the account wall carries what
+machines flag, which the adapter judges as the plugin's load directory. A person's
+own prompt command or resource mention is the person's act.
+
+Each harness connects its enabled configured servers around a session's start,
+before any call the hook judges; no run or source shows a prompt's text sent
+there. Run against one local stdio server, Claude Code gave the child the
+working directory and its whole environment with names of its own (a session
+id, the project directory, a messaging token) and answered a roots request with
+the working directory, inside a skill's read too; Codex gave a filtered
+environment and the working directory and answered roots with none. By
+documentation, interactive Claude Code holds a project file's server until it
+is approved while print mode connects it unapproved, a remote server with a
+cached tool list may connect at first use, a disabled one is not connected, and
+two settings can cut the child's environment; by source, OpenCode passes its
+whole environment and answers roots with a directory. One local server's run
+settles nothing for a remote server, a project file's server, or a cut
+environment. Claude Code's Skill (by run) and OpenCode's skill (by source)
+carry a name and no server field, a user-added server's skill is named in a
+plugin skill's shape, and both send a model-written address to the server
+before any approval; Codex offers no configured server's skill. OpenCode keeps
+a tool's namespace in the event's info, which the plugin does not pass on; MCP
+tools are Code Mode tools the adapter refuses through execute unless the
+account's configuration makes them direct, and a direct one goes on to the
+command and path rules unless its name carries mcp. Every resource tool the three harnesses publish carries mcp
+in its name, so the second arm reads it. The recorded study holds each reading
+and what stays unread. For the sessions' account, the account wall carries what
 no hook sees.
 """
 
@@ -112,7 +130,7 @@ from itertools import chain, dropwhile, takewhile
 from typing import Final
 
 # Host data roots and identity from backupset, render.services, steps.site_dirs,
-# render.opensearch, render.qdrant, cas, render.parse, and render.loki.
+# render.opensearch, render.qdrant, cas, importwalk, render.parse, and render.loki.
 BACKUP_STAGING: Final = "/data/backup-staging"
 DRILL_ROOT: Final = "/data/drill"
 OPENSEARCH_DATA_ROOT: Final = "/data/fast/opensearch"
@@ -121,7 +139,7 @@ DATA_PATHS: Final = (
     "/etc/gideon/backup_age_identity",
     OPENSEARCH_DATA_ROOT, "/data/fast/opensearch-snapshots",
     "/data/fast/qdrant", "/data/fast/qdrant-snapshots",
-    "/data/bulk/cas", "/data/spool", "/data/observability/loki",
+    "/data/bulk/cas", "/data/import", "/data/spool", "/data/observability/loki",
 )
 # Backup staging and derivedstores' reseed siblings share their root's prefix.
 FAMILY_ROOTS: Final = (BACKUP_STAGING, OPENSEARCH_DATA_ROOT)
@@ -166,6 +184,7 @@ FENCED_SECRETS: Final = frozenset({
     "postgres_gideon_audit_password", "postgres_gideon_eval_password",
     "postgres_gideon_worker_password", "postgres_gideon_keeper_password",
     "postgres_gideon_ro_metrics_password", "postgres_gideon_ro_turn_password",
+    "postgres_gideon_ro_grafana_password",
     *_CI_PRODUCTION_SECRETS, "webui_secret_key",
     "gideon_admin_password", "gideon_admin_api_key", "grafana_admin_password",
     "searxng_secret_key", "qdrant_api_key", "qdrant_read_only_api_key", "opensearch_password",

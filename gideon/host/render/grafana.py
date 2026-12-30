@@ -42,6 +42,8 @@ from gideon.host.steps.command import INSTALL_HOME
 
 LDAP_TEMPLATE: Final = "grafana/ldap.toml.tmpl"
 DATASOURCES_TEMPLATE: Final = "grafana/provisioning/datasources/datasources.yaml.tmpl"
+ROWS_ROLE: Final[str] = "gideon_ro_grafana"
+ROWS_SECRET_NAME: Final[str] = "postgres_gideon_ro_grafana_password"
 DASHBOARDS_TEMPLATE: Final = "grafana/provisioning/dashboards/provider.yaml.tmpl"
 # The Overview's relative path in the rendered tree.
 OVERVIEW_PATH: Final = "grafana/dashboards/overview.json"
@@ -382,6 +384,8 @@ class GrafanaDatasourcesArtifact(Artifact):
             inputs,
             DATASOURCES_TEMPLATE,
             {
+                "rows_role": ROWS_ROLE,
+                "rows_secret_name": ROWS_SECRET_NAME,
                 "loki_name": LOKI_DATASOURCE_NAME,
                 "loki_uid": LOKI_DATASOURCE_UID,
                 "loki_url": loki_http_url(),

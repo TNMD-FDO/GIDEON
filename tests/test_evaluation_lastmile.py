@@ -18,6 +18,7 @@ from legal_pipe_loader import load_pipe
 from test_legal_pipe import answer_look_frames
 from test_research_door import RENDERED, stream_envelope, turn_pool_reply
 from test_turn_legs import turn_fixture
+from test_turn_notice import MIXED_FACTS
 from test_turns_door import FakeHost
 
 from gideon import guardrail
@@ -223,8 +224,10 @@ class LastMile(unittest.TestCase):
     def test_whole_mode_matches_fixed_pipe_notes_paragraph_for_paragraph(self) -> None:
         cases: tuple[tuple[events.EndWord, str], ...] = (
             ("abstained", notice.abstention_notice(CORPUS, ())),
+            ("abstained", notice.abstention_notice(CORPUS, (), facts=MIXED_FACTS)),
             ("abstained", notice.scope_notice(CORPUS, ("Fictitious Court of Parchment",))),
             ("complete", notice.empty_result(CORPUS, ())),
+            ("complete", notice.empty_result(CORPUS, (), facts=MIXED_FACTS)),
         )
         for end, text in cases:
             with self.subTest(end=end, notice=text.splitlines()[0]):

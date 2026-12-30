@@ -215,6 +215,7 @@ _CURATED_ALLOWLIST: tuple[str, ...] = (
     "openai.com",
     "opencode.ai",
     "openmdw.ai",
+    "openoffice.org",
     "openrouter.ai",
     "opensearch.org",
     "openssh.com",

@@ -12,7 +12,48 @@ from test_host_import_boundary import absolute_targets
 
 from gideon.turn import attachments, notice
 from gideon.turn.hold import CHECKS
+from gideon.turn.notice import LookedForFacts, LookedForItem, OverflowCounts
 from gideon.turn.scope import SearchedCorpus
+
+PLAIN = "Asking the question in different words may find passages."
+KEPT = "A question about a source GIDEON does not hold cannot be answered here."
+MISSING = (
+    "Legal found no match for a reference in your question. "
+    "Check how it is typed, or ask about the point of law without it."
+)
+NAMED = (
+    "Your question named a court, so Legal searched only the courts listed above. "
+    "To search every court GIDEON holds, ask again without naming a court."
+)
+PAST_CAP = "To have Legal search for the references beyond its search limit, ask about them in a separate question."
+NONE_RECOGNIZED = (
+    "Legal recognized no case citation, statute, rule, or docket number in your question and searched by its words."
+)
+GIVE_CITE = (
+    f"{PLAIN} To have Legal search for a case, statute, or rule by name, give its citation or its section or rule number."
+)
+REFERENCE_FORMS = (
+    ("statute", "18 U.S.C. § 9901A"), ("guideline", "U.S.S.G. § 9Z9.9"),
+    ("Crim", "Fed. R. Crim. P. 999.1"), ("Civil", "Fed. R. Civ. P. 999"),
+    ("App", "Fed. R. App. P. 991"), ("Evid", "Fed. R. Evid. 990"),
+    ("regulation", "99 C.F.R. § 999.9a-1"), ("scotus_rule", "Sup. Ct. R. 999"),
+    ("2254", "Rule 99 of the Rules Governing Section 2254 Cases"),
+    ("2255", "Rule 99 of the Rules Governing Section 2255 Proceedings"),
+    ("case_cite", "999 F.9th 9999"),
+)
+REFERENCE_KINDS = (
+    ("case_cite", "a case citation", "2 case citations"),
+    ("docket", "a docket number", "2 docket numbers"),
+    ("bare_section", "a section number with no title", "2 section numbers with no title"),
+    ("bare_rule", "a rule number with no rule set", "2 rule numbers with no rule set"),
+    ("appendix_statute", "a statute in a title's appendix", "2 statutes in a title's appendix"),
+    ("state_code", "a state code section", "2 state code sections"),
+)
+MIXED_REFERENCES = (
+    LookedForItem("case_cite", "999 F.9th 9999"), LookedForItem("statute", "18 U.S.C. § 9901A"),
+    LookedForItem("docket", count=2),
+)
+MIXED_FACTS = LookedForFacts(True, MIXED_REFERENCES, not_found=MIXED_REFERENCES)
 
 SCOPE_NOTICE_OPENINGS = (
     "The court you named, Northern Court of Example, is outside GIDEON's corpus. "
@@ -363,7 +404,8 @@ class TurnNotice(unittest.TestCase):
         for render, opening, closing in (
             (
                 notice.abstention_notice, "Legal found nothing in GIDEON's corpus that supports an answer to this question.",
-                "Rephrasing may help. A question about a source GIDEON does not hold cannot be answered here.",
+                "Asking the question in different words may find passages. "
+                "A question about a source GIDEON does not hold cannot be answered here.",
             ),
             (
                 notice.empty_result, "Legal found no holding on this in GIDEON's corpus.",
@@ -377,6 +419,137 @@ class TurnNotice(unittest.TestCase):
                     text = render(SearchedCorpus(courts, "2099-09-07"), named, overflow=overflow)
                     self.assertEqual(text, "\n\n".join(filter(None, (opening, search, *warnings, past_cap, closing))))
                     self._assert_notice_constraints(text)
+
+    def test_shown_forms_and_counted_kinds_match_their_search_paragraphs(self) -> None:
+        for form, text in REFERENCE_FORMS:
+            with self.subTest(form=form):
+                item = LookedForItem(form, text)
+                self.assertEqual(item.render(), text)
+                self.assert_search_text(LookedForFacts(True, (item,)), f"Looked for: {text}.")
+        for kind, one, many in REFERENCE_KINDS:
+            for count, phrase in ((1, one), (2, many)):
+                with self.subTest(kind=kind, count=count):
+                    item = LookedForItem(kind, count=count)
+                    self.assertEqual(item.render(), phrase)
+                    if kind == "state_code":
+                        self.assert_search_text(
+                            LookedForFacts(True, not_searched=(item,)), f"Recognized and not searched by name: {phrase}.",
+                        )
+                    else:
+                        self.assert_search_text(LookedForFacts(True, (item,)), f"Looked for: {phrase}.")
+
+    def assert_search_text(self, facts: LookedForFacts, expected: str) -> None:
+        paragraph = notice.looked_for_paragraph(facts)
+        self.assertEqual(paragraph, expected)
+        self.assertIsNotNone(re.fullmatch(notice.LOOKED_FOR_PATTERN, paragraph))
+        self.assertIsNotNone(re.fullmatch(notice.FIXED_PARAGRAPH_PATTERN, paragraph))
+        self._assert_notice_constraints(paragraph)
+
+    def test_search_reports_a_hit_a_miss_and_no_recognized_reference(self) -> None:
+        items = (LookedForItem("statute", "18 U.S.C. § 9901A"),)
+        searched = "Looked for: 18 U.S.C. § 9901A."
+        self.assert_search_text(LookedForFacts(True, items), searched)
+        self.assert_search_text(
+            LookedForFacts(True, items, not_found=items), f"{searched} Not found in GIDEON's corpus: 18 U.S.C. § 9901A.",
+        )
+        self.assert_search_text(LookedForFacts(False), NONE_RECOGNIZED)
+        self.assert_search_text(
+            LookedForFacts(True, items, not_found=items, not_searched=(LookedForItem("state_code"),), scoped=True),
+            f"{searched} Not found in the courts searched: 18 U.S.C. § 9901A. "
+            "Recognized and not searched by name: a state code section.",
+        )
+
+    def test_suggestions_follow_the_search_in_order_and_only_the_abstention_suggests(self) -> None:
+        corpus = SearchedCorpus(("Northern Court of Example",), "2099-09-07")
+        searched = notice.searched_sentence(corpus.court_names, corpus.case_law_date)
+        kinds = (LookedForItem("docket"),)
+        for (recognized, misses, advice), scoped, skipped in product(
+            ((True, (), ""), (True, kinds, MISSING), (False, (), GIVE_CITE)), (False, True), (False, True),
+        ):
+            with self.subTest(recognized=recognized, misses=misses, scoped=scoped, skipped=skipped):
+                facts = LookedForFacts(recognized, kinds if recognized else (), not_found=misses, scoped=scoped)
+                overflow = OverflowCounts(searched=1, past_cap=1) if skipped else OverflowCounts()
+                suggestions = [MISSING] if misses else []
+                if scoped:
+                    suggestions.append(NAMED)
+                if skipped:
+                    suggestions.append(PAST_CAP)
+                if not recognized:
+                    suggestions.append(advice)
+                expected = " ".join([*(suggestions or [PLAIN]), KEPT])
+                text = notice.abstention_notice(corpus, (), facts=facts, overflow=overflow)
+                parts = text.split("\n\n")
+                self.assertEqual(parts[1:3], [notice.looked_for_paragraph(facts), searched])
+                self.assertEqual(parts[-1], expected)
+                self.assertIsNotNone(re.fullmatch(notice.FIXED_PARAGRAPH_PATTERN, parts[-1]))
+                self._assert_notice_constraints(text)
+                empty = notice.empty_result(corpus, (), facts=facts, overflow=overflow).split("\n\n")
+                self.assertEqual(empty[1:], [*parts[1:-1], notice.EXISTENCE_SCOPE])
+                self.assertEqual(len(empty), 4 + int(skipped))
+
+    def test_patterns_refuse_malformed_lists_forms_and_sentence_orders(self) -> None:
+        names = [f"18 U.S.C. § {9900 + index}" for index in range(notice.LOOKED_FOR_CAP + 1)]
+        too_many = ", ".join(names[:-1]) + f", and {names[-1]}"
+        for text in (
+            "Looked for: 1 docket numbers.", "Looked for: 0 docket numbers.", "Looked for: 2 docket number.",
+            f"Looked for: {too_many}.", "Looked for: a docket number and others.",
+            "Looked for: 18 U.S.C. § 9901(a).", "Looked for: 999 F.3d 9999 extra.",
+            "Looked for: a state code section.", "Recognized and not searched by name: a docket number.",
+            "Not found in the courts searched: a docket number. Looked for: a docket number.",
+            "Looked for: a docket number. Recognized and not searched by name: a state code section. "
+            "Not found in GIDEON's corpus: a docket number.",
+        ):
+            with self.subTest(text=text):
+                self.assertIsNone(re.fullmatch(notice.LOOKED_FOR_PATTERN, text))
+                self.assertIsNone(re.fullmatch(notice.FIXED_PARAGRAPH_PATTERN, text))
+        for text in (
+            f"{PAST_CAP} {NAMED} {KEPT}", f"{PLAIN} {MISSING} {KEPT}", f"{MISSING} {PLAIN} {KEPT}",
+            f"{MISSING} {GIVE_CITE} {KEPT}", f"{NAMED} {NAMED} {KEPT}", KEPT, PLAIN, f"Rephrasing may help. {KEPT}",
+        ):
+            with self.subTest(text=text):
+                self.assertIsNone(re.fullmatch(notice.FIXED_PARAGRAPH_PATTERN, text))
+
+    def test_reference_refusals_and_private_display_text(self) -> None:
+        for count in (0, -1, True, 1.5):
+            with self.subTest(count=count), self.assertRaises(ValueError):
+                LookedForItem("docket", count=cast(int, count))
+        for form, text in (
+            ("caption", None), ("statute", None), ("docket", "Fictitious docket"), ("caption", "Party"),
+            ("statute", "18 U.S.C. § 9901(a)"), ("guideline", "U.S.S.G. § 9z9.9"),
+            ("Civil", "Fed. R. Civ. P. 1.123"), ("regulation", "99 C.F.R. § 999"),
+            ("scotus_rule", "Sup. Ct. R. 99.1"), ("case_cite", "999 F.  3d 9999"),
+            ("case_cite", "999 F.3d 9999\n"), ("case_cite", "999 " + "X" * 41 + " 9999"),
+            ("case_cite", cast(str, 999)),
+        ):
+            with self.subTest(form=form, text=text), self.assertRaises(ValueError):
+                LookedForItem(form, text)
+        for form, text in REFERENCE_FORMS:
+            with self.subTest(form=form):
+                with self.assertRaises(ValueError):
+                    LookedForItem(form, text, count=2)
+                item = LookedForItem(form, text)
+                self.assertNotIn(text, repr(item))
+                self.assertNotIn(text, repr(LookedForFacts(True, (item,), not_found=(item,))))
+
+    def test_search_facts_refuse_impossible_lists(self) -> None:
+        docket = (LookedForItem("docket"),)
+        state = (LookedForItem("state_code"),)
+        shown = MIXED_REFERENCES[:1]
+        full = tuple(LookedForItem("statute", f"18 U.S.C. § {9900 + i}") for i in range(notice.LOOKED_FOR_CAP))
+        for items, others, misses, missing_others in (
+            (full + docket, False, (), False), (full, False, full + docket, False),
+            (docket, True, (), False), (docket, False, docket, True), ((), False, docket, False),
+            (state, False, (), False), (docket, False, state, False),
+        ):
+            with self.subTest(items=items, misses=misses, others=others, missing_others=missing_others), self.assertRaises(ValueError):
+                LookedForFacts(True, items, others, misses, missing_others)
+        for unsearched in (shown, docket, state + state):
+            with self.subTest(unsearched=unsearched), self.assertRaises(ValueError):
+                LookedForFacts(True, not_searched=unsearched)
+        with self.assertRaises(ValueError):
+            LookedForFacts(False, docket)
+        with self.assertRaises(ValueError):
+            LookedForFacts(False, not_searched=state)
 
     def test_scope_notice_matches_the_fixed_paragraphs_for_each_court_list(self) -> None:
         """Hold the scope notice to its wording over every installed and named court list."""

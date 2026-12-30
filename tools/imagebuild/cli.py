@@ -177,7 +177,8 @@ def main(
     resolution = RESOLUTIONS.get(pin.name) if options.resolve else None
     if options.resolve and (
         resolution is None or pin.build_files != dict.fromkeys(
-            (resolution.ordinary.filename, resolution.named.filename), resolution.argument
+            (resolution.ordinary.filename, resolution.named.filename, *resolution.carried),
+            resolution.argument,
         )
     ):
         print(_refusal(
@@ -212,6 +213,9 @@ def main(
             return 1
         for note in resolved.notes:
             print(_row(pin.name, "note", note))
+        if resolution.carried:
+            files = ", ".join(resolution.carried)
+            print(_row(pin.name, "note", f"If the RapidOCR pin moved, re-read {files}"))
         details = [
             f"{name}: {count} packages, {'changed' if changed else 'unchanged'}"
             for name, count, changed in resolved.files

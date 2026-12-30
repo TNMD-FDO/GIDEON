@@ -208,6 +208,7 @@ class WireFraming(unittest.TestCase):
             wire[:-1],
             wire + b"x",
             b"X" + wire[1:],
+            wire[:4] + bytes([protocol.VERSION - 1]) + wire[5:],
             wire[:4] + bytes([protocol.VERSION ^ 0xFF]) + wire[5:],
             wire[:5] + b"\xff" + wire[6:],
             wire[:6] + b"/" + wire[7:],
@@ -815,6 +816,18 @@ class ParseClient(unittest.TestCase):
             self.assertFalse(list(private.glob("*.sock")))
             self.assertFalse(destination.exists())
             self.assertEqual(path.read_bytes(), b"fictitious non-socket")
+
+    def test_previous_version_is_invalid_before_the_client_reads_input(self) -> None:
+        source = MagicMock(wraps=io.BytesIO(b"fictitious input"))
+        with running_server() as root, patch.object(protocol, "VERSION", protocol.VERSION - 1):
+            destination = root / "results" / "output"
+            with self.assertRaises(ParseFailure) as failure:
+                parse(root / "spool" / "parse.sock", root / "private", "whole", source, destination)
+            self.assertFalse(destination.exists())
+        self.assertEqual(failure.exception.reason, "invalid")
+        self.assertFalse(failure.exception.admitted)
+        self.assertIsNone(failure.exception.usage)
+        source.read.assert_not_called()
 
     def test_header_refusal_and_measured_failure_of_same_reason(self) -> None:
         with running_server() as root:

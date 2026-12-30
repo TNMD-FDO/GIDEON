@@ -63,6 +63,16 @@ class SessionBind(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(secret, repr(result))
             self.assertNotIn(secret, repr(result.counts))
 
+    async def test_claimed_upload_leaves_the_other_indexed_document_searchable(self) -> None:
+        usable = "feedface-0000-4000-8000-000000000002"
+        confirmed: tuple[tuple[str, FileStatus], ...] = ((_FILE, "settled"), (usable, "settled"))
+        self.cursor.fetchall.side_effect = [[(None, "unrecorded")], [(_DOC, "indexed")]]
+
+        result = await attachments.bind(self.record, _CHAT, confirmed, 0, _USER, connect=self.connect)
+
+        self.assertEqual(result.doc_ids, (_DOC,))
+        self.assertEqual(result.counts, attachments.Counts(named=2, searched=1, unmapped=1))
+
     async def test_only_unrecorded_files_depend_on_frontend_status(self) -> None:
         cases: tuple[tuple[str, FileStatus, str], ...] = (
             ("unrecorded", "pending", "preparing"),

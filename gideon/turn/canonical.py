@@ -1,4 +1,4 @@
-"""Read canonical spans with reporter-page facts or agreed matter document names."""
+"""Read canonical spans with reporter pages or agreed matter names and source facts."""
 
 import asyncio
 from collections import defaultdict
@@ -18,6 +18,7 @@ from gideon.host.report import Problem
 from gideon.host.sysio import PathLike, ReadBytesHost, RealHost
 from gideon.turn.citation import CanonicalSpan, PageFacts, PageRow
 from gideon.turn.generation import Connect
+from gideon.turn.matterfacts import FILE_TYPES, Anchor, MatterFacts, passage_facts
 from gideon.turn.states import StageWord, State, TurnFailure
 
 # exempt: a starting bound, corrected by the canonical timing.
@@ -28,6 +29,38 @@ _CHUNKS_SQL: Final = (
     "WHERE c.chunk_id = ANY(%s)"
 )
 _NAMES_SQL: Final = "SELECT doc_id, name FROM public.matter_document_names(%s, %s)"
+_FILE_TYPES_SQL: Final = "SELECT doc_id, file_type FROM public.documents WHERE profile = 'matter' AND doc_id = ANY(%s)"
+# Anchors of one kind never overlap. Only the last start before the chunk can
+# still cover its opening. A sheet name can precede the first row entirely.
+_MATTER_ANCHORS_SQL: Final = """
+SELECT c.chunk_id, a.kind, a.char_start, a.char_end,
+    CASE a.kind
+        WHEN 'sheet_row' THEN jsonb_build_object(
+            'hidden', COALESCE(a.attrs -> 'hidden', 'false'::jsonb),
+            'state', COALESCE(a.attrs -> 'state', '"visible"'::jsonb),
+            'cells', CASE WHEN jsonb_typeof(a.attrs -> 'cells') = 'array' THEN (
+                SELECT jsonb_agg(jsonb_build_object(
+                    'start', cell -> 'start', 'end', cell -> 'end',
+                    'hidden', COALESCE(cell -> 'hidden', 'false'::jsonb)
+                ))
+                FROM jsonb_array_elements(a.attrs -> 'cells') AS cells(cell)
+            ) END
+        )
+        WHEN 'paragraph' THEN jsonb_build_object('hidden', COALESCE(a.attrs -> 'hidden', '[]'::jsonb))
+        WHEN 'pdf_page' THEN jsonb_build_object('class', a.attrs -> 'class')
+    END
+FROM public.chunks AS c
+CROSS JOIN (VALUES ('sheet_row'), ('paragraph'), ('pdf_page')) AS k(kind)
+JOIN public.anchors AS a ON a.doc_id = c.doc_id AND a.pipeline = c.pipeline AND a.kind = k.kind
+    AND a.char_start >= COALESCE((
+        SELECT prior.char_start FROM public.anchors AS prior
+        WHERE prior.doc_id = c.doc_id AND prior.pipeline = c.pipeline AND prior.kind = k.kind
+            AND prior.char_start <= c.char_start
+        ORDER BY prior.char_start DESC LIMIT 1
+    ), c.char_start)
+    AND a.char_start < c.char_end AND a.char_end > c.char_start
+WHERE c.chunk_id = ANY(%s)
+"""
 _REPORTER_PAGES_JOIN: Final = (
     "JOIN public.anchors AS a ON a.doc_id = c.doc_id AND a.pipeline = c.pipeline AND a.kind = 'reporter_page' "
 )
@@ -51,11 +84,12 @@ class _ReadObject(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class CanonicalEvidence:
-    """Verified spans and page facts by chunk id, and agreed names by document id."""
+    """Verified spans and source facts by chunk id, and agreed names by document id."""
 
     spans: Mapping[str, CanonicalSpan]
     page_facts: Mapping[str, PageFacts]
     names: Mapping[str, str] = field(repr=False)
+    matter_facts: Mapping[str, MatterFacts] = field(repr=False)
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -115,6 +149,46 @@ def _names(rows: Sequence[tuple[object, ...]], requested: set[str]) -> dict[str,
     if bound != requested:
         raise TurnFailure(State.RECORD_UNAVAILABLE, "canonical")
     return names
+
+
+def _file_types(rows: Sequence[tuple[object, ...]], requested: set[str]) -> dict[str, str | None]:
+    types: dict[str, str | None] = {}
+    for row in rows:
+        if not isinstance(row, tuple) or len(row) != 2:
+            raise TurnFailure(State.RECORD_REPLY_INVALID, "canonical")
+        doc_id, file_type = row
+        if not (
+            isinstance(doc_id, str) and doc_id in requested and doc_id not in types
+            and (file_type is None or isinstance(file_type, str) and file_type in FILE_TYPES)
+        ):
+            raise TurnFailure(State.RECORD_REPLY_INVALID, "canonical")
+        types[doc_id] = file_type
+    if types.keys() != requested:
+        raise TurnFailure(State.RECORD_REPLY_INVALID, "canonical")
+    return types
+
+
+def _matter_facts(
+    rows: Sequence[tuple[object, ...]], chunks: Mapping[str, _Chunk], types: Mapping[str, str | None],
+) -> dict[str, MatterFacts]:
+    anchors: dict[str, list[Anchor]] = defaultdict(list)
+    for row in rows:
+        if not isinstance(row, tuple) or len(row) != 5:
+            raise TurnFailure(State.RECORD_REPLY_INVALID, "canonical")
+        chunk_id, kind, start, end, attrs = row
+        if not (
+            isinstance(chunk_id, str) and chunk_id in chunks and isinstance(kind, str)
+            and type(start) is int and type(end) is int
+        ):
+            raise TurnFailure(State.RECORD_REPLY_INVALID, "canonical")
+        anchors[chunk_id].append((kind, start, end, attrs))
+    try:
+        return {
+            key: passage_facts(types[chunk.doc_id], chunk.char_start, chunk.char_end, anchors[key])
+            for key, chunk in chunks.items()
+        }
+    except ValueError:
+        raise TurnFailure(State.RECORD_REPLY_INVALID, "canonical") from None
 
 
 def _page_rows(rows: Sequence[tuple[object, ...]], chunks: Mapping[str, _Chunk]) -> dict[str, list[PageRow]]:
@@ -216,6 +290,7 @@ async def read_canonical(
         )
         params = (list(requested),)
         names: dict[str, str] = {}
+        matter_facts: dict[str, MatterFacts] = {}
         async with connection.cursor() as cursor:
             await cursor.execute(_CHUNKS_SQL, params)
             chunks = _chunks(await _fetch_rows(cursor), requested)
@@ -223,6 +298,10 @@ async def read_canonical(
                 doc_ids = set(requested.values())
                 await cursor.execute(_NAMES_SQL, (list(kb_ids), sorted(doc_ids)))
                 names = _names(await _fetch_rows(cursor), doc_ids)
+                await cursor.execute(_FILE_TYPES_SQL, (sorted(doc_ids),))
+                types = _file_types(await _fetch_rows(cursor), doc_ids)
+                await cursor.execute(_MATTER_ANCHORS_SQL, params)
+                matter_facts = _matter_facts(await _fetch_rows(cursor), chunks, types)
                 page_facts = dict.fromkeys(chunks, PageFacts((), 0, None))
             else:
                 await cursor.execute(_PAGE_ROWS_SQL, params)
@@ -239,7 +318,9 @@ async def read_canonical(
                         else PageFacts(tuple(pages.get(chunk_id, ())), *document)
                     )
         spans = await _read_spans(chunks, cas_root, read_object)
-        return CanonicalEvidence(spans, MappingProxyType(page_facts), MappingProxyType(names))
+        return CanonicalEvidence(
+            spans, MappingProxyType(page_facts), MappingProxyType(names), MappingProxyType(matter_facts),
+        )
 
     task = asyncio.create_task(read_record_and_store())
     try:

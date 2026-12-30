@@ -20,6 +20,7 @@ from test_host_import_boundary import (
     module_name,
 )
 from test_turn_notice import (
+    MIXED_FACTS,
     SCOPE_NOTICE_CLOSING,
     SCOPE_NOTICE_HOLDINGS,
     SCOPE_NOTICE_OPENINGS,
@@ -807,6 +808,13 @@ class AnswerGates(unittest.TestCase):
         released = "Fictitious checked sentence [1]."
         combined = f"{notice.REMOVAL_NOTICE} {released}\n\n" + "\n\n".join(fixed)
         self.assertEqual(answer_gates.generator_text(combined), released)
+
+    def test_references_in_fixed_replies_supply_no_generator_text(self) -> None:
+        for builder in (notice.abstention_notice, notice.empty_result):
+            with self.subTest(builder=builder.__name__):
+                text = builder(_Corpus(), (), facts=MIXED_FACTS)
+                self.assertIn("999 F.9th 9999, 18 U.S.C. § 9901A, and 2 docket numbers", text)
+                self.assertEqual(answer_gates.generator_text(text), "")
 
     def test_statutes_notice_is_removed_before_the_typed_citation_scan(self) -> None:
         case_id = "clean-full-short"

@@ -6,6 +6,7 @@ import io
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -26,8 +27,11 @@ from gideon.host.images import (
     load_image_lock,
     load_image_lock_text,
 )
+from gideon.host.render.parse import OCR_MODEL_DIRECTORY
 from gideon.host.sysio import Command, PathLike, RealHost
 from tools.imagebuild.build import (
+    _PARSE_FETCH_SCRIPT,
+    _PARSE_MODEL_PINS,
     _PARSE_REQUIREMENTS_DIR,
     SMOKE,
     BuildPlan,
@@ -38,6 +42,7 @@ from tools.imagebuild.build import (
     build_file_digests,
     build_plan,
     check,
+    image_labels,
     owned_records,
     parse_usage,
     prune_filter,
@@ -572,6 +577,8 @@ class BuildPlans(unittest.TestCase):
             for name in pin.build_files
         }
         plan = build_plan(pin, TARGET, REPO, file_digests)
+        labels = image_labels(pin, file_digests)
+        self.assertEqual(sum(key.startswith("gideon.build-file.") for key in labels), 4)
         self.assertEqual(plan.build_argv.count("--build-arg"), 1 + len(pin.build_args))
         self.assertIn(f"BASE={plan.repository}@{pin.base_digest}", plan.build_argv)
         for name, value in pin.build_args.items():
@@ -659,9 +666,42 @@ class ParseSmoke(unittest.TestCase):
         self.torch.__dict__.update(
             __version__=self.pins["torch"], version=self.torch_version, cuda=self.torch_cuda,
         )
-        script = SMOKE["gideon-parse"].argv[2]
-        self.assertIn(repr(_PARSE_REQUIREMENTS_DIR), script)
-        self.script = script.replace(repr(_PARSE_REQUIREMENTS_DIR), repr(str(self.directory)))
+        self.models = self.directory / "models"
+        self.models.mkdir()
+        self.model_pins = self.directory / "model-files.txt"
+        self.contents = {"first.onnx": b"alpha", "second.onnx": b"bravo"}
+        self.write_models(self.contents)
+        script = self.directory / "fetch-models.py"
+        shutil.copyfile(ROOT / "images/gideon-parse/fetch-models.py", script)
+        self.record = Path("rapidocr/default_models.yaml")
+        self.package = SimpleNamespace(files=[self.record], locate_file=self.directory.joinpath)
+        self.record_path = self.directory / self.record
+        self.record_path.parent.mkdir()
+        self.records = [
+            {"model_dir": f"https://models.example/{name}", "SHA256": hashlib.sha256(data).hexdigest()}
+            for name, data in self.contents.items()
+        ]
+        self.write_record()
+        self.script = SMOKE["gideon-parse"].argv[2]
+        for original, replacement in (
+            (_PARSE_REQUIREMENTS_DIR, self.directory),
+            (_PARSE_FETCH_SCRIPT, script),
+            (_PARSE_MODEL_PINS, self.model_pins),
+            (str(OCR_MODEL_DIRECTORY), self.models),
+        ):
+            self.assertIn(repr(original), self.script)
+            self.script = self.script.replace(repr(original), repr(str(replacement)))
+
+    def write_models(self, files: Mapping[str, bytes]) -> None:
+        lines = ["host models.example"]
+        for name, data in files.items():
+            (self.models / name).write_bytes(data)
+            digest = hashlib.sha256(data).hexdigest()
+            lines.append(f"file {digest} {len(data)} {name} https://models.example/{name}")
+        self.model_pins.write_text("\n".join(lines) + "\n")
+
+    def write_record(self, backend: str = "onnxruntime") -> None:
+        self.record_path.write_text(json.dumps({backend: {"nested": self.records}}))
 
     @contextlib.contextmanager
     def smoke_environment(self, uid: int = 10001, gid: int = 10001) -> Iterator[io.StringIO]:
@@ -669,6 +709,7 @@ class ParseSmoke(unittest.TestCase):
         with (
             mock_patch.dict(sys.modules, self.modules),
             mock_patch("importlib.metadata.distributions", return_value=self.distributions),
+            mock_patch("importlib.metadata.distribution", return_value=self.package),
             mock_patch("os.getuid", return_value=uid),
             mock_patch("os.getgid", return_value=gid),
             contextlib.redirect_stdout(output),
@@ -697,6 +738,9 @@ class ParseSmoke(unittest.TestCase):
         self.assertEqual(output.getvalue().splitlines(), [
             *sys.version.splitlines(), "uid=10001 gid=10001",
             *(f"{name} {version}" for name, version in sorted({**self.pins, "pip": self.pip.version}.items())),
+            *(f"{name} {len(data)} {hashlib.sha256(data).hexdigest()}" for name, data in self.contents.items()),
+            *(f"{name} matches rapidocr {entry['model_dir']} {entry['SHA256']}"
+              for name, entry in zip(self.contents, self.records, strict=True)),
         ])
         for uid, gid in ((0, 10001), (10001, 0), (10002, 10001), (10001, 10002)):
             with self.subTest(uid=uid, gid=gid), self.smoke_environment(uid, gid) as output:
@@ -705,6 +749,61 @@ class ParseSmoke(unittest.TestCase):
                 self.assertIn("uid and gid must be 10001", str(caught.exception))
                 self.assertIn(sys.version, output.getvalue())
                 self.assertIn(f"uid={uid} gid={gid}", output.getvalue())
+
+    def test_model_directory_must_match_pinned_names(self) -> None:
+        """An extra or missing model changes the image's inventory."""
+        extra = self.models / "extra.onnx"
+        extra.write_bytes(b"extra")
+        self.assert_smoke_refusal("expected", "found", extra.name)
+        extra.unlink()
+        missing = self.models / "first.onnx"
+        missing.unlink()
+        self.assert_smoke_refusal("expected", missing.name, "found")
+
+    def test_symlink_to_matching_bytes_is_refused(self) -> None:
+        """The image must carry each model as a regular file."""
+        path = self.models / "first.onnx"
+        target = self.directory / "target"
+        path.rename(target)
+        path.symlink_to(target)
+        self.assert_smoke_refusal(path.name, "regular file", "found l")
+
+    def test_model_size_and_digest_mismatches_name_both_values(self) -> None:
+        """A short file fails size verification and a changed byte fails hashing."""
+        path = self.models / "first.onnx"
+        data = self.contents[path.name]
+        path.write_bytes(data[:-1])
+        self.assert_smoke_refusal(path.name, f"expected {len(data)} bytes", f"found {len(data) - 1}")
+        changed = b"X" + data[1:]
+        path.write_bytes(changed)
+        self.assert_smoke_refusal(path.name, hashlib.sha256(data).hexdigest(), hashlib.sha256(changed).hexdigest())
+
+    def test_package_must_record_each_url_under_onnxruntime(self) -> None:
+        """A URL recorded only for another backend cannot satisfy a pin."""
+        self.write_record("openvino")
+        self.assert_smoke_refusal("default_models.yaml", "onnxruntime")
+        missing = self.records.pop()
+        self.write_record()
+        self.assert_smoke_refusal("model_dir", missing["model_dir"], "found none")
+
+    def test_swapped_pins_and_files_disagree_with_the_package(self) -> None:
+        """Even verified bytes must match the package digest at their own URL."""
+        first, second = self.contents
+        self.write_models({first: self.contents[second], second: self.contents[first]})
+        self.assert_smoke_refusal(first, self.records[1]["SHA256"], self.records[0]["SHA256"])
+
+    def test_missing_package_or_record_refuses_by_name(self) -> None:
+        """The installed distribution must list and supply its model record."""
+        from importlib.metadata import PackageNotFoundError
+
+        self.record_path.unlink()
+        self.assert_smoke_refusal(str(self.record))
+        self.package.files = None
+        self.assert_smoke_refusal(str(self.record))
+        with self.smoke_environment(), mock_patch(
+            "importlib.metadata.distribution", side_effect=PackageNotFoundError("rapidocr")
+        ), self.assertRaisesRegex(SystemExit, "rapidocr"):
+            exec(self.script, {})
 
     def test_parse_smoke_refuses_torch_without_cpu_build_or_with_cuda(self) -> None:
         for version, cuda_version, available in (

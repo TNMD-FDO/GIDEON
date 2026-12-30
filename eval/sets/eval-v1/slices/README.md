@@ -216,6 +216,15 @@ counted without a sign-off. The list stays in the export with its cases and
 changes only by append, with a superseding case appended after its predecessor.
 The slice reports unproven until a reader lands and belongs to no composite.
 
+The `long-context-128k`, `long-context`, `long-context-512k` and
+`long-context-1m` slices run the same active cases from the
+[long-context suite](../long-context/README.md) at 131,072, 262,144, 524,288
+and 1,048,576 tokens respectively. Each directory has the same two lists,
+byte for byte. In id order, `screen.ids` takes the first four `statute`,
+three `date` and three `source` cases. `rest.ids` takes all remaining ids.
+The intake writes all four pairs together. One run counts the whole slice
+and reports the screen's score separately. Both lists stay in the export.
+
 The `build-gates` slice is the suite promote runs, with one list per part
 mirroring the part's list byte for byte and changing with it by append:
 `sample.ids` from `segmenter-300`, `rules.ids` from `count-gates`, and

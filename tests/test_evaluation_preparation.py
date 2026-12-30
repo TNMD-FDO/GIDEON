@@ -72,6 +72,8 @@ from gideon.evaluation import (
     guardrails_legal_slice,
     lastmile,
     lastmile_slice,
+    longcontext,
+    longcontext_slice,
     planted_slice,
     rankmetrics2,
     research_qa_slice,
@@ -128,6 +130,26 @@ _ENGINE_RESEARCH_SURFACES = frozenset({CallSurface.ENGINE, CallSurface.RESEARCH,
 
 class SliceSurfaces(unittest.TestCase):
     """Each registry entry names the surfaces its runs reach."""
+
+    def test_long_context_lengths_share_one_serial_engine_and_record_shape(self) -> None:
+        entries = {name: spec for name, spec in SLICE_RUNNERS.items() if name.startswith("long-context")}
+        self.assertEqual(entries.keys(), longcontext.LENGTHS.keys())
+        base = entries[longcontext.SUITE]
+        for name, spec in entries.items():
+            with self.subTest(name=name):
+                self.assertEqual(spec, replace(base, runner=spec.runner))
+                self.assertEqual(spec.surfaces, frozenset({CallSurface.ENGINE, CallSurface.RECORD}))
+                self.assertEqual(spec.repeats, 1)
+                self.assertIsNone(spec.judge_prompt)
+                self.assertIsNone(spec.support_prompt)
+                self.assertFalse(spec.compares_reference)
+                self.assertIsNone(spec.engine_calls)
+                self.assertIsNone(spec.turn_calls)
+                self.assertEqual(spec.gate_log, "engine")
+                self.assertIn("{logs}", spec.gate_fix)
+                self.assertEqual(spec.categories, frozenset({(longcontext.SUITE, longcontext.CATEGORY)}))
+                self.assertIs(spec.decision, longcontext_slice.CORRECT)
+                self.assertFalse(spec.wide)
 
     def test_only_guardrails_research_qa_and_planted_instructions_are_wide(self) -> None:
         expected = {"guardrails", "guardrails-legal", planted_slice.SLICE_NAME} | {

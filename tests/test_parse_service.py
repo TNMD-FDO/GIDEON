@@ -25,12 +25,21 @@ from itertools import chain, repeat
 from pathlib import Path
 from unittest.mock import DEFAULT, patch
 
-from gideon.parse import allowlist, health, protocol, server, settings
+from gideon.parse import (
+    allowlist,
+    blockwire,
+    health,
+    protocol,
+    server,
+    settings,
+    textwire,
+)
 from gideon.parse.__main__ import SOCKET_MODE, install_stop_handlers, main
 from gideon.parse.child import CHILD_STATUS, INPUT_FILE, LIMITS_FILE, OUTPUT_FILE
 from gideon.parse.client import ParseFailure, parse
 from gideon.parse.limits import (
     BOUND_REASONS,
+    HTML_OUTPUT_BYTES,
     READER_LIMIT_REASONS,
     READER_REFUSAL_REASONS,
     REASON_CODES,
@@ -329,6 +338,30 @@ class ParseService(unittest.TestCase):
             self.assertEqual(stream.read(), b"")
             return response, output
 
+    def test_saved_page_in_a_real_child_makes_no_request(self) -> None:
+        with running_server() as root, socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            host, port = listener.getsockname()
+            address = f"http://{host}:{port}"
+            page = (
+                f'<html><head><base href="{address}/base/">'
+                f'<meta http-equiv="refresh" content="0;url={address}/refresh">'
+                f'<link rel="stylesheet" href="{address}/style.css">'
+                f'<script src="{address}/script.js"></script></head>'
+                f'<body><img src="{address}/image.png" alt="Pier">'
+                f'<iframe src="{address}/frame"></iframe> '
+                f'<a href="{address}/map">map</a></body></html>'
+            )
+            response, wire = self._convert(root, allowlist.ACCEPTED_TYPES["html"].reader_key, page.encode())
+            self.assertIsNone(response.reason)
+            assembled = blockwire.assemble(io.BytesIO(wire), HTML_OUTPUT_BYTES)
+            self.assertEqual(assembled.blocks, (blockwire.Paragraph(f"Pier map <{address}/map>"),))
+            self.assertEqual(assembled.counts, blockwire.Closing(
+                paragraphs=1, scripts=1, styles=1, images=1, frames=1, links=1, addresses_written=1,
+            ))
+            self.assertEqual(select.select([listener], [], [], 0)[0], [])
+
     def test_whole_output_and_scratch_removed(self) -> None:
         with running_server() as root:
             payload = b"fictitious file\0contents" * 1000
@@ -574,6 +607,14 @@ class ParseService(unittest.TestCase):
         self.assertGreater(usage.written_bytes, limits.written_bytes)
         self.assertLess(usage.peak_scratch_bytes, limits.scratch_bytes)
 
+    def test_previous_version_refused_at_header_before_input(self) -> None:
+        with running_server() as root, connect(root) as sock, sock.makefile("rb") as stream:
+            with patch.object(protocol, "VERSION", protocol.VERSION - 1):
+                send_header(sock, "whole", 100)
+            self.assertEqual(protocol.decode_answer(stream.read(protocol.ANSWER_SIZE)), "invalid")
+            self.assertEqual(stream.read(), b"")
+            self.assertEqual(list((root / "scratch").iterdir()), [])
+
     def test_written_bound_refuses_oversized_header_before_input(self) -> None:
         with (
             running_server(TEST_LIMITS) as root,
@@ -670,6 +711,84 @@ class ParseService(unittest.TestCase):
             self.assertFalse(destination.exists())
             self.assertEqual(list((root / "scratch").iterdir()), [])
 
+    def test_presentation_reader_returns_the_deck_wire_from_a_real_child(self) -> None:
+        from test_parse_presentation import PresentationSentinel
+
+        from gideon.parse import docwire
+        from gideon.parse.limits import PRESENTATION_OUTPUT_BYTES
+
+        marked = PresentationSentinel()
+        reader = allowlist.ACCEPTED_TYPES["presentation"].reader_key
+        with running_server() as root:
+            response, output = self._convert(root, reader, marked.payload())
+            self.assertIsNone(response.reason)
+            deck = docwire.assemble(io.BytesIO(output), PRESENTATION_OUTPUT_BYTES)
+            self.assertEqual(deck.form, "presentation")
+            self.assertEqual([story.name for story in deck.stories], ["slide", "notes", "comments", "furniture"])
+            self.assertEqual(deck.stories[0].blocks[0].text, marked.title)
+            self.assertEqual(deck.stories[1].blocks[0].text, marked.note)
+            self.assertEqual(deck.stories[2].blocks[0].marks, (docwire.Mark("comment", marked.comment, 0, marked.author),))
+            self.assertEqual(deck.stories[3].blocks[0].text, marked.banner)
+            self.assertNotIn(marked.alternative.encode(), output)
+            self.assertEqual(list((root / "scratch").iterdir()), [])
+
+    def test_compound_refusals_from_a_real_child_leave_no_output(self) -> None:
+        from compound_files import CompoundFile, many_siblings, sibling_loop, word_file
+
+        cases = (
+            (word_file(), "unlisted"),
+            (word_file(encrypted=True), "encrypted"),
+            (bytes(CompoundFile([]).data[:8]), "damaged"),
+            (bytes(sibling_loop().data), "damaged"),
+            (bytes(many_siblings().data), "unlisted"),
+        )
+        for data, reason in cases:
+            with self.subTest(reason=reason):
+                self._compound_refusal(data, reason)
+
+    def _compound_refusal(self, data: bytes, reason: str) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / INPUT_FILE).write_bytes(data)
+            (root / LIMITS_FILE).write_text(json.dumps(asdict(TEST_LIMITS)), encoding="ascii")
+            child = subprocess.run(
+                [sys.executable, "-B", "-m", "gideon.parse.child", READERS["filetype"]],
+                cwd=root, env={"PYTHONPATH": str(ROOT)}, capture_output=True, check=False,
+            )
+            self.assertEqual(child.returncode, CHILD_STATUS[reason])
+            self.assertFalse(child.stdout or child.stderr)
+            self.assertFalse((root / OUTPUT_FILE).exists())
+
+    def test_compound_sentinels_stay_out_of_child_streams_logs_and_refusals(self) -> None:
+        from compound_files import CompoundFile, Entry, word
+
+        from gideon.parse import filetype
+
+        name = "InventedPrivateName7ab2"
+        marker = "Fictitious private contents 38fd"
+        protected = word(flags=0x0100)
+        marked = Entry(name, marker.encode())
+        cases = (
+            (CompoundFile([marked, Entry(name.upper(), b"")]), "damaged"),
+            (CompoundFile([marked, protected]), "encrypted"),
+        )
+        for file, reason in cases:
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as directory:
+                self._compound_refusal(bytes(file.data), reason)
+                root = Path(directory)
+                source, output = root / INPUT_FILE, root / OUTPUT_FILE
+                source.write_bytes(file.data)
+                with self.assertNoLogs(level="DEBUG"), self.assertRaises(ReaderRefusal) as raised:
+                    filetype.read_path(source, output, TEST_LIMITS)
+                self.assertFalse(output.exists())
+                failure = raised.exception
+                self.assertTrue(failure.reason == reason)
+                error: BaseException | None = failure
+                while error is not None:
+                    for message in (str(error), repr(error)):
+                        self.assertFalse(name.upper() in message.upper() or marker in message)
+                    error = error.__context__
+
     def test_filetype_reader_crosses_the_wire_from_a_real_child(self) -> None:
         from parse_type_cases import TYPE_CASES
 
@@ -681,6 +800,10 @@ class ParseService(unittest.TestCase):
             response, output = self._convert(root, "filetype", accepted.data)
             self.assertIsNone(response.reason)
             self.assertEqual(output, accepted.verdict.key.encode("ascii"))
+            self.assertEqual(list((root / "scratch").iterdir()), [])
+            response, output = self._convert(root, "detect", accepted.data)
+            self.assertIsNone(response.reason)
+            self.assertEqual(output, allowlist.typed_wire(accepted.format_key))
             self.assertEqual(list((root / "scratch").iterdir()), [])
             response, output = self._convert(root, "filetype", refused.data)
             self.assertEqual(response.reason, refused.verdict)
@@ -868,6 +991,14 @@ class ThreadedParseService(unittest.TestCase):
             self.assertFalse(thread.is_alive(), "server did not stop within its bound")
             if errors:
                 raise errors[0]
+
+    def test_server_without_detect_answers_invalid(self) -> None:
+        with patch.dict(TEST_READERS):
+            del TEST_READERS["detect"]
+            with self._running(), connect(self.root) as caller, caller.makefile("rb") as answer:
+                send_header(caller, "detect", 1)
+                self.assertEqual(protocol.decode_answer(answer.read(protocol.ANSWER_SIZE)), "invalid")
+                self.assertEqual(answer.read(), b"")
 
     def test_cleanup_failure_ends_serving_and_marks_server_unusable(self) -> None:
         output = io.StringIO()
@@ -1228,7 +1359,9 @@ class ParseHealth(unittest.TestCase):
     ) -> None:
         text = root / "text"
         parse(path, root, "text", io.BytesIO(b"fictitious\r\ntext"), text)
-        self.assertEqual(text.read_bytes(), b"fictitious\ntext")
+        self.assertEqual(textwire.read_text(text.read_bytes()), textwire.Reading(
+            "fictitious\ntext", textwire.EncodingFacts("utf-8", False, 0),
+        ))
         for reader in ("first", "second"):
             destination = root / reader
             parse(path, root, reader, io.BytesIO(b"fictitious"), destination)

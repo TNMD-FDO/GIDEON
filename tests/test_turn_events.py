@@ -7,7 +7,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import get_args
 
-from gideon.turn import citation, events, kinds, notice
+from gideon.turn import chip, citation, events, kinds, matterfacts, notice
 from gideon.turn.states import State, TurnFailure
 
 MALFORMED_CLOSING_PARTS: tuple[object, ...] = (
@@ -380,6 +380,13 @@ class TurnEventsDocument(unittest.TestCase):
                             self.assertEqual(part_keys - {"reasons"}, part.keys())
 
     def test_document_word_tables_match_the_wire_vocabularies(self) -> None:
+        self.assertEqual(self.table_keys("Matter passages", "File types"), matterfacts.FILE_TYPES)
+        self.assertEqual(self.table_keys("Matter passages", "Source facts"), set(matterfacts.SOURCE_FACTS))
+        _, _, *facts = self.tables[("Matter passages", "Source facts")]
+        self.assertEqual([key for key, _ in facts], [f"`{key}`" for key in matterfacts.SOURCE_FACTS])
+        _, _, *types = self.tables[("Matter passages", "File types")]
+        shown = {extension.strip(" `") for *_, extensions in types for extension in extensions.split(",")}
+        self.assertEqual(shown | {".zip"}, chip.MATTER_EXTENSIONS)
         self.assertEqual(self.table_keys("Badges"), citation.BADGE_KEYS)
         self.assertEqual(self.table_keys("Citation entries", "Citation forms"), set(get_args(events.CitationForm)))
         _, _, *forms = self.tables[("Citation entries", "Citation forms")]

@@ -20,7 +20,12 @@ from .settings import Settings, WorkerSettingsError, connection_kwargs, load_set
 SCHEMA_WAIT_SECONDS: Final = 2
 # exempt: the connection probe is shorter than the next schema poll.
 SCHEMA_CONNECT_TIMEOUT: Final = 1
-SCHEMA_PROBE: Final = "SELECT 1 FROM procrastinate_jobs LIMIT 0"
+SCHEMA_PROBE: Final = "SELECT 'public.matter_regroup_ask(text)'::regprocedure FROM procrastinate_jobs LIMIT 0"
+REGROUP_CATCH_UP: Final = (
+    "SELECT public.matter_regroup_ask(kb_id) FROM ("
+    "SELECT DISTINCT kb_id FROM public.kb_documents WHERE state = 'indexed'"
+    ") AS tenants"
+)
 
 
 def install_stop_handlers(stop: threading.Event) -> None:
@@ -37,7 +42,7 @@ def install_stop_handlers(stop: threading.Event) -> None:
 def wait_for_schema(
     settings: Settings, stop: threading.Event, connect: Callable[..., Any]
 ) -> bool:
-    """Poll the database until its job table is available or a stop arrives."""
+    """Wait for the job table and the regroup function or a stop signal."""
 
     logger = logging.getLogger(__name__)
     logger.info("Waiting for queue schema")
@@ -58,6 +63,19 @@ def wait_for_schema(
     return False
 
 
+def ask_for_regroup(settings: Settings, connect: Callable[..., Any]) -> None:
+    """Ask for existing matters once a worker that can group them is starting."""
+
+    logger = logging.getLogger(__name__)
+    try:
+        with connect(**connection_kwargs(settings), connect_timeout=SCHEMA_CONNECT_TIMEOUT) as connection:
+            tenants = connection.execute(REGROUP_CATCH_UP).rowcount
+    except Exception as exc:  # noqa: BLE001 - a later start can ask again.
+        logger.warning("Regroup catch-up failed: %s", type(exc).__name__)
+        return
+    logger.info("Regroup tenants=%d", tenants)
+
+
 def main(
     environ: Mapping[str, str] | None = None,
     *,
@@ -76,6 +94,7 @@ def main(
         install_stop_handlers(stop)
         if not wait_for_schema(settings, stop, psycopg.connect):
             return 0
+        ask_for_regroup(settings, psycopg.connect)
         server = server_factory(settings)
         try:
             app = build_app(settings)

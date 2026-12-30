@@ -111,6 +111,7 @@ from gideon.host.render.grafana import (
     GRAFANA_ADMIN_USER,
     GRAFANA_SUB_PATH,
     NOTIFICATION_LOG_RETENTION,
+    ROWS_SECRET_NAME,
     GrafanaContactPointsArtifact,
     GrafanaOverviewArtifact,
     GrafanaRulesArtifact,
@@ -175,6 +176,7 @@ from gideon.host.render.services.open_webui import OWUI_COMMAND
 from gideon.host.render.services.postgres import POSTGRES_SHM_SIZE_BYTES
 from gideon.host.render.worker import (
     MATTERS_GENERATION_PATTERN,
+    METRICS_SECRET_NAME,
     WORKER_JOB_NAME,
     WORKER_SERVICE_NAME,
 )
@@ -1195,6 +1197,8 @@ class Engine(unittest.TestCase):
             services["dcgm-exporter"]["volumes"],
             [f"/etc/gideon/rendered/{DCGM_COUNTERS_PATH}:{DCGM_COUNTERS_MOUNT}:ro"],
         )
+        self.assertIn(ROWS_SECRET_NAME, services["grafana"]["secrets"])
+        self.assertNotIn(METRICS_SECRET_NAME, services["grafana"]["secrets"])
         postgres_exporter = services["postgres-exporter"]
         self.assertEqual(
             postgres_exporter["environment"],

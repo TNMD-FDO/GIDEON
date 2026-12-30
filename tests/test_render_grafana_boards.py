@@ -2439,7 +2439,7 @@ class RetentionBoard(unittest.TestCase):
         sweep = test_retention_sweep.SweepCase()
         sweep.setUp()
         self.addCleanup(sweep.doCleanups)
-        sweep.front.add_chat("fixture-board-chat", sweep.boundary - 1, file_ids=("fixture-board-upload",))
+        sweep.front.add_chat("fixture-board-chat", sweep.boundary - 1, file_ids=(test_retention_sweep.UPLOAD,))
         sweep.front.add_feedback("fixture-linked-rating", int(test_retention_sweep.NOW), chat_id="fixture-board-chat")
         sweep.front.add_feedback("fixture-old-rating", sweep.boundary - 1)
         sweep.assert_success()

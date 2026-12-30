@@ -33,15 +33,45 @@ The `citation` field still includes the displayed badges. The `bare_citation` fi
 
 The panel is `null` for frozen evidence, when treatment display is off, or when the generation has no recorded treatment or was built without pattern signals, since then no citing language was read. When the server reads treatment for an `unchecked` case, the passage carries a panel and both risk fields are `null`.
 
-### Matter passages
+## Matter passages
 
 Use `payload.authority_tier` to identify a matter passage. Its value is `matter`. The `seat` field records how the passage was selected. A reserved seat gives `matter`, and selection by score gives `score`. In the payload, `case` equals `doc_id` and `writing` is `document` for every section of that document. The `section_type` field identifies the part as `heading`, `body`, `table`, `caption`, `footnote`, or `unknown`.
 
 The server shows the file name when all files for the document agree on it and a granted matter has a file-backed binding. In the displayed name, square brackets become parentheses, vertical bars become slashes, and whitespace runs become single spaces. When the name is unavailable, the server uses `Matter document`.
 
-For example, passage 3 from a table in `Inventory.txt` has `name` equal to `Inventory.txt [3]`, `citation` equal to `Inventory.txt [matter] [3]`, and `bare_citation` equal to `Inventory.txt [matter]`. The full and short forms are identical and carry no page number.
+For `name`, the server removes the final extension once if it appears in the list below and the remaining name contains a non-whitespace character. The comparison ignores ASCII case. The extension controls only the display name. The server detects the file type from the contents, so the rule also applies when the extension and type disagree. The passage number distinguishes files with the same short name.
+
+For example, passage 3 from a table in `Inventory.txt` has `name` equal to `Inventory [3]`, `citation` equal to `Inventory.txt [matter] [3]`, and `bare_citation` equal to `Inventory.txt [matter]`. The full and short citation forms are identical and carry no page number.
 
 The `attribution` joins the displayed file name when available, `Matter document`, and the section's label, `Heading`, `Table`, `Caption`, or `Footnote`, with a vertical bar surrounded by spaces. A `body` or `unknown` section adds no label. An unnamed passage therefore starts with `Matter document`. The `badges` array is empty. The fields `risk_state`, `risk_parenthetical`, `writing_label`, and `treatment_panel` are all `null`.
+
+Every matter passage carries `file_type` and `source_facts` in its `payload`. A case-law passage carries neither key.
+
+### File types
+
+`file_type` is one of the strings below or `null`. A document read before the server began storing types has a null type when its anchors cannot identify the format. A ZIP listing also has a null type because the server writes the listing itself. Each member has its own type. The display rule also recognizes `.zip`.
+
+| Word | File contents | Display extensions |
+|---|---|---|
+| `text` | Plain text | `.txt`, `.md`, `.log` |
+| `delimited` | Delimited rows | `.csv`, `.tsv` |
+| `excel` | Excel workbook | `.xlsx` |
+| `pdf` | PDF document | `.pdf` |
+| `word` | Word document | `.docx` |
+| `powerpoint` | PowerPoint presentation | `.pptx` |
+| `html` | Web page | `.html`, `.htm` |
+
+### Source facts
+
+`source_facts` is an array of strings in the order shown. Each key appears at most once. The array is empty when no fact applies. A passage can carry facts even when its file type is unknown.
+
+| Key | Meaning |
+|---|---|
+| `hidden_row` | The passage overlaps a hidden spreadsheet row. |
+| `hidden_column` | The passage overlaps a cell in a hidden column. |
+| `hidden_sheet` | The passage overlaps a row on a hidden or very hidden sheet. |
+| `hidden_text` | The passage overlaps text marked hidden in a Word document. |
+| `scanned_text` | The passage overlaps a scanned PDF page with a text layer. |
 
 ## Badges
 
@@ -132,6 +162,8 @@ The terminal answer can include a heading absent from earlier `text` events when
 ## A reply replaced whole
 
 A reply replaced whole carries a notice in `text` and an empty `sentences` array. This happens when the end word is `abstained` or `unverified`, or when the end word is `complete` and the stream went directly from `retrieve` to `answer`. An `abstained` or direct `complete` reply can carry only the `attachments` part. Its notice already names the courts it concerns. Most such notices list the courts searched when there are any. When the server declines to answer because a question names only courts outside the corpus, the `abstained` reply instead carries a notice listing every court the corpus holds, which includes courts the turn did not search, because the reader needs to know what a question without the court would search. A direct `complete` reply to such a question still lists the courts searched. An `unverified` reply carries a `reach` part if there are searched courts to list.
+
+An `abstained` or direct `complete` notice also names the references the server looked for in normalized form or by kind, and an `abstained` notice ends with suggestions for asking again.
 
 ## Closing parts
 

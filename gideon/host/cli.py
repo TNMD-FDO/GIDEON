@@ -18,6 +18,7 @@ from gideon.host import (
     engine,
     install,
     logs,
+    matterimport,
     matterreassign,
     preflight,
     provision,
@@ -111,6 +112,11 @@ def run_users_reconcile(args: argparse.Namespace) -> int:
 
 def run_retention_sweep(args: argparse.Namespace) -> int:
     return _guarded("retention sweep", retention.run_retention_sweep, args)
+
+
+def run_matters_import(args: argparse.Namespace) -> int:
+    """Keep private file names out of unexpected error messages."""
+    return _guarded(matterimport.COMMAND_PATH, matterimport.run_matters_import, args, echo=False)
 
 
 def run_matters_reassign(args: argparse.Namespace) -> int:

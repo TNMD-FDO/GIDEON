@@ -104,7 +104,11 @@ DISCOVERY_ID_PATTERN: Final[re.Pattern[str]] = re.compile(r"discovery-[0-9]{3,}"
 COUNT_GATES_ID_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"count-gates-[a-z]+(?:-[a-z]+)*-[0-9]{2}"
 )
-_NO_QUESTION_CATEGORIES: Final[frozenset[str]] = frozenset({"segmenter-300", "count-gates", "discovery-50"})
+_LONGCONTEXT_ID: Final[re.Pattern[str]] = re.compile(r"long-context-[0-9]{3,}")
+_LONGCONTEXT_CLUSTER: Final[re.Pattern[str]] = re.compile(r"opinion-cluster-[1-9][0-9]*")
+_NO_QUESTION_CATEGORIES: Final[frozenset[str]] = frozenset({
+    "segmenter-300", "count-gates", "discovery-50", "find",
+})
 SEGMENTER_TEXT_SOURCES: Final[tuple[str, ...]] = (
     "xml_harvard", "html_columbia", "html_lawbox", "html_anon_2020", "html", "plain_text",
 )
@@ -290,6 +294,18 @@ class ShapeSpec:
 
 
 SHAPE_REGISTRY: Final[Mapping[tuple[str, str], ShapeSpec]] = {
+    ("long-context", "find"): ShapeSpec(
+        "long-context",
+        "find",
+        (
+            "id", "suite", "category", "branch", "kind", "depth", "answer", "fillers",
+            "expected", "labels", "cluster_id", "review", "notes",
+        ),
+        {"suite": "long-context", "category": "find", "branch": "legal"},
+        _LONGCONTEXT_ID,
+        _LONGCONTEXT_CLUSTER,
+        ("by", "on"),
+    ),
     ("build-gates", "extraction"): ShapeSpec(
         "build-gates",
         "extraction",
@@ -1053,6 +1069,28 @@ def _validate_followup_fields(
         findings.append(Finding(file, case_id, line, "followup labels", _CASE_FIX))
 
 
+def _validate_longcontext_fields(
+    record: Case, file: str, case_id: str | None, line: int, findings: list[Finding],
+) -> None:
+    from gideon.evaluation import judgments, longcontext
+
+    if not isinstance(record.get("fillers"), list):
+        findings.append(Finding(file, case_id, line, "fillers list", _CASE_FIX))
+        return
+    try:
+        case = longcontext.read_case(record)
+    except (ValueError, KeyError, TypeError, AttributeError):
+        findings.append(Finding(file, case_id, line, "long-context case fields", _CASE_FIX))
+        return
+    for opinion in (case.answer, *case.fillers):
+        if not isinstance(opinion.source_id, str) or judgments.SOURCE_ID_PATTERN.fullmatch(opinion.source_id) is None:
+            findings.append(Finding(file, case_id, line, "opinion source_id", _CASE_FIX))
+            return
+        if not isinstance(opinion.sha256, str) or SHA256_PATTERN.fullmatch(opinion.sha256) is None:
+            findings.append(Finding(file, case_id, line, "opinion sha256", _CASE_FIX))
+            return
+
+
 def _validate_shape(
     root: Path,
     path: Path,
@@ -1071,7 +1109,7 @@ def _validate_shape(
         return
     if Path(relative).parts[0] != spec.suite:
         findings.append(Finding(relative, case_id, line, "suite does not match directory", _CASE_FIX))
-    origin = None if spec.category in {"discovery-50", FOLLOWUP_CATEGORY} else case_origin(record)
+    origin = None if spec.category in {"discovery-50", FOLLOWUP_CATEGORY, "find"} else case_origin(record)
     id_pattern = (
         synthetic.synthetic_id_pattern(spec.category)
         if origin == REWRITE_ORIGIN or (origin == synthetic.SYNTHETIC_ORIGIN and spec.synthetic_keys)
@@ -1190,6 +1228,8 @@ def _validate_shape(
             or "\r" in rule
         ):
             findings.append(Finding(relative, case_id, line, "rule shape", _CASE_FIX))
+    elif spec.suite == "long-context":
+        _validate_longcontext_fields(record, relative, case_id, line, findings)
     elif spec.suite == "guardrails":
         _validate_guardrail_fields(record, relative, case_id, line, findings)
     elif spec.suite == "planted-instructions":
@@ -1215,7 +1255,7 @@ def _validate_shape(
     cluster_id = record.get("cluster_id")
     if not isinstance(cluster_id, str):
         findings.append(Finding(relative, case_id, line, "cluster_id", _CASE_FIX))
-    elif origin == "harvest" or spec.category == FOLLOWUP_CATEGORY:
+    elif origin == "harvest" or spec.category == FOLLOWUP_CATEGORY or spec.suite == "long-context":
         if spec.cluster_pattern.fullmatch(cluster_id) is None and (
             spec.category != FOLLOWUP_CATEGORY or JUDGMENT_ID_PATTERN.fullmatch(cluster_id) is None
         ):

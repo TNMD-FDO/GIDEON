@@ -6,6 +6,7 @@ from collections.abc import Iterable
 from io import BytesIO
 from typing import Any
 
+from gideon.parse import textwire
 from gideon.parse.limits import LimitExceeded
 from gideon.parse.table import (
     TABLE_WIRE_VERSION,
@@ -67,7 +68,7 @@ class TableWire(unittest.TestCase):
         self.assertTrue(output.getvalue().endswith(b"\n"))
         self.assertIn("éclair".encode(), output.getvalue())
         lines = _lines()
-        self.assertEqual(lines[0], {"kind": "header", "version": 2})
+        self.assertEqual(lines[0], {"kind": "header", "version": TABLE_WIRE_VERSION})
         self.assertEqual(lines[1], {"kind": "sheet", "position": 1, "name": "Invented café",
                                     "state": "hidden", "worksheet": True})
         self.assertEqual(lines[2], {"kind": "row", "number": 3, "hidden": True, "cells": [
@@ -80,6 +81,17 @@ class TableWire(unittest.TestCase):
         self.assertEqual(lines[-1], {"kind": "closing", "sheets": 3, "rows": 3, "cells": 8,
                                      "formulas_without_cache": 2, "sheets_not_read": 1,
                                      "drawings_not_read": 1, "formats_not_rendered": 0})
+
+    def test_optional_facts_survive_header_and_assembly(self) -> None:
+        for facts in (None, textwire.EncodingFacts("windows-1252", True, 2)):
+            with self.subTest(facts=facts):
+                wire = _write((Header(facts=facts), *_RECORDS[1:]))
+                header = json.loads(wire.split(b"\n", 1)[0])
+                if facts is None:
+                    self.assertNotIn("facts", header)
+                else:
+                    self.assertEqual(header["facts"], textwire.facts_object(facts))
+                self.assertEqual(assemble(BytesIO(wire), _CEILING).facts, facts)
 
     def test_only_formatted_numbers_carry_the_stored_decimal_through_assembly(self) -> None:
         records = (
@@ -204,11 +216,22 @@ class AssemblyChecks(unittest.TestCase):
             assemble(BytesIO(wire), _CEILING)
         self.assertEqual(str(raised.exception), "")
 
+    def test_present_facts_must_pass_the_shared_checks(self) -> None:
+        lines = _lines()
+        valid = textwire.facts_object(textwire.EncodingFacts("utf-8", False, 0))
+        invalid: tuple[object, ...] = (
+            None, [], {}, valid | {"replaced": True}, valid | {"assumed": True},
+            valid | {"word": "fiction"},
+        )
+        for facts in invalid:
+            with self.subTest(facts=facts):
+                self.assert_refused(_wire([dict(lines[0], facts=facts), *lines[1:]]))
+
     def test_version_and_line_order(self) -> None:
         lines = _lines()
         for case in (
             [], lines[1:], lines[:-1], lines[:4],
-            [dict(lines[0], version=1), *lines[1:]],
+            [dict(lines[0], version=TABLE_WIRE_VERSION - 1), *lines[1:]],
             [dict(lines[0], version=TABLE_WIRE_VERSION + 1), *lines[1:]],
             [{"kind": "header"}, *lines[1:]],
             [lines[0], lines[0], *lines[1:]],

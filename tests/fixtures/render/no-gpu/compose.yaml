@@ -110,7 +110,7 @@ services:
     secrets:
       - "grafana_admin_password"
       - "ldap_bind_password"
-      - "postgres_gideon_ro_metrics_password"
+      - "postgres_gideon_ro_grafana_password"
     networks:
       - "gideon"
     mem_limit: 3000000000
@@ -512,7 +512,7 @@ services:
       - "internal"
     mem_limit: 12000000000
   gideon-parse-1:
-    image: "ghcr.io/tnmd-fdo/gideon-parse@sha256:92f69b5a56a8720efa913866f638b077ebd5839f92ce0d9fba74793d986ddb7a"
+    image: "ghcr.io/tnmd-fdo/gideon-parse@sha256:6da59e1a105ce36cb7a2c93ca885f294f44257afe7372bc3fcb829e66760fc40"
     restart: "unless-stopped"
     init: false
     command:
@@ -542,7 +542,7 @@ services:
       GIDEON_PARSE_SOCKET: "/spool/parse.sock"
       GIDEON_PARSE_SCRATCH_ROOT: "/scratch"
       GIDEON_PARSE_WRITABLE_LOCATIONS: "/scratch,/spool,/dev/shm,/dev/mqueue"
-      GIDEON_PARSE_MODEL_SNAPSHOTS: "[[\"docling-project--docling-layout-heron\",\"/data/models/hub/models--docling-project--docling-layout-heron/snapshots/8f39ad3c0b4c58e9c2d2c84a38465abf757272d8\",[\"README.md\",\"config.json\",\"docling_heron_400.png\",\"model.safetensors\",\"preprocessor_config.json\"]],[\"docling-project--docling-models\",\"/data/models/hub/models--docling-project--docling-models/snapshots/fc0f2d45e2218ea24bce5045f58a389aed16dc23\",[\"README.md\",\"config.json\",\"model_artifacts/tableformer/accurate/tableformer_accurate.safetensors\",\"model_artifacts/tableformer/accurate/tm_config.json\",\"model_artifacts/tableformer/fast/tableformer_fast.safetensors\",\"model_artifacts/tableformer/fast/tm_config.json\"]]]"
+      GIDEON_PARSE_MODEL_SNAPSHOTS: "[[\"docling-project--docling-layout-heron\",\"/data/models/hub/models--docling-project--docling-layout-heron/snapshots/8f39ad3c0b4c58e9c2d2c84a38465abf757272d8\",[\"README.md\",\"config.json\",\"docling_heron_400.png\",\"model.safetensors\",\"preprocessor_config.json\"]],[\"docling-project--docling-models\",\"/data/models/hub/models--docling-project--docling-models/snapshots/fc0f2d45e2218ea24bce5045f58a389aed16dc23\",[\"README.md\",\"config.json\",\"model_artifacts/tableformer/accurate/tableformer_accurate.safetensors\",\"model_artifacts/tableformer/accurate/tm_config.json\",\"model_artifacts/tableformer/fast/tableformer_fast.safetensors\",\"model_artifacts/tableformer/fast/tm_config.json\"]],[\"RapidAI--RapidOCR\",\"/opt/gideon-parse/models/RapidAI--RapidOCR\",[\"PP-OCRv6_det_small.onnx\",\"PP-OCRv6_rec_small.onnx\",\"ch_ppocr_mobile_v2.0_cls_mobile.onnx\"]]]"
       TZ: "America/Chicago"
     labels:
       org.gideon.parse-sources-digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
@@ -560,7 +560,7 @@ services:
     mem_limit: 12000000000
     memswap_limit: 12000004096
   gideon-parse-2:
-    image: "ghcr.io/tnmd-fdo/gideon-parse@sha256:92f69b5a56a8720efa913866f638b077ebd5839f92ce0d9fba74793d986ddb7a"
+    image: "ghcr.io/tnmd-fdo/gideon-parse@sha256:6da59e1a105ce36cb7a2c93ca885f294f44257afe7372bc3fcb829e66760fc40"
     restart: "unless-stopped"
     init: false
     command:
@@ -590,7 +590,7 @@ services:
       GIDEON_PARSE_SOCKET: "/spool/parse.sock"
       GIDEON_PARSE_SCRATCH_ROOT: "/scratch"
       GIDEON_PARSE_WRITABLE_LOCATIONS: "/scratch,/spool,/dev/shm,/dev/mqueue"
-      GIDEON_PARSE_MODEL_SNAPSHOTS: "[[\"docling-project--docling-layout-heron\",\"/data/models/hub/models--docling-project--docling-layout-heron/snapshots/8f39ad3c0b4c58e9c2d2c84a38465abf757272d8\",[\"README.md\",\"config.json\",\"docling_heron_400.png\",\"model.safetensors\",\"preprocessor_config.json\"]],[\"docling-project--docling-models\",\"/data/models/hub/models--docling-project--docling-models/snapshots/fc0f2d45e2218ea24bce5045f58a389aed16dc23\",[\"README.md\",\"config.json\",\"model_artifacts/tableformer/accurate/tableformer_accurate.safetensors\",\"model_artifacts/tableformer/accurate/tm_config.json\",\"model_artifacts/tableformer/fast/tableformer_fast.safetensors\",\"model_artifacts/tableformer/fast/tm_config.json\"]]]"
+      GIDEON_PARSE_MODEL_SNAPSHOTS: "[[\"docling-project--docling-layout-heron\",\"/data/models/hub/models--docling-project--docling-layout-heron/snapshots/8f39ad3c0b4c58e9c2d2c84a38465abf757272d8\",[\"README.md\",\"config.json\",\"docling_heron_400.png\",\"model.safetensors\",\"preprocessor_config.json\"]],[\"docling-project--docling-models\",\"/data/models/hub/models--docling-project--docling-models/snapshots/fc0f2d45e2218ea24bce5045f58a389aed16dc23\",[\"README.md\",\"config.json\",\"model_artifacts/tableformer/accurate/tableformer_accurate.safetensors\",\"model_artifacts/tableformer/accurate/tm_config.json\",\"model_artifacts/tableformer/fast/tableformer_fast.safetensors\",\"model_artifacts/tableformer/fast/tm_config.json\"]],[\"RapidAI--RapidOCR\",\"/opt/gideon-parse/models/RapidAI--RapidOCR\",[\"PP-OCRv6_det_small.onnx\",\"PP-OCRv6_rec_small.onnx\",\"ch_ppocr_mobile_v2.0_cls_mobile.onnx\"]]]"
       TZ: "America/Chicago"
     labels:
       org.gideon.parse-sources-digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
@@ -757,8 +757,8 @@ secrets:
     file: "/etc/gideon/secrets/grafana_admin_password"
   ldap_bind_password:
     file: "/etc/gideon/secrets/ldap_bind_password"
-  postgres_gideon_ro_metrics_password:
-    file: "/etc/gideon/secrets/postgres_gideon_ro_metrics_password"
+  postgres_gideon_ro_grafana_password:
+    file: "/etc/gideon/secrets/postgres_gideon_ro_grafana_password"
   postgres_superuser_password:
     file: "/etc/gideon/secrets/postgres_superuser_password"
   qdrant_api_key:
@@ -781,3 +781,5 @@ secrets:
     file: "/etc/gideon/secrets/embed_api_key"
   postgres_gideon_ro_owui_password:
     file: "/etc/gideon/secrets/postgres_gideon_ro_owui_password"
+  postgres_gideon_ro_metrics_password:
+    file: "/etc/gideon/secrets/postgres_gideon_ro_metrics_password"

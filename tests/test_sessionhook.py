@@ -26,6 +26,7 @@ from gideon.host import (
     backupset,
     cas,
     derivedstores,
+    importwalk,
     keptturns,
     secrets,
     sessionadapter,
@@ -448,6 +449,7 @@ class DecisionTests(unittest.TestCase):
             command(f"cd $'{secret_parent.name}' && grep -r fictitious", str(secret_parent.parent)),
             command(f"cd $'{pg_name}' && cat fictitious", pg_parent),
             *(read(path) for path in sessionhook.DATA_PATHS),
+            read(str(importwalk.IMPORT_HOME / "2099-01-12-01" / "fictitious.txt")),
             *(command(f"stat {path}") for path in sessionhook.DATA_PATHS),
             command(f"stat {backupset.STAGING}-fictitious/state"),
             command(f"stat {drill.DRILL_ROOT}", tool="Monitor"),
@@ -2304,7 +2306,7 @@ class OwnerTests(unittest.TestCase):
             drill.DRILL_ROOT, str(site_dirs.AGE_IDENTITY_PATH),
             opensearch.OPENSEARCH_DATA_ROOT, opensearch.OPENSEARCH_SNAPSHOTS_ROOT,
             qdrant.QDRANT_DATA_ROOT, qdrant.QDRANT_SNAPSHOTS_ROOT,
-            str(cas.ROOT), str(parse.PARSE_SPOOL_ROOT), loki.LOKI_DATA_ROOT,
+            str(cas.ROOT), str(importwalk.IMPORT_HOME), str(parse.PARSE_SPOOL_ROOT), loki.LOKI_DATA_ROOT,
         })
         self.assertEqual(sessionhook.CONTAINER_NAMES, {
             compose.container_name(service, project=project): (project, service)

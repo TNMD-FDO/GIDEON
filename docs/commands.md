@@ -174,9 +174,29 @@ The command prints the matter id and both owner ids. Check them while the mark a
 **Command.** `gideon matters reassign <matter-id> <address>`.\
 **Steps.** The `Matter unowned` row in [docs/runbooks/observability.md §4](runbooks/observability.md#4-what-pages-and-what-to-do).
 
+### gideon matters import
+
+Matters import stores the files from a production folder and records their relative paths under an existing matter. Run it as root on the server. Use the matter's knowledge base id from its address in the frontend. Copy or mount the folder under `/data/import`, which only root can access. Give the folder a date and a two-digit number in the form `YYYY-MM-DD-NN`, such as `2099-01-12-01`. Once a matter claims a production name, another matter cannot use it.
+
+Finish copying before you start the import. If you interrupt the walk, run the same command again to continue. A second run reads only paths that have no row yet. If a file's size or modification time has changed, the command counts it as changed and keeps the original row. To import a corrected copy, give the folder a new production name.
+
+The closing counts group files by outcome and reason. Use `--list` to see the files marked `not read` or `--list all` to see every row. Both forms print the relative path, production name, outcome and reason in path order, separated by tabs, without a header. The output contains client file names, so run either form outside an agent session and protect any file you redirect it to.
+
+The list shows the current state of each file. A later release will include the worker that reads imported files and adds them to the matter's search index. Until then, a newly stored file shows `waiting`. If someone has already uploaded the same bytes, the list can show their outcome now. A file shows `reading` while processing is under way, `read` when its text is ready but the file is outside this matter's index, and `searchable` when it is indexed for this matter.
+
+A file marked `not read` carries a reason. A failed document shows the reason processing failed, and a withdrawn document shows `withdrawn`.
+
+The walk records six reasons of its own. An `empty` file has no bytes, a `too-large` file exceeds 200 MiB, and a `link` is a symbolic link. The walk records `special` for a separate mount or a special file such as a named pipe. It records `unreadable` for a file or directory it cannot open or safely finish reading.
+
+The reason `path` means the relative path exceeds 4,096 characters, contains a control character or line break, or has invalid UTF-8. The list escapes unsafe bytes and shortens long paths, so two entries can look alike.
+
+**Command.** `gideon matters import <matter-id> <name> [--list [all]]`.
+
 ### gideon retention sweep
 
 Retention sweep deletes chats idle past `retention.chats`, their named uploads, and feedback rows expired or left on swept chats through the frontend. If a user deletes a chat, its feedback rows go at the next sweep, and the feedback rows an account gave on its own chats go the same way when an administrator deletes the account, because deleting the account deletes its chats.
+
+The `sessions` stage confirms that an expired or user-deleted chat is gone before it removes the chat's links to its files and deletes unshared uploads from the frontend. If another chat or a matter still holds a file, the file stays available there. The worker removes the deleted chat's search index points during the sweep or by the next run. GIDEON still keeps the document's stored text and original bytes.
 
 When the site file's `retention.kept_turns` names an interval (`60d`, `90d`, `180d`, or `1y`), the sweep starts with `capture`. Its row and the `kept_turns_capture` audit detail show `since`, the first eligible UTC epoch second after the kept-turn notice was verified, or `null` when keeping is off or the switch is unknown. The capture boundary is the later of the interval cutoff and `since`. The sweep copies a rated Legal turn only if the rating's last update (`updated_at`) falls on or after that boundary. This keeps earlier ratings out even when they fall inside the interval.
 
@@ -434,6 +454,8 @@ For problem-free, complete answers from counted Research QA cases, the judge gra
 
 `discovery-50` holds fifty public documents, drawn for their existing page stamps and including unstamped controls, with their sources and page counts recorded. The run counts documents and pages, reports unproven, and fails with exit 1 until the reader ships. It reads no engine or store.
 
+`long-context` sends each of 20 cases, a long list of public opinions with one answer fact deep inside, straight to the engine as one prompt sized by the served model's own tokenizer, with thinking off, and code reads the answer against the record. It runs at 262,144 tokens; `long-context-128k`, `long-context-512k`, and `long-context-1m` run the same cases at 131,072, 524,288, and 1,048,576. A length above the running generator's window fails every case `window-below-length` before any engine request. The report prints the model, the length, and the window, then the screen's ten-case list and the whole slice apart, each question kind's score, and one content-free row a case. The gate fails only on a case that could not be assembled, sent, or read; the score is reported, and `--decision --against` pairs it by case, refused under 20 clusters. The four slices are in no scheduled or candidate list; the generator screen's and narrow stage's kits start them by hand, and `sudo python3 -B -m tools.longcontext.assemble` shows a length assembles without serving it.
+
 `--stack ci` selects the CI sibling for evaluations that drive turns, read the judge, or read stores, though the judge still calls production's engine. On CI, Research slices that accept built generations default to the same sample `gold-drop` reads and name it to the turn service. On production, an unnamed Research run needs a live generation. `--kind` names the run's purpose on its record, and `--set <dir>` loads a set outside the release and records nothing.
 
 `--challenger --stack ci` runs the experiment in `config/challenger.yaml` beside the release configuration on the build box and records paired runs, or prints `skipped` when no challenger is set.
@@ -456,7 +478,7 @@ Weekly and candidate runs each supply an ordered list of suites. Omit `--slice` 
 
 `--kind weekly-off` runs the shipped configuration first, then reports the Off baselines beside it. An arm that matches the shipped configuration is skipped. The shipped gates determine whether the suites pass. An incomplete or unrecorded pass also fails the run. On a weekend day the weekly window opens at 06:00 office time and ends when the nightly starts. The weekly waits for a held engine lock until that deadline.
 
-`--kind candidate` runs the release candidate's suites with the shipped configuration on the CI sibling, including `planted-instructions` after `research-qa-poisoned-premise` and before `guardrails`. Any failed pass or pass left undispatched fails the run. When a reference names a different generation, the report gives the latest earlier complete candidate run of the same suite on that stack, generation, and set, when one exists.
+`--kind candidate` runs the release candidate's suites with the shipped configuration on the CI sibling, including `planted-instructions` after `research-qa-poisoned-premise` and before `guardrails`. It leaves out the four `long-context` slices, which are run by hand. Any failed pass or pass left undispatched fails the run. When a reference names a different generation, the report gives the latest earlier complete candidate run of the same suite on that stack, generation, and set, when one exists.
 
 To run a release candidate, first converge the CI sibling from the candidate checkout with `sudo python3 -B -m tools.cistack up`. `pipe-last-mile` reads the Legal chat over the sibling's live generation, so if the sibling's sample generation is only built, promote it with `sudo python3 -B -m gideon index promote <name>__sample` before the full list. Start `sudo python3 -B -m gideon eval run --kind candidate --stack ci` on a weekend day to leave time for the full list. Keep the graded synthesis answers separately with `sudo python3 -B -m gideon eval run --kind candidate --stack ci --slice research-qa-synthesis --keep <file>`. Read the Off baselines beside the candidate's configuration with `sudo python3 -B -m gideon eval run --kind weekly-off --stack ci --slice judgments --slice research-qa-retrieval` during the weekly window. Leave out `--slice judgments` if the set lacks that suite.
 

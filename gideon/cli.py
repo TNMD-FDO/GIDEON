@@ -191,7 +191,7 @@ def _run_status(args: argparse.Namespace) -> int:
     return host_cli._guarded("status", command.run_status, args)
 
 
-class _ReassignParser(menu.CommandParser):
+class _MatterParser(menu.CommandParser):
     """Refuse stray tokens here before the parent can include them in its error."""
 
     def parse_known_args(
@@ -205,11 +205,13 @@ class _ReassignParser(menu.CommandParser):
 
     def error(self, message: str) -> Never:
         """Keep malformed options out of the usage diagnostic."""
+        if self.get_default("command_path") == "matters import":
+            super().error("expected a matter id and a production name, optionally followed by --list [all]")
         super().error("expected one matter id and one sign-in address")
 
 
-class _ReassignmentValue(str):
-    """Keep a sign-in address or a mistyped id out of the parsed command's repr."""
+class _MatterValue(str):
+    """Keep matter command arguments out of the parsed command's repr."""
 
     def __repr__(self) -> str:
         return "<redacted>"
@@ -352,9 +354,9 @@ def build_parser() -> menu.CommandParser:
     reconcile.add_argument("--now", action="store_true", help="run once, immediately")
     reconcile.set_defaults(handler=host_cli.run_users_reconcile, command_path="users reconcile")
 
-    matters = commands.add_parser("matters", help="matter ownership")
+    matters = commands.add_parser("matters", help="matter ownership and folder imports")
     matters_sub = matters.add_subparsers(
-        dest="subcommand", metavar="<subcommand>", required=True, parser_class=_ReassignParser,
+        dest="subcommand", metavar="<subcommand>", required=True, parser_class=_MatterParser,
     )
     reassign = matters_sub.add_parser(
         "reassign", help="move an unowned matter to an active account, keeping its sharing",
@@ -363,9 +365,23 @@ def build_parser() -> menu.CommandParser:
             "Run users reconcile --now to clear the mark."
         ),
     )
-    reassign.add_argument("matter_id", type=_ReassignmentValue, metavar="<matter-id>", help="matter id from status")
-    reassign.add_argument("address", type=_ReassignmentValue, metavar="<address>", help="new owner's sign-in address")
+    reassign.add_argument("matter_id", type=_MatterValue, metavar="<matter-id>", help="matter id from status")
+    reassign.add_argument("address", type=_MatterValue, metavar="<address>", help="new owner's sign-in address")
     reassign.set_defaults(handler=host_cli.run_matters_reassign, command_path="matters reassign")
+    production = matters_sub.add_parser(
+        "import", help="import a folder from the import home into a matter as root and resume it after a stop",
+        description=(
+            "Import a folder of files from the import home into a matter. Run as root. "
+            "You can stop the import and run the same command again to resume it."
+        ),
+    )
+    production.add_argument("matter_id", type=_MatterValue, metavar="<matter-id>", help="knowledge base id")
+    production.add_argument("name", type=_MatterValue, metavar="<name>", help="production name in YYYY-MM-DD-NN form")
+    production.add_argument(
+        "--list", nargs="?", const="unread", choices=("all",), metavar="all",
+        help="list files that were not read, or use --list all for every file",
+    )
+    production.set_defaults(handler=host_cli.run_matters_import, command_path="matters import")
 
     engine = commands.add_parser("engine", help="serving-engine operations")
     engine_sub = engine.add_subparsers(dest="subcommand", metavar="<subcommand>", required=True)
@@ -927,8 +943,8 @@ def build_parser() -> menu.CommandParser:
             "The next sweep also deletes feedback rows from a chat its user deleted. "
             "Write one audit row per swept chat. "
             "The sweep also drops operational records older than a year and the frontend audit archives of that age. "
-            "Bindings, index points, reference counts, the uploads-root walk, "
-            "and the files of a chat its user deleted remain for slice 6."
+            "When a chat expires or its user deletes it, that night's sweep removes the chat's files "
+            "from the search index."
         ),
     )
     sweep.set_defaults(handler=host_cli.run_retention_sweep, command_path="retention sweep")

@@ -282,6 +282,7 @@ class TurnRouteTests(unittest.TestCase):
             "message_id": "fictitious-message",
             "parent_message_id": None,
             "kb_ids": None,
+            "file_ids": None,
             "history": self.history,
         }
         self.headers = {
@@ -381,7 +382,7 @@ class TurnRouteTests(unittest.TestCase):
         self.assertEqual(list(self.verdict.parent.iterdir()), [self.verdict])
         self.assertEqual(json.loads(self.verdict.read_text()), {
             "email": False, "user_id": True, "chat_id": True, "message_id": False,
-            "parent_message_id": True, "kb_ids": True, "history": False,
+            "parent_message_id": True, "kb_ids": True, "file_ids": True, "history": False,
             "message": True, "form_request": True,
         })
 
@@ -414,6 +415,21 @@ class TurnRouteTests(unittest.TestCase):
                 headers, _, _ = self.post(self.handler())
                 self.assertTrue(headers.startswith(b"HTTP/1.1 200 "))
                 self.assertEqual(json.loads(self.verdict.read_text())["kb_ids"], verdict)
+
+    def test_file_ids_verdict_requires_absence_or_the_exact_list(self) -> None:
+        ids = ["fictitious-file-b", "fictitious-file-a"]
+        for expected, supplied, verdict in (
+            (None, {}, True), (None, {"file_ids": None}, False), (None, {"file_ids": []}, False),
+            (None, {"file_ids": ids}, False), (ids, {}, False), (ids, {"file_ids": ids}, True),
+            (ids, {"file_ids": ids[::-1]}, False),
+        ):
+            with self.subTest(expected=expected, supplied=supplied):
+                self.stage(expect={**self.expected, "file_ids": expected}, groups=[])
+                self.body.pop("file_ids", None)
+                self.body.update(supplied)
+                headers, _, _ = self.post(self.handler())
+                self.assertTrue(headers.startswith(b"HTTP/1.1 200 "))
+                self.assertEqual(json.loads(self.verdict.read_text())["file_ids"], verdict)
 
     def test_refusal_script_sends_json_before_any_stream(self) -> None:
         refusal = {"error": {"message": "Fictitious refusal."}}
@@ -450,6 +466,7 @@ class TurnRouteTests(unittest.TestCase):
             "message_id": True,
             "parent_message_id": True,
             "kb_ids": True,
+            "file_ids": True,
             "history": True,
             "received_chat_id": chat_ids,
         })
@@ -474,6 +491,15 @@ class TurnRouteTests(unittest.TestCase):
 
     def test_missing_kb_ids_expectation_refuses_without_a_verdict(self) -> None:
         del self.expected["kb_ids"]
+        self.stage(groups=[])
+
+        headers, body, _log = self.post(self.handler())
+        self.assertTrue(headers.startswith(b"HTTP/1.1 500 "))
+        self.assertEqual(body, b"unreadable turn script\n")
+        self.assertEqual(list(self.verdict.parent.iterdir()), [])
+
+    def test_missing_file_ids_expectation_refuses_without_a_verdict(self) -> None:
+        del self.expected["file_ids"]
         self.stage(groups=[])
 
         headers, body, _log = self.post(self.handler())

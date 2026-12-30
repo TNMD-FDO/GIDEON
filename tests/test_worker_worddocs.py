@@ -2,7 +2,7 @@
 
 import json
 import unittest
-from dataclasses import asdict
+from dataclasses import replace
 from io import BytesIO
 
 import test_worker_tokens
@@ -10,6 +10,7 @@ import test_worker_tokens
 from gideon.parse import docwire
 from gideon.parse.docwire import Block, Mark, Reference, Story, StoryEnd
 from gideon.parse.limits import WORD_OUTPUT_BYTES
+from gideon.parse.word_numbers import LIST_NUMBER_RULE
 from gideon.worker import documents, tokens, worddocs
 from gideon.worker.pipeline import PIPELINE_VERSION, PIPELINES
 
@@ -28,8 +29,91 @@ def _document(*records: docwire.Record) -> docwire.Document:
 
 
 class WordDocuments(unittest.TestCase):
+    def test_only_the_original_word_counts_reach_the_ready_line(self) -> None:
+        self.assertEqual(worddocs.COUNT_NAMES, (
+            "pictures", "symbols", "nested_tables", "cell_changes", "paragraphs", "headings", "tables", "rows",
+            "footnotes", "endnotes", "comments", "deletions", "insertions", "moves", "hidden", "textboxes",
+            "numbered", "numbers", "numbers_not_computed", "custom_marks",
+            "outline_only", "placeholders", "parts_not_imported", "unreferenced_comments",
+        ))
+
+    def test_presentation_refused_before_composition(self) -> None:
+        document = replace(_document(), form="presentation", first_slide_number=1)
+        with self.assertRaises(docwire.DocumentWireError) as raised:
+            worddocs.build(document, _PIPELINE, len, ceiling_bytes=WORD_OUTPUT_BYTES)
+        self.assertEqual(raised.exception.args, ())
+
+    def test_number_ranges_and_missing_numbers(self) -> None:
+        document = _document(
+            Story("body"), Block("paragraph", "Log"),
+            Block("row", cells=("4. Pier", "5. Bay"), table=1, row=1, numbers=((0, 2), (8, 10)), numbered=True),
+            Block("paragraph", "Dock", numbered=True, uncomputed=1), StoryEnd(),
+        )
+        text, _, anchors, _, protected = worddocs.build(
+            document, _PIPELINE, len, ceiling_bytes=WORD_OUTPUT_BYTES,
+        )
+        self.assertEqual(text, "Log\n\n4. Pier\t5. Bay\n\nDock")
+        self.assertEqual(protected, ((5, 7), (13, 15)))
+        self.assertEqual(anchors[1].attrs["numbers"], [list(span) for span in protected])
+        self.assertEqual([text[a:b] for a, b in protected], ["4.", "5."])
+        self.assertNotIn("uncomputed", anchors[1].attrs)
+        self.assertEqual(anchors[2].attrs["uncomputed"], 1)
+        self.assertNotIn("numbers", anchors[2].attrs)
+        for anchor in anchors[1:]:
+            self.assertEqual(anchor.attrs["number_rule"], LIST_NUMBER_RULE)
+        self.assertNotIn("number_rule", anchors[0].attrs)
+
+    def test_custom_reference_flags_each_block_of_only_its_note(self) -> None:
+        document = _document(
+            Story("body"),
+            Block("paragraph", "Bay*", references=(Reference("footnotes", 1, 3, custom=True),)),
+            Block("paragraph", "Pier", references=(Reference("endnotes", 1, 2),)), StoryEnd(),
+            Story("footnotes"), Block("paragraph", "* Source", ordinal=1),
+            Block("paragraph", "Details", ordinal=1), Block("paragraph", "Unused", ordinal=2), StoryEnd(),
+            Story("endnotes"), Block("paragraph", "Tail", ordinal=1, uncomputed=1), StoryEnd(),
+        )
+        text, _, anchors, counts, protected = worddocs.build(
+            document, _PIPELINE, len, ceiling_bytes=WORD_OUTPUT_BYTES,
+        )
+        self.assertEqual(text, "Bay*\n\nPier\n\n* Source\n\nDetails\n\nUnused\n\nTail")
+        self.assertEqual([a.attrs.get("custom_mark") for a in anchors], [None, None, True, True, None, None])
+        self.assertEqual([a.attrs.get("ref") for a in anchors[2:]], [3, 3, None, text.index("Pier") + 2])
+        self.assertEqual(dict(counts)["custom_marks"], 1)
+        self.assertEqual([a.attrs.get("uncomputed") for a in anchors], [None, None, None, None, None, 1])
+        self.assertEqual(dict(counts)["numbers_not_computed"], 1)
+        self.assertEqual(protected, ())
+
+    def test_note_numbers_protect_only_the_marks_and_use_canonical_offsets(self) -> None:
+        document = _document(
+            Story("body"), Block("paragraph", "Log", references=(
+                Reference("footnotes", 1, 1), Reference("endnotes", 1, 3),
+            )), StoryEnd(),
+            Story("footnotes"), Block("paragraph", "12 Pier", ordinal=1, numbers=((0, 2),), inserted=((0, 7),)),
+            StoryEnd(), Story("endnotes"),
+            Block("row", cells=("Bay", "ixDock"), table=1, row=1, ordinal=1, numbers=((4, 6),), moved=((4, 6),)),
+            StoryEnd(),
+        )
+        text, _, anchors, counts, protected = worddocs.build(
+            document, _PIPELINE, len, ceiling_bytes=WORD_OUTPUT_BYTES,
+        )
+        self.assertEqual(text, "Log\n\n12 Pier\n\nBay\tixDock")
+        self.assertEqual([text[left:right] for left, right in protected], ["12", "ix"])
+        self.assertEqual(dict(counts)["numbers"], 2)
+        self.assertEqual(dict(counts)["numbers_not_computed"], 0)
+        self.assertNotIn("numbers", anchors[0].attrs)
+        for note, span, ref in zip(anchors[1:], protected, (1, 3), strict=True):
+            self.assertEqual(note.attrs["numbers"], [list(span)])
+            self.assertEqual(note.attrs["number_rule"], LIST_NUMBER_RULE)
+            self.assertEqual(note.attrs["ref"], ref)
+            self.assertNotIn("uncomputed", note.attrs)
+        self.assertEqual(anchors[1].attrs["inserted"], [[5, 12]])
+        self.assertEqual(anchors[2].attrs["moved"], [list(protected[1])])
+
     def test_mark_labels_cover_the_wire_vocabulary(self) -> None:
         self.assertEqual(worddocs._MARK_LABELS.keys(), docwire.MARK_KINDS)
+        for kind, label in worddocs._MARK_LABELS.items():
+            mark = Mark(kind, "Invented", 0)
+            self.assertEqual(list(worddocs.mark_lines(mark, _PIPELINE.chunk_maximum, len)), [f"[{label}: Invented]"])
 
     def test_long_deletion_and_comment_stay_labelled_through_chunking(self) -> None:
         fixture = test_worker_tokens.FictitiousTokenizer()
@@ -92,9 +176,9 @@ class WordDocuments(unittest.TestCase):
             Block("row", cells=("Two", "D"), table=3, row=3),
             Block("heading", "After", level=1),
             StoryEnd(pictures=2), Story("footnotes"),
-            Block("paragraph", "First part", ordinal=4), Block("paragraph", "Second part", ordinal=4),
+            Block("paragraph", "First part", ordinal=4, uncomputed=1), Block("paragraph", "Second part", ordinal=4),
             Block("paragraph", "Unused", ordinal=5), StoryEnd(),
-            Story("endnotes"), Block("paragraph", "Tail", ordinal=2), StoryEnd(),
+            Story("endnotes"), Block("paragraph", "Tail", ordinal=2, uncomputed=1), StoryEnd(),
             Story("furniture"), Block("paragraph", "Invented running header"),
             Block("paragraph", "Footer"), StoryEnd(),
         )
@@ -106,7 +190,7 @@ class WordDocuments(unittest.TestCase):
             "First part\n\nSecond part\n\nUnused\n\nTail\n\nInvented running header\n\nFooter"
         ))
         self.assertEqual(protected, ())
-        self.assertEqual(dict(counts), asdict(document.counts))
+        self.assertEqual(counts, tuple((name, getattr(document.counts, name)) for name in worddocs.COUNT_NAMES))
         self.assertEqual([section.section_type for section in sections], [
             "body", "body", "table", "heading", "footnote", "footnote", "unknown",
         ])
@@ -153,6 +237,8 @@ class WordDocuments(unittest.TestCase):
             self.assertNotIn("heading", note.attrs)
         self.assertNotIn("ref", anchors[9].attrs)
         self.assertEqual(anchors[10].attrs["ref"], text.index("🐈") + 1)
+        self.assertEqual([anchor.attrs.get("uncomputed") for anchor in anchors[7:]], [1, None, None, 1])
+        self.assertEqual(dict(counts)["numbers_not_computed"], 2)
         rows = documents.anchor_rows("invented-document", _PIPELINE.version, anchors)
         self.assertEqual([row.attrs for row in rows], [item.attrs for item in anchors])
 
@@ -237,7 +323,7 @@ class WordDocuments(unittest.TestCase):
         self.assertEqual(text, "Only")
         self.assertEqual([(s.section_type, s.char_start, s.char_end) for s in sections], [("footnote", 0, len(text))])
         self.assertEqual([(a.label, a.attrs["scheme"]) for a in anchors], [("2", "endnote")])
-        self.assertEqual(dict(counts), asdict(document.counts))
+        self.assertEqual(counts, tuple((name, getattr(document.counts, name)) for name in worddocs.COUNT_NAMES))
         self.assertEqual(protected, ())
 
     def test_byte_ceiling_charges_utf8_tabs_separators_and_mark_labels(self) -> None:

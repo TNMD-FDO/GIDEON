@@ -13,10 +13,11 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
+from unittest.mock import patch
 
 from forms_harness import assert_logs_fix, command_form
 
-from gideon.host import backuplock, cotenants, report, uninstall
+from gideon.host import backuplock, cotenants, importwalk, report, uninstall
 from gideon.host.render.compose import PROJECT_NAME
 from gideon.host.render.stackroots import PRODUCTION_STACK
 from gideon.host.render.systemd import BackupServiceArtifact
@@ -151,6 +152,8 @@ class FakeHost:
             return completed(command, stdout="not-found\n")
         if command == ("systemctl", "daemon-reload"):
             return completed(command)
+        if command == uninstall._MOUNT_TARGETS_ARGV:
+            return completed(command, stdout=f"/\n{disk.DATA_MOUNT}\n")
         if command == ("systemctl", "is-active", "chrony"):
             return completed(
                 command, stdout="active\n" if self.chrony_is_active else "inactive\n",
@@ -590,6 +593,49 @@ class UninstallContracts(unittest.TestCase):
         self.assertEqual(len([command for command in removals if command[-1] in expected_removed]),
                          len(expected_removed))
         self.assertFalse(any(os.fspath(disk.DATA_MOUNT) == part for command in argv(host) for part in command))
+
+    def test_data_purge_refuses_a_mount_under_a_managed_directory_before_any_removal(self) -> None:
+        home = os.fspath(importwalk.IMPORT_HOME)
+        for target in (home, f"{home}/2099-01-12-01", f"{home}/fixture\\x20folder"):
+            with self.subTest(target=target):
+                host = FakeHost()
+                for name in disk.data_directories():
+                    host.files[os.fspath(disk.DATA_MOUNT / name)] = "directory"
+                host.commands[uninstall._MOUNT_TARGETS_ARGV] = completed(
+                    uninstall._MOUNT_TARGETS_ARGV, stdout=f"/\n{disk.DATA_MOUNT}\n{target}\n",
+                )
+                status, out, _ = execute(host, purge=True)
+                self.assertEqual(status, 1)
+                self.assertIn("preconditions: refuse", out)
+                self.assertIn(f"{home} holds a mounted file system", out)
+                self.assertIn(f"Unmount every file system at or under {home}", out)
+                # Refused before any unit, volume, or earlier data directory is touched.
+                self.assertFalse(any(command[:2] == ("rm", "-rf") for command in argv(host)))
+                self.assertFalse(any(command[:3] == ("systemctl", "disable", "--now") for command in argv(host)))
+                self.assertTrue(all(os.fspath(disk.DATA_MOUNT / name) in host.files for name in disk.data_directories()))
+
+    def test_data_purge_reads_the_mounts_again_before_its_first_removal(self) -> None:
+        home = os.fspath(importwalk.IMPORT_HOME)
+        host = FakeHost()
+        for name in disk.data_directories():
+            host.files[os.fspath(disk.DATA_MOUNT / name)] = "directory"
+        clear = completed(uninstall._MOUNT_TARGETS_ARGV, stdout=f"/\n{disk.DATA_MOUNT}\n")
+        mounted = completed(uninstall._MOUNT_TARGETS_ARGV, stdout=f"/\n{disk.DATA_MOUNT}\n{home}/2099-01-12-01\n")
+        readings = iter((clear, mounted))
+        run = host.run
+
+        def mounts_appear(command: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+            if tuple(command) == uninstall._MOUNT_TARGETS_ARGV:
+                host.calls.append((tuple(command), None))
+                return next(readings)
+            return run(command, **options)  # type: ignore[arg-type]
+
+        with patch.object(host, "run", side_effect=mounts_appear):
+            status, out, _ = execute(host, purge=True)
+        self.assertEqual(status, 1)
+        self.assertIn("data: refuse", out)
+        self.assertFalse(any(command[:2] == ("rm", "-rf") and command[-1].startswith(f"{disk.DATA_MOUNT}/")
+                             for command in argv(host)))
 
     def test_plain_data_row_counts_layout_and_keeps_directories(self) -> None:
         host = FakeHost()

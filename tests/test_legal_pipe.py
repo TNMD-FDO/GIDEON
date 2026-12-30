@@ -41,6 +41,7 @@ from gideon.host.render.api import (
 )
 from gideon.turn import (
     admission,
+    attachments,
     chip,
     endpoint,
     events,
@@ -73,6 +74,7 @@ TOKEN = "fictitious-session-token"
 MESSAGE_ID = "11111111-1111-4111-8111-111111111111"
 USER = {"email": "person@example.invalid", "id": "fictitious-user"}
 METADATA = {"chat_id": "local:fictitious-chat", "message_id": MESSAGE_ID}
+FILE_IDS = ("22222222-2222-4222-8222-222222222222", "33333333-3333-4333-9333-333333333333")
 ENVIRONMENT = {"OPENAI_API_BASE_URLS": api_base_url(), "OPENAI_API_KEYS": KEY}
 QUESTION = "A fictitious research question."
 BODY = {"messages": [{"role": "user", "content": QUESTION}]}
@@ -439,6 +441,67 @@ class Request(unittest.TestCase):
         files = [collections[0], {"type": "file", "id": "ignored"}, *collections, collections[1]]
         content, _ = PIPE._request(BODY, None, {"files": files}, USER, KEY)
         self.assertEqual(json.loads(content)["kb_ids"], ids)
+
+    def test_files_without_file_entries_omit_file_ids(self) -> None:
+        other_types = [{"type": kind, "id": FILE_IDS[0]} for kind in (
+            "text", "note", "chat", "folder", "image", "fictitious-kind", None,
+        )]
+        for files in (
+            None, [], {"type": "file", "id": FILE_IDS[0]}, "fictitious", [None, "fictitious", *other_types],
+            [{"type": "collection", "id": "fictitious-base"}],
+        ):
+            with self.subTest(files=files):
+                content, _ = PIPE._request(BODY, None, {"files": files}, USER, KEY)
+                self.assertNotIn("file_ids", json.loads(content))
+                self.assertIsNone(admission.parse(content).file_ids)
+
+    def test_file_ids_keep_first_seen_order_beside_collections_in_their_own_field(self) -> None:
+        base = {"type": "collection", "id": "fictitious-base"}
+        first, second = ({"type": "file", "id": value} for value in FILE_IDS)
+        files = [second, base, first, {**second, "name": "fictitious-other-name.txt", "status": "uploaded"}]
+        content, _ = PIPE._request(BODY, None, {"files": files}, USER, KEY)
+        payload = json.loads(content)
+        self.assertEqual(payload["file_ids"], [FILE_IDS[1], FILE_IDS[0]])
+        self.assertEqual(payload["kb_ids"], ["fictitious-base"])
+        parsed = admission.parse(content)
+        self.assertEqual(parsed.file_ids, (FILE_IDS[1], FILE_IDS[0]))
+        self.assertEqual(parsed.kb_ids, ("fictitious-base",))
+
+    def test_file_entries_send_only_their_ids_and_leave_validation_to_admission(self) -> None:
+        planted = "Fictitious planted document sentence."
+        entry = {
+            "type": "file", "id": FILE_IDS[0], "name": "fictitious-name.txt", "content": planted,
+            "file": {"id": FILE_IDS[0], "data": {"content": planted}, "meta": {"name": "fictitious-name.txt"}},
+            "collection_name": "fictitious-collection", "context": "full",
+        }
+        content, _ = PIPE._request(BODY, None, {"files": [entry]}, USER, KEY)
+        self.assertEqual(json.loads(content), {"message": QUESTION, "history": [], "file_ids": [FILE_IDS[0]]})
+        for text in (planted, "fictitious-name.txt", "fictitious-collection"):
+            self.assertNotIn(text.encode(), content)
+        ids = ["outside grammar", *(f"fictitious-{i}" for i in range(admission._FILE_IDS_LIMIT))]
+        content, _ = PIPE._request(BODY, None, {"files": [{"type": "file", "id": value} for value in ids]}, USER, KEY)
+        self.assertEqual(json.loads(content)["file_ids"], ids)
+        with self.assertRaises(TurnFailure) as refusal:
+            admission.parse(content)
+        self.assertEqual(refusal.exception.state, State.INVALID_REQUEST)
+
+    def test_body_limit_counts_the_file_ids(self) -> None:
+        limit = endpoint._BODY_LIMIT_BYTES
+        metadata = {"files": [{"type": "file", "id": value} for value in FILE_IDS]}
+        older = {"role": "user", "content": "Fictitious older question."}
+        sample, _ = PIPE._request({"messages": [older, *BODY["messages"]]}, None, metadata, USER, KEY)
+        question = QUESTION + "x" * (limit - len(sample))
+        content, _ = PIPE._request(
+            {"messages": [older, {"role": "user", "content": question}]}, None, metadata, USER, KEY,
+        )
+        self.assertEqual(len(content), limit)
+        self.assertEqual(json.loads(content)["history"], [{"role": "user", "text": older["content"]}])
+        content, _ = PIPE._request(
+            {"messages": [older, {"role": "user", "content": question + "x"}]}, None, metadata, USER, KEY,
+        )
+        self.assertLessEqual(len(content), limit)
+        self.assertEqual(json.loads(content)["history"], [])
+        self.assertEqual(admission.parse(content).file_ids, FILE_IDS)
 
     def test_request_uses_the_last_user_and_only_earlier_nonempty_chat_messages(self) -> None:
         assistant = f' {notice.ANALYSIS_LABEL} <u>A fictitious detail</u>. <U>Keep</U> <u class="fictitious"> '
@@ -895,6 +958,25 @@ class Calls(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(PIPE._CONNECT_SECONDS, UPSTREAM_CONNECT_TIMEOUT_SECONDS)
         self.assertEqual(timeout["read"], PIPE._SILENCE_SECONDS)
         self.assertGreater(timeout["read"], UPSTREAM_COMPLETION_READ_TIMEOUT_SECONDS)
+
+    async def test_matter_source_keeps_the_file_type_and_ordered_facts_in_both_looks(self) -> None:
+        metadata = {
+            "authority_tier": "matter", "case": "fictitious-upload", "writing": "document", "section_type": "table",
+            "file_type": "excel", "source_facts": ["hidden_row", "hidden_column", "hidden_sheet"],
+        }
+        frame = events.encode("passage", CARDS_PASSAGE | {
+            "name": "Inventory [1]", "citation": "Inventory.txt [matter] [1]",
+            "bare_citation": "Inventory.txt [matter]", "document": "Fictitious inventory.",
+            "payload": metadata, "badges": [],
+        })
+        for look in LOOKS:
+            with self.subTest(look=look):
+                self.emitted.clear()
+                await self.invoke(frame, events.answer("Fictitious answer.", "complete", {}), look=look)
+                source, = self.emitted
+                self.assertEqual(source["type"], "source")
+                self.assertEqual(source["data"]["source"]["name"], "Inventory\u00a0[1]")
+                self.assertEqual(source["data"]["metadata"][1], metadata | {"source": CARDS_PASSAGE["chunk_id"]})
 
     async def test_matter_requires_an_upload_section_in_both_looks(self) -> None:
         invalid: tuple[dict[str, object], ...] = ({}, {"section_type": "majority"}, {"section_type": []})
@@ -1896,6 +1978,45 @@ class Calls(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(history["text"], case["cards"]["history"])
                 self.assertNotIn(paragraph, history["text"])
 
+    async def test_attachments_warn_in_service_order_inline_and_before_the_cards_body(self) -> None:
+        case = turn_fixture("answer-looks.json")["attachments"]
+        thin, files, reach, footer = case["answer"]["parts"]
+        part = notice.attachment_part(attachments.Counts(named=1, preparing=1))
+        assert part is not None
+        self.assertEqual(files, {"kind": part.kind, "text": part.text})
+        warning = f"> [!WARNING]\n> {part.text}"
+        for support in ([thin], []):
+            with self.subTest(thin=bool(support)):
+                parts = [*support, files, reach, footer]
+                frames = answer_look_frames(case | {"answer": case["answer"] | {"parts": parts}})
+                cards, = await self.invoke(*frames, look="cards")
+                inline, = await self.invoke(*frames, look="inline")
+                before = [f"> [!WARNING]\n> {item['text']}" for item in support]
+                opening = "\n\n".join([*before, warning, *case["cards"]["streamed"]])
+                self.assertTrue(cards.startswith(opening + "\n\n"))
+                self.assertEqual(inline.split("\n\n"), [
+                    *case["inline"]["streamed"], *(item["text"] for item in support), warning,
+                    reach["text"], footer["text"],
+                ])
+                for stored in (cards, inline):
+                    self.assertEqual(stored.count(part.text), 1)
+                    self.assertNotIn(part.text, PIPE._strip_history(stored))
+
+    async def test_replaced_answer_keeps_attachments_inside_one_note_before_reach(self) -> None:
+        case = turn_fixture("answer-looks.json")["attachments-replaced"]
+        answer = case["answer"]
+        files, = answer["parts"]
+        paragraph = files["text"]
+        reach = turn_fixture("answer-looks.json")["attachments"]["answer"]["parts"][2]
+        frames = answer_look_frames(case | {"answer": answer | {"parts": [files, reach]}})
+        cards, = await self.invoke(*frames, look="cards")
+        inline, = await self.invoke(*frames, look="inline")
+        self.assertEqual(cards, case["cards"]["stored"] + "\n>\n> " + reach["text"])
+        self.assertEqual(cards.count("> [!NOTE]"), 1)
+        self.assertEqual(inline, f"{answer['text']}\n\n> [!WARNING]\n> {paragraph}\n\n{reach['text']}")
+        for stored in (cards, inline):
+            self.assertNotIn(paragraph, PIPE._strip_history(stored))
+
     async def test_cards_draw_a_box_on_its_own_lines_after_any_gap(self) -> None:
         case = turn_fixture("answer-looks.json")["thin"]
         card, = case["cards"]["streamed"]
@@ -2113,12 +2234,57 @@ class Calls(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.requests, [])
         self.assertEqual(self.emitted, [])
 
+    async def test_absent_null_and_empty_sources_allow_the_turn(self) -> None:
+        answer = "Fictitious answer."
+        terminal = events.answer(answer, "complete", {})
+        cases: tuple[dict[str, object], ...] = ({}, {"sources": None}, {"sources": []})
+        for fields in cases:
+            with self.subTest(fields=fields):
+                result = await self.invoke(terminal, metadata={**METADATA, **fields}, streamed=False)
+                self.assertEqual(result, answer)
+        self.assertEqual(len(self.requests), 3)
+
+    async def test_injected_sources_refuse_before_settings_or_http(self) -> None:
+        planted = "Fictitious planted document sentence."
+        cases: tuple[object, ...] = ([{"document": [planted]}], [{"document": [""]}], {}, "", False)
+        for sources in cases:
+            for streamed in (True, False):
+                with self.subTest(sources=sources, streamed=streamed):
+                    metadata = {**METADATA, "sources": sources}
+                    with patch.dict(os.environ, {}, clear=True):
+                        result = await self.invoke(metadata=metadata, streamed=streamed)
+                    self.assertEqual(result, error(
+                        "File Context is enabled on this model — GIDEON refuses to answer over unverified context."
+                    ))
+                    self.assertNotIn(planted, json.dumps(result))
+        self.assertEqual(self.requests, [])
+        self.assertEqual(self.emitted, [])
+
+    async def test_task_returns_empty_text_even_with_sources(self) -> None:
+        metadata = {**METADATA, "sources": [{"document": ["Fictitious document."]}]}
+        for streamed in (True, False):
+            self.assertEqual(await self.invoke(task="fictitious-task", metadata=metadata, streamed=streamed), "")
+        self.assertEqual(self.requests, [])
+        self.assertEqual(self.emitted, [])
+
     async def test_unidentified_collection_refuses_before_http(self) -> None:
         for fields in ({}, {"collection_names": ["fictitious"]}, {"id": None}, {"id": ""}, {"id": 1}):
             with self.subTest(fields=fields):
                 files = [{"type": "collection", "id": "fictitious-base"}, {"type": "collection", **fields}]
                 result = await self.invoke(metadata={**METADATA, "files": files})
                 self.assertEqual(result, error("An attached knowledge base could not be identified."))
+        self.assertEqual(self.requests, [])
+        self.assertEqual(self.emitted, [])
+
+    async def test_unidentified_file_refuses_before_http(self) -> None:
+        planted = "Fictitious planted document sentence."
+        for fields in ({}, {"name": "fictitious-name.txt", "content": planted}, {"id": None}, {"id": ""}, {"id": 1}):
+            with self.subTest(fields=fields):
+                files = [{"type": "file", "id": FILE_IDS[0]}, {"type": "file", **fields}]
+                for streamed in (True, False):
+                    result = await self.invoke(metadata={**METADATA, "files": files}, streamed=streamed)
+                    self.assertEqual(result, error("An attached file could not be identified."))
+                    self.assertNotIn(planted, json.dumps(result))
         self.assertEqual(self.requests, [])
         self.assertEqual(self.emitted, [])
 

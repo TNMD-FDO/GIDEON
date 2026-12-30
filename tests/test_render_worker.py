@@ -268,6 +268,7 @@ class WorkerIdentity(unittest.TestCase):
         )
         self.assertEqual(worker.SECTION_TYPES, sections.SECTION_TYPES)
         self.assertEqual(worker.SECTION_TYPED_BY, sections.TYPED_BY)
+        self.assertIn("slide", worker.ANCHOR_KINDS)
         self.assertEqual(
             worker.ANCHOR_KINDS, anchors.ANCHOR_KINDS,
             "Fix: keep the rendered anchor kinds in the worker's order.",

@@ -110,13 +110,26 @@ INDEX_MAPPING: Final[dict[str, Any]] = {
 logger = logging.getLogger(__name__)
 
 
+def transport_kind(exc: httpx.HTTPError) -> Literal["timeout", "transport", "rejected"]:
+    """Keep the distinction between a lost connection, an expired wait and other HTTP errors."""
+
+    if isinstance(exc, httpx.TimeoutException):
+        return "timeout"
+    if isinstance(exc, httpx.TransportError):
+        return "transport"
+    return "rejected"
+
+
 class LexicalFailure(Exception):
     """A content-free job refusal from the closed lexical failure vocabulary."""
 
-    def __init__(self, reason: str, *, error: str | None = None) -> None:
+    def __init__(
+        self, reason: str, *, error: str | None = None,
+        kind: Literal["transport", "timeout", "busy", "rejected"] = "rejected",
+    ) -> None:
         if reason not in LEXICAL_FAILURE_REASONS:
             raise ValueError("unknown lexical failure reason")
-        self.reason, self.error = reason, error
+        self.reason, self.error, self.kind = reason, error, kind
         super().__init__(reason)
 
 
@@ -161,6 +174,28 @@ class TextKeys:
 
     dupe_cluster: str
     boilerplate: bool
+
+
+@dataclass(frozen=True, slots=True)
+class MatterPoint:
+    """One serving id and the matter fields needed to level its cluster."""
+
+    point_id: str
+    chunk_id: str
+    doc_id: str
+    kb_id: str
+    dupe_cluster: str
+
+    @classmethod
+    def parse(cls, identifier: object, fields: object, kb_id: str) -> "MatterPoint":
+        if (not isinstance(identifier, str) or not identifier or not isinstance(fields, dict)
+                or fields.get("kb_id") != kb_id
+                or not all(isinstance(fields.get(key), str) and fields[key] for key in MATTER_FIELDS)):
+            raise ValueError("invalid matter point")
+        return cls(identifier, **{key: fields[key] for key in MATTER_FIELDS})
+
+
+MATTER_FIELDS: Final = ("chunk_id", "doc_id", "kb_id", "dupe_cluster")
 
 
 @dataclass(frozen=True, slots=True)
@@ -461,13 +496,16 @@ class HttpxStore:
             try:
                 response = self._client.request(method, path, **kwargs)
             except httpx.HTTPError as exc:
-                raise LexicalFailure("store", error=type(exc).__name__) from exc
-            if response.status_code in {429, 503} and attempt < len(RETRY_WAITS):
+                raise LexicalFailure("store", error=type(exc).__name__, kind=transport_kind(exc)) from exc
+            busy = response.status_code in {429, 503}
+            if busy and attempt < len(RETRY_WAITS):
                 response.close()
                 self._sleep(RETRY_WAITS[attempt])
                 continue
             if not (200 <= response.status_code < 300 or absent and response.status_code == 404):
-                raise LexicalFailure("store", error="HttpStatus")
+                raise LexicalFailure(
+                    "store", error="HttpStatus", kind="busy" if busy else "rejected",
+                )
             return response
         raise AssertionError("bounded request loop ended without a response")
 
@@ -562,7 +600,7 @@ class HttpxStore:
             if not retry:
                 return indexed, present
             if attempt == len(RETRY_WAITS):
-                raise LexicalFailure("store", error="BulkRetriesExhausted")
+                raise LexicalFailure("store", error="BulkRetriesExhausted", kind="busy")
             self._sleep(RETRY_WAITS[attempt])
             pending = retry
         raise AssertionError("bounded bulk loop ended without an outcome")
@@ -619,6 +657,47 @@ class HttpxStore:
         self._check_shards(value)
         return count
 
+    def matter_points(self, name: str, kb_id: str, size: int) -> Iterator[MatterPoint]:
+        """Walk one tenant in keyword order, refusing partial searches."""
+
+        if size <= 0:
+            raise ValueError("page size must be positive")
+        body = self._filter_query({"kb_id": kb_id})
+        body.update({"_source": MATTER_FIELDS, "size": size, "sort": [{"chunk_id": "asc"}]})
+        previous = ""
+        while True:
+            value = self._json(self._request("POST", f"/{name}/_search", json=body))
+            self._check_shards(value)
+            hits = value.get("hits")
+            rows = hits.get("hits") if isinstance(hits, dict) else None
+            if value.get("timed_out") is not False or not isinstance(rows, list) or len(rows) > size:
+                raise LexicalFailure("store", error="InvalidSearchReply")
+            for hit in rows:
+                if not isinstance(hit, dict):
+                    raise LexicalFailure("store", error="InvalidSearchReply")
+                try:
+                    point = MatterPoint.parse(hit.get("_id"), hit.get("_source"), kb_id)
+                except ValueError as exc:
+                    raise LexicalFailure("store", error="InvalidSearchReply") from exc
+                if hit.get("sort") != [point.chunk_id] or point.chunk_id <= previous:
+                    raise LexicalFailure("store", error="InvalidSearchReply")
+                previous = point.chunk_id
+                yield point
+            if len(rows) < size:
+                return
+            body["search_after"] = [previous]
+
+    def set_cluster(self, name: str, ids: Sequence[str], cluster: str) -> int:
+        """Update only the cluster field of existing matter documents."""
+
+        updated, _present = self._bulk(name, "update", [(key, {"dupe_cluster": cluster}) for key in ids])
+        return updated
+
+    def refresh_index(self, name: str) -> None:
+        """Make acknowledged writes searchable without changing the index settings."""
+
+        self._check_shards(self._json(self._request("POST", f"/{name}/_refresh")))
+
     def delete_matching(self, name: str, terms: Mapping[str, str], *, absent: bool = False) -> None:
         """Delete matching documents, every acknowledged write visible first, and refresh before returning."""
 
@@ -641,7 +720,7 @@ class HttpxStore:
         value = self._json(self._request("PUT", f"/{name}/_settings", json=FINISH_SETTINGS))
         if value.get("acknowledged") is not True:
             raise LexicalFailure("store", error="Unacknowledged")
-        self._check_shards(self._json(self._request("POST", f"/{name}/_refresh")))
+        self.refresh_index(name)
         # A flush commits the build's segments, so a store restart replays no translog.
         self._check_shards(self._json(self._request("POST", f"/{name}/_flush")))
 

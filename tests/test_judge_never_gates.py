@@ -16,6 +16,7 @@ from uuid import UUID
 import test_evaluation_cross_judge as cross_judge_fixture
 import test_evaluation_cross_judge_command as cross_judge_cli_fixture
 import test_golddrop_slice
+import test_longcontext_slice
 from test_engine_verify import completed
 from test_evaluation_assessments import FIXTURE_MODEL, FIXTURE_PROMPT
 from test_evaluation_run import (
@@ -60,6 +61,7 @@ from gideon.evaluation import (
     decision,
     judge,
     kept_answers,
+    longcontext_slice,
     planted_slice,
     reference,
     research_qa_slice,
@@ -231,7 +233,19 @@ def _loaded() -> LoadedSet:
     assert court_result.court_map is not None
     result = load_set(ROOT / SET_ROOT, court_result.court_map.courts)
     assert result.loaded is not None, result.findings
-    return result.loaded
+    loaded = result.loaded
+    missing = set(longcontext_slice.SLICE_NAMES) - loaded.slices.keys()
+    if not missing:
+        return loaded
+    with tempfile.TemporaryDirectory() as directory:
+        fixture = test_longcontext_slice.write_longcontext_set(Path(directory) / SET_ROOT)
+    return replace(
+        loaded,
+        cases_by_id={**loaded.cases_by_id, **fixture.cases_by_id},
+        active_ids=(*loaded.active_ids, *fixture.active_ids),
+        slices={**loaded.slices, **{name: fixture.slices[name] for name in missing}},
+        slice_lists={**loaded.slice_lists, **{name: fixture.slice_lists[name] for name in missing}},
+    )
 
 
 def _run_registered(
@@ -301,7 +315,16 @@ def _run_registered(
             turns=turns,
             checkout=checkout,
         )
-        if slice_name in {"gold-drop", "judgments"}:
+        if slice_name in longcontext_slice.SLICE_NAMES:
+            grouped = replace(loaded, cases_by_id={
+                key: loaded.cases_by_id[key] for key in select_cases(loaded, slice_name).counted
+            })
+            opinion_host = test_longcontext_slice.OpinionHost(grouped)
+            opinion_host.length = longcontext_slice.SLICE_NAMES[slice_name]
+            context = replace(
+                context, host=cast(Host, opinion_host), production_dir=test_longcontext_slice._PRODUCTION,
+            )
+        elif slice_name in {"gold-drop", "judgments"}:
             gold_host = test_golddrop_slice.GoldDropHost()
             context = replace(
                 context,
@@ -677,6 +700,7 @@ class Invariance(unittest.TestCase):
                 expected_count: int | None
                 if slice_name in {
                     "extraction", "judgments", "count-gates", "discovery-50", RETRIEVAL, SYNTHESIS, *REPORTED_SLICES,
+                    *longcontext_slice.SLICE_NAMES,
                 }:
                     expected_count = None
                 elif slice_name == planted_slice.SLICE_NAME:
@@ -821,7 +845,14 @@ class MetricNames(unittest.TestCase):
         for slice_name, slice_result in results.items():
             for result in slice_result.results:
                 with self.subTest(slice_name=slice_name, case_id=result.case_id):
-                    self.assertEqual(_metric_offenders(result.metrics), ())
+                    metrics = dict(result.metrics)
+                    if slice_name in longcontext_slice.SLICE_NAMES and result.verdict == "pass":
+                        # Code checks the answer directly. Only its top-level binary score is admitted.
+                        self.assertIsNone(result.judge)
+                        score = metrics.pop("score")
+                        self.assertIs(type(score), int)
+                        self.assertEqual(score, int(metrics["reading"] == "right"))
+                    self.assertEqual(_metric_offenders(metrics), ())
         # Positive controls: the walker must reach into nested lists, and must
         # catch a compound or plural key, not only the four bare words.
         self.assertEqual(_metric_offenders({"outer": [{"safe": 1}]}), ())

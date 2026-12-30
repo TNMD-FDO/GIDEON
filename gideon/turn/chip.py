@@ -20,11 +20,22 @@ from gideon.turn.citation import (
 if TYPE_CHECKING:
     from gideon.turn.citation import CitationHit, RiskState
     from gideon.turn.finalset import FinalHit
+    from gideon.turn.matterfacts import MatterFacts
     from gideon.turn.panel import Panel
     from gideon.turn.passagevalue import MatterPassage, Passage
 
 HOLDING_SECTIONS: Final = ("majority", "per_curiam")
 _MATTER_WRITING: Final = "document"
+MATTER_EXTENSIONS: Final = frozenset({
+    ".txt", ".md", ".log",
+    ".csv", ".tsv",
+    ".xlsx",
+    ".pdf",
+    ".docx",
+    ".pptx",
+    ".html", ".htm",
+    ".zip",
+})
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,12 +54,19 @@ class Chip:
     treatment_panel: Panel | None = field(repr=False)
 
 
+def _short_name(shown: str) -> str:
+    stem, dot, extension = shown.rpartition(".")
+    if stem.strip() and extension.isascii() and dot + extension.lower() in MATTER_EXTENSIONS:
+        return stem
+    return shown
+
+
 def render_name(hit: CitationHit) -> str:
     """Render the source's short display name and passage marker."""
 
     if hit.authority_tier == "matter":
         parts = build_citation_parts(hit)
-        return f"{parts.lead} {parts.marker}"
+        return f"{_short_name(parts.lead)} {parts.marker}"
     party = source_party(hit.case_name, hit.family_names) if hit.case_name else ""
     if not party:
         return render_citation(hit)
@@ -77,6 +95,7 @@ def _writing(hit: CitationHit) -> str:
 def build_chips(
     hits: Sequence[FinalHit], passages: Sequence[Passage | MatterPassage], citation_hits: Sequence[CitationHit],
     treatment_panels: Sequence[Panel | None], research_config: Mapping[str, object],
+    *, matter_facts: Mapping[str, MatterFacts] | None = None,
 ) -> tuple[Chip, ...]:
     """Render one chip per hit in final-set order, with distinct names."""
 
@@ -99,9 +118,16 @@ def build_chips(
         if name in seen_names:
             raise ValueError("duplicate chip name")
         seen_names.add(name)
-        payload = MappingProxyType(hit.to_wire() | {
+        metadata = hit.to_wire() | {
             "section_type": passage.section_type, "case": citation_hit.case, "writing": _writing(citation_hit),
-        })
+        }
+        if hit.authority_tier == "matter":
+            if matter_facts is None or hit.chunk_id not in matter_facts:
+                raise ValueError("missing matter facts")
+            facts = matter_facts[hit.chunk_id]
+            metadata["file_type"] = facts.file_type
+            metadata["source_facts"] = list(facts.source_facts)
+        payload = MappingProxyType(metadata)
         risk = citation_hit.risk
         chips.append(Chip(
             name, citation, passage.text, payload,

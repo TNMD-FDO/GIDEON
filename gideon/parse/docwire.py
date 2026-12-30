@@ -12,9 +12,12 @@ from . import table
 from .limits import LimitExceeded
 
 # exempt: identity of the document wire and its closed story, block and mark vocabularies.
-DOCUMENT_WIRE_VERSION: Final = 1
+DOCUMENT_WIRE_VERSION: Final = 3
+# exempt: U+FFFF is forbidden in XML and reserved for an unsettled Word note reference.
+NOTE_PLACEHOLDER: Final = "\uffff"
 STORIES: Final = ("body", "footnotes", "endnotes", "furniture")
 _NOTE_STORIES: Final = STORIES[1:3]
+_SLIDE_STORIES: Final = ("slide", "notes", "comments")
 BLOCK_TYPES: Final = frozenset({"heading", "paragraph", "row"})
 MARK_KINDS: Final = frozenset({"deleted", "moved", "comment"})
 
@@ -27,12 +30,16 @@ class DocumentWireError(ValueError):
 class Header:
     kind: ClassVar[str] = "header"
     version: int = DOCUMENT_WIRE_VERSION
+    form: str = "document"
+    first_slide_number: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class Story:
     kind: ClassVar[str] = "story"
     name: str
+    position: int | None = None
+    hidden: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,6 +58,7 @@ class Reference:
     story: str
     ordinal: int
     offset: int
+    custom: bool = False
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -78,19 +86,29 @@ class Block(_Skipped):
     references: tuple[Reference, ...] = ()
     textbox: bool = False
     numbered: bool = False
+    numbers: tuple[tuple[int, int], ...] = ()
+    uncomputed: int = 0
     outline_only: bool = False
 
 
-@dataclass(frozen=True, slots=True)
-class StoryEnd(_Skipped):
-    kind: ClassVar[str] = "story_end"
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _StoryCounts(_Skipped):
     placeholders: int = 0
     parts_not_imported: int = 0
+    media: int = 0
+    objects: int = 0
+    charts: int = 0
+    diagrams: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class StoryEnd(_StoryCounts):
+    kind: ClassVar[str] = "story_end"
     empty_notes: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
-class Closing(_Skipped):
+class Closing(_StoryCounts):
     kind: ClassVar[str] = "closing"
     paragraphs: int = 0
     headings: int = 0
@@ -105,10 +123,14 @@ class Closing(_Skipped):
     hidden: int = 0
     textboxes: int = 0
     numbered: int = 0
+    numbers: int = 0
+    numbers_not_computed: int = 0
+    custom_marks: int = 0
     outline_only: int = 0
-    placeholders: int = 0
-    parts_not_imported: int = 0
     unreferenced_comments: int = 0
+    slides: int = 0
+    hidden_slides: int = 0
+    notes_pages: int = 0
 
 
 Record = Header | Story | Block | StoryEnd | Closing
@@ -119,12 +141,16 @@ class StoryBlocks:
     name: str
     blocks: tuple[Block, ...]
     end: StoryEnd
+    position: int | None = None
+    hidden: bool = False
 
 
 @dataclass(frozen=True, slots=True)
 class Document:
     stories: tuple[StoryBlocks, ...]
     counts: Closing
+    form: str
+    first_slide_number: int | None
 
 
 def _natural(value: object) -> bool:
@@ -194,16 +220,20 @@ class _Totals:
     def add(self, record: Record) -> None:
         if isinstance(record, Story):
             self.story = record.name
+            if record.name == "slide":
+                self.counts["slides"] += 1
+                self.counts["hidden_slides"] += record.hidden
+            elif record.name == "notes":
+                self.counts["notes_pages"] += 1
             self.tables.clear()
             self.notes.clear()
-        if isinstance(record, Block | StoryEnd):
-            for item in fields(_Skipped):
-                self.counts[item.name] += getattr(record, item.name)
-        if isinstance(record, StoryEnd):
-            self.counts["placeholders"] += record.placeholders
-            self.counts["parts_not_imported"] += record.parts_not_imported
-            if self.story in _NOTE_STORIES:
-                self.counts[self.story] += len(self.notes) + len(record.empty_notes)
+            return
+        if not isinstance(record, Block | StoryEnd):
+            return
+        for item in fields(_Skipped if isinstance(record, Block) else _StoryCounts):
+            self.counts[item.name] += getattr(record, item.name)
+        if isinstance(record, StoryEnd) and self.story in _NOTE_STORIES:
+            self.counts[self.story] += len(self.notes) + len(record.empty_notes)
         elif isinstance(record, Block):
             if record.ordinal is not None:
                 self.notes.add(record.ordinal)
@@ -217,6 +247,9 @@ class _Totals:
             self.counts["hidden"] += len(record.hidden)
             self.counts["textboxes"] += record.textbox
             self.counts["numbered"] += record.numbered
+            self.counts["numbers"] += len(record.numbers)
+            self.counts["numbers_not_computed"] += record.uncomputed
+            self.counts["custom_marks"] += sum(ref.custom for ref in record.references)
             self.counts["outline_only"] += record.outline_only
             for mark in record.marks:
                 if mark.kind == "comment":
@@ -237,13 +270,19 @@ class _Budget:
         if self.wire_bytes > self.ceiling_bytes:
             raise LimitExceeded("written")
 
+    @staticmethod
+    def _size(text: str) -> int:
+        if NOTE_PLACEHOLDER in text:
+            raise DocumentWireError
+        return len(text.encode())
+
     def charge_text(self, record: Record) -> None:
         if isinstance(record, Block):
-            self.text_bytes += len(record.text.encode())
-            self.text_bytes += sum(len(cell.encode()) for cell in record.cells)
+            self.text_bytes += self._size(record.text)
+            self.text_bytes += sum(self._size(cell) for cell in record.cells)
             for mark in record.marks:
-                self.text_bytes += len(mark.text.encode())
-                self.text_bytes += len((mark.author or "").encode()) + len((mark.date or "").encode())
+                self.text_bytes += self._size(mark.text)
+                self.text_bytes += self._size(mark.author or "") + self._size(mark.date or "")
             if self.text_bytes > self.ceiling_bytes:
                 raise LimitExceeded("written")
 
@@ -296,6 +335,7 @@ def _check_mark(mark: Mark, length: int) -> None:
 def _check_block(block: Block) -> None:
     if not (
         block.type in BLOCK_TYPES
+        and _natural(block.uncomputed)
         and isinstance(block.text, str) and block.text == block_text(block.text)[0]
         and all(isinstance(cell, str) and cell == table.cell_text(cell) for cell in block.cells)
         and (block.text or any(block.cells) or block.marks)
@@ -316,6 +356,11 @@ def _check_block(block: Block) -> None:
         if block.cells or block.table is not None or block.row is not None:
             raise DocumentWireError
         length = len(block.text)
+    previous = 0
+    for start, end in block.numbers:
+        if not (_natural(start) and _natural(end) and previous <= start < end <= length):
+            raise DocumentWireError
+        previous = end
     for ranges in (block.inserted, block.moved, block.hidden):
         for start, end in ranges:
             if not (_natural(start) and _natural(end) and start < end <= length):
@@ -323,7 +368,10 @@ def _check_block(block: Block) -> None:
     for mark in block.marks:
         _check_mark(mark, length)
     for ref in block.references:
-        if ref.story not in _NOTE_STORIES or not _positive(ref.ordinal) or not _offset(ref.offset, length):
+        if not (
+            ref.story in _NOTE_STORIES and _positive(ref.ordinal) and _offset(ref.offset, length)
+            and type(ref.custom) is bool
+        ):
             raise DocumentWireError
 
 
@@ -337,18 +385,34 @@ def _decode(line: bytes) -> Record:
     data = json.loads(line.decode("utf-8"))
     kind = data.pop("kind")
     if kind == Header.kind:
-        if type(data["version"]) is int and data == asdict(Header()):
-            return Header()
+        header = Header(**data)
+        if type(data["version"]) is not int or header.version != DOCUMENT_WIRE_VERSION:
+            raise DocumentWireError
+        first = header.first_slide_number
+        if data["form"] == "document" and first is None:
+            return header
+        if header.form == "presentation" and first is not None and _natural(first) and first <= 9999:
+            return header
     elif kind == Story.kind:
         story = Story(**data)
-        if story.name in STORIES:
+        if type(story.hidden) is not bool or (story.hidden and story.name != "slide"):
+            raise DocumentWireError
+        if story.name in _SLIDE_STORIES:
+            if _positive(story.position):
+                return story
+        elif story.name in STORIES and story.position is None:
             return story
     elif kind == Block.kind:
-        for key in ("inserted", "moved", "hidden"):
+        for key in ("inserted", "moved", "hidden", "numbers"):
             data[key] = tuple(tuple(_array(span)) for span in _array(data[key]))
         data["cells"] = tuple(_array(data["cells"]))
         data["marks"] = tuple(Mark(**item) for item in _array(data["marks"]))
-        data["references"] = tuple(Reference(**item) for item in _array(data["references"]))
+        references = _array(data["references"])
+        if any("custom" not in item for item in references):
+            raise DocumentWireError
+        data["references"] = tuple(Reference(**item) for item in references)
+        if "uncomputed" not in data:
+            raise DocumentWireError
         block = Block(**data)
         _check_block(block)
         return block
@@ -383,28 +447,67 @@ def _records(source: BinaryIO, ceiling_bytes: int) -> Iterator[Record]:
         yield record
 
 
+def _check_order(form: str, previous: Story | None, story: Story) -> None:
+    if form == "document":
+        if story.name not in STORIES:
+            raise DocumentWireError
+        if previous and STORIES.index(story.name) <= STORIES.index(previous.name):
+            raise DocumentWireError
+        return
+    if previous and previous.name == "furniture":
+        raise DocumentWireError
+    if story.name == "furniture":
+        return
+    position = previous.position if previous else 0
+    if story.name == "slide":
+        if position is None or story.position != position + 1:
+            raise DocumentWireError
+    elif (
+        previous is None or story.position != position
+        or _SLIDE_STORIES.index(story.name) <= _SLIDE_STORIES.index(previous.name)
+    ):
+        raise DocumentWireError
+
+
+def _check_presentation_block(story: Story, block: Block, index: int) -> None:
+    if block.inserted or block.moved or block.textbox or block.numbered or block.outline_only:
+        raise DocumentWireError
+    if block.marks and story.name != "comments":
+        raise DocumentWireError
+    if story.name == "comments" and (
+        index or block.type != "paragraph" or block.text or not block.marks
+        or any(mark.kind != "comment" or mark.offset or mark.end is not None or mark.unreferenced
+               for mark in block.marks)
+    ):
+        raise DocumentWireError
+
+
 def assemble(source: BinaryIO, ceiling_bytes: int) -> Document:
-    """Check the document records, resolving body references after both notes stories."""
+    """Check story order, block shapes, note references and closing sums for the form."""
     records = _records(source, ceiling_bytes)
-    if not isinstance(next(records, None), Header):
+    header = next(records, None)
+    if not isinstance(header, Header):
         raise DocumentWireError
     totals = _Totals()
     stories: list[StoryBlocks] = []
     pending: set[tuple[str, int]] = set()
-    previous = -1
+    previous = None
     for record in records:
         if isinstance(record, Closing):
             if pending or record != Closing(**totals.counts) or next(records, None) is not None:
                 raise DocumentWireError
-            return Document(tuple(stories), record)
-        if not isinstance(record, Story) or STORIES.index(record.name) <= previous:
+            return Document(tuple(stories), record, header.form, header.first_slide_number)
+        if not isinstance(record, Story):
             raise DocumentWireError
-        previous = STORIES.index(record.name)
+        _check_order(header.form, previous, record)
+        previous = record
         totals.add(record)
         blocks: list[Block] = []
         for line in records:
             if isinstance(line, StoryEnd):
-                if not blocks and line == StoryEnd():
+                if record.name == "comments" and not blocks:
+                    raise DocumentWireError
+                if not blocks and record.name not in ("slide", "notes") and line == StoryEnd():
                     raise DocumentWireError
                 if line.empty_notes and record.name not in _NOTE_STORIES:
                     raise DocumentWireError
@@ -413,10 +516,12 @@ def assemble(source: BinaryIO, ceiling_bytes: int) -> Document:
                 for ordinal in line.empty_notes:
                     pending.discard((record.name, ordinal))
                 totals.add(line)
-                stories.append(StoryBlocks(record.name, tuple(blocks), line))
+                stories.append(StoryBlocks(record.name, tuple(blocks), line, record.position, record.hidden))
                 break
             if not isinstance(line, Block):
                 raise DocumentWireError
+            if header.form == "presentation":
+                _check_presentation_block(record, line, len(blocks))
             if record.name in _NOTE_STORIES:
                 if not _positive(line.ordinal):
                     raise DocumentWireError

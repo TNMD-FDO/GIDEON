@@ -18,7 +18,13 @@ from test_turn_chip import recorded_names
 from test_turn_history import fixture_findings
 from test_turn_hold import citation_inputs
 from test_turn_legs import FIXTURES, turn_fixture
-from test_turn_notice import STATUTES_FORMS, assert_no_green_state
+from test_turn_notice import (
+    MIXED_FACTS,
+    REFERENCE_FORMS,
+    REFERENCE_KINDS,
+    STATUTES_FORMS,
+    assert_no_green_state,
+)
 from test_turn_panel import panel_inputs
 from test_turn_states import sample_failure
 
@@ -199,6 +205,18 @@ class RenderedTurnText(unittest.TestCase):
                 for named_courts in ((), outside):
                     with self.subTest(render=render.__name__, searched=bool(searched.court_names), named_courts=named_courts):
                         assert_no_green_state(self, render(searched, named_courts))
+            for form, text in REFERENCE_FORMS:
+                item = notice.LookedForItem(form, text)
+                with self.subTest(render=render.__name__, form=form):
+                    assert_no_green_state(self, render(corpus, (), facts=notice.LookedForFacts(True, (item,))))
+            for kind, _, _ in REFERENCE_KINDS:
+                items = (notice.LookedForItem(kind, count=2),)
+                references = notice.LookedForFacts(True, not_searched=items) if kind == "state_code" else notice.LookedForFacts(True, items)
+                with self.subTest(render=render.__name__, kind=kind):
+                    assert_no_green_state(self, render(corpus, (), facts=references))
+            for references in (notice.LookedForFacts(False), notice.LookedForFacts(False, scoped=True), MIXED_FACTS):
+                with self.subTest(render=render.__name__, facts=references):
+                    assert_no_green_state(self, render(corpus, (), facts=references, overflow=notice.OverflowCounts(1, 1)))
 
     def test_each_recorded_status_line(self) -> None:
         fixture = turn_fixture("status-line.json")

@@ -19,6 +19,8 @@ from gideon.evaluation import (
     judgments_slice,
     lastmile,
     lastmile_slice,
+    longcontext,
+    longcontext_slice,
     planted_slice,
     rankmetrics2,
     research_qa_slice,
@@ -755,6 +757,25 @@ _BUILD_GATES: Final[smoke_slice.Composite] = smoke_slice.Composite(
     ),
 )
 
+
+def _long_context(name: str) -> SliceSpec:
+    return SliceSpec(
+        runner=longcontext_slice.runner_for(longcontext_slice.SLICE_NAMES[name]),
+        surfaces=frozenset({CallSurface.ENGINE, CallSurface.RECORD}),
+        repeats=1,
+        judge_prompt=None,
+        compares_reference=False,
+        engine_calls=None,
+        gate_pass="every long-context case was assembled, sent and read",
+        gate_fail="one or more long-context cases could not be assembled, sent or read",
+        gate_fix="Review the problem codes and fixes in the report and run {logs}, then retry.",
+        gate_log="engine",
+        categories=frozenset({(longcontext.SUITE, longcontext.CATEGORY)}),
+        turn_calls=None,
+        decision=longcontext_slice.CORRECT,
+    )
+
+
 SLICE_RUNNERS: Final[Mapping[str, SliceSpec]] = {
     "extraction": _EXTRACTION,
     "segmenter-300": _SEGMENTER,
@@ -777,6 +798,10 @@ SLICE_RUNNERS: Final[Mapping[str, SliceSpec]] = {
     "general-smoke": _GENERAL_SMOKE,
     "pipe-last-mile": _PIPE_LAST_MILE,
     "planted-instructions": _PLANTED_INSTRUCTIONS,
+    "long-context-128k": _long_context("long-context-128k"),
+    "long-context": _long_context("long-context"),
+    "long-context-512k": _long_context("long-context-512k"),
+    "long-context-1m": _long_context("long-context-1m"),
     "build-gates": SliceSpec(
         runner=_BUILD_GATES.run,
         surfaces=frozenset().union(*(spec.surfaces for spec in BUILD_GATES_PARTS.values())),

@@ -533,15 +533,68 @@ class HttpAdapters(unittest.TestCase):
 
         return httpx.MockTransport(respond)
 
-    def store(self, handler: Callable[[httpx.Request], httpx.Response]) -> dense.HttpxVectorStore:
-        store = dense.HttpxVectorStore(self.configuration, transport=self.transport(handler), sleep=self.pause, monotonic=lambda: self.clock)
+    def store(self, handler: Callable[[httpx.Request], httpx.Response], *, cutoff: float | None = None) -> dense.HttpxVectorStore:
+        store = dense.HttpxVectorStore(self.configuration, transport=self.transport(handler), sleep=self.pause, monotonic=lambda: self.clock, cutoff=cutoff)
         self.addCleanup(store.close)
         return store
 
-    def embedder(self, handler: Callable[[httpx.Request], httpx.Response]) -> dense.HttpxEmbedder:
-        embedder = dense.HttpxEmbedder(SERVED, WIDTH, self.configuration, transport=self.transport(handler), sleep=self.pause)
+    def embedder(self, handler: Callable[[httpx.Request], httpx.Response], **kwargs: Any) -> dense.HttpxEmbedder:
+        embedder = dense.HttpxEmbedder(SERVED, WIDTH, self.configuration, transport=self.transport(handler), sleep=self.pause,
+                                      monotonic=lambda: self.clock, **kwargs)
         self.addCleanup(embedder.close)
         return embedder
+
+    def test_request_failures_keep_their_kind_under_the_store_reason(self) -> None:
+        def raising(error: type[httpx.TransportError]) -> Callable[[httpx.Request], httpx.Response]:
+            def respond(request: httpx.Request) -> httpx.Response:
+                raise error("fictitious failure", request=request)
+
+            return respond
+
+        cases: tuple[tuple[str, Callable[[httpx.Request], httpx.Response], str], ...] = (
+            ("transport", raising(httpx.ConnectError), "ConnectError"),
+            ("timeout", raising(httpx.ReadTimeout), "ReadTimeout"),
+            ("busy", answer({}, 503), "HttpStatus5xx"),
+            ("busy", answer({}, 429), "HttpStatus4xx"),
+            ("rejected", answer({}, 400), "HttpStatus4xx"),
+        )
+        for kind, respond, error in cases:
+            with self.subTest(kind=kind, error=error):
+                with self.assertRaises(dense.DenseFailure) as raised:
+                    self.store(respond).count(NAME, {"kb_id": "matter-a"})
+                self.assertEqual((raised.exception.reason, raised.exception.kind, raised.exception.error),
+                                 ("store", kind, error))
+
+    def test_matter_points_scroll_one_tenant_by_point_id(self) -> None:
+        ids = [str(uuid.UUID(int=number)) for number in (1, 2, 3)]
+
+        def point(identifier: str, kb_id: str = "matter-a") -> dict[str, object]:
+            return {"id": identifier, "payload": {
+                "chunk_id": f"chunk-{identifier[-1]}", "doc_id": "d" * 64, "kb_id": kb_id, "dupe_cluster": "e" * 64,
+            }}
+
+        pages = iter(({"points": [point(ids[0]), point(ids[1])], "next_page_offset": ids[2]},
+                      {"points": [point(ids[2])], "next_page_offset": None}))
+        points = list(self.store(lambda request: response(next(pages))).matter_points(NAME, "matter-a", 2))
+        self.assertEqual([entry.point_id for entry in points], ids)
+        bodies = [json.loads(request.content) for request in self.requests]
+        self.assertEqual([request.url.path for request in self.requests], [f"/collections/{NAME}/points/scroll"] * 2)
+        self.assertEqual(bodies[0], {
+            "filter": {"must": [{"key": "kb_id", "match": {"value": "matter-a"}}]}, "limit": 2,
+            "with_payload": list(lexical.MATTER_FIELDS), "with_vector": False,
+        })
+        self.assertEqual(bodies[1]["offset"], ids[2])
+        refused = (
+            {"points": [point(ids[0], kb_id="matter-b")], "next_page_offset": None},
+            {"points": [point(ids[1]), point(ids[0])], "next_page_offset": None},
+            {"points": [point(ids[1])], "next_page_offset": ids[0]},
+            {"points": [point(ids[0])]},
+        )
+        for page in refused:
+            with self.subTest(page=page):
+                with self.assertRaises(dense.DenseFailure) as raised:
+                    list(self.store(answer(page)).matter_points(NAME, "matter-a", 5))
+                self.assertEqual((raised.exception.reason, raised.exception.error), ("store", "InvalidScrollReply"))
 
     def test_store_requests_auth_config_optimizer_and_awaited_operations(self) -> None:
         def handler(request: httpx.Request) -> httpx.Response:
@@ -743,6 +796,50 @@ class HttpAdapters(unittest.TestCase):
                 self.assertEqual(raised.exception.reason, "store")
                 self.assertNotIn("FICTITIOUS_INVALID_REPLY", str(raised.exception))
 
+    def test_keyless_scroll_follows_offset_and_requests_only_the_text_hash(self) -> None:
+        first, second = (str(uuid.UUID(int=i)) for i in (1, 2))
+        pages = iter((response({"points": [{"id": first, "payload": {"dupe_cluster": "a" * 64}}], "next_page_offset": second}),
+                      response({"points": [{"id": second, "payload": {"dupe_cluster": "b" * 64}}], "next_page_offset": None})))
+        store = self.store(lambda request: next(pages))
+        self.assertEqual(list(store.keyless_ids(NAME, "fictional-doc").items()), [(first, "a" * 64), (second, "b" * 64)])
+        body = {
+            "filter": {"must": [{"key": "doc_id", "match": {"value": "fictional-doc"}}, {"is_empty": {"key": "kb_id"}}]},
+            "limit": dense.PRESENCE_BATCH, "with_payload": ["dupe_cluster"], "with_vector": False,
+        }
+        self.assertEqual([json.loads(request.content) for request in self.requests], [body, {**body, "offset": second}])
+        for request in self.requests:
+            self.assertEqual((request.method, request.url.path), ("POST", f"/collections/{NAME}/points/scroll"))
+
+    def test_keyless_scroll_keeps_the_id_without_a_valid_hash(self) -> None:
+        identifier = str(uuid.UUID(int=1))
+        for value in (None, False, ["invalid"], "a" * 63, "A" * 64, "g" * 64, "f" * 65):
+            with self.subTest(value=value):
+                point = {"id": identifier, "payload": {"dupe_cluster": value}}
+                store = self.store(answer({"points": [point], "next_page_offset": None}))
+                self.assertEqual(store.keyless_ids(NAME, "fictional-doc"), {identifier: None})
+
+    def test_delete_ids_waits_for_each_batch(self) -> None:
+        ids = [str(uuid.UUID(int=i)) for i in range(dense.PRESENCE_BATCH + 1)]
+        store = self.store(answer({"status": "completed"}))
+        store.delete_ids(NAME, ())
+        store.delete_ids(NAME, ids)
+        self.assertEqual([json.loads(request.content) for request in self.requests],
+                         [{"points": ids[:-1]}, {"points": ids[-1:]}])
+        for request in self.requests:
+            self.assertEqual((request.method, request.url.path), ("POST", f"/collections/{NAME}/points/delete"))
+            self.assertEqual(dict(request.url.params), {"wait": "true"})
+        with self.assertRaises(dense.DenseFailure):
+            self.store(answer({"status": "acknowledged"})).delete_ids(NAME, ids)
+
+    def test_keyless_scroll_refuses_an_incomplete_or_stalled_page(self) -> None:
+        identifier = str(uuid.UUID(int=1))
+        for offset in (None, identifier):
+            page: dict[str, Any] = {"points": [{"id": identifier}]}
+            if offset:
+                page["next_page_offset"] = offset
+            with self.assertRaises(dense.DenseFailure):
+                self.store(answer(page)).keyless_ids(NAME, "fictional-doc")
+
     def test_filtered_count_and_delete_match_every_payload_term(self) -> None:
         name = "matters__m1__fictitious-space"
         terms = {"kb_id": "session:fictitious-chat", "doc_id": "a" * 64}
@@ -763,6 +860,7 @@ class HttpAdapters(unittest.TestCase):
         """Unbind can revisit a generation already collected by gc."""
         name = "matters__m1__fictitious-space"
         terms = {"kb_id": "fictitious-tenant", "doc_id": "a" * 64}
+        ids = [str(uuid.UUID(int=1))]
         for status in (404, 403, 500):
             with self.subTest(status=status):
                 store = self.store(answer(None, status=status))
@@ -770,10 +868,20 @@ class HttpAdapters(unittest.TestCase):
                     store.count(name, terms)
                 with self.assertRaises(dense.DenseFailure):
                     store.delete_matching(name, terms)
+                with self.assertRaises(dense.DenseFailure):
+                    store.keyless_ids(name, terms["doc_id"])
+                with self.assertRaises(dense.DenseFailure):
+                    store.delete_ids(name, ids)
                 if status == 404:
+                    self.assertEqual(store.keyless_ids(name, terms["doc_id"], absent=True), {})
+                    store.delete_ids(name, ids, absent=True)
                     self.assertEqual(store.count(name, terms, absent=True), 0)
                     store.delete_matching(name, terms, absent=True)
                 else:
+                    with self.assertRaises(dense.DenseFailure):
+                        store.keyless_ids(name, terms["doc_id"], absent=True)
+                    with self.assertRaises(dense.DenseFailure):
+                        store.delete_ids(name, ids, absent=True)
                     with self.assertRaises(dense.DenseFailure):
                         store.count(name, terms, absent=True)
                     with self.assertRaises(dense.DenseFailure):
@@ -930,6 +1038,47 @@ class HttpAdapters(unittest.TestCase):
         self.assertEqual(request.extensions["timeout"], dense.EMBED_TIMEOUT.as_dict())
         self.assertEqual(embedder.embed(()), dense.EmbedReply((), 0))
         self.assertEqual(len(self.requests), 1)
+
+    def test_empty_retry_waits_send_once(self) -> None:
+        def broken(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("fictional", request=request)
+
+        for handler in (broken, answer(None, 429), answer(None, 503)):
+            self.requests.clear()
+            with self.assertRaises(dense.DenseFailure) as raised:
+                self.embedder(handler, retry_waits=()).embed((TEXT,))
+            self.assertEqual(raised.exception.reason, "embed")
+            self.assertEqual(len(self.requests), 1)
+            self.assertFalse(self.waits)
+
+    def test_cutoff_caps_each_attempt_and_refuses_waits_and_expired_calls(self) -> None:
+        for reason, bounds, waits in (
+            ("store", dense.HTTP_TIMEOUT, dense.RETRY_WAITS),
+            ("embed", dense.EMBED_TIMEOUT, dense.EMBED_RETRY_WAITS),
+        ):
+            self.requests.clear()
+            self.waits.clear()
+            self.clock = 0.0
+            cutoff = waits[0] + waits[1] / 2
+            call: Callable[[], object]
+            if reason == "store":
+                call = partial(self.store(answer(None, 503), cutoff=cutoff).count, NAME, {})
+            else:
+                call = partial(self.embedder(answer(None, 503), cutoff=cutoff).embed, (TEXT,))
+            with self.assertRaises(dense.DenseFailure) as raised:
+                call()
+            self.assertEqual(raised.exception.reason, reason)
+            self.assertEqual(self.waits, list(waits[:1]))
+            self.assertEqual(len(self.requests), 2)
+            for request, elapsed in zip(self.requests, (0.0, waits[0]), strict=True):
+                expected = {key: min(value, cutoff - elapsed) for key, value in bounds.as_dict().items() if value is not None}
+                self.assertEqual(request.extensions["timeout"], expected)
+            sent = len(self.requests)
+            self.clock = cutoff
+            with self.assertRaises(dense.DenseFailure) as raised:
+                call()
+            self.assertEqual(raised.exception.reason, reason)
+            self.assertEqual(len(self.requests), sent)
 
     def test_embed_retries_transport_and_pressure_but_never_other_statuses(self) -> None:
         attempts = 0

@@ -325,6 +325,7 @@ class SwitchHost(CensusHost):
         self.name = matters.generation_name(self.space)
         self.rows[self.name] = matters_generation(self.space, "built")
         self.marks: set[tuple[str, str]] = set()
+        self.switch_requests: list[str] = []
         self.jobs: list[tuple[str, str]] = []
         self.pending = (KB, DOC)
         self.rows_by_read["bindings"] = [[KB, DOC, "pending", 1]]
@@ -392,6 +393,7 @@ class SwitchHost(CensusHost):
                 self.stores.events.append("ask read")
                 return subprocess.CompletedProcess(list(argv), 0, json.dumps(recorded), "")
             if "binding_switch_asks" in input:
+                self.switch_requests.append(input)
                 live = self.rows[self.name]
                 assert live.state == "live" and live.promoted_at is not None
                 assert worker.bind("v_name", self.name) in input
@@ -863,6 +865,17 @@ class MattersPromotion(SwitchCase):
         for store in (OPENSEARCH_SERVICE_NAME, QDRANT_SERVICE_NAME):
             self.assertEqual(self.host.stores.aliases[store]["matters"], (self.host.name,))
         self.assertEqual(self.host.stores.events.count("record switch"), 1)
+
+    def test_live_retry_asks_for_regroup_only_after_the_failed_alias_is_repaired(self) -> None:
+        self.host.fail_event = f"{QDRANT_SERVICE_NAME} POST /collections/aliases"
+        self.invoke(1)
+        self.assertEqual(self.host.rows[self.host.name].state, "live")
+        self.assertEqual(self.host.switch_requests, [])
+        self.host.fail_event = None
+        self.invoke(0)
+        (sql,) = self.host.switch_requests
+        self.assertIn(worker.bind("v_name", self.host.name), sql)
+        self.assertIn("public.matter_regroup_ask(t.kb_id)", sql)
 
     def test_production_retry_carries_the_restore_mark_and_accepts_a_single_row_made_live(self) -> None:
         """A restore's mark makes the retry check the points, and a repaired single row is a success."""

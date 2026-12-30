@@ -4,12 +4,12 @@ import asyncio
 import math
 import time
 from collections import defaultdict
-from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from http import HTTPStatus
 from pathlib import Path
 from types import MappingProxyType
-from typing import Final, Literal
+from typing import Any, Final, Literal
 
 import httpx
 import psycopg
@@ -20,13 +20,13 @@ from gideon.turn.fusion import PoolEntry
 from gideon.turn.generation import Connect, MattersGeneration, read_matters_generation
 from gideon.turn.matterquery import Tenants, TenantsRefused
 from gideon.turn.passagevalue import MatterPassage
-from gideon.turn.provenance import MatterRun, RequestSpan
+from gideon.turn.provenance import MatterCopies, MatterRun, RequestSpan
 from gideon.turn.states import StageWord, State, TurnFailure, store_failure
 
 # The upload builders' section words: a text file's, a sheet's, and a PDF's layout.
 UPLOAD_SECTION_TYPES: Final = frozenset({"heading", "body", "table", "caption", "footnote", "unknown"})
 type _Leg = Literal["matter_dense", "matter_lexical"]
-type _Word = _Leg | StageWord
+type _Word = _Leg | Literal["matter_copies"] | StageWord
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,6 +51,8 @@ class MatterSeat:
     kb_ids: tuple[str, ...]
     doc_id: str
     section_type: str = field(repr=False)
+    clusters_by_kb: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}), repr=False)
+    copies: Mapping[str, MatterCopies] = field(default_factory=lambda: MappingProxyType({}), repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,10 +81,11 @@ class MatterSearch:
         """Keep the counts and every grant that returned each seat through the pool cut."""
         return MatterRun(
             self.generation.gen_id, reservation, self.counts, {seat.chunk_id: seat.kb_ids for seat in self.seats},
+            {seat.chunk_id: seat.copies for seat in self.seats if seat.copies},
         )
 
 
-def _ordered(pair: TenantLegs, rrf_k: int) -> Iterator[MatterHit]:
+def _ordered(pair: TenantLegs, rrf_k: int) -> list[MatterHit]:
     """Fuse just this tenant's legs, breaking ties as in the corpus."""
     ranks: dict[str, list[int]] = defaultdict(list)
     best: dict[str, MatterHit] = {}
@@ -96,17 +99,19 @@ def _ordered(pair: TenantLegs, rrf_k: int) -> Iterator[MatterHit]:
         score = math.fsum(1 / (rrf_k + rank) for rank in ranks[hit.chunk_id])
         return -score, hit.rank, hit.chunk_id
 
-    return iter(sorted(best.values(), key=priority))
+    return sorted(best.values(), key=priority)
 
 
 def _deal(legs: Mapping[str, TenantLegs], rrf_k: int, reservation: int, collapse: bool) -> tuple[MatterSeat, ...]:
-    # Collect all returning ids before the first seat, even for a hit beyond another tenant's share.
-    returned: dict[str, set[str]] = defaultdict(set)
+    # A shared chunk can carry a different name beyond another tenant's share of the seats.
+    returned: dict[str, dict[str, str]] = defaultdict(dict)
+    orders: list[Iterator[MatterHit]] = []
     for kb, pair in legs.items():
-        for hit in (*pair.dense, *pair.lexical):
-            returned[hit.chunk_id].add(kb)
+        hits = _ordered(pair, rrf_k)
+        for hit in hits:
+            returned[hit.chunk_id][kb] = hit.dupe_cluster
+        orders.append(iter(hits))
 
-    orders = [_ordered(pair, rrf_k) for pair in legs.values()]
     seats: list[MatterSeat] = []
     seated: set[str] = set()
     clusters: set[str] = set()
@@ -114,13 +119,15 @@ def _deal(legs: Mapping[str, TenantLegs], rrf_k: int, reservation: int, collapse
         before = len(seats)
         for order in orders:
             for hit in order:
-                if hit.chunk_id in seated or (collapse and hit.dupe_cluster in clusters):
+                names = returned[hit.chunk_id]
+                if hit.chunk_id in seated or (collapse and not clusters.isdisjoint(names.values())):
                     continue
                 seated.add(hit.chunk_id)
-                clusters.add(hit.dupe_cluster)
+                if collapse:
+                    clusters.update(names.values())
                 seats.append(MatterSeat(
-                    hit.chunk_id, len(seats) + 1, hit.dupe_cluster, tuple(sorted(returned[hit.chunk_id])),
-                    hit.doc_id, hit.section_type,
+                    hit.chunk_id, len(seats) + 1, hit.dupe_cluster, tuple(sorted(names)),
+                    hit.doc_id, hit.section_type, MappingProxyType(names),
                 ))
                 break
             if len(seats) == reservation:
@@ -130,12 +137,16 @@ def _deal(legs: Mapping[str, TenantLegs], rrf_k: int, reservation: int, collapse
     return tuple(seats)
 
 
-def _rows(reply: object, word: _Word) -> list[object]:
+def _rows(reply: object, word: _Word, *, shape: Literal["query", "scroll", "search"] = "search") -> list[object]:
     if not isinstance(reply, dict):
         raise TurnFailure(State.STORE_REPLY_INVALID, word)
-    if word == "matter_dense":
+    if shape in ("query", "scroll"):
         result = reply.get("result")
-        rows = result.get("points") if isinstance(result, dict) and reply.get("status") == "ok" else None
+        if not isinstance(result, dict) or reply.get("status") != "ok":
+            raise TurnFailure(State.STORE_REPLY_INVALID, word)
+        if shape == "scroll" and result.get("next_page_offset", False) is not None:
+            raise TurnFailure(State.STORE_REPLY_INVALID, word)
+        rows = result.get("points")
     else:
         shards = reply.get("_shards")
         failed = shards.get("failed") if isinstance(shards, dict) else None
@@ -173,7 +184,8 @@ def _section(source: dict[str, object], word: _Word) -> str:
 def _hits(reply: object, leg: _Leg, tenant: Tenants) -> tuple[MatterHit, ...]:
     hits: list[MatterHit] = []
     seen: set[str] = set()
-    for rank, row in enumerate(_rows(reply, leg), start=1):
+    rows = _rows(reply, leg, shape="query" if leg == "matter_dense" else "search")
+    for rank, row in enumerate(rows, start=1):
         source = _fields(row, leg, tenant)
         chunk_id = _identifier(source, "chunk_id", leg)
         if chunk_id in seen or type(source.get("boilerplate")) is not bool:
@@ -184,6 +196,105 @@ def _hits(reply: object, leg: _Leg, tenant: Tenants) -> tuple[MatterHit, ...]:
             _identifier(source, "doc_id", leg), _section(source, leg),
         ))
     return tuple(hits)
+
+
+def _check_seat_names(reply: object, expected: Mapping[str, Mapping[str, str]], tenants: Tenants) -> None:
+    """Require exactly one matching dense name for each lexical-only tenant and seat."""
+    remaining = {(kb, chunk): name for kb, names in expected.items() for chunk, name in names.items()}
+    for row in _rows(reply, "matter_copies", shape="scroll"):
+        payload = row.get("payload") if isinstance(row, dict) else None
+        if not isinstance(payload, dict):
+            raise TurnFailure(State.STORE_REPLY_INVALID, "matter_copies")
+        kb = _identifier(payload, "kb_id", "matter_copies")
+        # Whole-grant scrolls omit doc_id. A restricted read must account for every returned document.
+        if ("doc_id" in payload or tenants.restriction is not None) and not tenants.permits(kb, payload.get("doc_id")):
+            raise TurnFailure(State.STORE_REPLY_INVALID, "matter_copies")
+        chunk = _identifier(payload, "chunk_id", "matter_copies")
+        if remaining.pop((kb, chunk), None) != _identifier(payload, "dupe_cluster", "matter_copies"):
+            raise TurnFailure(State.STORE_REPLY_INVALID, "matter_copies")
+    if remaining:
+        raise TurnFailure(State.STORE_REPLY_INVALID, "matter_copies")
+
+
+def _complete(aggregation: object) -> list[object]:
+    """Refuse a terms aggregation that left any document outside its buckets."""
+    if not isinstance(aggregation, dict) or not isinstance(aggregation.get("buckets"), list):
+        raise TurnFailure(State.STORE_REPLY_INVALID, "matter_copies")
+    for key in ("sum_other_doc_count", "doc_count_error_upper_bound"):
+        value = aggregation.get(key, 0)
+        if type(value) is not int or value != 0:
+            raise TurnFailure(State.STORE_REPLY_INVALID, "matter_copies")
+    return aggregation["buckets"]
+
+
+def _buckets(aggregation: object, expected: Collection[str]) -> Iterator[tuple[str, int, dict[str, object]]]:
+    """Require one complete bucket per requested id, with no unrequested names."""
+    remaining = set(expected)
+    for bucket in _complete(aggregation):
+        if not isinstance(bucket, dict):
+            raise TurnFailure(State.STORE_REPLY_INVALID, "matter_copies")
+        key = _identifier(bucket, "key", "matter_copies")
+        count = bucket.get("doc_count")
+        if key not in remaining or type(count) is not int or count < 1:
+            raise TurnFailure(State.STORE_REPLY_INVALID, "matter_copies")
+        remaining.remove(key)
+        yield key, count, bucket
+    if remaining:
+        raise TurnFailure(State.STORE_REPLY_INVALID, "matter_copies")
+
+
+def _members(
+    bucket: dict[str, object], count: int, seat: MatterSeat, kb: str, cluster: str, tenants: Tenants,
+) -> MatterCopies:
+    # A large group's first hits can omit the seat, so its own bucket must still hold that chunk once. Another
+    # seat's chunk may sit here too: a file bound in two matters is seated through one and grouped in the other.
+    if not any(
+        isinstance(row, dict) and row.get("key") == seat.chunk_id and row.get("doc_count") == 1
+        for row in _complete(bucket.get("seats"))
+    ):
+        raise TurnFailure(State.STORE_REPLY_INVALID, "matter_copies")
+    members = bucket.get("members")
+    hits = members.get("hits") if isinstance(members, dict) else None
+    rows = hits.get("hits") if isinstance(hits, dict) else None
+    if not isinstance(rows, list) or len(rows) != min(count, matterquery.COPY_LIMIT + 1):
+        raise TurnFailure(State.STORE_REPLY_INVALID, "matter_copies")
+    seen: set[str] = set()
+    others: list[tuple[str, str]] = []
+    for row in rows:
+        source = _fields(row, "matter_copies", tenants)
+        if source.get("kb_id") != kb or source.get("dupe_cluster") != cluster:
+            raise TurnFailure(State.STORE_REPLY_INVALID, "matter_copies")
+        chunk = _identifier(source, "chunk_id", "matter_copies")
+        doc = _identifier(source, "doc_id", "matter_copies")
+        if chunk in seen or (chunk == seat.chunk_id and doc != seat.doc_id):
+            raise TurnFailure(State.STORE_REPLY_INVALID, "matter_copies")
+        seen.add(chunk)
+        if chunk != seat.chunk_id and len(others) < matterquery.COPY_LIMIT:
+            others.append((chunk, doc))
+    if len(rows) == count and seat.chunk_id not in seen:
+        raise TurnFailure(State.STORE_REPLY_INVALID, "matter_copies")
+    return MatterCopies(count - 1, tuple(others))
+
+
+def _copies(
+    reply: object, seats: tuple[MatterSeat, ...], requested: Mapping[str, Mapping[str, str]], tenants: Tenants,
+) -> tuple[MatterSeat, ...]:
+    """Accept each count only under the tenant and cluster that credited the seat."""
+    if not isinstance(reply, dict) or _rows(reply, "matter_copies"):
+        raise TurnFailure(State.STORE_REPLY_INVALID, "matter_copies")
+    aggregations = reply.get("aggregations")
+    by_kb = aggregations.get("by_kb") if isinstance(aggregations, dict) else None
+    by_chunk = {seat.chunk_id: seat for seat in seats}
+    copies: dict[str, dict[str, MatterCopies]] = defaultdict(dict)
+    for kb, total, tenant in _buckets(by_kb, requested.keys()):
+        groups = requested[kb]
+        for cluster, count, bucket in _buckets(tenant.get("clusters"), groups.keys()):
+            seat = by_chunk[groups[cluster]]
+            copies[seat.chunk_id][kb] = _members(bucket, count, seat, kb, cluster, tenants)
+            total -= count
+        if total != 0:
+            raise TurnFailure(State.STORE_REPLY_INVALID, "matter_copies")
+    return tuple(replace(seat, copies=MappingProxyType(copies[seat.chunk_id])) for seat in seats)
 
 
 async def _post(
@@ -213,6 +324,17 @@ async def _post(
         return response.json(), span
     except (ValueError, RecursionError):
         raise TurnFailure(State.STORE_REPLY_INVALID, word) from None
+
+
+async def _together(*tasks: asyncio.Task[Any]) -> None:
+    """Cancel and drain sibling requests before propagating a failure."""
+    try:
+        await asyncio.gather(*tasks)
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def search(
@@ -254,20 +376,60 @@ async def search(
         asyncio.create_task(request(single, leg))
         for single in singles for leg in ("matter_dense", "matter_lexical")
     ]
-    try:
-        replies = await asyncio.gather(*tasks)
-    finally:
-        for task in tasks:
-            if not task.done():
-                task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+    await _together(*tasks)
+    replies = [task.result() for task in tasks]
 
     legs = {
         kb: TenantLegs(dense_reply[0], lexical_reply[0])
         for kb, dense_reply, lexical_reply in zip(tenants.ids, replies[::2], replies[1::2], strict=True)
     }
     seats = _deal(legs, rrf_k, reservation, collapse)
-    return MatterSearch(generation, MappingProxyType(legs), seats, tuple(span for _, span in replies))
+    spans = tuple(span for _, span in replies)
+    if collapse and seats:
+        # A regroup writes one store and then the other, so a chunk both legs returned under two names is mid-write.
+        for seat in seats:
+            for kb in seat.kb_ids:
+                pair = legs[kb]
+                if len({hit.dupe_cluster for hit in (*pair.dense, *pair.lexical) if hit.chunk_id == seat.chunk_id}) > 1:
+                    raise TurnFailure(State.STORE_REPLY_INVALID, "matter_copies")
+        requested: dict[str, dict[str, str]] = defaultdict(dict)
+        for seat in seats:
+            for kb, cluster in seat.clusters_by_kb.items():
+                requested[kb][cluster] = seat.chunk_id
+        expected: dict[str, dict[str, str]] = defaultdict(dict)
+        for kb, groups in requested.items():
+            dense_ids = {hit.chunk_id for hit in legs[kb].dense}
+            for cluster, chunk in groups.items():
+                if chunk not in dense_ids:
+                    expected[kb][chunk] = cluster
+
+        async def read_copies() -> tuple[tuple[MatterSeat, ...], RequestSpan]:
+            reply, span = await _post(
+                lexical_client, f"/{generation.stores.lexical_index}/_search",
+                matterquery.copies_body(requested, tenants=tenants), lexical_password_file,
+                user=lexical_user, word="matter_copies", clock=clock, timeout=lexical_timeout,
+            )
+            return _copies(reply, seats, requested, tenants), span
+
+        async def check_names() -> RequestSpan:
+            reply, span = await _post(
+                dense_client, f"/collections/{generation.stores.dense_collection}/points/scroll",
+                matterquery.seat_names_body(expected, tenants=tenants), dense_key_file,
+                user=None, word="matter_copies", clock=clock, timeout=dense_timeout,
+            )
+            _check_seat_names(reply, expected, tenants)
+            return span
+
+        if expected:
+            copies_task = asyncio.create_task(read_copies())
+            names_task = asyncio.create_task(check_names())
+            await _together(copies_task, names_task)
+            seats, span = copies_task.result()
+            spans = (*spans, span, names_task.result())
+        else:
+            seats, span = await read_copies()
+            spans = (*spans, span)
+    return MatterSearch(generation, MappingProxyType(legs), seats, spans)
 
 
 async def fetch(

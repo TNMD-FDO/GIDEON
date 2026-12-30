@@ -103,6 +103,7 @@ EXCLUDED = {
     "test_index_matters": "The module reads a pin file as one input of the ensure's tests.",
     "test_judgments_pool": "The module reads a pin file as one input of a command test.",
     "test_judgments_slice": "The module reads a pin file as one input of a command test.",
+    "test_longcontext_kit": "The module names its fake host's host.locks and reads no pin file.",
     "test_menu": "The module names models.lock as a patched read's path and reads no pin file.",
     "test_office_values": "The module walks the whole tree and reads no pinned value.",
     "test_pinwatch_toolchain": "The module writes an empty requirements-dev.txt in its temporary checkout and reads no pin file.",

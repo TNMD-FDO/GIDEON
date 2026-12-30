@@ -2,7 +2,7 @@
 
 import unittest
 
-from gideon.evaluation import baselines, runlists
+from gideon.evaluation import baselines, longcontext_slice, runlists
 from gideon.evaluation.slices import SLICE_RUNNERS
 from gideon.host.report import Problem
 
@@ -31,10 +31,13 @@ class CandidateRunList(unittest.TestCase):
         self.assertEqual(runlists.candidate_passes(()), tuple(runlists.Pass(name, None) for name in names))
 
     def test_every_registered_slice_is_placed_or_excluded_by_name(self) -> None:
+        self.assertTrue(longcontext_slice.SLICE_NAMES.keys().isdisjoint(runlists.CANDIDATE))
+        self.assertTrue(longcontext_slice.SLICE_NAMES.keys().isdisjoint(runlists.WEEKLY_SHIPPED))
         self.assertEqual(
             set(SLICE_RUNNERS),
             {
                 *runlists.CANDIDATE, runlists.CANDIDATE_KEPT,
+                *longcontext_slice.SLICE_NAMES,
                 "smoke", "build-gates", "gold-drop", "count-gates", "discovery-50",
             },
         )

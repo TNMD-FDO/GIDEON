@@ -10,6 +10,7 @@ from gideon.turn.notice import (
     ANALYSIS_LABEL,
     FOOTER_PATTERN,
     LOCKFILE_LABELS_PATTERN,
+    LOOKED_FOR_PATTERN,
     REACH_PATTERN,
     REMOVAL_NOTICE,
     RETIRED_FOOTER_PATTERN,
@@ -80,11 +81,12 @@ class CitationFinding(Protocol):
 # Chats stored before the reach paragraph was added still carry the label sentence.
 _RETIRED_SEARCHED_PATTERN = rf"Searched: case law as of {LOCKFILE_LABELS_PATTERN}\."
 _PARAGRAPH_BREAK = r"(?:\r?\n){2}"
+_LOOKED_FOR_PARAGRAPH = re.compile(rf"(?:\A|{_PARAGRAPH_BREAK})({LOOKED_FOR_PATTERN})(?={_PARAGRAPH_BREAK}|\Z)")
 _MARKER = re.compile(
     rf"\[(?:SRC:)?[0-9]+\]|{re.escape(REMOVAL_NOTICE)}|{re.escape(VERIFYING_PLACEHOLDER)}|{re.escape(ANALYSIS_LABEL)}"
     rf"|{re.escape(UNPINCITEABLE_LINE)}"
     rf"|(?:\A|{_PARAGRAPH_BREAK})"
-    rf"(?:{THIN_SUPPORT_PATTERN}|{REACH_PATTERN}|{STATUTES_PATTERN}|{FOOTER_PATTERN}"
+    rf"(?:{THIN_SUPPORT_PATTERN}|{REACH_PATTERN}|{STATUTES_PATTERN}|{LOOKED_FOR_PATTERN}|{FOOTER_PATTERN}"
     rf"|{RETIRED_FOOTER_PATTERN}|{_RETIRED_SEARCHED_PATTERN})"
     rf"(?={_PARAGRAPH_BREAK}|\Z)"
 )
@@ -198,7 +200,8 @@ def counted_name_only(text: str, findings: Sequence[CitationFinding]) -> NameOnl
     when a bare supra span includes it. At each cut, fold adjoining
     horizontal space to one space and remove it at a line edge, after an
     opening bracket or parenthesis, or before closing punctuation.
-    Count each case citation and docket reference removed.
+    Leave references in looked-for paragraphs intact for the marker pass.
+    Only references cut individually count as removed.
     """
 
     ordered = sorted(findings, key=lambda finding: finding.start)
@@ -212,11 +215,14 @@ def counted_name_only(text: str, findings: Sequence[CitationFinding]) -> NameOnl
             raise ValueError(f"unsupported citation form at offset {finding.start}")
         previous_end = finding.end
 
+    looked_for = [match.span(1) for match in _LOOKED_FOR_PARAGRAPH.finditer(text)]
     stripped = text
     citations_removed = 0
     for index in range(len(ordered) - 1, -1, -1):
         finding = ordered[index]
         if finding.kind != "case":
+            continue
+        if any(left <= finding.start and finding.end <= right for left, right in looked_for):
             continue
         start = _reference_pin_start(text, finding) if finding.form == "reference" else finding.start
         if start is None:
@@ -230,7 +236,11 @@ def counted_name_only(text: str, findings: Sequence[CitationFinding]) -> NameOnl
                 start = floor + len(before) - 1
         stripped = _cut(stripped, start, end, floor)
         citations_removed += 1
+    # Case cuts can shift a later paragraph's offsets.
+    looked_for = [match.span(1) for match in _LOOKED_FOR_PARAGRAPH.finditer(stripped)]
     for docket in reversed(list(DOCKET_RULE.finditer(stripped))):
+        if any(left <= docket.start() and docket.end() <= right for left, right in looked_for):
+            continue
         if _PUBLIC_LAW_CONTEXT.search(stripped, 0, docket.start()):
             continue
         stripped = _cut(stripped, docket.start(), docket.end())

@@ -12,14 +12,16 @@ from contextlib import redirect_stderr
 from http.server import HTTPServer
 from itertools import combinations
 from pathlib import Path
-from unittest.mock import Mock, call, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 import procrastinate
 from procrastinate.testing import InMemoryConnector
 
 from gideon.worker import app as worker_app
-from gideon.worker import dense, health, logs, reconcile, settings, tasks
+from gideon.worker import binding, dense, health, logs, reconcile, settings, tasks
 from gideon.worker.__main__ import (
+    REGROUP_CATCH_UP,
+    SCHEMA_CONNECT_TIMEOUT,
     SCHEMA_PROBE,
     install_stop_handlers,
     main,
@@ -525,6 +527,7 @@ class WorkerSettings(unittest.TestCase):
         self.assertEqual(len(calls), 3)
         self.assertEqual(stop.waits, 2)
         self.assertEqual(cursor.statements, [SCHEMA_PROBE])
+        self.assertEqual(SCHEMA_PROBE, "SELECT 'public.matter_regroup_ask(text)'::regprocedure FROM procrastinate_jobs LIMIT 0")
         self.assertTrue(all(call["password"] == "first-password" for call in calls))
 
     def test_sigterm_ends_the_schema_wait_cleanly(self) -> None:
@@ -647,6 +650,7 @@ class WorkerSettings(unittest.TestCase):
 
     def _run_main_case(
         self, failure: Exception | None, environ: Mapping[str, str] | None = None,
+        *, ready: bool = True, connection_error: Exception | None = None, execute_error: Exception | None = None,
     ) -> tuple[list[str], int, str]:
         events: list[str] = []
         server = Mock(spec=HTTPServer)
@@ -655,7 +659,24 @@ class WorkerSettings(unittest.TestCase):
 
         def wait(*_args: object) -> bool:
             events.append("wait")
-            return True
+            return ready
+
+        connection = MagicMock()
+        connection.__enter__.return_value = connection
+        connection.execute.return_value.rowcount = 2
+        connection.execute.side_effect = execute_error
+
+        def connect(**kwargs: object) -> MagicMock:
+            events.append("ask")
+            if connection_error:
+                raise connection_error
+            return connection
+
+        def finish(error: object, *_args: object) -> None:
+            # Psycopg commits on a clean context exit and rolls back on an exception.
+            events.append("commit" if error is None else "rollback")
+
+        connection.__exit__.side_effect = finish
 
         def listen(_settings: settings.Settings) -> HTTPServer:
             events.append("listen")
@@ -670,28 +691,61 @@ class WorkerSettings(unittest.TestCase):
             patch("gideon.worker.__main__.install_handler"),
             patch("gideon.worker.__main__.install_stop_handlers"),
             patch("gideon.worker.__main__.wait_for_schema", side_effect=wait),
+            patch("gideon.worker.__main__.psycopg.connect", side_effect=connect) as opened,
             patch("gideon.worker.__main__.build_app", side_effect=build),
             redirect_stderr(output),
         ):
             code = main(self.environ if environ is None else environ, server_factory=listen)
+        if ready:
+            loaded = settings.load_settings(self.environ if environ is None else environ)
+            opened.assert_called_once_with(**settings.connection_kwargs(loaded), connect_timeout=SCHEMA_CONNECT_TIMEOUT)
+            if connection_error is None:
+                connection.execute.assert_called_once_with(REGROUP_CATCH_UP)
+        else:
+            opened.assert_not_called()
         return events, code, output.getvalue()
 
     def test_startup_names_apply_only_when_the_reader_is_absent(self) -> None:
         with self.assertLogs("gideon.worker.__main__", level="INFO") as captured:
             _, code, _ = self._run_main_case(None)
         self.assertEqual(code, 0)
-        self.assertEqual(len(captured.output), 1)
+        self.assertEqual(len(captured.output), 2)
         self.assertIn("reconcile is not scheduled", captured.output[0])
         self.assertIn("apply", captured.output[0])
-        with self.assertNoLogs("gideon.worker.__main__", level="INFO"):
+        with self.assertLogs("gideon.worker.__main__", level="INFO") as captured:
             _, code, _ = self._run_main_case(None, {**self.environ, **self.reader_environment})
         self.assertEqual(code, 0)
+        self.assertEqual([record.getMessage() for record in captured.records], ["Regroup tenants=2"])
+
+    def test_startup_asks_once_per_tenant_with_indexed_documents(self) -> None:
+        self.assertEqual(REGROUP_CATCH_UP, (
+            "SELECT public.matter_regroup_ask(kb_id) FROM ("
+            f"SELECT DISTINCT kb_id FROM public.kb_documents WHERE state = '{binding.BINDING_STATES[1]}'"
+            ") AS tenants"
+        ))
+
+    def test_failed_ask_logs_only_its_class_and_the_worker_runs(self) -> None:
+        for opening, executing, expected in (
+            (ConnectionError("invented-tenant"), None, ["wait", "ask"]),
+            (None, LookupError("invented-tenant"), ["wait", "ask", "rollback"]),
+        ):
+            with self.subTest(events=expected), self.assertLogs("gideon.worker.__main__", level="INFO") as captured:
+                events, code, output = self._run_main_case(
+                    None, {**self.environ, **self.reader_environment}, connection_error=opening, execute_error=executing,
+                )
+                self.assertEqual((code, output), (0, ""))
+                self.assertEqual(events, expected + ["listen", "build", "run", "stop", "close"])
+                self.assertEqual([record.getMessage() for record in captured.records], [f"Regroup catch-up failed: {type(opening or executing).__name__}"])
+                self.assertNotIn("invented-tenant", "".join(captured.output))
+
+    def test_stopped_schema_wait_skips_regroup_and_exits(self) -> None:
+        self.assertEqual(self._run_main_case(None, ready=False), (["wait"], 0, ""))
 
     def test_main_starts_listener_after_wait_and_stops_after_run(self) -> None:
         for failure in (None, RuntimeError("private run detail")):
             with self.subTest(failure=failure):
                 events, code, output = self._run_main_case(failure)
-                self.assertEqual(events, ["wait", "listen", "build", "run", "stop", "close"])
+                self.assertEqual(events, ["wait", "ask", "commit", "listen", "build", "run", "stop", "close"])
                 self.assertEqual(code, 0 if failure is None else 1)
                 if failure is None:
                     self.assertEqual(output, "")
@@ -715,6 +769,7 @@ class WorkerSettings(unittest.TestCase):
             patch("gideon.worker.__main__.install_handler"),
             patch("gideon.worker.__main__.install_stop_handlers"),
             patch("gideon.worker.__main__.wait_for_schema", side_effect=wait),
+            patch("gideon.worker.__main__.ask_for_regroup"),
             patch("gideon.worker.__main__.build_app") as build,
             redirect_stderr(output),
         ):

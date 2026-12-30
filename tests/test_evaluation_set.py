@@ -10,7 +10,7 @@ from copy import deepcopy
 from dataclasses import replace
 from itertools import combinations
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Final, cast
 from unittest.mock import patch
 
 from test_discovery_marks import discovery_case, marks_value, transcription_value
@@ -1507,6 +1507,111 @@ def _general_smoke_case() -> dict[str, object]:
         "review": {"by": "CSA-1", "on": "2026-09-23"},
         "notes": "",
     }
+
+
+class LongContextCases(unittest.TestCase):
+    """The question is built at run time and the source cluster survives loading."""
+
+    relative: Final = "long-context/find.jsonl"
+
+    def _case(self, kind: str = "source") -> dict[str, Any]:
+        answer: dict[str, Any] = {"source_id": "fictional/answer", "sha256": "a" * 64}
+        if kind == "statute":
+            answer["key"] = "/us/usc/t99/s9876A"
+        else:
+            answer.update(start=12, end=128)
+        return {
+            "id": "long-context-001", "suite": "long-context", "category": "find", "branch": "legal",
+            "kind": kind, "depth": .5, "answer": answer,
+            "fillers": [{"source_id": "fictional/filler", "sha256": "b" * 64}],
+            "expected": "2099-04-05" if kind == "date" else None,
+            "labels": ["drawn"], "cluster_id": "opinion-cluster-7654321098",
+            "review": {"by": "CSA-1", "on": "2099-05-06"}, "notes": "",
+        }
+
+    def test_intake_and_loader_accept_one_cluster_under_different_ids(self) -> None:
+        source = self._case()
+        decided = self._case("date") | {"id": "long-context-002"}
+        self.assertNotIn("question", source)
+        self.assertNotEqual(source["cluster_id"], source["id"])
+        for record in (source, decided, self._case("statute")):
+            self.assertEqual(case_findings(record, self.relative, 1), ())
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "eval-v9"
+            _write(root, self.relative, "\n".join(json.dumps(item) for item in (source, decided)))
+            result = load_set(root)
+        self.assertTrue(result.ok, result.findings)
+        assert result.loaded is not None
+        self.assertEqual(result.loaded.cases_by_id, {item["id"]: item for item in (source, decided)})
+
+    def _assert_refused(self, record: dict[str, Any], rule: str) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "eval-v9"
+            _write(root, self.relative, json.dumps(record))
+            result = load_set(root)
+        self.assertIsNone(result.loaded)
+        self.assertEqual(result.findings, case_findings(record, self.relative, 1))
+        self.assertEqual([finding.rule for finding in result.findings], [rule])
+        self.assertNotIn(SENTINEL, result.findings[0].text())
+        self.assertTrue(result.findings[0].fix)
+
+    def test_shape_and_cluster_refusals(self) -> None:
+        case = self._case()
+        for rule, edits in (
+            ("case keys or order", {"question": SENTINEL}),
+            ("id pattern", {"id": "long-context-x"}),
+            ("cluster_id", {"cluster_id": case["id"]}),
+            ("cluster_id", {"cluster_id": "opinion-cluster-fictional"}),
+            ("cluster_id", {"cluster_id": "opinion-cluster-007"}),
+            ("review keys or order", {"review": {"by": "CSA-1"}}),
+            ("labels", {"labels": []}),
+            ("fillers list", {"fillers": {}}),
+        ):
+            with self.subTest(edits=edits):
+                self._assert_refused(case | edits, rule)
+
+    def test_a_case_without_fillers_is_a_finding_and_never_a_raise(self) -> None:
+        record = {key: value for key, value in self._case().items() if key != "fillers"}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "eval-v9"
+            _write(root, self.relative, json.dumps(record))
+            result = load_set(root)
+        self.assertIsNone(result.loaded)
+        self.assertEqual([finding.rule for finding in result.findings], ["case keys or order", "fillers list"])
+
+    def test_reference_patterns_cover_answer_and_fillers(self) -> None:
+        for field, value in (("source_id", SENTINEL), ("source_id", None), ("sha256", "A" * 64),
+                             ("sha256", "a" * 63), ("sha256", None)):
+            for role in ("answer", "fillers"):
+                with self.subTest(role=role, field=field, value=value):
+                    case = self._case()
+                    ref = case["answer"] if role == "answer" else case["fillers"][0]
+                    ref[field] = value
+                    self._assert_refused(case, f"opinion {field}")
+
+    def test_reader_refusals_never_include_values(self) -> None:
+        source = self._case()
+        answer = source["answer"]
+        statute = self._case("statute")
+        ref = {"source_id": answer["source_id"], "sha256": answer["sha256"]}
+        for edits in (
+            {"kind": SENTINEL}, {"depth": 0}, {"depth": 1}, {"depth": True}, {"depth": SENTINEL},
+            {"answer": ref}, {"answer": answer | {"start": -1}}, {"answer": answer | {"end": answer["start"]}},
+            {"answer": answer | {"key": SENTINEL}}, {"expected": "2099-04-05"},
+            {"fillers": [ref]}, {"fillers": source["fillers"] * 2},
+            {"fillers": [ref | {SENTINEL: True}]},
+            {"kind": "date", "expected": None}, {"kind": "date", "expected": "2099-02-30"},
+            {"kind": "date", "expected": "20990405"},
+            {"kind": "statute", "answer": ref},
+            {"kind": "statute", "answer": ref | {"key": SENTINEL}},
+            {"kind": "statute", "answer": statute["answer"] | {"start": 0}},
+        ):
+            with self.subTest(edits=edits):
+                self._assert_refused(source | edits, "long-context case fields")
+
+    def test_opinion_label_collision_is_a_single_finding(self) -> None:
+        with patch("gideon.evaluation.longcontext.label", return_value="LC0000000000"):
+            self._assert_refused(self._case(), "long-context case fields")
 
 
 class CountGateCases(unittest.TestCase):

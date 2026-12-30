@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Final
 
-ALLOWLIST_VERSION: Final = 5
+ALLOWLIST_VERSION: Final = 8
 
 
 @dataclass(frozen=True)
@@ -24,6 +24,8 @@ ACCEPTED_TYPES: Final[Mapping[str, AcceptedType]] = MappingProxyType(
         "sheet": AcceptedType("sheet", "sheet", "Excel (.xlsx) and CSV spreadsheets"),
         "pdf": AcceptedType("pdf", "pdf", "PDF files"),
         "word": AcceptedType("word", "word", "Word (.docx) documents"),
+        "presentation": AcceptedType("presentation", "presentation", "PowerPoint (.pptx) presentations"),
+        "html": AcceptedType("html", "html", "web pages (.html)"),
         "zip": AcceptedType("zip", "zip", "zip archives", container=True),
     }
 )
@@ -42,6 +44,8 @@ FORMAT_VERDICTS: Final[Mapping[str, Verdict]] = MappingProxyType(
         "ooxml-sheet": ACCEPTED_TYPES["sheet"],
         "pdf": ACCEPTED_TYPES["pdf"],
         "ooxml-word": ACCEPTED_TYPES["word"],
+        "ooxml-presentation": ACCEPTED_TYPES["presentation"],
+        "html": ACCEPTED_TYPES["html"],
         "empty": "empty",
         "zeros": "zeros",
         "avi": "media",
@@ -110,6 +114,14 @@ FORMAT_VERDICTS: Final[Mapping[str, Verdict]] = MappingProxyType(
         "xz": "unlisted",
         "zstd": "unlisted",
         "ole2": "unlisted",
+        "ole-word": "unlisted",
+        "ole-sheet": "unlisted",
+        "ole-slides": "unlisted",
+        "ole-publisher": "unlisted",
+        "ole-visio": "unlisted",
+        "ole-project": "unlisted",
+        "ole-encrypted": "encrypted",
+        "ooxml-encrypted": "encrypted",
         "rtf": "unlisted",
         "postscript": "unlisted",
         "pst-ost": "unlisted",
@@ -131,15 +143,55 @@ FORMAT_VERDICTS: Final[Mapping[str, Verdict]] = MappingProxyType(
         "vcard": "unlisted",
         "calendar": "unlisted",
         "xml": "unlisted",
-        "html": "unlisted",
         "mail-text": "unlisted",
         "utf16-text": "unlisted",
-        "windows-1252-text": "unlisted",
         "flash-compressed": "unlisted",
         "dicom": "unlisted",
         "unrecognised": "unlisted",
     }
 )
+
+
+FORMAT_FILE_TYPES: Final[Mapping[str, str]] = MappingProxyType({
+    "text": "text",
+    "delimited": "delimited",
+    "ooxml-sheet": "excel",
+    "pdf": "pdf",
+    "ooxml-word": "word",
+    "ooxml-presentation": "powerpoint",
+    "html": "html",
+})
+FILE_TYPES: Final = frozenset(FORMAT_FILE_TYPES.values())
+
+
+def verdict_for(format_key: str) -> Verdict:
+    """Look up the accepted type or refusal for a format."""
+    return FORMAT_VERDICTS.get(format_key, "unlisted")
+
+
+def typed_wire(format_key: str) -> bytes:
+    """Encode the accepted key and, for a document, its file type."""
+    verdict = verdict_for(format_key)
+    if isinstance(verdict, str):
+        raise ValueError(verdict)
+    if verdict.container:
+        return verdict.key.encode("ascii")
+    return f"{verdict.key} {FORMAT_FILE_TYPES[format_key]}".encode("ascii")
+
+
+_TYPED_VERDICTS: Final = {
+    typed_wire(format_key): (entry, FORMAT_FILE_TYPES.get(format_key))
+    for format_key, entry in FORMAT_VERDICTS.items()
+    if isinstance(entry, AcceptedType)
+}
+
+
+def read_typed_wire(wire: bytes) -> tuple[AcceptedType, str | None]:
+    """Accept only exact replies a recognised format can produce."""
+    try:
+        return _TYPED_VERDICTS[wire]
+    except KeyError:
+        raise ValueError("invalid file type reply") from None
 
 
 def accepted_sentence() -> str:
@@ -152,8 +204,3 @@ def accepted_sentence() -> str:
     else:
         names = ", ".join(words[:-1]) + ", and " + words[-1]
     return f"GIDEON reads {names}."
-
-
-def verdict_for(format_key: str) -> Verdict:
-    """Look up the accepted type or refusal for a format."""
-    return FORMAT_VERDICTS.get(format_key, "unlisted")

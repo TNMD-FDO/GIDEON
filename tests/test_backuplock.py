@@ -439,6 +439,28 @@ class LockContracts(unittest.TestCase):
         backuplock.release_claim(host, refused, lock=backuplock.ARCHIVE_LOCK)
         self.assertIn(backuplock.ARCHIVE_LOCK.path, io.locks)
 
+    def test_import_claim_has_its_own_path_and_reports_an_unreadable_holder_without_waiting(self) -> None:
+        lock = backuplock.IMPORT_LOCK
+        self.assertEqual(lock.path, f"{backuplock.LOCK_DIR}/matters-import.lock")
+        self.assertEqual(lock.noun, "matters import")
+        self.assertIn("an import is already walking", lock.wait_fix.lower())
+        io = LockFake()
+        io.locks[backuplock.RECONCILE_LOCK.path] = "unrelated"
+        host = cast(LockingHost, io)
+        taken = backuplock.claim(host, command="gideon matters import", now=NOW, lock=lock)
+        self.assertTrue(taken.taken)
+        self.assertEqual(backuplock.parse(io.locks[lock.path]), backuplock.Record("gideon matters import", os.getpid(), NOW))
+        backuplock.release_claim(host, taken, lock=lock)
+        self.assertEqual(io.locks, {backuplock.RECONCILE_LOCK.path: "unrelated"})
+
+        io.locks[lock.path] = ""
+        refused = backuplock.claim(host, command="gideon matters import", now=NOW, lock=lock)
+        self.assertTrue(refused.held)
+        assert refused.refusal is not None
+        self.assertIn("matters import lock", refused.refusal.detail)
+        self.assertEqual(refused.refusal.fix, lock.wait_fix)
+        self.assertEqual(io.take_calls, [lock.path, lock.path])
+
     def test_corpus_claim_names_holder_and_releases(self) -> None:
         io = LockFake()
         host = cast(LockingHost, io)

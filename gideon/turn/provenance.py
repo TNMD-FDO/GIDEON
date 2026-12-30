@@ -7,8 +7,9 @@ from collections.abc import Collection, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Literal, Protocol, cast
 
+from gideon.turn import lookedfor
 from gideon.turn.fusion import FusionResult
-from gideon.turn.notice import OverflowCounts
+from gideon.turn.notice import LookedForFacts, OverflowCounts
 from gideon.turn.plan import PLAN_VERSION, QueryPlan
 from gideon.turn.prompt import (
     Instruction,
@@ -75,6 +76,14 @@ class AmendmentRun:
 
 
 @dataclass(frozen=True, slots=True)
+class MatterCopies:
+    """Exact count and bounded chunk/document id pairs excluding the seated chunk."""
+
+    count: int
+    members: tuple[tuple[str, str], ...]
+
+
+@dataclass(frozen=True, slots=True)
 class MatterRun:
     """Matter leg counts by knowledge base and the ids that returned each dealt chunk."""
 
@@ -82,6 +91,7 @@ class MatterRun:
     reservation: int
     counts: Mapping[str, Mapping[str, int]]
     seats: Mapping[str, tuple[str, ...]]
+    copies: Mapping[str, Mapping[str, MatterCopies]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -356,6 +366,31 @@ def status_line_facts(
     )
 
 
+def looked_for_facts(
+    *, objects: Sequence[TurnObject], object_leg: ObjectLegResult, stated_scope: StatedScope | None,
+) -> LookedForFacts:
+    """Read the question's own references over the completed objects the object leg ran on.
+
+    A party name is left out before anything else is read, though it may have taken a leg
+    and pushed one of the question's own references past the cap.
+    """
+
+    own = [
+        (obj.index, item) for obj in objects
+        if (item := lookedfor.looked_for_item(obj.exact, obj.indexed_spelling)) is not None
+    ]
+    recognized = bool(own)
+    unresolved = _out_of_corpus_objects(objects, object_leg, stated_scope)
+    past_cap = set(object_leg.past_cap)
+    references = []
+    for index, item in own:
+        if index in past_cap:
+            continue
+        owner = object_leg.owners.get(index)
+        references.append((item, owner, owner is not None and index in unresolved))
+    return lookedfor.looked_for_facts(references, recognized=recognized, scoped=stated_scope is not None)
+
+
 def prompt_provenance(
     *, version: Instruction, lockfiles: Sequence[str], plan_outcome: PlanOutcome | None, objects: Sequence[TurnObject],
     object_leg: ObjectLegResult, stated_scope: StatedScope | None, final_set: FinalSet, court_file: CourtFile,
@@ -438,12 +473,20 @@ def _matter_provenance(
 
     pool_seats: Counter[str] = Counter()
     final_hits: Counter[str] = Counter()
+    copies: dict[str, dict[str, object]] = {kb: {} for kb in granted}
     final_ids = {hit.chunk_id for hit in final_set.hits if hit.seat != "carried"}
     for entry in fusion.entries:
         if entry.matter_rank is None:
             continue
         ids = run.seats[entry.chunk_id]
         pool_seats.update(ids)
+        for kb in ids:
+            group = run.copies.get(entry.chunk_id, {}).get(kb)
+            if kb in copies and group is not None and group.count:
+                copies[kb][entry.chunk_id] = {
+                    "count": group.count,
+                    "members": [{"chunk_id": chunk, "doc_id": doc} for chunk, doc in group.members],
+                }
         if entry.chunk_id in final_ids:
             final_hits.update(ids)
 
@@ -456,6 +499,7 @@ def _matter_provenance(
                 "lexical": run.counts[kb]["lexical"],
                 "pool_seats": pool_seats[kb],
                 "final_hits": final_hits[kb],
+                "copies": copies[kb],
             }
             for kb in granted
         },

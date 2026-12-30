@@ -1,11 +1,15 @@
 """Build matter queries that require a validated tenant set."""
 
+import hashlib
 import re
-from collections.abc import Iterable, Sequence
+import uuid
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final, Self, final
 
 TENANT_PATTERN: Final = r"(session:)?[A-Za-z0-9_-]{1,128}"
+# exempt: bound the number of other chunk and document ids listed per seat and tenant in the reply.
+COPY_LIMIT: Final = 10
 FIELDS: Final = ("chunk_id", "doc_id", "kb_id", "dupe_cluster", "boilerplate", "section_type")
 
 type Restriction = tuple[str, tuple[str, ...]]
@@ -72,6 +76,11 @@ class Tenants:
         return tuple(Tenants((kb,), self.restriction if kb == restricted else None) for kb in self.ids)
 
 
+def point_id(chunk_id: str, kb_id: str) -> str:
+    """Name one chunk's vector point under the tenant, as the bind job names it."""
+    return str(uuid.UUID(hex=hashlib.sha256(f"{chunk_id}\n{kb_id}".encode()).hexdigest()[:32]))
+
+
 def _tenant_ids(tenants: Tenants) -> list[str]:
     if type(tenants) is not Tenants or tenants.restriction is not None:
         raise TenantsRefused()
@@ -88,13 +97,13 @@ def _grants(tenants: Tenants) -> tuple[list[str], Restriction | None]:
     return [kb for kb in tenants.ids if kb != restriction[0]], restriction
 
 
-def _dense_filter(tenants: Tenants) -> dict[str, object]:
+def _dense_filter(tenants: Tenants) -> dict[str, list[object]]:
     ids, restriction = _grants(tenants)
     whole = {"key": "kb_id", "match": {"any": ids}}
     if restriction is None:
         return {"must": [whole]}
     kb_id, documents = restriction
-    limited: dict[str, object] = {"must": [
+    limited: dict[str, list[object]] = {"must": [
         {"key": "kb_id", "match": {"any": [kb_id]}},
         {"key": "doc_id", "match": {"any": list(documents)}},
     ]}
@@ -135,6 +144,78 @@ def lexical_body(message: str, limit: int, *, tenants: Tenants) -> dict[str, obj
         }},
         "size": limit,
         "_source": list(FIELDS),
+    }
+
+
+def _check_requested(tenants: Tenants, requested: Mapping[str, Collection[str]]) -> None:
+    if (type(tenants) is not Tenants or not requested or not requested.keys() <= set(tenants.ids)
+            or not all(requested.values())):
+        raise TenantsRefused()
+
+
+def copies_body(clusters_by_kb: Mapping[str, Mapping[str, str]], *, tenants: Tenants) -> dict[str, object]:
+    """Count groups and check seated chunk ids under the names each tenant supplied."""
+    _check_requested(tenants, clusters_by_kb)
+    filters = [
+        {"bool": {"filter": [
+            {"term": {"kb_id": kb}},
+            {"terms": {"dupe_cluster": list(chunks)}},
+        ]}}
+        for kb, chunks in clusters_by_kb.items()
+    ]
+    seats = sorted({chunk for chunks in clusters_by_kb.values() for chunk in chunks.values()})
+    return {
+        "size": 0,
+        "query": {"bool": {
+            "filter": _lexical_filter(tenants),
+            "should": filters, "minimum_should_match": 1,
+        }},
+        "aggs": {"by_kb": {
+            "terms": {"field": "kb_id", "size": len(clusters_by_kb)},
+            "aggs": {"clusters": {
+                "terms": {"field": "dupe_cluster", "size": max(map(len, clusters_by_kb.values()))},
+                "aggs": {
+                    "seats": {"terms": {"field": "chunk_id", "include": seats, "size": len(seats)}},
+                    "members": {"top_hits": {
+                        "size": COPY_LIMIT + 1, "sort": [{"chunk_id": "asc"}],
+                        "_source": ["kb_id", "dupe_cluster", "chunk_id", "doc_id"],
+                    }},
+                },
+            }},
+        }},
+    }
+
+
+def _seat_scope(tenants: Tenants, grant: dict[str, list[object]]) -> tuple[object, list[str]]:
+    """Keep the grant's alternatives separate from the per-tenant chunk alternatives."""
+    fields = ["kb_id", "chunk_id", "dupe_cluster"]
+    if tenants.restriction is not None:
+        return grant, [*fields, "doc_id"]
+    # Keep the original single condition inline for whole grants.
+    condition, = grant["must"]
+    return condition, fields
+
+
+def seat_names_body(chunks_by_kb: Mapping[str, Collection[str]], *, tenants: Tenants) -> dict[str, object]:
+    """Read the dense names of seated chunks under their own grants."""
+    _check_requested(tenants, chunks_by_kb)
+    grant, fields = _seat_scope(tenants, _dense_filter(tenants))
+    # chunk_id has no payload index, so the points are named by id and read without a scan of the tenant.
+    points = sorted({point_id(chunk, kb) for kb, chunks in chunks_by_kb.items() for chunk in chunks})
+    return {
+        "filter": {
+            "must": [grant, {"has_id": points}],
+            "should": [
+                {"must": [
+                    {"key": "kb_id", "match": {"value": kb}},
+                    {"key": "chunk_id", "match": {"any": sorted(chunks)}},
+                ]}
+                for kb, chunks in chunks_by_kb.items()
+            ],
+        },
+        "limit": sum(map(len, chunks_by_kb.values())),
+        "with_payload": fields,
+        "with_vector": False,
     }
 
 

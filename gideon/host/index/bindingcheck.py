@@ -53,13 +53,17 @@ WITH live AS (
     SELECT gen_id, promoted_at FROM live
     ON CONFLICT (gen_id, promoted_at) DO NOTHING
     RETURNING gen_id
+), regrouped AS (
+    SELECT count(public.matter_regroup_ask(t.kb_id)) AS tenants
+    FROM (SELECT DISTINCT kb_id FROM public.kb_documents WHERE state = 'indexed') AS t
+    WHERE EXISTS (SELECT 1 FROM inserted)
 )
 SELECT CASE WHEN EXISTS (SELECT 1 FROM inserted) THEN (
     SELECT count(*) FILTER (WHERE public.binding_ask(b.kb_id, b.doc_id) = 'asked')
     FROM public.kb_documents AS b
     WHERE b.state IN ('pending', 'removing')
 )::text ELSE 'null' END
-FROM live;
+FROM live, regrouped;
 COMMIT;
 """
 _ASK = """
@@ -80,6 +84,15 @@ SELECT to_json(EXISTS (
     JOIN public.index_generations AS g USING (gen_id, promoted_at)
     WHERE g.gen_id = :'v_name' AND g.collection = 'matters' AND g.state = 'live'
 ));
+"""
+_HELD = """
+SELECT to_json(d.doc_id)
+FROM public.documents AS d
+WHERE d.doc_id IN (SELECT jsonb_array_elements_text(:'doc_ids'::jsonb))
+  AND d.profile = 'matter' AND d.status IN ('processing', 'ready')
+  AND NOT EXISTS (
+      SELECT 1 FROM public.kb_documents AS b WHERE b.doc_id = d.doc_id AND b.state = 'indexed'
+  );
 """
 _JOBS = f"""
 SELECT json_build_array(args->>'kb_id', args->>'doc_id', task_name)
@@ -116,6 +129,7 @@ class Pair:
 class StoreCounts:
     pairs: Counter[Pair] = field(default_factory=Counter, repr=False)
     unkeyed: int = 0
+    keyless: Counter[str] = field(default_factory=Counter, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,6 +139,7 @@ class Reading:
     bindings: dict[Pair, tuple[str, int]] = field(repr=False)
     jobs: Counter[tuple[Pair, str]] = field(repr=False)
     failed_fills: set[Pair] = field(default_factory=set, repr=False)
+    held: frozenset[str] = field(default_factory=frozenset, repr=False)
 
 
 def _tenant(value: object) -> bool:
@@ -241,6 +256,26 @@ def _record(
     return bindings, jobs, failed_fills
 
 
+def _held(
+    host: Host, rendered_dir: PathLike, keyless: Counter[str], command_path: str,
+) -> frozenset[str] | Problem:
+    """Only the record can protect a listed document's keyless points."""
+
+    held: set[str] = set()
+    for batch in batched(sorted(keyless), REOPEN_BATCH):
+        sql = worker.bind("doc_ids", json.dumps(batch, separators=(",", ":"))) + "\n" + _HELD
+        rows = _record_rows(host, rendered_dir, sql, command_path)
+        if isinstance(rows, Problem):
+            return rows
+        asked = set(batch)
+        for doc_id in rows:
+            if (not isinstance(doc_id, str) or not staging.DIGEST_PATTERN.fullmatch(doc_id)
+                    or doc_id not in asked or doc_id in held):
+                return Problem("invalid binding record reply", database_fix(rendered_dir, command_path))
+            held.add(doc_id)
+    return frozenset(held)
+
+
 def _point_order(value: object) -> tuple[int, int]:
     """Qdrant scrolls unsigned numbers first, then UUIDs."""
 
@@ -259,6 +294,7 @@ def _dense(host: Host, rendered_dir: PathLike, name: str, tenant: str | None) ->
     if tenant is not None:
         body["filter"] = {"must": [{"key": "kb_id", "match": {"value": tenant}}]}
     counts: Counter[Pair] = Counter()
+    keyless: Counter[str] = Counter()
     missing = 0
     previous: tuple[int, int] | None = None
     while True:
@@ -283,12 +319,14 @@ def _dense(host: Host, rendered_dir: PathLike, name: str, tenant: str | None) ->
                 if not isinstance(payload, dict):
                     raise ValueError
                 kb, doc = _store_key(payload.get("kb_id"), payload.get("doc_id"), tenant)
-                if kb is None or doc is None:
+                if doc is None:
                     missing += 1
+                elif kb is None:
+                    keyless[doc] += 1
                 else:
                     counts[Pair(kb, doc)] += 1
             if offset is None:
-                return StoreCounts(counts, missing)
+                return StoreCounts(counts, missing, keyless)
             if not points or previous is None or _point_order(offset) <= previous:
                 raise ValueError
             body["offset"] = offset
@@ -394,7 +432,12 @@ def read(
     rows = _record(host, rendered_dir, tenant, command_path)
     if isinstance(rows, Problem):
         return rows
-    return Reading(dense, lexical, *rows)
+    held = _held(host, rendered_dir, dense.keyless, command_path)
+    if isinstance(held, Problem):
+        return held
+    # Include strays in the census total while retaining their individual delete scopes.
+    unkeyed = dense.unkeyed + sum(count for doc, count in dense.keyless.items() if doc not in held)
+    return Reading(replace(dense, unkeyed=unkeyed), lexical, *rows, held=held)
 
 
 @dataclass(frozen=True, slots=True)
@@ -402,6 +445,7 @@ class Judgement:
     verdicts: dict[Pair, str] = field(repr=False)
     dense_unkeyed: int
     lexical_unkeyed: int
+    strays: Counter[str] = field(default_factory=Counter, repr=False)
 
 
 def judge(reading: Reading) -> Judgement:
@@ -425,7 +469,8 @@ def judge(reading: Reading) -> Judgement:
             verdicts[pair] = "short"
         else:
             verdicts[pair] = "whole"
-    return Judgement(verdicts, reading.dense.unkeyed, reading.lexical.unkeyed)
+    strays = Counter({doc: count for doc, count in reading.dense.keyless.items() if doc not in reading.held})
+    return Judgement(verdicts, reading.dense.unkeyed, reading.lexical.unkeyed, strays)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -513,7 +558,7 @@ def summarize(first: Judgement, second: Judgement | None = None) -> BindingRepor
 
 
 def confirmed_read(host: Host, rendered_dir: PathLike, name: str, *, command_path: str) -> BindingReport | Problem:
-    """Repeat a disagreeing census once, including both record statements."""
+    """Repeat a disagreeing census once, including its record reads."""
 
     reading = read(host, rendered_dir, name, command_path=command_path)
     if isinstance(reading, Problem):
@@ -528,16 +573,23 @@ def confirmed_read(host: Host, rendered_dir: PathLike, name: str, *, command_pat
     return summarize(first, judge(again))
 
 
-def _dense_filter(pair: Pair | None, tenant: str | None) -> dict[str, object]:
-    if pair is not None:
+def _dense_filter(target: Pair | str | None, tenant: str | None) -> dict[str, object]:
+    """A pair, one listed keyless document, or points with no document at all."""
+
+    if isinstance(target, Pair):
         return {"must": [
-            {"key": "kb_id", "match": {"value": pair.kb_id}},
-            {"key": "doc_id", "match": {"value": pair.doc_id}},
+            {"key": "kb_id", "match": {"value": target.kb_id}},
+            {"key": "doc_id", "match": {"value": target.doc_id}},
         ]}
-    missing: dict[str, object] = {"should": [{"is_empty": {"key": key}} for key in _KEYS]}
+    if target is not None:
+        return {"must": [
+            {"key": "doc_id", "match": {"value": target}},
+            {"is_empty": {"key": "kb_id"}},
+        ]}
+    conditions: list[dict[str, object]] = [{"is_empty": {"key": "doc_id"}}]
     if tenant is not None:
-        missing["must"] = [{"key": "kb_id", "match": {"value": tenant}}]
-    return missing
+        conditions.append({"key": "kb_id", "match": {"value": tenant}})
+    return {"must": conditions}
 
 
 def _lexical_query(pair: Pair | None, tenant: str | None) -> dict[str, object]:
@@ -559,10 +611,10 @@ class _Stores:
     key: str
     password: str
 
-    def delete_dense(self, pair: Pair | None, tenant: str | None) -> Problem | None:
+    def delete_dense(self, target: Pair | str | None, tenant: str | None) -> Problem | None:
         reply = derivedstores.qdrant_request(
             self.host, self.rendered_dir, self.key, "POST", f"/collections/{self.name}/points/delete?wait=true",
-            body={"filter": _dense_filter(pair, tenant)}, diagnostics=False,
+            body={"filter": _dense_filter(target, tenant)}, diagnostics=False,
         )
         if isinstance(reply, Problem):
             return reply
@@ -593,10 +645,10 @@ class _Stores:
         except (KeyError, TypeError, ValueError):
             return Problem("incomplete opensearch delete", stack.logs_fix(self.rendered_dir, OPENSEARCH_SERVICE_NAME))
 
-    def remaining(self, pair: Pair) -> tuple[int, int] | Problem:
+    def remaining(self, target: Pair | str) -> tuple[int, int] | Problem:
         dense = derivedstores.qdrant_request(
             self.host, self.rendered_dir, self.key, "POST", f"/collections/{self.name}/points/count",
-            body={"filter": _dense_filter(pair, None), "exact": True}, diagnostics=False,
+            body={"filter": _dense_filter(target, None), "exact": True}, diagnostics=False,
         )
         if isinstance(dense, Problem):
             return dense
@@ -607,9 +659,11 @@ class _Stores:
             points = _count(data["result"]["count"])
         except (KeyError, TypeError, ValueError):
             return Problem("invalid qdrant pair count", stack.logs_fix(self.rendered_dir, QDRANT_SERVICE_NAME))
+        if isinstance(target, str):
+            return points, 0
         lexical = derivedstores.opensearch_request(
             self.host, self.rendered_dir, self.password, "POST", f"/{self.name}/_count",
-            body={"query": _lexical_query(pair, None)}, diagnostics=False,
+            body={"query": _lexical_query(target, None)}, diagnostics=False,
         )
         if isinstance(lexical, Problem):
             return lexical
@@ -645,50 +699,52 @@ def _change_count(
 
 def _delete_points(
     stores: _Stores, reading: Reading, pairs: list[Pair], tenant: str | None,
-    counts: BindingReport, command_path: str,
+    strays: Counter[str], counts: BindingReport, command_path: str,
 ) -> BindingReport | Problem:
     # Qdrant reports completion, not a number. Start with the census and
     # discount survivors before crediting any second delete.
-    targets = pairs
-    dense = reading.dense.pairs
+    targets: Counter[Pair | str] = Counter({pair: reading.dense.pairs[pair] for pair in pairs})
+    targets.update(strays)
+    missing_doc = counts.dense_unkeyed - strays.total()
     for attempt in range(2):
-        for pair in targets:
-            problem = stores.delete_dense(pair, tenant)
+        for target, count in targets.items():
+            problem = stores.delete_dense(target, tenant)
             if problem is not None:
                 return _progress(problem, counts, command_path)
-            counts = replace(counts, dense_deleted=counts.dense_deleted + dense[pair])
-            deleted = stores.delete_lexical(pair, tenant)
-            if isinstance(deleted, Problem):
-                return _progress(deleted, counts, command_path)
-            counts = replace(counts, lexical_deleted=counts.lexical_deleted + deleted)
+            counts = replace(counts, dense_deleted=counts.dense_deleted + count)
+            if isinstance(target, Pair):
+                deleted = stores.delete_lexical(target, tenant)
+                if isinstance(deleted, Problem):
+                    return _progress(deleted, counts, command_path)
+                counts = replace(counts, lexical_deleted=counts.lexical_deleted + deleted)
 
         if attempt == 0:
-            if reading.dense.unkeyed:
+            if missing_doc:
                 problem = stores.delete_dense(None, tenant)
                 if problem is not None:
                     return _progress(problem, counts, command_path)
-                counts = replace(counts, dense_deleted=counts.dense_deleted + reading.dense.unkeyed)
+                counts = replace(counts, dense_deleted=counts.dense_deleted + missing_doc)
             if reading.lexical.unkeyed:
                 deleted = stores.delete_lexical(None, tenant)
                 if isinstance(deleted, Problem):
                     return _progress(deleted, counts, command_path)
                 counts = replace(counts, lexical_deleted=counts.lexical_deleted + deleted)
 
-        survivors: Counter[Pair] = Counter()
-        for pair in targets:
-            left = stores.remaining(pair)
+        survivors: Counter[Pair | str] = Counter()
+        for target, count in targets.items():
+            left = stores.remaining(target)
             if isinstance(left, Problem):
                 return _progress(left, counts, command_path)
             points, documents = left
             if points or documents:
-                survivors[pair] = points
-                counts = replace(counts, dense_deleted=counts.dense_deleted - min(points, dense[pair]))
+                survivors[target] = points
+                counts = replace(counts, dense_deleted=counts.dense_deleted - min(points, count))
         if not survivors:
             return counts
-        targets = list(survivors)
-        dense = survivors
+        targets = survivors
+    kind = "pairs" if all(isinstance(target, Pair) for target in targets) else "targets"
     return Problem(
-        f"{len(targets)} pairs still have points after two deletes; {binding_clause(counts)}",
+        f"{len(targets)} {kind} still have points after two deletes; {binding_clause(counts)}",
         f"Run {report.command(command_path)} again.",
     )
 
@@ -716,7 +772,7 @@ def _clean(
         if isinstance(password, Problem):
             return _progress(password, counts, command_path)
         stores = _Stores(host, rendered_dir, name, key, password)
-        outcome = _delete_points(stores, reading, sorted(deletes), tenant, counts, command_path)
+        outcome = _delete_points(stores, reading, sorted(deletes), tenant, judgement.strays, counts, command_path)
         if isinstance(outcome, Problem):
             return outcome
         counts = outcome
@@ -827,7 +883,7 @@ def fill_figures(
 def switch_ask(
     host: Host, rendered_dir: PathLike, name: str, *, command_path: str,
 ) -> int | None | Problem:
-    """Ask once per live promotion. A repeated key returns None, even after a zero-job ask."""
+    """Ask for binding and regroup jobs once per live promotion."""
 
     fix = database_fix(rendered_dir, command_path)
     if not valid_generation_name(name) or not re.fullmatch(MATTERS_GENERATION_PATTERN, name):

@@ -440,5 +440,6 @@ class Boundaries(unittest.TestCase):
         ]
         self.assertCountEqual(metrics, [
             "guardrails_slice.FALSE_REFUSAL", "research_qa_slice.IN_EVIDENCE", "research_qa_slice.COMPLETE_IN_EVIDENCE",
+            "longcontext_slice.CORRECT",
         ])
         self.assertIs(SPEC.decision, research_qa_slice.COMPLETE_IN_EVIDENCE)

@@ -3793,7 +3793,11 @@ class NewStages(unittest.TestCase):
             "openwebui, gideon; applied migrations: 0001_audit_log",
             out,
         )
-        self.assertIn(f"gideon_retention, gideon_owners, {owuiowner.CALLER}, {owuiowner.DEFINER}, {stores.OWUI_READER_ROLE}; created databases:", out)
+        self.assertIn(
+            f"gideon_retention, gideon_owners, gideon_import, {owuiowner.CALLER}, {owuiowner.DEFINER}, "
+            f"{stores.OWUI_READER_ROLE}; created databases:",
+            out,
+        )
 
     def test_store_tier_wait_uses_the_release_bound(self) -> None:
         rows = [json.loads(line) for line in running_rows().splitlines()]

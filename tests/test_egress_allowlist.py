@@ -1,5 +1,6 @@
 """Contracts for the committed egress allowlist and its loader."""
 
+import runpy
 import unittest
 from pathlib import Path
 
@@ -25,7 +26,7 @@ class CommittedArtifact(unittest.TestCase):
 
         self.assertTrue(result.ok, render_errors(result.errors))
         assert result.allowlist is not None
-        self.assertEqual(result.allowlist.version, 10)
+        self.assertEqual(result.allowlist.version, 11)
         self.assertEqual(
             [group.name for group in result.allowlist.groups],
             ["host-provisioning", "install-upgrade", "corpus", "image-build", "archive", "browser-tools"],
@@ -99,7 +100,7 @@ class CommittedArtifact(unittest.TestCase):
         self.assertEqual(entries["security.ubuntu.com"].expect, ())
 
     def test_image_build_group_holds_the_build_hosts(self) -> None:
-        """The hosts used for packages, the OpenSearch plugin zip, and PyTorch's CPU wheels."""
+        """Builds fetch packages, the OpenSearch plugin zip, CPU wheels and OCR models."""
 
         result = load_egress_allowlist(ARTIFACT)
         assert result.allowlist is not None
@@ -116,6 +117,8 @@ class CommittedArtifact(unittest.TestCase):
                 "release-assets.githubusercontent.com",
                 "download.pytorch.org",
                 "download-r2.pytorch.org",
+                "www.modelscope.cn",
+                "cdn-lfs-cn-1.modelscope.cn",
             ],
         )
         for entry in group.hosts:
@@ -123,6 +126,29 @@ class CommittedArtifact(unittest.TestCase):
         for host in ("github.com", "release-assets.githubusercontent.com"):
             entry = next(entry for entry in group.hosts if entry.host == host)
             self.assertEqual(entry.probe_url, f"https://{host}/")
+
+    def test_ocr_hosts_are_for_image_builds_alone(self) -> None:
+        """ModelScope's two hosts serve builds alone, and cover every host the fetch may reach."""
+
+        result = load_egress_allowlist(ARTIFACT)
+        assert result.allowlist is not None
+        group = result.allowlist.group("image-build")
+        assert group is not None
+        entries = {entry.host: entry for entry in group.hosts}
+        for host, expected in (("www.modelscope.cn", ()), ("cdn-lfs-cn-1.modelscope.cn", (403,))):
+            with self.subTest(host=host):
+                self.assertEqual(entries[host].probe_url, f"https://{host}/")
+                self.assertEqual(entries[host].expect, expected)
+                self.assertEqual(
+                    [g.name for g in result.allowlist.groups if any(e.host == host for e in g.hosts)],
+                    ["image-build"],
+                )
+
+        image = Path("images/gideon-parse")
+        # Load the script without writing bytecode into the image's build directory.
+        read_pins = runpy.run_path(str(image / "fetch-models.py"))["read_pins"]
+        hosts, _ = read_pins(image / "model-files.txt")
+        self.assertLessEqual(hosts, entries.keys())
 
     def test_default_path_points_at_the_committed_artifact(self) -> None:
         self.assertEqual(default_egress_path().resolve(), ARTIFACT.resolve())

@@ -92,6 +92,11 @@ RECONCILE_LOCK = Lock(
     "users reconcile",
     "Wait for the running users reconcile to finish, then retry.",
 )
+IMPORT_LOCK = Lock(
+    f"{LOCK_DIR}/matters-import.lock",
+    "matters import",
+    "An import is already walking. Wait for it to finish, then retry.",
+)
 REVIEW_LOCK = Lock(
     f"{LOCK_DIR}/review.lock",
     "feedback review",
