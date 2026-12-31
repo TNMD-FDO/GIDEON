@@ -6,12 +6,15 @@ from unittest.mock import patch
 
 from gideon.turn import research
 from gideon.turn.config import RETRIEVAL_CONFIG, config_hash
+from gideon.turn.prompt import LEGAL_INSTRUCTION_2, LEGAL_INSTRUCTION_CANNOT_TELL_1
 from gideon.turn.research import (
     ADMITTED_VALUES,
     ANALYSIS_REPAIR,
     INSTRUCTION,
     INSTRUCTION_IDS,
     INSTRUCTION_PATTERN,
+    PARAPHRASE_PINCITE,
+    PARAPHRASE_PINCITE_ARMS,
     RELEASE_UNIT,
     RELEASE_UNITS,
     REPAIR_THINKING,
@@ -25,6 +28,7 @@ from gideon.turn.research import (
     turn_hash,
     valid_analysis_repair,
     valid_instruction,
+    valid_paraphrase_pincite,
     valid_release_unit,
     valid_sampling,
     valid_thinking_budget,
@@ -38,7 +42,7 @@ class TurnResearch(unittest.TestCase):
         self.assertEqual(set(RESEARCH_CONFIG), {
             "tag_grammar", "release_unit", "repair_bound", "max_tokens", "evidence_order",
             "history_form", "analysis_marker", "chip_document", "nested_citations", "thinking_budget", "repair_thinking",
-            ANALYSIS_REPAIR, "sampling", "instruction",
+            ANALYSIS_REPAIR, "paraphrase_pincite", "sampling", "instruction",
         })
         self.assertIsInstance(RESEARCH_CONFIG, MappingProxyType)
         self.assertEqual(ADMITTED_VALUES.keys(), RESEARCH_CONFIG.keys())
@@ -48,7 +52,8 @@ class TurnResearch(unittest.TestCase):
                 value = RESEARCH_CONFIG[key]
                 if callable(admitted):
                     self.assertIn(key, {
-                        "max_tokens", THINKING_BUDGET, REPAIR_THINKING, ANALYSIS_REPAIR, SAMPLING, INSTRUCTION, RELEASE_UNIT,
+                        "max_tokens", THINKING_BUDGET, REPAIR_THINKING, ANALYSIS_REPAIR, PARAPHRASE_PINCITE,
+                        SAMPLING, INSTRUCTION, RELEASE_UNIT,
                     })
                     self.assertTrue(admitted(value))
                 else:
@@ -124,6 +129,20 @@ class TurnResearch(unittest.TestCase):
                 self.assertFalse(valid_analysis_repair(value))
                 self.assertEqual(check_research_config({**RESEARCH_CONFIG, ANALYSIS_REPAIR: value}), ANALYSIS_REPAIR)
 
+    def test_paraphrase_pincite_ships_off_and_admits_only_off_and_on(self) -> None:
+        self.assertEqual(RESEARCH_CONFIG[PARAPHRASE_PINCITE], "off")
+        self.assertEqual(PARAPHRASE_PINCITE_ARMS, ("off", "on"))
+        for arm in PARAPHRASE_PINCITE_ARMS:
+            with self.subTest(arm=arm):
+                self.assertTrue(valid_paraphrase_pincite(arm))
+                effective = effective_research_config(None, paraphrase_pincite=arm)
+                self.assertEqual(effective, {**RESEARCH_CONFIG, PARAPHRASE_PINCITE: arm})
+                self.assertIsNone(check_research_config(effective))
+        for value in (True, False, None, "fixture-arm"):
+            with self.subTest(value=value):
+                self.assertFalse(valid_paraphrase_pincite(value))
+                self.assertEqual(check_research_config({**RESEARCH_CONFIG, PARAPHRASE_PINCITE: value}), PARAPHRASE_PINCITE)
+
     def test_effective_research_config_applies_only_the_admitted_override(self) -> None:
         self.assertIs(effective_research_config(None), RESEARCH_CONFIG)
         for arm in (1, "off"):
@@ -162,7 +181,7 @@ class TurnResearch(unittest.TestCase):
 
     def test_instruction_defaults_to_the_release_and_admits_only_registered_ids(self) -> None:
         """Hold Legal's instruction key to the registered versions."""
-        self.assertEqual(RESEARCH_CONFIG[INSTRUCTION], "legal-instruction@2")
+        self.assertEqual(RESEARCH_CONFIG[INSTRUCTION], LEGAL_INSTRUCTION_CANNOT_TELL_1.id)
         for version_id in INSTRUCTION_IDS:
             with self.subTest(version_id=version_id):
                 self.assertIsNotNone(INSTRUCTION_PATTERN.fullmatch(version_id))
@@ -173,6 +192,18 @@ class TurnResearch(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertFalse(valid_instruction(value))
                 self.assertEqual(check_research_config({**RESEARCH_CONFIG, INSTRUCTION: value}), INSTRUCTION)
+
+    def test_cannot_tell_is_the_release_and_the_previous_version_changes_the_turn_hash(self) -> None:
+        candidate = LEGAL_INSTRUCTION_CANNOT_TELL_1.id
+        self.assertTrue(valid_instruction(candidate))
+        effective = effective_research_config(None, instruction=candidate)
+        self.assertIsNone(check_research_config(effective))
+        self.assertEqual(effective[INSTRUCTION], candidate)
+        self.assertEqual(turn_hash(RETRIEVAL_CONFIG, effective), turn_hash(RETRIEVAL_CONFIG))
+        incumbent = effective_research_config(None, instruction=LEGAL_INSTRUCTION_2.id)
+        self.assertEqual(incumbent[INSTRUCTION], LEGAL_INSTRUCTION_2.id)
+        self.assertNotEqual(turn_hash(RETRIEVAL_CONFIG, effective), turn_hash(RETRIEVAL_CONFIG, incumbent))
+        self.assertEqual(effective_research_config(None)[INSTRUCTION], candidate)
 
     def test_instruction_override_follows_registration_and_changes_the_turn_hash(self) -> None:
         """Cover the release key and an eval version in the turn hash."""
@@ -256,6 +287,6 @@ class TurnResearch(unittest.TestCase):
             - {
                 "tag_grammar", "release_unit", "repair_bound", "max_tokens",
                 "history_form", "evidence_order", "chip_document", "analysis_marker", THINKING_BUDGET,
-                REPAIR_THINKING, "nested_citations", ANALYSIS_REPAIR, SAMPLING, INSTRUCTION,
+                REPAIR_THINKING, "nested_citations", ANALYSIS_REPAIR, PARAPHRASE_PINCITE, SAMPLING, INSTRUCTION,
             },
         )

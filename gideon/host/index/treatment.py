@@ -28,11 +28,12 @@ from gideon.host.sysio import Host, PathLike
 # Release switch: the captured known_overruled rows set negative by the official list.
 SIGNAL_LIST: Final[bool] = True
 RISK_STATES: Final[tuple[str, ...]] = ("negative", "caution", "unchecked")
-DISTRIBUTION_KEYS: Final = frozenset({
+EARLIER_DISTRIBUTION_KEYS: Final = frozenset({
     "materialized_at", "pattern_set", "signal_pattern", "signal_list",
     "treatment_snapshot", "clusters", "by_state", "by_source", "by_signal",
     "outside", "by_no_state_reason",
 })
+DISTRIBUTION_KEYS: Final = EARLIER_DISTRIBUTION_KEYS | {"pick_rule"}
 # A pattern element carries the acting case's cluster when the citation resolves.
 PATTERN_ELEMENT_KEYS: Final = frozenset({
     "source", "pattern_set", "signal", "qualifier", "state", "section",
@@ -48,6 +49,9 @@ BY_SIGNAL_KEYS: Final = frozenset(TREATMENT_SIGNALS)
 BY_NO_STATE_REASON_KEYS: Final = frozenset(NO_STATE_REASONS)
 # A persisted report keeps the set it was derived under, so any set's id parses.
 PATTERN_SET_PATTERN: Final = r"treatment/patterns@[1-9][0-9]*"
+# Moves with PATTERN_SET_ID. A test holds it equal to the worker's rule.
+PICK_RULE_ID: Final = "citation/map@1"
+PICK_RULE_PATTERN: Final = r"[a-z][a-z0-9_/-]*@[1-9][0-9]*"
 
 READ_SQL = """\\set QUIET on
 WITH payload AS (
@@ -68,14 +72,21 @@ WITH payload AS (
 ), held AS (
     SELECT DISTINCT cluster_id FROM ready_documents
 ), selected_signals AS (
-    SELECT s.*, c.to_cluster, d.cluster_id AS citing_cluster,
-           d.court, d.decided_date, actor.to_cluster AS actor_cluster
+    SELECT s.*, COALESCE(c.to_cluster, pick.to_cluster) AS to_cluster,
+           d.cluster_id AS citing_cluster, d.court, d.decided_date,
+           COALESCE(actor.to_cluster, actor_pick.to_cluster) AS actor_cluster
     FROM public.citation_signals AS s
     JOIN public.citations AS c ON c.citation_id = s.citation_id
     LEFT JOIN public.citations AS actor
         ON actor.citation_id = s.actor_citation_id AND actor.pipeline = s.pipeline
     JOIN ready_documents AS d ON d.doc_id = s.doc_id
     CROSS JOIN payload AS p
+    LEFT JOIN public.citation_picks AS pick
+        ON pick.citation_id = c.citation_id AND pick.pipeline = c.pipeline
+       AND pick.rule = p.value->>'pick_rule' AND c.to_cluster IS NULL
+    LEFT JOIN public.citation_picks AS actor_pick
+        ON actor_pick.citation_id = actor.citation_id AND actor_pick.pipeline = actor.pipeline
+       AND actor_pick.rule = p.value->>'pick_rule' AND actor.to_cluster IS NULL
     WHERE s.pattern_set = p.value->>'pattern_set'
       AND c.pipeline = p.value->>'pipeline'
       AND s.signal_source = 'pattern'
@@ -178,6 +189,7 @@ WITH payload AS (
 )
 SELECT jsonb_build_object(
     'materialized_at', now(), 'pattern_set', p.value->>'pattern_set',
+    'pick_rule', p.value->>'pick_rule',
     'signal_pattern', (p.value->>'signal_pattern')::boolean,
     'signal_list', (p.value->>'signal_list')::boolean,
     'treatment_snapshot', CASE WHEN p.value->>'treatment_source' IS NOT NULL
@@ -278,12 +290,14 @@ class Treatment:
     by_signal: Mapping[str, int]
     outside: int
     by_no_state_reason: Mapping[str, int]
+    pick_rule: str | None = None
 
     def to_json(self) -> dict[str, object]:
         """Return the closed JSON object stored beside a build report."""
 
         return {
             "materialized_at": self.materialized_at, "pattern_set": self.pattern_set,
+            "pick_rule": self.pick_rule,
             "signal_pattern": self.signal_pattern, "signal_list": self.signal_list,
             "treatment_snapshot": self.treatment_snapshot, "clusters": self.clusters,
             "by_state": dict(self.by_state), "by_source": dict(self.by_source),
@@ -295,7 +309,12 @@ class Treatment:
     def from_json(cls, value: object) -> Self | None:
         """Validate a distribution, including one persisted under an older pattern set."""
 
-        if not isinstance(value, dict) or set(value) != DISTRIBUTION_KEYS:
+        if not isinstance(value, dict) or set(value) not in (DISTRIBUTION_KEYS, EARLIER_DISTRIBUTION_KEYS):
+            return None
+        pick_rule = value.get("pick_rule")
+        if pick_rule is not None and (
+            not isinstance(pick_rule, str) or re.fullmatch(PICK_RULE_PATTERN, pick_rule) is None
+        ):
             return None
         if (
             not staging.aware_time(value["materialized_at"])
@@ -323,7 +342,7 @@ class Treatment:
         return cls(
             value["materialized_at"], value["pattern_set"], value["signal_pattern"],
             value["signal_list"], snapshot, value["clusters"], by_state, by_source,
-            by_signal, value["outside"], reasons,
+            by_signal, value["outside"], reasons, pick_rule,
         )
 
 
@@ -361,7 +380,8 @@ def materialize(
                 f"{report.command(command_path)} again.",
             )
     release: dict[str, object] = {
-        "pattern_set": PATTERN_SET_ID, "signal_pattern": SIGNAL_PATTERN,
+        "pattern_set": PATTERN_SET_ID, "pick_rule": PICK_RULE_ID,
+        "signal_pattern": SIGNAL_PATTERN,
         "signal_list": SIGNAL_LIST,
         "treatment_source": (
             treatment_snapshot[:-staging.DATE_SUFFIX_LENGTH] if treatment_snapshot is not None else None
@@ -404,6 +424,8 @@ def materialize(
         return Problem("treatment materialization returned an invalid row", fix)
     if treatment.pattern_set != PATTERN_SET_ID:
         return Problem("treatment materialization returned a different pattern set", fix)
+    if treatment.pick_rule != PICK_RULE_ID:
+        return Problem("treatment materialization returned a different pick rule", fix)
     return treatment
 
 
@@ -418,6 +440,7 @@ def summary(treatment: Treatment) -> str:
     )
     return (
         f"materialized_at {treatment.materialized_at}; pattern_set {treatment.pattern_set}; "
+        f"pick_rule {treatment.pick_rule or 'none'}; "
         f"signal_pattern {'on' if treatment.signal_pattern else 'off'}, "
         f"signal_list {'on' if treatment.signal_list else 'off'}; "
         f"clusters {treatment.clusters}; {states}; elements {sources}; "

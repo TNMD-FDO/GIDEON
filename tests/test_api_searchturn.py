@@ -12,6 +12,7 @@ import yaml  # type: ignore[import-untyped]
 
 from gideon import guardrail
 from gideon.api import searchturn
+from gideon.host import querytemplate
 
 ROOT = Path(__file__).resolve().parent.parent
 SEARCHTURN_PATH = ROOT / "gideon/api/searchturn.py"
@@ -34,6 +35,9 @@ def _strings(value: object) -> Iterator[str]:
 
 
 class SearchQueryTell(unittest.TestCase):
+    def test_tell_matches_the_rendered_opening(self) -> None:
+        self.assertEqual(searchturn.SEARCH_QUERY_TELL, querytemplate.OPENING)
+
     def test_first_user_text_identifies_only_the_query_task(self) -> None:
         query = searchturn.SEARCH_QUERY_TELL + "\nFictitious chat history follows."
         cases = (

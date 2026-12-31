@@ -33,6 +33,7 @@ RetrievalConfig = TypedDict(
         "final_k": int,
         "hierarchy.mode": Literal["weighted", "lexicographic", "off"],
         "hierarchy.weights": Mapping[str, float],
+        "citation_prior": Literal["on", "off"],
         "final_reserved_controlling": int,
         "final_reserved_matter": int,
         "final_reserved_exact_object": int,
@@ -86,6 +87,7 @@ RETRIEVAL_CONFIG: Final[Mapping[str, object]] = MappingProxyType({
         "authority": 1.0,
         "matter": 1.0,
     }),
+    "citation_prior": "off",  # E58 compares the survivors' order with and without the citation prior.
     "final_reserved_controlling": 5,  # E23 corrects the reserved seats.
     "final_reserved_matter": 5,  # E87 corrects the seats the granted matters hold in the final set.
     "final_reserved_exact_object": 40,  # E53 bounds the pin seats shared by exact references.
@@ -128,7 +130,7 @@ def _valid_override(key: str, value: object, *, reranker: bool) -> bool:
         case (
             "collapse" | "dense.rescore" | "abstention.out_of_corpus_scope" | "carry.last_answer"
             | "amendment_search" | "query_plan.message_legs"
-            | "case_name_search"
+            | "case_name_search" | "citation_prior"
         ):
             return isinstance(value, str) and value in ("on", "off")
         case "rerank.stage2":
@@ -185,6 +187,9 @@ def effective_config(
         if overrides is not None and "abstention.floor" in overrides and effective["abstention.floor"] != 0.0:
             return OverrideRefusal("abstention.floor", "override_invalid")
         effective["abstention.floor"] = 0.0
+        if overrides is not None and "citation_prior" in overrides and effective["citation_prior"] == "on":
+            return OverrideRefusal("citation_prior", "override_invalid")
+        effective["citation_prior"] = "off"
     if effective["dense.rescore"] == "off":
         if (
             overrides is not None and "dense.oversampling" in overrides

@@ -41,6 +41,7 @@ from gideon.turn.quotes import QUOTE_RULE
 from gideon.turn.repair import RepairOutcome, RepairWord, RewriteTagCounts
 from gideon.turn.research import (
     ANALYSIS_REPAIR_ARMS,
+    PARAPHRASE_PINCITE_ARMS,
     RELEASE_UNITS,
     valid_thinking_budget,
 )
@@ -474,6 +475,7 @@ def _gate_report(
         "hold": {
             "release_unit": _word(report.release_unit, RELEASE_UNITS),
             "analysis_repair": _word(report.analysis_repair, ANALYSIS_REPAIR_ARMS),
+            "paraphrase_pincite": _word(report.paraphrase_pincite, PARAPHRASE_PINCITE_ARMS),
             "lean_rule": _positive_int(report.lean_rule),
             "lean": {
                 "read": _vocabulary_counts(report.lean.read, LEAN_SHAPES),

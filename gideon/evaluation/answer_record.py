@@ -34,14 +34,17 @@ _SECTION_WORDS: Final = frozenset(SECTION_TYPES) | {"heading", "body", "table", 
 _SIBLINGS_SQL: Final = """(SELECT json_agg(json_build_object(
                       'cluster_id', s.cluster_id, 'reporter_cites', s.reporter_cites,
                       'caption', s.case_name, 'precedential', s.precedential,
+                      'family_names', s.caption_family_names,
                       'length', (SELECT max(sc.char_end) FROM public.chunks AS sc
                                  WHERE sc.doc_id = s.doc_id AND sc.pipeline = c.pipeline)))
                   FROM public.documents AS d
                   JOIN public.opinions AS s
-                    ON s.court = o.court AND s.docket = o.docket AND s.decided_date = o.decided_date
+                    ON s.court = o.court AND s.decided_date = o.decided_date
+                    AND regexp_replace(COALESCE(s.docket, ''), '[^0-9]', '', 'g')
+                      = regexp_replace(COALESCE(o.docket, ''), '[^0-9]', '', 'g')
                   JOIN public.documents AS sd ON sd.doc_id = s.doc_id
                     AND sd.source = d.source AND sd.source_snapshot = d.source_snapshot AND sd.status = 'ready'
-                  WHERE d.doc_id = o.doc_id AND o.docket ~ '[^[:space:]]'
+                  WHERE d.doc_id = o.doc_id AND o.docket ~ '[0-9]'
                     AND NOT o.decided_date_is_approximate AND o.decided_date_contradicted IS NOT TRUE
                     AND NOT s.decided_date_is_approximate AND s.decided_date_contradicted IS NOT TRUE)"""
 _PASSAGES_SQL: Final = f"""SELECT row_to_json(passage) FROM (
@@ -102,13 +105,15 @@ _CLUSTER_STATES_SQL: Final = """SELECT row_to_json(cluster) FROM (
 ) AS cluster;"""
 _TURN_SQL: Final = """WITH matching AS (
     SELECT outcome, gate_report IS NULL AS report_is_null,
+        CASE WHEN gate_report IS NOT NULL
+             THEN COALESCE(gate_report #> '{hold,paraphrase_pincite}', '"off"'::jsonb) END AS arm,
         CASE WHEN jsonb_typeof(gate_report -> 'citations') = 'object'
              THEN gate_report -> 'citations' END AS citations
     FROM public.turn_log
     WHERE message_id = :'v_message_id' AND source = 'eval' AND at >= :'v_started'::timestamptz
     LIMIT 2
 ), counts AS (
-    SELECT outcome, report_is_null,
+    SELECT outcome, report_is_null, arm,
         citations -> 'full' AS full_count,
         citations -> 'short' AS short_count,
         CASE WHEN jsonb_typeof(citations -> 'pincites') = 'object'
@@ -116,6 +121,10 @@ _TURN_SQL: Final = """WITH matching AS (
         CASE WHEN jsonb_typeof(citations -> 'pincites') = 'object'
              THEN COALESCE(citations #> '{pincites,ranged}', '0'::jsonb) END AS ranged_count,
         citations -> 'unpinciteable_lines' AS unpinciteable_count,
+        CASE WHEN jsonb_typeof(citations -> 'pincite_basis') = 'object'
+             THEN COALESCE(citations #> '{pincite_basis,span}', '0'::jsonb) END AS span_count,
+        CASE WHEN jsonb_typeof(citations -> 'pincite_basis') = 'object'
+             THEN COALESCE(citations #> '{pincite_basis,passage}', '0'::jsonb) END AS passage_count,
         citations -> 'sections' AS sections,
         citations -> 'pincite_hits' AS pincite_hits
     FROM matching
@@ -127,6 +136,9 @@ SELECT row_to_json(turn_row) FROM (
         CASE WHEN jsonb_typeof(pinned_count) = 'number' THEN pinned_count END AS pinned,
         CASE WHEN jsonb_typeof(ranged_count) = 'number' THEN ranged_count END AS ranged,
         CASE WHEN jsonb_typeof(unpinciteable_count) = 'number' THEN unpinciteable_count END AS unpinciteable_lines,
+        CASE WHEN arm IN ('"off"'::jsonb, '"on"'::jsonb) THEN arm END AS paraphrase_pincite,
+        CASE WHEN jsonb_typeof(span_count) = 'number' THEN span_count END AS span,
+        CASE WHEN jsonb_typeof(passage_count) = 'number' THEN passage_count END AS passage,
         CASE WHEN jsonb_typeof(sections) = 'object' THEN sections END AS sections,
         CASE WHEN jsonb_typeof(pincite_hits) = 'array' THEN (
             SELECT COALESCE(jsonb_agg(
@@ -157,11 +169,26 @@ class TurnRow:
 
 @dataclass(frozen=True, slots=True)
 class DisplayedChunkRow:
-    """A displayed chunk's section type, opinion facts, and cited sibling cluster."""
+    """A displayed chunk's section type, opinion facts, and case membership."""
 
     section_type: str
     opinion: pool_coordinates.DecisionFacts | None
-    cited_sibling_cluster_id: int | None
+    rendered_cluster_id: int | None
+    cluster_ids: tuple[int, ...]
+
+
+def _family_names(value: object) -> tuple[str | None, str | None] | None:
+    """Read the caption's two sides' family names, which a cluster's rows must agree on to join a case."""
+
+    if value is None:
+        return None
+    if isinstance(value, list) and len(value) == 2:
+        first, second = value
+        if (first is not None or second is not None) and all(
+            name is None or (isinstance(name, str) and name.strip()) for name in (first, second)
+        ):
+            return first, second
+    raise ValueError("invalid caption family names")
 
 
 def _sibling_rows(rows: object) -> list[answer_gates.CaseSibling] | None:
@@ -169,10 +196,16 @@ def _sibling_rows(rows: object) -> list[answer_gates.CaseSibling] | None:
         return None
     siblings: list[answer_gates.CaseSibling] = []
     for row in rows:
-        if not isinstance(row, dict) or row.keys() != {"cluster_id", "reporter_cites", "caption", "precedential", "length"}:
+        if not isinstance(row, dict) or row.keys() != {
+            "cluster_id", "reporter_cites", "caption", "precedential", "family_names", "length",
+        }:
             return None
         cluster, cites, caption, status = row["cluster_id"], row["reporter_cites"], row["caption"], row["precedential"]
         length = row["length"]
+        try:
+            family_names = _family_names(row["family_names"])
+        except ValueError:
+            return None
         if (
             not _is_cluster_id(cluster)
             or not isinstance(cites, list) or not all(isinstance(cite, str) and cite.strip() for cite in cites)
@@ -181,7 +214,7 @@ def _sibling_rows(rows: object) -> list[answer_gates.CaseSibling] | None:
             or (length is not None and (type(length) is not int or length <= 0))
         ):
             return None
-        siblings.append(answer_gates.CaseSibling(cluster, tuple(cites), caption, status, length))
+        siblings.append(answer_gates.CaseSibling(cluster, tuple(cites), caption, status, length, family_names))
     return siblings
 
 
@@ -201,8 +234,11 @@ def _opinion_row(row: object) -> answer_gates.OpinionFacts | None:
     if siblings is None:
         return None
     opinion = answer_gates.OpinionFacts(tuple(cites), docket, caption if caption and caption.strip() else None)
-    if (case := answer_gates.cited_sibling(opinion, cluster, siblings)) is not None:
-        return replace(opinion, case_cites=case.reporter_cites, case_caption=case.caption)
+    case = answer_gates.opinion_case(opinion, cluster, siblings)
+    if (rendered := case.rendered_sibling) is not None:
+        return replace(
+            opinion, case_cites=rendered.reporter_cites, case_caption=rendered.caption, rendered_elsewhere=True,
+        )
     return opinion
 
 
@@ -272,18 +308,19 @@ def _displayed_chunk_row(row: dict[str, object]) -> tuple[str, DisplayedChunkRow
     if siblings is None:
         return None
     opinion = None
-    cited_sibling_cluster_id = None
+    rendered_cluster_id = None
+    cluster_ids: tuple[int, ...] = ()
     if opinion_row is not None:
         opinion = pool_coordinates.decision_facts(opinion_row)
         if opinion is None:
             return None
         facts = answer_gates.OpinionFacts(opinion.reporter_cites, opinion.docket)
-        sibling = answer_gates.cited_sibling(facts, opinion.cluster_id, siblings)
-        if sibling is not None:
-            cited_sibling_cluster_id = sibling.cluster_id
+        case = answer_gates.opinion_case(facts, opinion.cluster_id, siblings)
+        rendered_cluster_id = case.rendered_cluster_id
+        cluster_ids = case.cluster_ids
     elif siblings:
         return None
-    return chunk_id, DisplayedChunkRow(section_type, opinion, cited_sibling_cluster_id)
+    return chunk_id, DisplayedChunkRow(section_type, opinion, rendered_cluster_id, cluster_ids)
 
 
 def read_displayed_chunks(chunk_ids: Iterable[str], context: RunContext) -> dict[str, DisplayedChunkRow] | Problem:
@@ -365,19 +402,21 @@ def _displayed_hit_rows(rows: object) -> tuple[report_readings.DisplayedHit, ...
 
 
 def _turn_row(row: dict[str, object]) -> TurnRow | None:
-    count_keys = ("full", "short", "pinned", "ranged", "unpinciteable_lines")
-    if row.keys() != {"outcome", "report_is_null", *count_keys, "sections", "displayed_hits"}:
+    count_keys = ("full", "short", "pinned", "ranged", "unpinciteable_lines", "span", "passage")
+    if row.keys() != {"outcome", "report_is_null", *count_keys, "paraphrase_pincite", "sections", "displayed_hits"}:
         return None
     outcome, report_is_null = row["outcome"], row["report_is_null"]
     if outcome not in _END_WORDS or type(report_is_null) is not bool:
         return None
     end = cast(EndWord, outcome)
     values = tuple(row[key] for key in count_keys)
+    arm = row["paraphrase_pincite"]
     sections, hits = row["sections"], row["displayed_hits"]
     if report_is_null:
-        return TurnRow(end, None) if all(value is None for value in (*values, sections, hits)) else None
+        return TurnRow(end, None) if all(value is None for value in (*values, arm, sections, hits)) else None
     if (
-        not all(type(value) is int and value >= 0 for value in values)
+        arm not in ("off", "on")
+        or not all(type(value) is int and value >= 0 for value in values)
         or not isinstance(sections, dict)
         or not all(section in _SECTION_WORDS and type(count) is int and count >= 0 for section, count in sections.items())
     ):
@@ -385,7 +424,11 @@ def _turn_row(row: dict[str, object]) -> TurnRow | None:
     displayed_hits = _displayed_hit_rows(hits)
     if displayed_hits is None:
         return None
-    return TurnRow(end, answer_gates.ReportCounts(*cast(tuple[int, int, int, int, int], values)), sections, displayed_hits)
+    full, short, pinned, ranged, lines, span, passage = cast(tuple[int, int, int, int, int, int, int], values)
+    report = answer_gates.ReportCounts(
+        full, short, pinned, ranged, lines, paraphrase_pincite=arm, span=span, passage=passage,
+    )
+    return TurnRow(end, report, sections, displayed_hits)
 
 
 def read_turn(

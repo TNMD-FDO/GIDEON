@@ -51,6 +51,8 @@ from gideon.turn.prompt import (
 from gideon.turn.tier import AUTHORITY_TIERS, AuthorityTier
 from gideon.worker.sections import SECTION_TYPES
 
+RELEASE = prompt.instruction_for(research.RESEARCH_CONFIG[research.INSTRUCTION])
+
 
 def _placeholders(template: str) -> list[str]:
     return [name for _, name, _, _ in Formatter().parse(template) if name is not None]
@@ -88,10 +90,19 @@ def fictitious_instruction() -> Iterator[Instruction]:
 
 
 class InstructionRegistry(unittest.TestCase):
+    def test_cannot_tell_adds_only_one_part_after_treatment(self) -> None:
+        candidate = prompt.LEGAL_INSTRUCTION_CANNOT_TELL_1
+        self.assertNotEqual(candidate.id, LEGAL_INSTRUCTION_2.id)
+        parts = list(candidate.system_parts)
+        paragraph = parts.index(prompt.CANNOT_TELL_INSTRUCTION)
+        self.assertEqual(paragraph, parts.index(prompt.TREATMENT_INSTRUCTION) + 1)
+        parts.pop(paragraph)
+        self.assertEqual(replace(candidate, id=LEGAL_INSTRUCTION_2.id, system_parts=tuple(parts)), LEGAL_INSTRUCTION_2)
+
     def test_registered_versions_have_matching_ids_and_pinned_digests(self) -> None:
         self.assertCountEqual(prompt.INSTRUCTIONS, research.INSTRUCTION_IDS)
         self.assertEqual(prompt.INSTRUCTION_DIGESTS.keys(), prompt.INSTRUCTIONS.keys())
-        self.assertIs(prompt.instruction_for(research.RESEARCH_CONFIG[research.INSTRUCTION]), LEGAL_INSTRUCTION_2)
+        self.assertIs(RELEASE, prompt.LEGAL_INSTRUCTION_CANNOT_TELL_1)
         for version_id, version in prompt.INSTRUCTIONS.items():
             with self.subTest(version_id=version_id):
                 self.assertIsNotNone(research.INSTRUCTION_PATTERN.fullmatch(version_id))
@@ -165,17 +176,17 @@ class LegalPrompt(unittest.TestCase):
 
     def user_content(self, hits: Sequence[EvidenceHit], provenance: PromptProvenance) -> str:
         return legal_messages(
-            self.question, hits, provenance, version=LEGAL_INSTRUCTION_2, support_level="ok")[-1]["content"]
+            self.question, hits, provenance, version=RELEASE, support_level="ok")[-1]["content"]
 
     def test_recorded_messages_keep_history_and_evidence_in_order(self) -> None:
         user, answer, follow_up = self.history
         findings = fixture_findings(answer.text)
         earlier = prior_turn_messages(self.history, {1: findings})
         built = legal_messages(
-            self.question, self.hits, self.provenance, version=LEGAL_INSTRUCTION_2, support_level="ok", prior_messages=earlier,
+            self.question, self.hits, self.provenance, version=RELEASE, support_level="ok", prior_messages=earlier,
         )
         self.assertEqual(built, self.recorded)
-        self.assertEqual(built[0], {"role": "system", "content": legal_system("ok", version=LEGAL_INSTRUCTION_2)})
+        self.assertEqual(built[0], {"role": "system", "content": legal_system("ok", version=RELEASE)})
         self.assertEqual(built[1:-1], [
             {"role": "user", "content": user.text},
             {"role": "assistant", "content": self.name_only},
@@ -191,7 +202,7 @@ class LegalPrompt(unittest.TestCase):
             tag = f"[SRC:{hit.number}] "
             self.assertTrue(header.startswith(f"{tag}{hit.case_name}"))
             name, tier, section, *treatment = header.removeprefix(tag).split(" | ")
-            self.assertEqual(attribution_heading(hit, version=LEGAL_INSTRUCTION_2), " | ".join((name, tier, section)))
+            self.assertEqual(attribution_heading(hit, version=RELEASE), " | ".join((name, tier, section)))
             self.assertEqual((tier, section), (TIER_LABELS[hit.authority_tier], SECTION_LABELS[hit.section_type]))
             self.assertEqual(treatment, (
                 [f"Treatment signal: {hit.risk_state} {hit.risk_parenthetical}"] if hit.risk_state is not None else []
@@ -206,7 +217,7 @@ class LegalPrompt(unittest.TestCase):
     def test_consecutive_user_messages_keep_their_order_before_evidence(self) -> None:
         earlier = prior_turn_messages((self.history[0], self.history[-1]), {})
         built = legal_messages(
-            self.question, self.hits, self.provenance, version=LEGAL_INSTRUCTION_2, support_level="ok", prior_messages=earlier,
+            self.question, self.hits, self.provenance, version=RELEASE, support_level="ok", prior_messages=earlier,
         )
         self.assertEqual(built, [self.recorded[0], self.recorded[1], self.recorded[-2], self.recorded[-1]])
 
@@ -230,8 +241,8 @@ class LegalPrompt(unittest.TestCase):
                         heading += " | Cited earlier in this conversation"
                     expected.append(f"{heading}\n{text}")
                     self.assertEqual(
-                        attribution_heading(hit, version=LEGAL_INSTRUCTION_2),
-                        attribution_heading(self.hits[hit.number - 1], version=LEGAL_INSTRUCTION_2),
+                        attribution_heading(hit, version=RELEASE),
+                        attribution_heading(self.hits[hit.number - 1], version=RELEASE),
                     )
                 provenance = replace(self.provenance, carried_numbers=numbers)
                 self.assertEqual(self.user_content(hits, provenance), "\n\n".join((
@@ -241,7 +252,7 @@ class LegalPrompt(unittest.TestCase):
     def test_stated_scope_adds_only_the_recorded_filter_line(self) -> None:
         scope = self.stated_scope
         named = scope["named_courts"]
-        filter_line = stated_scope_line(named, scope["searched_courts"], version=LEGAL_INSTRUCTION_2)
+        filter_line = stated_scope_line(named, scope["searched_courts"], version=RELEASE)
         earlier = prior_turn_messages(self.history, {1: fixture_findings(self.history[1].text)})
         for lines, expected in (
             ((), self.recorded),
@@ -250,11 +261,11 @@ class LegalPrompt(unittest.TestCase):
             with self.subTest(scoped=bool(lines)):
                 built = legal_messages(
                     self.question, self.hits, replace(self.provenance, filter_lines=lines),
-                    version=LEGAL_INSTRUCTION_2, support_level="ok", prior_messages=earlier,
+                    version=RELEASE, support_level="ok", prior_messages=earlier,
                 )
                 self.assertEqual(built, expected)
         self.assertEqual(
-            stated_scope_line(named, (), version=LEGAL_INSTRUCTION_2),
+            stated_scope_line(named, (), version=RELEASE),
             f"The courts named in the question were {', '.join(named)}. No named court is in GIDEON's corpus.",
         )
 
@@ -262,12 +273,12 @@ class LegalPrompt(unittest.TestCase):
         earlier = prior_turn_messages(self.history, {1: fixture_findings(self.history[1].text)})
         words = "Fictitious shorter version.\nKeep the fictitious headings."
         messages = legal_messages(
-            self.question, self.hits, self.provenance, version=LEGAL_INSTRUCTION_2, support_level="ok", prior_messages=earlier,
+            self.question, self.hits, self.provenance, version=RELEASE, support_level="ok", prior_messages=earlier,
             form_request=words,
         )
         last = self.recorded[-1]
         self.assertEqual(messages, [*self.recorded[:-1], {**last, "content": last["content"] + "\n\n" + words}])
-        repaired = repair_messages(messages, "Fictitious draft.", (), version=LEGAL_INSTRUCTION_2)
+        repaired = repair_messages(messages, "Fictitious draft.", (), version=RELEASE)
         self.assertEqual(repaired[:-2], messages)
         self.assertEqual(sum(message["content"].count(words) for message in repaired), 1)
 
@@ -275,7 +286,7 @@ class LegalPrompt(unittest.TestCase):
         fixture = json.loads(FIXTURE.with_name("repair-prompt.json").read_text(encoding="utf-8"))
         earlier = prior_turn_messages(self.history, {1: fixture_findings(self.history[1].text)})
         attempt = legal_messages(
-            self.question, self.hits, self.provenance, version=LEGAL_INSTRUCTION_2, support_level="ok", prior_messages=earlier,
+            self.question, self.hits, self.provenance, version=RELEASE, support_level="ok", prior_messages=earlier,
         )
         for name, case in (("tags and user facts", fixture), ("quotations", fixture["quotations"]), ("details", fixture["details"])):
             with self.subTest(case=name):
@@ -296,7 +307,7 @@ class LegalPrompt(unittest.TestCase):
                 hold.finish()
 
                 self.assertEqual(
-                    repair_messages(attempt, answer, hold.held_sentences, version=LEGAL_INSTRUCTION_2),
+                    repair_messages(attempt, answer, hold.held_sentences, version=RELEASE),
                     self.recorded + case["added_messages"],
                 )
                 if case is fixture:
@@ -338,7 +349,7 @@ class LegalPrompt(unittest.TestCase):
                 )
 
                 self.assertEqual(
-                    repair_messages(self.recorded, record["answer"], held, version=LEGAL_INSTRUCTION_2),
+                    repair_messages(self.recorded, record["answer"], held, version=RELEASE),
                     self.recorded + record["added_messages"],
                 )
 
@@ -353,7 +364,7 @@ class LegalPrompt(unittest.TestCase):
                         "repair", False, False, None, reading=freeform.SentenceReading(),
                     )
                     self.assertEqual(
-                        len(repair_messages(self.recorded, sentence.text, (held,), version=LEGAL_INSTRUCTION_2)),
+                        len(repair_messages(self.recorded, sentence.text, (held,), version=RELEASE)),
                         len(self.recorded) + 2,
                     )
 
@@ -367,18 +378,25 @@ class LegalPrompt(unittest.TestCase):
             )
             with self.subTest(check=check, reason=reason):
                 with self.assertRaisesRegex(ValueError, "unsupported repair reason at entry 1") as refused:
-                    repair_messages(self.recorded, sentinel, (held,), version=LEGAL_INSTRUCTION_2)
+                    repair_messages(self.recorded, sentinel, (held,), version=RELEASE)
                 self.assertNotIn(sentinel, str(refused.exception))
+
+    def test_cannot_tell_paragraph_reaches_only_the_candidate_system_message(self) -> None:
+        for level in ("ok", "thin"):
+            with self.subTest(level=level):
+                candidate = legal_system(level, version=prompt.LEGAL_INSTRUCTION_CANNOT_TELL_1)
+                self.assertIn(prompt.CANNOT_TELL_INSTRUCTION, candidate)
+                self.assertNotIn(prompt.CANNOT_TELL_INSTRUCTION, legal_system(level, version=LEGAL_INSTRUCTION_2))
 
     def test_thin_instruction_follows_the_common_system_prefix(self) -> None:
         common = self.recorded[0]["content"]
-        self.assertEqual(legal_system("ok", version=LEGAL_INSTRUCTION_2), common)
-        self.assertEqual(legal_system("thin", version=LEGAL_INSTRUCTION_2), f"{common}\n\n{THIN_SUPPORT}")
+        self.assertEqual(legal_system("ok", version=RELEASE), common)
+        self.assertEqual(legal_system("thin", version=RELEASE), f"{common}\n\n{THIN_SUPPORT}")
         with self.assertRaisesRegex(ValueError, "support level"):
-            legal_system("none", version=LEGAL_INSTRUCTION_2)
+            legal_system("none", version=RELEASE)
 
     def test_matter_headings_show_only_the_name_tier_and_known_upload_section(self) -> None:
-        self.assertEqual(LEGAL_INSTRUCTION_2.upload_section_labels.keys(), UPLOAD_SECTION_TYPES)
+        self.assertEqual(RELEASE.upload_section_labels.keys(), UPLOAD_SECTION_TYPES)
         with fictitious_instruction() as version:
             for section, label in version.upload_section_labels.items():
                 hit = replace(self.hits[0], case_name=None, authority_tier="matter", section_type=section)
@@ -387,12 +405,12 @@ class LegalPrompt(unittest.TestCase):
         for name, section, expected in self.matter_headings:
             with self.subTest(name=name, section=section):
                 hit = EvidenceHit(1, name, None, None, "matter", section, "Fictitious passage.")
-                self.assertEqual(attribution_heading(hit, version=LEGAL_INSTRUCTION_2), expected)
+                self.assertEqual(attribution_heading(hit, version=RELEASE), expected)
                 self.assertEqual(self.user_content((hit,), self.provenance).splitlines()[2], f"[SRC:1] {expected}")
                 if name:
                     self.assertNotIn(name, repr(hit))
         with self.assertRaisesRegex(ValueError, "unsupported section type"):
-            attribution_heading(replace(self.hits[0], authority_tier="matter", section_type="majority"), version=LEGAL_INSTRUCTION_2)
+            attribution_heading(replace(self.hits[0], authority_tier="matter", section_type="majority"), version=RELEASE)
 
     def test_every_worker_section_and_authority_tier_has_a_heading_label(self) -> None:
         self.assertEqual(SECTION_LABELS.keys(), set(SECTION_TYPES))
@@ -435,16 +453,16 @@ class LegalPrompt(unittest.TestCase):
     def test_attribution_heading_refuses_unknown_tier_and_section(self) -> None:
         hit = self.hits[0]
         with self.assertRaisesRegex(ValueError, f"unsupported authority tier at evidence position {hit.number}"):
-            attribution_heading(replace(hit, authority_tier=cast(AuthorityTier, "fictitious-tier")), version=LEGAL_INSTRUCTION_2)
+            attribution_heading(replace(hit, authority_tier=cast(AuthorityTier, "fictitious-tier")), version=RELEASE)
         with self.assertRaisesRegex(ValueError, f"unsupported section type at evidence position {hit.number}"):
-            attribution_heading(replace(hit, section_type="fictitious-section"), version=LEGAL_INSTRUCTION_2)
+            attribution_heading(replace(hit, section_type="fictitious-section"), version=RELEASE)
 
     def test_provenance_stands_with_empty_evidence_and_no_missing_objects(self) -> None:
         filters = ("Scope includes the fictitious harbor courts.", "The district court filter was applied.")
         provenance = replace(
             self.provenance, filter_lines=filters, out_of_corpus_objects=(), out_of_corpus_courts=(),
         )
-        built = legal_messages(self.question, (), provenance, version=LEGAL_INSTRUCTION_2, support_level="ok")
+        built = legal_messages(self.question, (), provenance, version=RELEASE, support_level="ok")
         self.assertEqual([message["role"] for message in built], ["system", "user"])
         block, question = built[-1]["content"].split("\n\n")
         title, scope, plan_mode, *filter_lines = block.splitlines()
@@ -540,7 +558,7 @@ class LegalPrompt(unittest.TestCase):
         ):
             with self.subTest(error=error):
                 with self.assertRaisesRegex(ValueError, error) as refused:
-                    legal_messages(sentinel, hits, provenance, version=LEGAL_INSTRUCTION_2, support_level="ok")
+                    legal_messages(sentinel, hits, provenance, version=RELEASE, support_level="ok")
                 self.assertNotIn(sentinel, str(refused.exception))
 
     def test_unsupported_evidence_order_is_refused(self) -> None:

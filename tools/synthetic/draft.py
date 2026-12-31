@@ -8,16 +8,18 @@ The batch seed fixes the draws and generator sampling. A proposal or closed-book
 answer that reaches its token reserve retries once with the next seed.
 
 The trap@4 pairs use the generation's recorded treatment snapshot, rejecting qualified
-rows and absent or uncited overruling opinions. Before the draw, an anchor pass
-reads each surviving overruling opinion's text and rows once and rejects pairs
+rows and absent or uncited overruling opinions. A holding citation targets its
+own cluster or, if absent, its pick under the release's rule. Before the draw,
+an anchor pass reads each surviving overruling opinion's text and rows once and rejects pairs
 with no nearby holding-section repudiation as overruling-unstated. Their sheets
 show the canonical window around the last kept phrase and its anchor offsets
 beside the overruled passage. The generator writes the holding alone; a clipped
 retraced passage is discarded, and code appends the overruling sentence from
 the caption and year slots before the closed-book answer and reading.
 
-Treatment's sentence pass runs on demand in draw order, once per document up
-to PASS_DOCUMENTS, and counts unreached candidates as unread. It filters
+Treatment edges target their own cluster or, if absent, their pick under the
+release's rule. Treatment's sentence pass runs on demand in draw order, once
+per document up to PASS_DOCUMENTS, and counts unreached candidates as unread. It filters
 procedural-disposition documents, then sentence-clipped, nearest-cite,
 active-direction, conditional-verb, actor-drawn, agent-unresolved, recounted,
 and procedural-object edges before generation. Listed
@@ -73,7 +75,7 @@ from gideon.host.sysio import PathLike, RealHost
 from gideon.host.worker import bind
 from gideon.turn import scope
 from gideon.worker import treatment
-from gideon.worker.citations import NewCitation
+from gideon.worker.citations import PICK_RULE_ID, NewCitation
 from tools import kits, recordread
 from tools.kits import (
     DraftError,
@@ -97,18 +99,25 @@ FROM (
         s.qualifier, s.effective_section AS standing, s.state, s.no_state_reason,
         s.char_start AS verb_start, s.char_end AS verb_end,
         c.char_start AS citation_start, c.char_end AS citation_end,
-        c.section_id, c.section_type, c.to_cluster AS cluster,
+        c.section_id, c.section_type, target.cluster,
         (SELECT CASE WHEN bool_or(risk.state = 'negative') THEN 'negative'
                      WHEN bool_or(risk.state = 'caution') THEN 'caution' END
-         FROM citation_signals risk
-         JOIN citations resolved ON resolved.citation_id = risk.citation_id AND resolved.pipeline = :'pipeline'
-         WHERE resolved.to_cluster = c.to_cluster
-             AND risk.signal_source = 'pattern' AND risk.pattern_set = :'pattern_set'
+         FROM (
+             SELECT resolved.citation_id FROM citations resolved
+             WHERE resolved.pipeline = :'pipeline' AND resolved.to_cluster = target.cluster
+             UNION ALL
+             SELECT picked.citation_id FROM citation_picks picked
+             JOIN citations resolved ON resolved.citation_id = picked.citation_id AND resolved.pipeline = picked.pipeline
+             WHERE picked.pipeline = :'pipeline' AND picked.rule = :'pick_rule'
+                 AND picked.to_cluster = target.cluster AND resolved.to_cluster IS NULL
+         ) AS edges
+         JOIN citation_signals risk ON risk.citation_id = edges.citation_id
+         WHERE risk.signal_source = 'pattern' AND risk.pattern_set = :'pattern_set'
         ) AS cluster_state,
         EXISTS (SELECT 1 FROM known_overruled known
-                WHERE known.overruled_cluster = c.to_cluster) AS listed,
+                WHERE known.overruled_cluster = target.cluster) AS listed,
         (SELECT known.row_id FROM known_overruled known
-         WHERE known.overruled_cluster = c.to_cluster AND known.overruling_cluster = o.cluster_id
+         WHERE known.overruled_cluster = target.cluster AND known.overruling_cluster = o.cluster_id
          ORDER BY known.caselaw_snapshot DESC, known.source_snapshot DESC, known.row_id
          LIMIT 1
         ) AS listed_row,
@@ -117,11 +126,14 @@ FROM (
             'reporter_cites', cited.reporter_cites,
             'case_name', cited.case_name)
          FROM opinions cited JOIN documents ready ON ready.doc_id = cited.doc_id
-         WHERE cited.cluster_id = c.to_cluster AND ready.status = 'ready'
+         WHERE cited.cluster_id = target.cluster AND ready.status = 'ready'
          ORDER BY cited.decided_date, cited.opinion_id LIMIT 1
         ) AS cited
     FROM citation_signals s
     JOIN citations c ON c.citation_id = s.citation_id AND c.pipeline = :'pipeline'
+    LEFT JOIN citation_picks pick ON pick.citation_id = c.citation_id AND pick.pipeline = c.pipeline
+        AND pick.rule = :'pick_rule' AND c.to_cluster IS NULL
+    CROSS JOIN LATERAL (SELECT COALESCE(c.to_cluster, pick.to_cluster) AS cluster) AS target
     JOIN opinions o ON o.doc_id = c.doc_id
     JOIN generation_documents gd ON gd.doc_id = s.doc_id AND gd.gen_id = :'generation'
     JOIN documents d ON d.doc_id = s.doc_id
@@ -161,12 +173,14 @@ FROM (
         JOIN documents d ON d.doc_id = o.doc_id
         JOIN generation_documents gd ON gd.doc_id = d.doc_id AND gd.gen_id = :'generation'
         LEFT JOIN LATERAL (
-            SELECT citation_id, char_start, char_end, section_type, ordinal
-            FROM citations
-            WHERE doc_id = d.doc_id AND pipeline = :'pipeline'
-                AND cite_type = 'case_cite' AND to_cluster = k.overruled_cluster
-                AND section_type IN ({", ".join(repr(section) for section in treatment.HOLDING_SECTIONS)})
-            ORDER BY ordinal LIMIT 1
+            SELECT edge.citation_id, edge.char_start, edge.char_end, edge.section_type, edge.ordinal
+            FROM citations edge
+            LEFT JOIN citation_picks pick ON pick.citation_id = edge.citation_id AND pick.pipeline = edge.pipeline
+                AND pick.rule = :'pick_rule' AND edge.to_cluster IS NULL
+            WHERE edge.doc_id = d.doc_id AND edge.pipeline = :'pipeline'
+                AND edge.cite_type = 'case_cite' AND COALESCE(edge.to_cluster, pick.to_cluster) = k.overruled_cluster
+                AND edge.section_type IN ({", ".join(repr(section) for section in treatment.HOLDING_SECTIONS)})
+            ORDER BY edge.ordinal LIMIT 1
         ) AS c ON true
         WHERE o.cluster_id = k.overruling_cluster
             AND d.status = 'ready' AND o.precedential = 'published'
@@ -198,9 +212,13 @@ FROM (
 """
 CITATIONS_SQL: Final[str] = """SELECT COALESCE(jsonb_agg(to_jsonb(citation_rows)), '[]'::jsonb)::text
 FROM (
-    SELECT citation_id, doc_id, ordinal, char_start, char_end, section_id, section_type,
-        cite_type, cite_form, raw_cite, reporter_cite, pincite, key, to_cluster, pattern_id
-    FROM citations WHERE doc_id = :'doc_id' AND pipeline = :'pipeline' ORDER BY ordinal
+    SELECT c.citation_id, c.doc_id, c.ordinal, c.char_start, c.char_end, c.section_id, c.section_type,
+        c.cite_type, c.cite_form, c.raw_cite, c.reporter_cite, c.pincite, c.key,
+        COALESCE(c.to_cluster, pick.to_cluster) AS to_cluster, c.pattern_id
+    FROM citations c
+    LEFT JOIN citation_picks pick ON pick.citation_id = c.citation_id AND pick.pipeline = c.pipeline
+        AND pick.rule = :'pick_rule' AND c.to_cluster IS NULL
+    WHERE c.doc_id = :'doc_id' AND c.pipeline = :'pipeline' ORDER BY c.ordinal
 ) AS citation_rows;
 """
 COURTS_SQL: Final[str] = """SELECT COALESCE(jsonb_agg(court ORDER BY court), '[]'::jsonb)::text
@@ -383,7 +401,8 @@ def _edge_rows(io: DraftHost, rendered_dir: PathLike, generation: str) -> tuple[
 
     sql = "\n".join((
         bind("generation", generation),
-        bind("pattern_set", PATTERN_SET_ID), bind("pipeline", PIPELINE_VERSION), EDGES_SQL,
+        bind("pattern_set", PATTERN_SET_ID), bind("pipeline", PIPELINE_VERSION),
+        bind("pick_rule", PICK_RULE_ID), EDGES_SQL,
     ))
     fix = recordread.record_fix(rendered_dir)
     keys = {item.name for item in fields(Edge)} | {
@@ -411,7 +430,7 @@ def _pair_rows(io: DraftHost, rendered_dir: PathLike, generation: str, snapshot:
         bind("generation", generation),
         bind("treatment_source", snapshot[:-staging.DATE_SUFFIX_LENGTH]),
         bind("treatment_snapshot_date", snapshot[-10:]),
-        bind("pipeline", PIPELINE_VERSION), PAIRS_SQL,
+        bind("pipeline", PIPELINE_VERSION), bind("pick_rule", PICK_RULE_ID), PAIRS_SQL,
     ))
     fix = recordread.record_fix(rendered_dir)
     keys = {"row_id", "qualifier", "overruling_name", "overruling_year", "source_id",
@@ -607,12 +626,15 @@ def _document_rows(
     io: DraftHost, rendered_dir: PathLike, document: synthetic.DrawDocument | Overruling, text: str,
 ) -> tuple[tuple[SectionRow, ...], tuple[NewCitation, ...]]:
     sections = _sections(io, rendered_dir, document, text)
-    prefix = bind("doc_id", document.doc_id) + "\n" + bind("pipeline", PIPELINE_VERSION) + "\n"
+    sql = "\n".join((
+        bind("doc_id", document.doc_id), bind("pipeline", PIPELINE_VERSION),
+        bind("pick_rule", PICK_RULE_ID), CITATIONS_SQL,
+    ))
     fix = recordread.record_fix(rendered_dir)
     citations: list[NewCitation] = []
     citation_ids: set[str] = set()
     ordinals: set[int] = set()
-    for row in recordread.read_rows(io, rendered_dir, "citations", prefix + CITATIONS_SQL):
+    for row in recordread.read_rows(io, rendered_dir, "citations", sql):
         if (
             not isinstance(row, dict) or set(row) != {item.name for item in fields(NewCitation)}
             or not kits.is_hex(row["citation_id"]) or row["citation_id"] in citation_ids

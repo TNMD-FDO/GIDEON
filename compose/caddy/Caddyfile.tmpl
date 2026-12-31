@@ -53,34 +53,49 @@ https://$hostname$https_address {
 			}
 		}
 	}
-	redir /grafana /grafana/
-	# No log search in Grafana's lines: its request line, its data-source
-	# proxy's error line, and its plugin-CDN warning each name the referring
-	# page, and Explore's address carries the search. So the Referer passed to
-	# Grafana has its whole query string replaced by "?redacted", the log
-	# filters' own pattern and replacement. The path stays, and a Referer with
-	# no query string is unchanged. Grafana's CSRF check reads Origin alone.
-	handle /grafana/* {
-		reverse_proxy grafana:3000 {
-			flush_interval -1
-			header_up Referer \?.* ?redacted
+	# One route block keeps the rules below in written order. Without it the
+	# adapter runs the redirect before any handle and a path handle before a
+	# named one, so a path under the opinion prefix that cleans to a later
+	# rule's path would be answered, and logged, by that rule.
+	#
+	# Where the host renders the API, the opinion rules come first. The API
+	# checks the frontend session before it serves a whole case-law opinion.
+	# Only the original request target in one of the two plain id shapes is
+	# proxied, read undecoded and uncleaned so the access line holds exactly
+	# what matched. Anything else under the prefix is an empty 404 with no
+	# access line, since a mistyped path can hold a case name, and its
+	# no-referrer policy keeps the path out of the browser's next request.
+	# The prefix is re-read against the frontend's routes at a frontend bump.
+$opinion_matchers	route {
+$opinion_handles		redir /grafana /grafana/
+		# No log search in Grafana's lines: its request line, its data-source
+		# proxy's error line, and its plugin-CDN warning each name the referring
+		# page, and Explore's address carries the search. So the Referer passed to
+		# Grafana has its whole query string replaced by "?redacted", the log
+		# filters' own pattern and replacement. The path stays, and a Referer with
+		# no query string is unchanged. Grafana's CSRF check reads Origin alone.
+		handle /grafana/* {
+			reverse_proxy grafana:3000 {
+				flush_interval -1
+				header_up Referer \?.* ?redacted
+			}
 		}
-	}
-	# No typed address in the frontend's log: its three routes that fetch an
-	# address a caller supplies are refused here for every role, admins
-	# included, each also in its trailing-slash form. The search's route
-	# beside them, /api/v1/retrieval/process/web/search, is a different exact
-	# path and passes. The list is the pinned frontend's and is re-read at a
-	# frontend bump.
-	@caller_url_fetch {
-		path /api/v1/retrieval/process/url /api/v1/retrieval/process/url/ /api/v1/retrieval/process/web /api/v1/retrieval/process/web/ /api/v1/retrieval/process/youtube /api/v1/retrieval/process/youtube/
-	}
-	handle @caller_url_fetch {
-		respond `{"detail": "Fetching a web address is turned off on this system."}` 403
-	}
-	handle {
-		reverse_proxy open-webui:8080 {
-			flush_interval -1
+		# No typed address in the frontend's log: its three routes that fetch an
+		# address a caller supplies are refused here for every role, admins
+		# included, each also in its trailing-slash form. The search's route
+		# beside them, /api/v1/retrieval/process/web/search, is a different exact
+		# path and passes. The list is the pinned frontend's and is re-read at a
+		# frontend bump.
+		@caller_url_fetch {
+			path /api/v1/retrieval/process/url /api/v1/retrieval/process/url/ /api/v1/retrieval/process/web /api/v1/retrieval/process/web/ /api/v1/retrieval/process/youtube /api/v1/retrieval/process/youtube/
+		}
+		handle @caller_url_fetch {
+			respond `{"detail": "Fetching a web address is turned off on this system."}` 403
+		}
+		handle {
+			reverse_proxy open-webui:8080 {
+				flush_interval -1
+			}
 		}
 	}
 }

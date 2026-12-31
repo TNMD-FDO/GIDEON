@@ -17,7 +17,7 @@ inputs:
   build_box: false
 files:
   compose.yaml:
-    sha256: "0bbc934df1fa5a5c1945727e650460dc26f4f3f38d958338a96bc03dfdafe255"
+    sha256: "c9948742cd32a23cace3efe0841d063df215f6c1b662bb25045e5f2e6a5a08af"
     mode: "0644"
     owners: []
   "prometheus/prometheus.yml":
@@ -106,7 +106,7 @@ files:
     owners:
       - "postgres"
   "caddy/Caddyfile":
-    sha256: "c2116a135587bdf71c06f0a82ebb1b787cba8838a066a622534e07aed6386247"
+    sha256: "18ffdd5aef6f6cfca2525291fa14afdbae41ecb802fb43faa29eca79d1c60324"
     mode: "0644"
     owners:
       - "caddy"
@@ -116,7 +116,7 @@ files:
     owners:
       - "open-webui"
   "open-webui/manifest.yaml":
-    sha256: "e864fd833e1dd8e043a30a16115433a20b6c711c7a2e7febad5a187202d81db5"
+    sha256: "0ad180426e1fd95f2cf4a599cc588b2d6e3dbb29e189b1aa71d5eb9051d9eb05"
     mode: "0644"
     owners: []
   "searxng/settings.yml":
@@ -257,7 +257,7 @@ services:
   postgres: "a4801d489cec30ac3e0c029dc8e258450edd0d671d26c759f9033b059b5b873b"
   qdrant: "d8503702fb8c8eaffbeaf8cca3aea5983afa8820eea5b9e8f01d7757c8d01f51"
   opensearch: "ec0827622f9565fe852377e113528dd05aec1d23412703070fca3a55c321d4f0"
-  open-webui: "4f2dcf9237baff941ee928f3d86f35fcd0d3d2e4ee1a4e823d560d53f7cf918c"
+  open-webui: "b72c5cc17f0256dfbc29938459a9f898bbecb80cc4157fca7e5577eddb36760d"
   gideon-worker: "c86cfbec6f7325ca7ed6f9d5a65337f09441dda90e925219f4186f4f84822f9f"
   gideon-parse-1: "cce0ee43cbbc7f6709e8a2ed91b5180f95fd7cb504b4f4685e616bcec58c56ea"
   gideon-parse-2: "6e485f9635869c15b8594eeb8c91b7a41096c486a373ea5aa10b2cdbc533a9d1"

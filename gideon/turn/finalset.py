@@ -99,7 +99,9 @@ def emptied_by_scope(final_set: FinalSet) -> FinalSet:
         "objects_unseated": [],
         "scope_dropped": len(final_set.hits),
     }
-    for key in ("amendment_seated", "own_hits"):
+    if "prior_unfactored" in counts:
+        counts["prior_unfactored"] = []
+    for key in ("amendment_seated", "own_hits", "prior_moved"):
         if key in counts:
             counts[key] = 0
     return FinalSet((), counts, "none", final_set.floor_dropped)
@@ -195,11 +197,13 @@ def choose(
     amendment_entries: Sequence[PoolEntry] | None = None,
     amendment_passages: Mapping[str, _PassageMetadata] | None = None, amendment_seats: int = 0,
     case_groups: Mapping[int, Sequence[Collection[str]]] | None = None,
+    prior_factors: Mapping[str, float] | None = None,
 ) -> FinalSet:
     """Select from read passages, with held and found chunk ids grouped by object.
 
     After budget eviction in the mode's order, surviving protected pins that hold
-    a pin seat lead once each in message order. The other hits keep their relative order.
+    a pin seat lead once each in message order. Citation factors order the remaining
+    own hits only after both budget fits.
 
     The amendment search's ranked entries, read against their own passages, take up to
     ``amendment_seats`` seats after that selection. They follow the protected pins, leave
@@ -207,6 +211,7 @@ def choose(
     of the set's own hits. A seat the first pool lacks is appended past the pool's tail.
     """
 
+    assert prior_factors is None or stage_scored
     candidates = sorted(
         (entry for entry in entries if entry.chunk_id in passages), key=lambda entry: (entry.pool_rank, entry.chunk_id),
     )
@@ -322,14 +327,14 @@ def choose(
         tier: rank for rank, tier in enumerate(sorted(AUTHORITY_TIERS, key=weights.__getitem__, reverse=True))
     } if stage_scored and mode == "lexicographic" else {}
 
-    def final_priority(entry: PoolEntry) -> tuple[int, float, int, str]:
+    def final_priority(entry: PoolEntry, factor: float = 1.0) -> tuple[int, float, int, str]:
         if not stage_scored and entry.pinned and entry.chunk_id not in pin_seats:
             return 1, 0.0, entry.pool_rank, entry.chunk_id
         score = _raw_score(entry) if stage_scored else 0.0
         if stage_scored and mode == "weighted":
             score *= weights[entry.authority_tier]
         # The ranked pool's rank breaks a tie, so a zero weight keeps the stage's own order.
-        return tier_ranks.get(entry.authority_tier, 0), -score, entry.rank, entry.chunk_id
+        return tier_ranks.get(entry.authority_tier, 0), -score * factor, entry.rank, entry.chunk_id
 
     selected = pin_seats | chosen
     ordered = sorted((entry for entry in candidates if entry.chunk_id in selected), key=final_priority)
@@ -388,6 +393,20 @@ def choose(
     # A passage the first fit dropped and an amendment seat returned is in the set, so it is no budget drop.
     budget_dropped = len((dropped | amendment_dropped) - {entry.chunk_id for entry in seated_amendments})
     leading = sum(entry.chunk_id in protected_order for entry in survivors)
+
+    prior_counts: dict[str, object] = {}
+    if prior_factors is not None:
+        unfactored = survivors[leading:]
+        survivors[leading:] = sorted(
+            unfactored, key=lambda entry: final_priority(entry, prior_factors.get(entry.chunk_id, 1.0)),
+        )
+        prefix = leading + len(seated_amendments)
+        numbers = {entry.chunk_id: number for number, entry in enumerate(survivors[leading:], start=prefix + 1)}
+        order = [*range(1, prefix + 1), *(numbers[entry.chunk_id] for entry in unfactored)]
+        prior_counts = {
+            "prior_unfactored": order,
+            "prior_moved": sum(number != position for position, number in enumerate(order, start=1)),
+        }
 
     pool = {entry.chunk_id: entry for entry in entries}
     tail = max((entry.pool_rank for entry in entries), default=0)
@@ -448,5 +467,6 @@ def choose(
         "floor_dropped": len(under_floor),
         "best_under_floor": _raw_score(under_floor[0]) if under_floor else None,
         **amendment_counts,
+        **prior_counts,
     }, support_level(own_hits, config["abstention.thin_below"]), tuple(entry.chunk_id for entry in under_floor),
         appended_entries=tuple(appended))

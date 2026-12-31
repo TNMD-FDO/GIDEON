@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence, Set
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
@@ -23,6 +24,7 @@ from gideon.turn.rerank import Gate
 from .auth import BearerAuthMiddleware
 from .looplag import probe_loop_lag
 from .model import model_listing
+from .opinion import OPINION_PREFIX, OPINION_ROUTE, OpinionEndpoint
 from .process import PROCESS_PATH, ProcessEndpoint
 from .relay import UPSTREAM_ERROR, CompletionRelay
 from .settings import Settings
@@ -207,6 +209,9 @@ def create_app(
                 with suppress(asyncio.CancelledError):
                     await lag_probe
 
+    opinion_route = Route(OPINION_ROUTE, OpinionEndpoint(settings, connect=record_connect, clock=turn_clock))
+    # A decoded newline must reach the endpoint's refusal with the same policy as any other bad path.
+    opinion_route.path_regex = re.compile(opinion_route.path_regex.pattern, re.DOTALL)
     routes = [
         Route(_HEALTH_PATH, health, methods=["GET"]),
         Route(_METRICS_PATH, metrics, methods=["GET"]),
@@ -224,11 +229,12 @@ def create_app(
             methods=["POST"],
         ),
         Route(PROCESS_PATH, ProcessEndpoint(settings, connect=upload_connect, sleep=upload_sleep), methods=["PUT"]),
+        opinion_route,
     ]
     app = Starlette(routes=routes, lifespan=lifespan)
     app.add_middleware(
         BearerAuthMiddleware, key=settings.api_key, open_paths=_OPEN_PATHS,
-        path_keys={PROCESS_PATH: settings.extraction_key},
+        path_keys={PROCESS_PATH: settings.extraction_key}, session_prefixes={OPINION_PREFIX},
     )
     # Added last, so outermost: a refused request is logged too.
     app.add_middleware(RequestLogMiddleware, routes=routes, open_paths=_OPEN_PATHS)

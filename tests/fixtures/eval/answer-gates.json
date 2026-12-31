@@ -1,6 +1,74 @@
 {
   "shape_rule": "citation-shapes@2",
   "cases": {
+    "paraphrase-on": {
+      "question": "Which fictitious boats crossed the lake?",
+      "answer": "Six blue boats crossed Lake Violet {0}.",
+      "placed_citations": [
+        {
+          "passage": 1, "case_name": "Fictitious Beacon", "reporter_cites": ["75 Fict. 391"],
+          "lead": "Six blue boats crossed Lake Violet",
+          "pincite": {"state": "pinned", "cause": null, "basis": "span", "pages": "398"}
+        }
+      ],
+      "passages": [
+        {"number": 1, "chunk_id": "fixture-lake", "doc_id": "fixture-log", "text": "Prologue. Six blue boats crossed Lake Violet. Epilogue."}
+      ],
+      "chunks": {
+        "fixture-lake": {
+          "doc_id": "fixture-log", "pipeline": "1000.0.7", "char_start": 100, "char_end": 155,
+          "content_hash": "a15a96dc9602344b73c58513f25546f27995894aecd50134a04dffc33c8a0d30",
+          "opinion": {"reporter_cites": ["75 Fict. 391"], "docket": null},
+          "pages": [
+            {"label": "397", "char_start": 100, "char_end": 110, "scheme": "fictitious"},
+            {"label": "398", "char_start": 110, "char_end": 145, "scheme": "fictitious"},
+            {"label": "399", "char_start": 145, "char_end": 155, "scheme": "fictitious"}
+          ]
+        }
+      },
+      "report": {
+        "full": 1, "short": 0, "pincites": {"pinned": 1}, "unpinciteable_lines": 0,
+        "hold": {"paraphrase_pincite": "on"}, "pincite_basis": {"span": 1}
+      },
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
+        "pincite_precision": {"counted": true, "tallies": {"pinned": 1, "narrowed": 1, "span": 1}, "codes": []}
+      }
+    },
+    "paraphrase-off": {
+      "question": "Which fictitious boats crossed the lake?",
+      "answer": "Six blue boats crossed Lake Violet {0}.",
+      "placed_citations": [
+        {
+          "passage": 1, "case_name": "Fictitious Beacon", "reporter_cites": ["75 Fict. 391"],
+          "lead": "Six blue boats crossed Lake Violet",
+          "pincite": {"state": "pinned", "cause": null, "basis": "span", "pages": "398"}
+        }
+      ],
+      "passages": [
+        {"number": 1, "chunk_id": "fixture-lake", "doc_id": "fixture-log", "text": "Prologue. Six blue boats crossed Lake Violet. Epilogue."}
+      ],
+      "chunks": {
+        "fixture-lake": {
+          "doc_id": "fixture-log", "pipeline": "1000.0.7", "char_start": 100, "char_end": 155,
+          "content_hash": "a15a96dc9602344b73c58513f25546f27995894aecd50134a04dffc33c8a0d30",
+          "opinion": {"reporter_cites": ["75 Fict. 391"], "docket": null},
+          "pages": [
+            {"label": "397", "char_start": 100, "char_end": 110, "scheme": "fictitious"},
+            {"label": "398", "char_start": 110, "char_end": 145, "scheme": "fictitious"},
+            {"label": "399", "char_start": 145, "char_end": 155, "scheme": "fictitious"}
+          ]
+        }
+      },
+      "report": {
+        "full": 1, "short": 0, "pincites": {"pinned": 1}, "unpinciteable_lines": 0,
+        "hold": {"paraphrase_pincite": "off"}, "pincite_basis": {"passage": 1}
+      },
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
+        "pincite_precision": {"counted": true, "tallies": {"pinned": 1}, "codes": ["off-page"]}
+      }
+    },
     "clean-full-short": {
       "question": "Fictitious question about the lantern rule.",
       "answer": "Fictitious Beacon, 812 Fict. Supp. 3d 51, 54–55, 57 (Imag. Cir. 2097) (negative cite: In re Light (en banc) — check) [persuasive] [unpublished] [1]. See Beacon, 812 Fict. Supp. 3d at 54 [fn 7] [1]. The opinion says “Fictitious source”.",

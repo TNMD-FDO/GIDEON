@@ -47,19 +47,20 @@ class State(StrEnum):
 
 StageWord = Literal[
     "admission", "record", "extraction", "embedding", "later_copies", "fusion", "rerank", "retrieve", "passages", "opinions",
-    "amendment_search", "carry", "treatment", "canonical", "citations", "generate", "attachments",
+    "citation_prior", "amendment_search", "carry", "treatment", "canonical", "citations", "generate", "attachments",
 ]
 LegWord = Literal["dense", "lexical", "objects", "controlling", "matter_dense", "matter_lexical", "matter_copies"]
 ReasonWord = Literal["generation", "repository", "width", "listing"]
 RequestWord = Literal[
     "message", "form_request", "message_id", "parent_message_id", "history", "kb_ids", "file_ids", "session_token",
     "stop_after", "evidence", "overrides", "generation",
-    "thinking_budget", "repair_thinking", "analysis_repair", "release_unit", "sampling", "instruction",
+    "thinking_budget", "repair_thinking", "analysis_repair", "paraphrase_pincite", "release_unit", "sampling", "instruction",
     "leg_limit", "pool_cap", "reservations.exact_object", "reservations.controlling", "reservations.matter", "exact_object_cap",
     "rrf.k", "collapse", "dense.rescore", "dense.oversampling", "boilerplate_weight", "query_plan", "query_plan.message_legs", "amendment_search",
     "case_name_search",
     "rerank.stage1", "rerank.stage2", "stage2_depth", "rerank.semaphore", "rerank.timeout_s", "final_k",
-    "hierarchy.mode", "hierarchy.weights", "final_reserved_controlling", "final_reserved_matter", "final_reserved_exact_object",
+    "hierarchy.mode", "hierarchy.weights", "citation_prior",
+    "final_reserved_controlling", "final_reserved_matter", "final_reserved_exact_object",
     "per_document_cap", "per_hit_chunks",
     "context_budget_tokens", "carry.last_answer", "abstention.floor", "abstention.out_of_corpus_scope", "abstention.thin_below",
 ]

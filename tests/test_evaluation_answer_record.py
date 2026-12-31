@@ -3,7 +3,7 @@
 Among the cases: a blank recorded caption read as absent; the upload builders'
 ``heading``, ``body``, ``table``, and ``caption`` admitted by the turn-row and
 displayed-chunk reads, the admitted words held equal to the turn log's; the
-displayed-chunk read's opinion facts and cited sibling; the listed-cluster and
+displayed-chunk read's opinion facts and case membership; the listed-cluster and
 cluster-state reads; the first-text read's batches and refusals.
 """
 
@@ -90,6 +90,13 @@ class PassageRead(unittest.TestCase):
         self.page = asdict(first_page)
         self.next_page = asdict(next_page)
 
+    def test_both_reads_compare_docket_digits_with_the_migration_expression(self) -> None:
+        migration = Path(__file__).resolve().parents[1] / "migrations/0103_opinions_case_digits_index.sql"
+        expression = migration.read_text(encoding="utf-8").split("(court, decided_date, ")[1].removesuffix(");\n")
+        comparison = expression.replace("docket", "s.docket") + " = " + expression.replace("docket", "o.docket")
+        for statement in (answer_record._PASSAGES_SQL, answer_record._DISPLAYED_CHUNKS_SQL):
+            self.assertIn(comparison, " ".join(statement.split()))
+
     def test_one_production_read_binds_distinct_chunk_ids_and_projects_only_citation_facts(self) -> None:
         second = replace(self.facts, char_start=90, char_end=110, pages=self.facts.pages[1:])
         ids = (self.second_id, self.chunk_id, self.second_id)
@@ -114,14 +121,14 @@ class PassageRead(unittest.TestCase):
             "json_build_object( 'reporter_cites', o.reporter_cites, 'docket', o.docket, 'caption', o.case_name, "
             "'cluster_id', o.cluster_id, 'siblings', COALESCE(",
             "json_build_object( 'cluster_id', s.cluster_id, 'reporter_cites', s.reporter_cites, "
-            "'caption', s.case_name, 'precedential', s.precedential, "
+            "'caption', s.case_name, 'precedential', s.precedential, 'family_names', s.caption_family_names, "
             "'length', (SELECT max(sc.char_end) FROM public.chunks AS sc "
             "WHERE sc.doc_id = s.doc_id AND sc.pipeline = c.pipeline)))",
             "FROM public.documents AS d JOIN public.opinions AS s "
-            "ON s.court = o.court AND s.docket = o.docket AND s.decided_date = o.decided_date",
+            "ON s.court = o.court AND s.decided_date = o.decided_date",
             "JOIN public.documents AS sd ON sd.doc_id = s.doc_id AND sd.source = d.source "
             "AND sd.source_snapshot = d.source_snapshot AND sd.status = 'ready'",
-            "WHERE d.doc_id = o.doc_id AND o.docket ~ '[^[:space:]]' "
+            "WHERE d.doc_id = o.doc_id AND o.docket ~ '[0-9]' "
             "AND NOT o.decided_date_is_approximate AND o.decided_date_contradicted IS NOT TRUE",
             "AND NOT s.decided_date_is_approximate AND s.decided_date_contradicted IS NOT TRUE), '[]'::json)",
             "FROM public.opinions AS o WHERE o.doc_id = c.doc_id",
@@ -157,7 +164,7 @@ class PassageRead(unittest.TestCase):
         cites = ["2099 WL 37"]
         own = {
             "cluster_id": self.opinion["cluster_id"], "reporter_cites": cites, "caption": self.caption,
-            "precedential": "unpublished", "length": 800,
+            "precedential": "unpublished", "length": 800, "family_names": None,
         }
         row = {**self.chunk, "opinion": {**self.opinion, "reporter_cites": cites, "siblings": [own, self.sibling]}}
         with patch.object(self.host, "run", return_value=completed(row)):
@@ -169,10 +176,31 @@ class PassageRead(unittest.TestCase):
         assert original is not None and self.sibling_facts.caption is not None
         self.assertEqual(opinion, replace(
             original, reporter_cites=tuple(cites), case_cites=self.sibling_facts.reporter_cites,
-            case_caption=self.sibling_facts.caption,
+            case_caption=self.sibling_facts.caption, rendered_elsewhere=True,
         ))
         for text in (self.caption, self.sibling_facts.caption, *cites, *self.sibling_facts.reporter_cites):
             self.assertNotIn(text, repr(result))
+
+    def test_rendered_facts_follow_a_cited_or_uncited_document_in_another_cluster(self) -> None:
+        original = self.facts.opinion
+        assert original is not None
+        for own_cites, rendered_cites in (
+            (original.reporter_cites, ("999 U.S. 901", original.reporter_cites[0])),
+            ((), ()),
+        ):
+            with self.subTest(own_cites=own_cites):
+                own = answer_gates.CaseSibling(91, own_cites, original.caption, "published", 800)
+                lower = replace(self.sibling_facts, cluster_id=90, reporter_cites=rendered_cites)
+                rows = [{**asdict(row), "reporter_cites": list(row.reporter_cites)} for row in (own, lower)]
+                actual = answer_record._opinion_row({**self.opinion, "reporter_cites": list(own_cites), "siblings": rows})
+                self.assertEqual(actual, replace(
+                    original, reporter_cites=own_cites, rendered_elsewhere=True,
+                    case_cites=rendered_cites, case_caption=lower.caption,
+                ))
+                self.assertEqual(answer_record._opinion_row({
+                    **self.opinion, "cluster_id": lower.cluster_id, "caption": lower.caption,
+                    "reporter_cites": list(rendered_cites), "siblings": rows,
+                }), answer_gates.OpinionFacts(rendered_cites, original.docket, lower.caption))
 
     def test_empty_and_blank_captions_are_read_as_absent(self) -> None:
         opinion = self.facts.opinion
@@ -246,6 +274,7 @@ class PassageRead(unittest.TestCase):
             "caption": (False, [SENTINEL]),
             "precedential": (None, " ", SENTINEL),
             "length": (0, -1, True, "1000", 1.0),
+            "family_names": ([], [None, None], [" ", None], ["Beacon"], SENTINEL),
         }
         cases: tuple[object, ...] = (
             None, {}, [sibling, None], [sibling, {**sibling, "extra": SENTINEL}],
@@ -306,6 +335,11 @@ class TurnRead(unittest.TestCase):
         self.assertIn("FROM public.turn_log WHERE message_id = :'v_message_id' AND source = 'eval'", query)
         self.assertIn("AND at >= :'v_started'::timestamptz", query)
         self.assertIn("gate_report IS NULL AS report_is_null", query)
+        self.assertIn(
+            """CASE WHEN gate_report IS NOT NULL THEN COALESCE(gate_report #> '{hold,paraphrase_pincite}', '"off"'::jsonb) END AS arm""",
+            query,
+        )
+        self.assertIn("""CASE WHEN arm IN ('"off"'::jsonb, '"on"'::jsonb) THEN arm END AS paraphrase_pincite""", query)
         self.assertIn("jsonb_typeof(gate_report -> 'citations') = 'object'", query)
         self.assertIn("citations -> 'full' AS full_count", query)
         self.assertIn("citations -> 'short' AS short_count", query)
@@ -321,9 +355,22 @@ class TurnRead(unittest.TestCase):
                 "CASE WHEN jsonb_typeof(citations -> 'pincites') = 'object' "
                 f"THEN COALESCE(citations #> '{{pincites,{state}}}', '0'::jsonb) END AS {state}_count", query,
             )
+        for basis in ("span", "passage"):
+            self.assertIn(
+                "CASE WHEN jsonb_typeof(citations -> 'pincite_basis') = 'object' "
+                f"THEN COALESCE(citations #> '{{pincite_basis,{basis}}}', '0'::jsonb) END AS {basis}_count", query,
+            )
+            self.assertIn(f"CASE WHEN jsonb_typeof({basis}_count) = 'number' THEN {basis}_count END AS {basis}", query)
         self.assertEqual(query.count("SELECT row_to_json("), 1)
         for field in ("*", "chat_id", "provenance", "timings_ms", "AS gate_report", "entries", "hit -> 'pincites'"):
             self.assertNotIn(field, sql)
+
+    def test_turn_read_keeps_the_projected_arm_and_basis_counts(self) -> None:
+        for arm in ("off", "on"):
+            row = {**self.row, "paraphrase_pincite": arm, "span": 1, "passage": 3}
+            with self.subTest(arm=arm), patch.object(self.host, "run", return_value=completed(row)):
+                report = replace(self.counts, paraphrase_pincite=arm, span=1, passage=3)
+                self.assertEqual(self.read(), replace(self.expected, report=report))
 
     def test_later_row_is_read_with_each_read_keeping_the_whole_bound(self) -> None:
         with patch.object(self.host, "run", side_effect=[completed(), completed(self.row)]) as run:
@@ -403,6 +450,13 @@ class TurnRead(unittest.TestCase):
             completed({**row, "ranged": True}),
             completed({**row, "pinned": 1.0}),
             completed({**row, "short": -1}),
+            completed({**row, "paraphrase_pincite": SENTINEL}),
+            completed({**row, "paraphrase_pincite": None}),
+            completed({**row, "paraphrase_pincite": False}),
+            completed({**row, "span": -1}),
+            completed({**row, "span": True}),
+            completed({**row, "passage": None}),
+            completed({**row, "passage": 1.0}),
             completed({**row, "unpinciteable_lines": SENTINEL}),
             completed({**row, "outcome": SENTINEL}),
             completed({**row, "report_is_null": True}),
@@ -475,10 +529,11 @@ class BatchedReportReads(unittest.TestCase):
             no_opinion,
         )) as run:
             result = answer_record.read_displayed_chunks((*reversed(ids), ids[0]), self.context)
+        own_id = self.opinion.cluster_id
         self.assertEqual(result, {
-            ids[0]: answer_record.DisplayedChunkRow("dissent", self.opinion, None),
-            ids[-2]: answer_record.DisplayedChunkRow("dissent", null_docket, None),
-            ids[-1]: answer_record.DisplayedChunkRow("majority", None, None),
+            ids[0]: answer_record.DisplayedChunkRow("dissent", self.opinion, own_id, (own_id,)),
+            ids[-2]: answer_record.DisplayedChunkRow("dissent", null_docket, own_id, (own_id,)),
+            ids[-1]: answer_record.DisplayedChunkRow("majority", None, None, ()),
         })
         run.assert_called_once()
         self.assertEqual(run.call_args.args[0], record.reader_argv(PRODUCTION))
@@ -513,30 +568,40 @@ class BatchedReportReads(unittest.TestCase):
         with patch.object(self.host, "run", return_value=completed(*rows)) as run:
             result = answer_record.read_displayed_chunks(ids, self.context)
         self.assertEqual(result, {
-            chunk_id: answer_record.DisplayedChunkRow(word, None, None)
+            chunk_id: answer_record.DisplayedChunkRow(word, None, None, ())
             for chunk_id, word in zip(ids, words, strict=True)
         })
         run.assert_called_once()
 
-    def test_displayed_chunks_keep_only_the_cited_siblings_cluster_id(self) -> None:
+    def test_displayed_chunks_keep_the_rendered_cluster_and_every_member(self) -> None:
         slip = replace(self.opinion, reporter_cites=())
         own = answer_gates.CaseSibling(slip.cluster_id, slip.reporter_cites, None, "unpublished", 800)
         second_sibling = replace(self.sibling, cluster_id=93, reporter_cites=("814 Fict. 12",))
         vendor_only = replace(self.sibling, reporter_cites=("2099 WL 37",), length=None)
+        shared = replace(own, reporter_cites=self.opinion.reporter_cites, precedential=self.sibling.precedential)
+        preferred = replace(self.sibling, reporter_cites=("999 U.S. 901", *shared.reporter_cites))
+        single = (own.cluster_id,)
+        joined = (own.cluster_id, self.sibling.cluster_id)
         cases = (
-            ("one cited sibling", slip, (own, self.sibling), self.sibling.cluster_id),
-            ("split by length", slip, (replace(own, length=300), self.sibling), None),
-            ("no sibling", slip, (), None),
-            ("no cited sibling", slip, (own, vendor_only), None),
-            ("several cited siblings", slip, (own, self.sibling, second_sibling), None),
-            ("empty docket", replace(slip, docket=""), (own, self.sibling), None),
-            ("own reporter cite", self.opinion, (replace(own, reporter_cites=self.opinion.reporter_cites), self.sibling), None),
+            ("cited document", self.opinion, (shared, preferred), preferred.cluster_id, joined),
+            ("rendered document", self.opinion, (shared, replace(self.sibling, reporter_cites=shared.reporter_cites)),
+             own.cluster_id, joined),
+            ("uncited pair", slip, (own, replace(own, cluster_id=own.cluster_id - 1)),
+             own.cluster_id - 1, (own.cluster_id - 1, own.cluster_id)),
+            ("one cited sibling", slip, (own, self.sibling), self.sibling.cluster_id, joined),
+            ("split by length", slip, (replace(own, length=300), self.sibling), own.cluster_id, single),
+            ("no sibling", slip, (), own.cluster_id, single),
+            ("no cited sibling", slip, (own, vendor_only), own.cluster_id, single),
+            ("several cited siblings", slip, (own, self.sibling, second_sibling), own.cluster_id, single),
+            ("empty docket", replace(slip, docket=""), (own, self.sibling), own.cluster_id, single),
+            ("own reporter cite", self.opinion, (replace(own, reporter_cites=self.opinion.reporter_cites), self.sibling),
+             own.cluster_id, single),
         )
-        for name, opinion, siblings, expected in cases:
+        for name, opinion, siblings, rendered, members in cases:
             row = {**self.chunk, "opinion": asdict(opinion), "siblings": [asdict(sibling) for sibling in siblings]}
             with self.subTest(name=name), patch.object(self.host, "run", return_value=completed(row)):
                 actual = answer_record.read_displayed_chunks((self.chunk_id,), self.context)
-                self.assertEqual(actual, {self.chunk_id: answer_record.DisplayedChunkRow("dissent", opinion, expected)})
+                self.assertEqual(actual, {self.chunk_id: answer_record.DisplayedChunkRow("dissent", opinion, rendered, members)})
                 for private in (self.sibling.caption, *self.sibling.reporter_cites):
                     assert private is not None
                     self.assertNotIn(private, repr(actual))

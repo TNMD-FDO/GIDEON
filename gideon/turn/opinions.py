@@ -1,14 +1,18 @@
 """Read opinion headers, case facts, and section metadata for a turn.
 
-A slip can join one cited sibling whose rows agree. Both clusters need a
-length under the pinned pipeline, the largest passage end offset among their
-documents, and the shorter must be at least ``CASE_LENGTH_SHARE`` of the longer.
+Within one court, exact date, source snapshot and sequence of docket digits,
+cited clusters of equal status link through shared non-vendor cites. The
+preferred reporter renders the case, ties going to the lowest cluster id.
+Slips join the sole cited case by length against its rendered cluster.
+Remaining uncited clusters link by equal status and length, the lowest id
+rendering each connected case. Length is the largest passage end offset
+under the pinned pipeline.
 """
 
 import asyncio
 from collections import defaultdict
-from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from datetime import date
 from types import MappingProxyType
 from typing import Final
@@ -22,7 +26,9 @@ from gideon.turn.citation import (
     SECTION_FORMS,
     SECTION_LABELS,
     FamilyNames,
+    is_vendor_reporter,
     read_family_names,
+    reporter_rank,
     select_reporter_cite,
 )
 from gideon.turn.generation import Connect
@@ -47,7 +53,9 @@ _SIBLINGS_SQL: Final = (
     "s.caption_family_names "
     "FROM public.opinions AS o "
     "JOIN public.documents AS d ON d.doc_id = o.doc_id "
-    "JOIN public.opinions AS s ON s.court = o.court AND s.docket = o.docket AND s.decided_date = o.decided_date "
+    "JOIN public.opinions AS s ON s.court = o.court AND s.decided_date = o.decided_date "
+    "AND regexp_replace(COALESCE(s.docket, ''), '[^0-9]', '', 'g') "
+    "= regexp_replace(COALESCE(o.docket, ''), '[^0-9]', '', 'g') "
     "JOIN public.documents AS sd ON sd.doc_id = s.doc_id "
     "AND sd.source = d.source AND sd.source_snapshot = d.source_snapshot AND sd.status = 'ready' "
     "WHERE o.doc_id = ANY(%s) "
@@ -93,6 +101,7 @@ class CaseFacts:
     precedential: str
     reporter_cites: tuple[str, ...] = field(repr=False)
     borrowed: bool
+    cluster_ids: tuple[int, ...]
     family_names: FamilyNames | None = field(default=None, repr=False)
 
 
@@ -201,41 +210,93 @@ def _siblings(rows: Sequence[tuple[object, ...]], requested: set[str]) -> dict[s
             names = read_family_names(family_names)
         except ValueError as exc:
             raise TurnFailure(State.RECORD_REPLY_INVALID, "opinions") from exc
-        facts = CaseFacts(str(cluster_id), cluster_id, case_name or None, precedential, tuple(reporter_cites), True, names)
+        facts = CaseFacts(
+            str(cluster_id), cluster_id, case_name or None, precedential, tuple(reporter_cites), False, (cluster_id,), names,
+        )
         siblings[doc_id].append((facts, length))
     return siblings
 
 
+def _component(start: int, candidates: set[int], linked: Callable[[int, int], bool]) -> set[int]:
+    """Follow direct links until every reachable cluster is in the case."""
+
+    members = {start}
+    pending = [start]
+    while pending:
+        current = pending.pop()
+        for other in candidates - members:
+            if linked(current, other):
+                members.add(other)
+                pending.append(other)
+    return members
+
+
+def _lengths_match(left: int | None, right: int | None) -> bool:
+    return left is not None and right is not None and min(left, right) / max(left, right) >= CASE_LENGTH_SHARE
+
+
+def _case_clusters(
+    clusters: Mapping[int, CaseFacts], lengths: Mapping[int, int], own: int, disputed: bool,
+) -> tuple[CaseFacts, set[int]]:
+    """Return the rendered cluster and all members of the requested document's case."""
+
+    cites: dict[int, set[str]] = {}
+    for cluster_id, facts in clusters.items():
+        if select_reporter_cite(facts.reporter_cites) is not None:
+            cites[cluster_id] = {
+                " ".join(cite.split()) for cite in facts.reporter_cites
+                if cite.split() and not is_vendor_reporter(cite.split()[1:-1])
+            }
+
+    def linked(left: int, right: int) -> bool:
+        return clusters[left].precedential == clusters[right].precedential and not cites[left].isdisjoint(cites[right])
+
+    uncited = clusters.keys() - cites.keys()
+    if cites and (own in cites or not disputed):
+        start = own if own in cites else next(iter(cites))
+        members = _component(start, set(cites), linked)
+        rendered = min(members, key=lambda key: (reporter_rank(clusters[key].reporter_cites), key))
+        if not disputed and len(members) == len(cites):
+            slips = {key for key in uncited if _lengths_match(lengths.get(key), lengths.get(rendered))}
+            members.update(slips)
+            uncited.difference_update(slips)
+        if own in members:
+            return clusters[rendered], members
+
+    same_status = {key for key in uncited if clusters[key].precedential == clusters[own].precedential}
+    members = _component(own, same_status, lambda left, right: _lengths_match(lengths.get(left), lengths.get(right)))
+    return clusters[min(members)], members
+
+
 def _cases(headers: Mapping[str, OpinionHeader], siblings: Mapping[str, list[_Sibling]]) -> dict[str, CaseFacts]:
-    cases = {
-        doc_id: CaseFacts(
-            str(header.cluster_id), header.cluster_id, header.case_name, header.precedential, header.reporter_cites, False,
-            header.family_names,
+    cases: dict[str, CaseFacts] = {}
+    for doc_id, header in headers.items():
+        own = header.cluster_id
+        original = CaseFacts(
+            str(own), own, header.case_name, header.precedential, header.reporter_cites, False, (own,), header.family_names,
         )
-        for doc_id, header in headers.items()
-    }
-    for doc_id, candidates in siblings.items():
-        own_cluster = headers[doc_id].cluster_id
-        clusters: dict[int, set[CaseFacts]] = defaultdict(set)
+        cases[doc_id] = original
+        if not siblings.get(doc_id):
+            continue
+        rows: dict[int, set[CaseFacts]] = defaultdict(set)
+        rows[own].add(original)
         lengths: dict[int, int] = {}
-        for candidate, length in candidates:
+        for candidate, length in siblings[doc_id]:
+            rows[candidate.cluster_id].add(candidate)
             if length is not None:
                 lengths[candidate.cluster_id] = max(lengths.get(candidate.cluster_id, 0), length)
-            if candidate.cluster_id != own_cluster:
-                clusters[candidate.cluster_id].add(candidate)
-        cited = [
-            facts for facts in clusters.values()
-            if any(select_reporter_cite(row.reporter_cites) is not None for row in facts)
-        ]
-        if len(cited) == 1 and len(cited[0]) == 1:
-            sibling = next(iter(cited[0]))
-            own_length = lengths.get(own_cluster)
-            sibling_length = lengths.get(sibling.cluster_id)
-            if (
-                own_length is not None and sibling_length is not None
-                and min(own_length, sibling_length) / max(own_length, sibling_length) >= CASE_LENGTH_SHARE
-            ):
-                cases[doc_id] = sibling
+        clusters = {key: next(iter(facts)) for key, facts in rows.items() if len(facts) == 1}
+        if own not in clusters:
+            continue
+        # A cited cluster with disagreeing rows counts as a separate case and cannot lend its citation.
+        disputed = any(
+            len(facts) > 1 and any(select_reporter_cite(row.reporter_cites) is not None for row in facts)
+            for facts in rows.values()
+        )
+        rendered, members = _case_clusters(clusters, lengths, own, disputed)
+        shown = select_reporter_cite(rendered.reporter_cites)
+        borrowed = shown is not None and all(shown.split() != cite.split() for cite in header.reporter_cites)
+        cases[doc_id] = replace(rendered, cluster_ids=tuple(sorted(members)), borrowed=borrowed)
     return cases
 
 
@@ -295,9 +356,13 @@ async def read_opinions(
 ) -> EvidenceRecord:
     """Read distinct opinions, their cases, and sections under one deadline.
 
-    A slip joins exactly one cited sibling cluster with agreeing rows only when
-    both clusters have a length under the given pipeline and the shorter is at
-    least ``CASE_LENGTH_SHARE`` of the longer.
+    Exact dates and docket digits qualify cited opinions and slips alike.
+    Cited clusters link transitively by status and shared non-vendor cites.
+    Slips join the sole cited case by length against its rendered cluster.
+    Remaining uncited clusters link transitively by matching status and length.
+    Both length checks require the shorter to reach at least ``CASE_LENGTH_SHARE``
+    of the longer, with both lengths present. Clusters whose rows disagree
+    keep their own facts and lend nothing.
     """
 
     ids = list(dict.fromkeys(doc_ids))
@@ -325,8 +390,7 @@ async def read_opinions(
             qualifying = [
                 doc_id for doc_id in ids
                 if (header := headers[doc_id]).decided_date is not None
-                and header.docket and header.docket.strip()
-                and select_reporter_cite(header.reporter_cites) is None
+                and header.docket and any("0" <= char <= "9" for char in header.docket)
             ]
             if qualifying:
                 await cursor.execute(_SIBLINGS_SQL, (pipeline, qualifying))

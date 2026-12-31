@@ -26,6 +26,7 @@ from gideon.turn.citation import CITATION_FORMAT, TagReader
 from gideon.turn.config import RETRIEVAL_CONFIG
 from gideon.turn.finalset import FinalHit
 from gideon.turn.pincite import PINCITE_RULE
+from gideon.turn.research import PARAPHRASE_PINCITE
 from gideon.turn.scope import read_court_file
 from gideon.turn.states import State
 
@@ -163,6 +164,7 @@ class GateCounts(TurnEndpointFixture):
         report = json.loads(row["gate_report"])
         self.assertEqual(report["citation_format"], CITATION_FORMAT)
         self.assertEqual(report["pincite_rule"], PINCITE_RULE)
+        self.assertEqual(report["hold"][PARAPHRASE_PINCITE], "off")
         self.assertEqual(report["tag_resolution"], {"tags": 0, "resolved": 0, "unresolved": 0, "malformed": 0})
         self.assertEqual(self.audit_row()["detail"]["gate_counts"], {
             "citation_format": report["citation_format"], **report["tag_resolution"],

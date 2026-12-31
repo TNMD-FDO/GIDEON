@@ -13,8 +13,10 @@ from gideon.turn.history import HISTORY_ROLES, HistoryEntry
 from gideon.turn.research import (
     ANALYSIS_REPAIR,
     INSTRUCTION,
+    PARAPHRASE_PINCITE,
     RELEASE_UNIT,
     REPAIR_THINKING,
+    RESEARCH_OVERRIDE_KEYS,
     SAMPLING,
     THINKING_BUDGET,
     ThinkingArm,
@@ -22,6 +24,7 @@ from gideon.turn.research import (
     thinking_arm,
     valid_analysis_repair,
     valid_instruction,
+    valid_paraphrase_pincite,
     valid_release_unit,
     valid_sampling,
     valid_thinking_budget,
@@ -201,7 +204,7 @@ def settle(request: TurnRequest, *, reranker: bool) -> SettledTurn:
     overrides = dict(request.overrides or {})
     research_overrides: dict[RequestWord, object] = {
         key: overrides.pop(key)
-        for key in (THINKING_BUDGET, REPAIR_THINKING, ANALYSIS_REPAIR, SAMPLING, INSTRUCTION, RELEASE_UNIT)
+        for key in RESEARCH_OVERRIDE_KEYS
         if key in overrides
     }
     evidence = request.evidence
@@ -221,6 +224,7 @@ def settle(request: TurnRequest, *, reranker: bool) -> SettledTurn:
     if isinstance(evidence, frozen.FrozenEvidence) and len(evidence.passages) > config["final_k"]:
         raise TurnFailure(State.INVALID_REQUEST, "evidence")
     analysis_repair = None
+    paraphrase_pincite = None
     release_unit = None
     sampling = None
     instruction = None
@@ -232,6 +236,10 @@ def settle(request: TurnRequest, *, reranker: bool) -> SettledTurn:
             if not valid_analysis_repair(value):
                 raise TurnFailure(State.OVERRIDE_INVALID, key)
             analysis_repair = value
+        elif key == PARAPHRASE_PINCITE:
+            if not valid_paraphrase_pincite(value):
+                raise TurnFailure(State.OVERRIDE_INVALID, key)
+            paraphrase_pincite = value
         elif key == RELEASE_UNIT:
             if not valid_release_unit(value):
                 raise TurnFailure(State.OVERRIDE_INVALID, key)
@@ -253,7 +261,7 @@ def settle(request: TurnRequest, *, reranker: bool) -> SettledTurn:
         config,
         effective_research_config(
             override, repair_thinking=thinking_overrides.get(REPAIR_THINKING), analysis_repair=analysis_repair,
-            sampling=sampling, instruction=instruction, release_unit=release_unit,
+            paraphrase_pincite=paraphrase_pincite, sampling=sampling, instruction=instruction, release_unit=release_unit,
         ),
         thinking_arm(override),
     )

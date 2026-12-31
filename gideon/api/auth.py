@@ -19,22 +19,29 @@ _UNAUTHORIZED_BODY = json.dumps(
 
 
 class BearerAuthMiddleware:
-    """Require each protected path's bearer key, or the service's default key."""
+    """Require a bearer key except on open paths and routes that verify the frontend session."""
 
-    def __init__(self, app: ASGIApp, key: str, open_paths: Set[str], path_keys: Mapping[str, str]) -> None:
+    def __init__(
+        self, app: ASGIApp, key: str, open_paths: Set[str], path_keys: Mapping[str, str],
+        session_prefixes: Set[str],
+    ) -> None:
         self.app = app
         # The header arrives as bytes and is compared as bytes: a non-ASCII
         # token would make a string comparison raise rather than refuse.
         self.key = key.encode("utf-8")
         self.path_keys = {path: value.encode("utf-8") for path, value in path_keys.items()}
         self.open_paths = open_paths
+        if any(not prefix.endswith("/") for prefix in session_prefixes):
+            raise ValueError("Session prefixes must end in a slash.")
+        self.session_prefixes = tuple(session_prefixes)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or scope.get("path") in self.open_paths:
+        path = scope.get("path", "")
+        if scope["type"] != "http" or path in self.open_paths or path.startswith(self.session_prefixes):
             await self.app(scope, receive, send)
             return
         presented = self._authorization_value(scope.get("headers", ()))
-        expected = self.path_keys.get(scope.get("path", ""), self.key)
+        expected = self.path_keys.get(path, self.key)
         if presented is None or not secrets.compare_digest(presented, expected):
             await self._refuse(send)
             return

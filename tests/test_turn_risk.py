@@ -19,7 +19,7 @@ from test_turn_legs import FIXTURES, turn_fixture
 
 from gideon.api.settings import RecordCoordinates
 from gideon.host.index import treatment
-from gideon.turn import citation, risk
+from gideon.turn import citation, panel, risk
 from gideon.turn.scope import read_court_file
 from gideon.turn.states import State, TurnFailure
 from gideon.worker import treatment as worker_treatment
@@ -65,7 +65,7 @@ class TurnRisk(unittest.IsolatedAsyncioTestCase):
             for row in fixture["actor_opinions"]
         }
         self.generation_replies: dict[str, Sequence[object]] = {
-            risk._PIPELINE_SQL: [(self.pipeline,)], risk._PATTERN_SET_SQL: [(True, self.pattern_set, True)],
+            risk._PIPELINE_SQL: [(self.pipeline,)], risk._PATTERN_SET_SQL: [(True, self.pattern_set, True, None)],
             risk._TREATMENT_SQL: list(self.rows.values()),
         }
         self.corpus_replies: dict[str, Sequence[object]] = {
@@ -112,6 +112,24 @@ class TurnRisk(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(failure.to_body()["error"]["param"], "treatment")
         for opinion in self.opinions.values():
             self.assertNotIn(opinion[1], repr(failure.to_body()))
+
+    async def test_case_risk_follows_severity_then_rendered_cluster_then_lowest_id(self) -> None:
+        treatment = await self.read()
+        pattern = self.clusters["pattern"]
+        listed = self.clusters["list"]
+        caution = self.clusters["caution"]
+        unchecked = self.clusters["unchecked"]
+        uncited = self.clusters["uncited"]
+        for members, rendered, expected in (
+            ((listed, caution), caution, listed),
+            ((pattern, listed), pattern, pattern),
+            ((pattern, listed), listed, listed),
+            ((listed, pattern, caution), caution, min(pattern, listed)),
+            ((unchecked, caution), unchecked, caution),
+            ((unchecked, uncited), uncited, uncited),
+        ):
+            with self.subTest(members=members, rendered=rendered):
+                self.assertEqual(risk.risk_cluster(treatment, members, rendered), expected)
 
     async def test_generation_rows_render_their_chosen_sources(self) -> None:
         ids = list(self.clusters.values())
@@ -226,6 +244,51 @@ class TurnRisk(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(facts.citing_count, 1)
         self.assertIs(facts.signals[0].opinion, facts.findings[0].opinion)
 
+    async def test_recorded_rule_reads_own_and_picked_opinions_together(self) -> None:
+        rule = "fictitious/map@42"
+        self.generation_replies[risk._PATTERN_SET_SQL] = [(True, self.pattern_set, True, rule)]
+        cluster = self.clusters["pattern"]
+        row = self.rows[cluster]
+        self.generation_replies[risk._TREATMENT_SQL] = [row]
+        picked_doc = row[2][0]["doc_id"]
+        picked_finding = next(item for item in self.findings if item[0] == cluster)
+        own_doc = next(doc for doc in self.opinions if doc != picked_doc)
+        own_finding = (*picked_finding[:-2], "fictitious-own-edge", own_doc)
+        documents = sorted([own_doc, picked_doc])
+        self.corpus_replies[risk._PICKED_COUNTS_SQL] = [(cluster, len(documents))]
+        self.corpus_replies[risk._PICKED_FINDINGS_SQL] = [picked_finding, own_finding]
+        self.corpus_replies[risk._PICKED_SOURCES_SQL] = [self.opinions[doc] for doc in documents]
+
+        ids = [cluster]
+        result = await self.read(ids)
+        universe = (self.pipeline, ids, self.pipeline, rule, ids,
+                    sorted(self.binding.snapshot_dates), sorted(self.binding.court_ids))
+        self.assertEqual(self.source_cursor.execute.await_args_list, [
+            call(risk._PICKED_COUNTS_SQL, universe),
+            call(risk._PICKED_FINDINGS_SQL, (*universe, self.pattern_set, list(risk.NO_STATE_REASONS))),
+            call(risk._PICKED_SOURCES_SQL, (documents, *universe)),
+        ])
+        facts = result.facts[cluster]
+        self.assertEqual(facts.citing_count, len(documents))
+        signal, = facts.signals
+        assert signal.opinion is not None
+        self.assertEqual(signal.opinion.doc_id, picked_doc)
+        self.assertEqual(result.named_signals[cluster].name, self.opinions[picked_doc][1])
+        self.assertEqual([finding.opinion.doc_id for finding in facts.findings], [picked_doc, own_doc])
+        self.assertEqual(facts.findings[0].opinion, signal.opinion)
+        inputs = panel.PanelInputs(facts.state, facts.citing_count, (), ())
+        rendered = panel.build_panel(inputs, "2099-01-02")
+        self.assertEqual(rendered.paragraphs[0], (
+            f"{len(documents)} opinions in GIDEON's corpus as of January 2, 2099 cite this case."
+        ))
+
+        self.corpus_replies[risk._PICKED_COUNTS_SQL] = [(cluster, 1)]
+        self.source_cursor.execute.reset_mock()
+        await self.assert_refused(State.RECORD_REPLY_INVALID, clusters=ids)
+        self.assertEqual([statement.args[0] for statement in self.source_cursor.execute.await_args_list], [
+            risk._PICKED_COUNTS_SQL, risk._PICKED_FINDINGS_SQL,
+        ])
+
     async def test_distinct_documents_across_signals_and_findings_cannot_exceed_the_count(self) -> None:
         cluster = self.clusters["pattern"]
         finding = next(row for row in self.findings if row[0] == cluster)
@@ -267,6 +330,36 @@ class TurnRisk(unittest.IsolatedAsyncioTestCase):
             "o.court = ANY(%s)", "ORDER BY o.cluster_id, o.doc_id",
         ):
             self.assertIn(condition, risk._ACTORS_SQL)
+
+    def test_picked_queries_keep_both_indexed_arms_in_the_same_opinion_scope(self) -> None:
+        for query in (risk._PICKED_COUNTS_SQL, risk._PICKED_FINDINGS_SQL, risk._PICKED_SOURCES_SQL):
+            with self.subTest(query=query):
+                sql = " ".join(query.split())
+                self.assertIn(
+                    "SELECT c.to_cluster, c.citation_id, c.doc_id, c.pipeline FROM public.citations AS c "
+                    "WHERE c.pipeline = %s AND c.to_cluster = ANY(%s::bigint[]) UNION ALL "
+                    "SELECT pick.to_cluster, c.citation_id, c.doc_id, c.pipeline FROM public.citation_picks AS pick "
+                    "JOIN public.citations AS c ON c.citation_id = pick.citation_id AND c.pipeline = pick.pipeline "
+                    "WHERE pick.pipeline = %s AND pick.rule = %s AND pick.to_cluster = ANY(%s::bigint[]) "
+                    "AND c.to_cluster IS NULL", sql,
+                )
+                self.assertIn(risk.OPINION_SCOPE, sql)
+        self.assertIn("count(DISTINCT c.doc_id)", risk._PICKED_COUNTS_SQL)
+        self.assertIn("GROUP BY c.to_cluster", risk._PICKED_COUNTS_SQL)
+        for query in (risk._PICKED_COUNTS_SQL, risk._PICKED_FINDINGS_SQL):
+            self.assertIn(risk._CITING_OPINIONS_JOIN, query)
+        for condition in (
+            "JOIN public.citation_signals AS s",
+            "s.citation_id = c.citation_id AND s.doc_id = c.doc_id AND s.pipeline = c.pipeline",
+            "s.pattern_set = %s AND s.signal_source = 'pattern' AND s.state IS NULL", "s.no_state_reason = ANY(%s)",
+            "ORDER BY c.to_cluster, s.citation_id",
+        ):
+            self.assertIn(condition, risk._PICKED_FINDINGS_SQL)
+        select = risk._SOURCES_SQL.partition("WHERE")[0]
+        self.assertTrue(risk._PICKED_SOURCES_SQL.startswith(select))
+        self.assertIn("o.doc_id = ANY(%s) AND EXISTS", " ".join(risk._PICKED_SOURCES_SQL.split()))
+        self.assertIn("WHERE c.doc_id = o.doc_id", risk._PICKED_SOURCES_SQL)
+        self.assertIn("treatment->'pick_rule'", risk._PATTERN_SET_SQL)
 
     async def test_first_list_element_in_stored_order_wins_over_patterns_and_other_list_entries(self) -> None:
         cluster_id, state, (first, pattern) = self.rows[self.clusters["list"]]
@@ -432,7 +525,7 @@ class TurnRisk(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(signal.opinion.year, expected)
 
     async def test_no_recorded_treatment_uses_only_the_generation_record(self) -> None:
-        for rows in ([(False, None, None)], []):
+        for rows in ([(False, None, None, None)], []):
             with self.subTest(rows=rows):
                 self.generation_replies[risk._PATTERN_SET_SQL] = rows
                 self.connect.reset_mock()
@@ -448,7 +541,7 @@ class TurnRisk(unittest.IsolatedAsyncioTestCase):
                 self.source_connection.close.assert_not_awaited()
 
     async def test_a_report_without_pattern_signals_names_list_signals_and_reads_no_panel_facts(self) -> None:
-        self.generation_replies[risk._PATTERN_SET_SQL] = [(True, self.pattern_set, False)]
+        self.generation_replies[risk._PATTERN_SET_SQL] = [(True, self.pattern_set, False, None)]
         listed = self.clusters["list"]
         state, signals = self.rows[listed][1], [
             element for element in self.rows[listed][2] if element["source"] == "list"
@@ -462,7 +555,7 @@ class TurnRisk(unittest.IsolatedAsyncioTestCase):
         self.source_cursor.execute.assert_not_awaited()
 
     async def test_a_report_without_pattern_signals_refuses_a_pattern_element(self) -> None:
-        self.generation_replies[risk._PATTERN_SET_SQL] = [(True, self.pattern_set, False)]
+        self.generation_replies[risk._PATTERN_SET_SQL] = [(True, self.pattern_set, False, None)]
         await self.assert_refused(State.RECORD_REPLY_INVALID)
         self.source_cursor.execute.assert_not_awaited()
 
@@ -489,6 +582,7 @@ class TurnRisk(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(citation.SIGNAL_WORDS), set(worker_treatment.TREATMENT_SIGNALS))
         self.assertEqual(set(citation.QUALIFIER_WORDS), set(worker_treatment.QUALIFIERS))
         self.assertEqual(risk._PATTERN_SET.pattern, treatment.PATTERN_SET_PATTERN)
+        self.assertEqual(risk._PICK_RULE.pattern, treatment.PICK_RULE_PATTERN)
 
     async def test_missing_or_malformed_generation_pipeline_refuses(self) -> None:
         for rows in ([], [(self.pipeline,), (self.pipeline,)], [[self.pipeline]], [()], [(True,)], [("fictitious",)]):
@@ -497,14 +591,23 @@ class TurnRisk(unittest.IsolatedAsyncioTestCase):
                 await self.assert_refused(State.RECORD_REPLY_INVALID)
         self.source_cursor.execute.assert_not_awaited()
 
+    async def test_malformed_pick_rule_refuses_before_the_corpus_read(self) -> None:
+        rule: object
+        for rule in (False, 1, [], {}, "", "Fake@1", "fake@0", "fake@01", "fake@1\n"):
+            with self.subTest(rule=rule):
+                self.generation_replies[risk._PATTERN_SET_SQL] = [(True, self.pattern_set, True, rule)]
+                await self.assert_refused(State.RECORD_REPLY_INVALID)
+        self.source_cursor.execute.assert_not_awaited()
+
     async def test_missing_or_malformed_pattern_set_in_recorded_treatment_refuses(self) -> None:
         for rows in (
-            [(True, None, True)], [(True, 999, True)], [(True, "treatment/patterns@0", True)],
-            [(True, "treatment/patterns@01", True)], [(True, self.pattern_set + " ", True)],
-            [(1, self.pattern_set, True)], [(False, self.pattern_set, True)], [(False, None, False)],
-            [(True, self.pattern_set, None)], [(True, self.pattern_set, 1)], [(True, self.pattern_set)],
-            [(True,)], [[True, self.pattern_set, True]],
-            [(True, self.pattern_set, True), (True, self.pattern_set, True)],
+            [(True, self.pattern_set, True)], [(False, None, None, "fictitious/map@42")],
+            [(True, None, True, None)], [(True, 999, True, None)], [(True, "treatment/patterns@0", True, None)],
+            [(True, "treatment/patterns@01", True, None)], [(True, self.pattern_set + " ", True, None)],
+            [(1, self.pattern_set, True, None)], [(False, self.pattern_set, True, None)], [(False, None, False, None)],
+            [(True, self.pattern_set, None, None)], [(True, self.pattern_set, 1, None)], [(True, self.pattern_set)],
+            [(True,)], [[True, self.pattern_set, True, None]],
+            [(True, self.pattern_set, True, None), (True, self.pattern_set, True, None)],
         ):
             with self.subTest(rows=rows):
                 self.generation_replies[risk._PATTERN_SET_SQL] = rows

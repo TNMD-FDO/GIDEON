@@ -18,7 +18,7 @@ from starlette.applications import Starlette
 
 from gideon import guardrail
 from gideon.api import __main__ as api_main
-from gideon.api import process, upstream
+from gideon.api import opinion, process, upstream
 from gideon.api.app import create_app
 from gideon.api.priority import EVAL_PRIORITY
 from gideon.api.relay import UPSTREAM_ERROR
@@ -197,6 +197,28 @@ class ApiService(unittest.TestCase):
             create_app(self.settings(), upload_connect=upload_connect)
         endpoint.assert_called_once()
         self.assertIs(endpoint.call_args.kwargs["connect"], upload_connect)
+
+    def test_opinion_prefix_reaches_session_admission_without_a_service_key(self) -> None:
+        engine = Mock()
+        response = self.request(httpx.MockTransport(engine), "GET", opinion.OPINION_PREFIX)
+        self.assertEqual(response.status_code, 303)
+        self.assertEqual(response.headers["location"], frontend.sign_in_address("/"))
+        response = self.request(
+            httpx.MockTransport(engine), "GET", opinion.OPINION_PREFIX,
+            headers={"Authorization": f"Bearer {API_KEY}"},
+        )
+        self.assertEqual(response.status_code, 303)
+        self.assertEqual(response.headers["location"], frontend.sign_in_address("/"))
+        engine.assert_not_called()
+
+    def test_opinion_prefix_requires_the_slash_before_bypassing_the_bearer_check(self) -> None:
+        engine = Mock()
+        for path in ("/o", "/other", "/opinion/text"):
+            with self.subTest(path=path):
+                response = self.request(httpx.MockTransport(engine), "GET", path)
+                self.assertEqual(response.status_code, 401)
+                self.assertEqual(response.headers["www-authenticate"], "Bearer")
+        engine.assert_not_called()
 
     async def _adapter_state(self, app: Starlette) -> tuple[objects.CaseExtractor | None, objects.CitationFinder | None]:
         async with app.router.lifespan_context(app):

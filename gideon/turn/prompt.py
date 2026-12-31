@@ -3,7 +3,7 @@
 import hashlib
 import json
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from types import MappingProxyType
 from typing import Final, get_args
 
@@ -39,6 +39,12 @@ TREATMENT_INSTRUCTION: Final = (
     "it. State how a case has been treated only by quoting, word for word, a passage whose own text states that "
     "treatment, and tag that passage. If no passage states it, leave the treatment out. Never state a case's treatment "
     "from a heading or an earlier message alone, and never assure the reader that a case still stands."
+)
+CANNOT_TELL_INSTRUCTION: Final = (
+    "When asked whether a case still stands or can be relied on, open by saying that you cannot tell whether it does, "
+    "and to check it in Westlaw or Lexis. Give only the treatment its passages state, quoted and tagged. "
+    "Report a later opinion's use of the case only by quoting and tagging that opinion's passage, "
+    "and never conclude that the case stands, governs, or can be relied on."
 )
 ARITHMETIC_REFUSAL: Final = (
     "Explain the governing rule or method, including its periods, triggers, tolling, counting rules, rates, "
@@ -339,7 +345,20 @@ LEGAL_INSTRUCTION_2: Final = Instruction(
     repair_reason_lines=_REPAIR_REASON_LINES,
     repair_entry=_REPAIR_ENTRY,
 )
-INSTRUCTIONS: Final[Mapping[str, Instruction]] = MappingProxyType({LEGAL_INSTRUCTION_2.id: LEGAL_INSTRUCTION_2})
+_AFTER_TREATMENT: Final = LEGAL_INSTRUCTION_2.system_parts.index(TREATMENT_INSTRUCTION) + 1
+LEGAL_INSTRUCTION_CANNOT_TELL_1: Final = replace(
+    LEGAL_INSTRUCTION_2,
+    id="legal-instruction-cannot-tell@1",
+    system_parts=(
+        *LEGAL_INSTRUCTION_2.system_parts[:_AFTER_TREATMENT],
+        CANNOT_TELL_INSTRUCTION,
+        *LEGAL_INSTRUCTION_2.system_parts[_AFTER_TREATMENT:],
+    ),
+)
+INSTRUCTIONS: Final[Mapping[str, Instruction]] = MappingProxyType({
+    LEGAL_INSTRUCTION_2.id: LEGAL_INSTRUCTION_2,
+    LEGAL_INSTRUCTION_CANNOT_TELL_1.id: LEGAL_INSTRUCTION_CANNOT_TELL_1,
+})
 
 
 def instruction_for(instruction_id: object) -> Instruction:
@@ -363,6 +382,7 @@ def instruction_digest(version: Instruction) -> str:
 
 # Changed or added text takes a new id and a new pinned digest.
 INSTRUCTION_DIGESTS: Final[Mapping[str, str]] = MappingProxyType({
+    "legal-instruction-cannot-tell@1": "32e9b2d864112e0b82244e1dd9f7f3047c6e8213477b2abd1a4b1275c8798970",
     "legal-instruction@2": "4df85b0e118412427629998f07e996f0af457459ed8bb651f533226d620966bb",
 })
 

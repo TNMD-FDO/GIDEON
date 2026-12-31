@@ -99,6 +99,10 @@ _SUGGEST_NOT_FOUND: Final = (
     "Legal found no match for a reference in your question. "
     "Check how it is typed, or ask about the point of law without it."
 )
+_SUGGEST_NOT_FOUND_MANY: Final = (
+    "Legal found no match for some references in your question. "
+    "Check how each is typed, or ask about the point of law without them."
+)
 _SUGGEST_NAMED_COURT: Final = (
     "Your question named a court, so Legal searched only the courts listed above. "
     "To search every court GIDEON holds, ask again without naming a court."
@@ -284,6 +288,7 @@ _SUGGESTION_PATTERN = "(?:" + "|".join(
     re.escape(first) + "".join(rf"(?: {re.escape(later)})?" for later in following)
     for first, following in (
         (_SUGGEST_NOT_FOUND, (_SUGGEST_NAMED_COURT, _SUGGEST_PAST_CAP)),
+        (_SUGGEST_NOT_FOUND_MANY, (_SUGGEST_NAMED_COURT, _SUGGEST_PAST_CAP)),
         (_SUGGEST_NAMED_COURT, (_SUGGEST_PAST_CAP, _SUGGEST_NONE_RECOGNIZED)),
         (_SUGGEST_PAST_CAP, (_SUGGEST_NONE_RECOGNIZED,)),
         (_SUGGEST_NONE_RECOGNIZED, ()),
@@ -654,7 +659,8 @@ def _abstention_close(facts: LookedForFacts | None, past_cap: int) -> str:
     suggestions = []
     if facts is not None:
         if facts.not_found:
-            suggestions.append(_SUGGEST_NOT_FOUND)
+            several = facts.not_found_others or sum(item.count for item in facts.not_found) > 1
+            suggestions.append(_SUGGEST_NOT_FOUND_MANY if several else _SUGGEST_NOT_FOUND)
         if facts.scoped:
             suggestions.append(_SUGGEST_NAMED_COURT)
         if past_cap > 0:

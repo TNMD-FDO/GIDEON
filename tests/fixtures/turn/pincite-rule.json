@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 3,
   "page_fit_window": 60,
   "cases": [
     {
@@ -38,6 +38,42 @@
       },
       "quotations": [],
       "expected": [{"state": "pinned", "cause": null, "basis": "passage", "pages": "55234"}]
+    },
+    {
+      "name": "the joined document's own parallel reporter also fits the fictitious lantern passage",
+      "sentence": "Lanterns identify the route [SRC:1].",
+      "hits": {
+        "1": {
+          "reporter_cites": ["888 U.S. 56315"],
+          "own_cites": ["888 U.S. 56315", "999 S. Ct. 56316"],
+          "span": {"start": 120, "text": "Paper lanterns mark the path."},
+          "page_facts": {
+            "rows": [{"label": "56317", "char_start": 118, "char_end": 153}],
+            "scheme_count": 1,
+            "lowest_numeric_label": 56317
+          }
+        }
+      },
+      "quotations": [],
+      "expected": [{"state": "unpinciteable", "cause": "unbound", "basis": "passage", "pages": null}]
+    },
+    {
+      "name": "only the shown reporter fits the fictitious lantern passage despite the document's parallel cite",
+      "sentence": "Lanterns identify the route [SRC:1].",
+      "hits": {
+        "1": {
+          "reporter_cites": ["888 U.S. 56315"],
+          "own_cites": ["888 U.S. 56315", "999 S. Ct. 56001"],
+          "span": {"start": 120, "text": "Paper lanterns mark the path."},
+          "page_facts": {
+            "rows": [{"label": "56317", "char_start": 118, "char_end": 153}],
+            "scheme_count": 1,
+            "lowest_numeric_label": 56317
+          }
+        }
+      },
+      "quotations": [],
+      "expected": [{"state": "pinned", "cause": null, "basis": "passage", "pages": "56317"}]
     },
     {
       "name": "fictitious parallel reporters with two different first pages that both fit",
@@ -623,6 +659,307 @@
       },
       "quotations": [],
       "expected": [{"state": "unpinciteable", "cause": "uncovered", "basis": "passage", "pages": null}]
+    },
+    {
+      "name": "one page within three",
+      "arm": "on",
+      "sentence": "Six blue boats crossed Lake Violet [SRC:1].",
+      "hits": {
+        "1": {
+          "reporter_cites": ["889 F.3d 54101"],
+          "span": {"start": 100, "text": "Prologue. Six blue boats crossed Lake Violet. Epilogue."},
+          "page_facts": {
+            "rows": [
+              {"label": "54103", "char_start": 100, "char_end": 110},
+              {"label": "54104", "char_start": 110, "char_end": 145},
+              {"label": "54105", "char_start": 145, "char_end": 155}
+            ],
+            "scheme_count": 1,
+            "lowest_numeric_label": 54103
+          }
+        }
+      },
+      "quotations": [],
+      "expected": [
+        {"state": "pinned", "cause": null, "basis": "span", "pages": "54104"}
+      ]
+    },
+    {
+      "name": "a matched run crosses a break",
+      "arm": "on",
+      "sentence": "Six blue boats crossed Lake Violet [SRC:1].",
+      "hits": {
+        "1": {
+          "reporter_cites": ["889 F.3d 54101"],
+          "span": {"start": 100, "text": "Prologue. Six blue boats crossed Lake Violet. Epilogue."},
+          "page_facts": {
+            "rows": [
+              {"label": "54103", "char_start": 100, "char_end": 123},
+              {"label": "54104", "char_start": 123, "char_end": 145},
+              {"label": "54105", "char_start": 145, "char_end": 155}
+            ],
+            "scheme_count": 1,
+            "lowest_numeric_label": 54103
+          }
+        }
+      },
+      "quotations": [],
+      "expected": [
+        {"state": "ranged", "cause": null, "basis": "span", "pages": "54103–04"}
+      ]
+    },
+    {
+      "name": "the same phrase on two separated pages",
+      "arm": "on",
+      "sentence": "Six blue boats crossed Lake Violet [SRC:1].",
+      "hits": {
+        "1": {
+          "reporter_cites": ["889 F.3d 54101"],
+          "span": {"start": 100, "text": "Six blue boats crossed Lake Violet. Again. Six blue boats crossed Lake Violet."},
+          "page_facts": {
+            "rows": [
+              {"label": "54103", "char_start": 100, "char_end": 135},
+              {"label": "54104", "char_start": 135, "char_end": 143},
+              {"label": "54105", "char_start": 143, "char_end": 178}
+            ],
+            "scheme_count": 1,
+            "lowest_numeric_label": 54103
+          }
+        }
+      },
+      "quotations": [],
+      "expected": [
+        {"state": "ranged", "cause": null, "basis": "span", "pages": "54103, 54105"}
+      ]
+    },
+    {
+      "name": "no run in the chunk",
+      "arm": "on",
+      "sentence": "Six green boats crossed Lake Violet [SRC:1].",
+      "hits": {
+        "1": {
+          "reporter_cites": ["889 F.3d 54101"],
+          "span": {"start": 100, "text": "Prologue. Six blue boats crossed Lake Violet. Epilogue."},
+          "page_facts": {
+            "rows": [
+              {"label": "54103", "char_start": 100, "char_end": 110},
+              {"label": "54104", "char_start": 110, "char_end": 145},
+              {"label": "54105", "char_start": 145, "char_end": 155}
+            ],
+            "scheme_count": 1,
+            "lowest_numeric_label": 54103
+          }
+        }
+      },
+      "quotations": [],
+      "expected": [
+        {"state": "ranged", "cause": null, "basis": "passage", "pages": "54103–05"}
+      ]
+    },
+    {
+      "name": "five words before the tag and the sixth after",
+      "arm": "on",
+      "sentence": "Six blue boats crossed Lake [SRC:1] Violet.",
+      "hits": {
+        "1": {
+          "reporter_cites": ["889 F.3d 54101"],
+          "span": {"start": 100, "text": "Prologue. Six blue boats crossed Lake Violet. Epilogue."},
+          "page_facts": {
+            "rows": [
+              {"label": "54103", "char_start": 100, "char_end": 110},
+              {"label": "54104", "char_start": 110, "char_end": 145},
+              {"label": "54105", "char_start": 145, "char_end": 155}
+            ],
+            "scheme_count": 1,
+            "lowest_numeric_label": 54103
+          }
+        }
+      },
+      "quotations": [],
+      "expected": [
+        {"state": "ranged", "cause": null, "basis": "passage", "pages": "54103–05"}
+      ]
+    },
+    {
+      "name": "the places cover the same pages as the chunk",
+      "arm": "on",
+      "sentence": "Six blue boats crossed Lake Violet [SRC:1].",
+      "hits": {
+        "1": {
+          "reporter_cites": ["889 F.3d 54101"],
+          "span": {"start": 100, "text": "Prologue. Six blue boats crossed Lake Violet. Epilogue."},
+          "page_facts": {
+            "rows": [
+              {"label": "54103", "char_start": 100, "char_end": 125},
+              {"label": "54104", "char_start": 125, "char_end": 155}
+            ],
+            "scheme_count": 1,
+            "lowest_numeric_label": 54103
+          }
+        }
+      },
+      "quotations": [],
+      "expected": [
+        {"state": "ranged", "cause": null, "basis": "passage", "pages": "54103–04"}
+      ]
+    },
+    {
+      "name": "the only place is covered in a partially covered chunk",
+      "arm": "on",
+      "sentence": "Six blue boats crossed Lake Violet [SRC:1].",
+      "hits": {
+        "1": {
+          "reporter_cites": ["889 F.3d 54101"],
+          "span": {"start": 100, "text": "Prologue. Six blue boats crossed Lake Violet. Epilogue."},
+          "page_facts": {
+            "rows": [
+              {"label": "54103", "char_start": 100, "char_end": 110},
+              {"label": "54104", "char_start": 110, "char_end": 145}
+            ],
+            "scheme_count": 1,
+            "lowest_numeric_label": 54103
+          }
+        }
+      },
+      "quotations": [],
+      "expected": [
+        {"state": "pinned", "cause": null, "basis": "span", "pages": "54104"}
+      ]
+    },
+    {
+      "name": "one uncovered occurrence invalidates the whole reading",
+      "arm": "on",
+      "sentence": "Six blue boats crossed Lake Violet [SRC:1].",
+      "hits": {
+        "1": {
+          "reporter_cites": ["889 F.3d 54101"],
+          "span": {"start": 100, "text": "Six blue boats crossed Lake Violet. Again. Six blue boats crossed Lake Violet."},
+          "page_facts": {
+            "rows": [
+              {"label": "54103", "char_start": 100, "char_end": 135},
+              {"label": "54104", "char_start": 135, "char_end": 143},
+              {"label": "54105", "char_start": 144, "char_end": 178}
+            ],
+            "scheme_count": 1,
+            "lowest_numeric_label": 54103
+          }
+        }
+      },
+      "quotations": [],
+      "expected": [
+        {"state": "unpinciteable", "cause": "uncovered", "basis": "passage", "pages": null}
+      ]
+    },
+    {
+      "name": "quotation wins over a six-word run",
+      "arm": "on",
+      "sentence": "\"Prologue\" and Six blue boats crossed Lake Violet [SRC:1].",
+      "hits": {
+        "1": {
+          "reporter_cites": ["889 F.3d 54101"],
+          "span": {"start": 100, "text": "Prologue. Six blue boats crossed Lake Violet. Epilogue."},
+          "page_facts": {
+            "rows": [
+              {"label": "54103", "char_start": 100, "char_end": 110},
+              {"label": "54104", "char_start": 110, "char_end": 145},
+              {"label": "54105", "char_start": 145, "char_end": 155}
+            ],
+            "scheme_count": 1,
+            "lowest_numeric_label": 54103
+          }
+        }
+      },
+      "quotations": [{"tag_numbers": [1], "hit_number": 1, "matched_ranges": [[100, 108]]}],
+      "expected": [
+        {"state": "pinned", "cause": null, "basis": "quotation", "pages": "54103"}
+      ]
+    },
+    {
+      "name": "adjacent tags and a wordless separator share the same text",
+      "arm": "on",
+      "sentence": "Six blue boats crossed Lake Violet [SRC:1] [SRC:2]; [SRC:1].",
+      "hits": {
+        "1": {
+          "reporter_cites": ["889 F.3d 54101"],
+          "span": {"start": 100, "text": "Prologue. Six blue boats crossed Lake Violet. Epilogue."},
+          "page_facts": {
+            "rows": [
+              {"label": "54103", "char_start": 100, "char_end": 110},
+              {"label": "54104", "char_start": 110, "char_end": 145},
+              {"label": "54105", "char_start": 145, "char_end": 155}
+            ],
+            "scheme_count": 1,
+            "lowest_numeric_label": 54103
+          }
+        },
+        "2": {
+          "reporter_cites": ["889 F.3d 54101"],
+          "span": {"start": 100, "text": "Prologue. Six blue boats crossed Lake Violet. Epilogue."},
+          "page_facts": {
+            "rows": [
+              {"label": "54103", "char_start": 100, "char_end": 145},
+              {"label": "54104", "char_start": 145, "char_end": 155}
+            ],
+            "scheme_count": 1,
+            "lowest_numeric_label": 54103
+          }
+        }
+      },
+      "quotations": [],
+      "expected": [
+        {"state": "pinned", "cause": null, "basis": "span", "pages": "54104"},
+        {"state": "pinned", "cause": null, "basis": "span", "pages": "54103"},
+        {"state": "pinned", "cause": null, "basis": "span", "pages": "54104"}
+      ]
+    },
+    {
+      "name": "a new word starts a new mention",
+      "arm": "on",
+      "sentence": "Six blue boats crossed Lake Violet [SRC:1]; elsewhere [SRC:1].",
+      "hits": {
+        "1": {
+          "reporter_cites": ["889 F.3d 54101"],
+          "span": {"start": 100, "text": "Prologue. Six blue boats crossed Lake Violet. Epilogue."},
+          "page_facts": {
+            "rows": [
+              {"label": "54103", "char_start": 100, "char_end": 110},
+              {"label": "54104", "char_start": 110, "char_end": 145},
+              {"label": "54105", "char_start": 145, "char_end": 155}
+            ],
+            "scheme_count": 1,
+            "lowest_numeric_label": 54103
+          }
+        }
+      },
+      "quotations": [],
+      "expected": [
+        {"state": "pinned", "cause": null, "basis": "span", "pages": "54104"},
+        {"state": "ranged", "cause": null, "basis": "passage", "pages": "54103–05"}
+      ]
+    },
+    {
+      "name": "the off arm keeps the whole passage",
+      "arm": "off",
+      "sentence": "Six blue boats crossed Lake Violet [SRC:1].",
+      "hits": {
+        "1": {
+          "reporter_cites": ["889 F.3d 54101"],
+          "span": {"start": 100, "text": "Prologue. Six blue boats crossed Lake Violet. Epilogue."},
+          "page_facts": {
+            "rows": [
+              {"label": "54103", "char_start": 100, "char_end": 110},
+              {"label": "54104", "char_start": 110, "char_end": 145},
+              {"label": "54105", "char_start": 145, "char_end": 155}
+            ],
+            "scheme_count": 1,
+            "lowest_numeric_label": 54103
+          }
+        }
+      },
+      "quotations": [],
+      "expected": [
+        {"state": "ranged", "cause": null, "basis": "passage", "pages": "54103–05"}
+      ]
     }
   ]
 }

@@ -18,7 +18,7 @@ from urllib.parse import quote, urlsplit
 
 import yaml  # type: ignore[import-untyped]
 
-from gideon.host import owuifeedbackshapes, report
+from gideon.host import owuifeedbackshapes, querytemplate, report
 from gideon.host.images import NO_PROXY_LOCAL
 from gideon.host.ldap import bind_identity, filter_value
 from gideon.host.render import Artifact, RenderInputs, template_text
@@ -694,6 +694,11 @@ def owui_environment(
                 # contract's rows 7 and 9 at a pin bump.
                 "ENABLE_TAGS_GENERATION": "false",
                 "ENABLE_SEARCH_QUERY_GENERATION": "true",
+                # The query step is given the last message alone, framed, and
+                # the template's opening is how General's service tells the
+                # call, so it renders wherever the switch is. Re-read the
+                # frontend contract's rows 3 and 7 at a pin bump.
+                "QUERY_GENERATION_PROMPT_TEMPLATE": querytemplate.TEMPLATE,
                 # The files handler asks the task model for retrieval queries
                 # unless every files item is marked full-context; the search
                 # handler's bypass append marks nothing, and the same-request

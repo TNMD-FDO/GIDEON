@@ -44,7 +44,7 @@ from gideon.host import (
     staging,
     worker,
 )
-from gideon.host.corpus import coverage, install, snapshots
+from gideon.host.corpus import install, snapshots
 from gideon.host.corpus.lockfile import (
     IndexDocument,
     Lockfile,
@@ -78,7 +78,6 @@ from gideon.host.sysio import Command, PathLike, RealHost
 ROOT = Path(__file__).resolve().parent.parent
 RENDERED = "/rendered"
 MANIFEST_PATH = Path(RENDERED) / "open-webui/manifest.yaml"
-NO_LEGAL_ROW = "coverage: ok — this host has no Legal record; nothing was written"
 PROMOTION_SENTENCE = "A built generation serves nothing until it is promoted."
 NOW = datetime(2099, 1, 5, 4, 5, 6, tzinfo=UTC)
 HOLDINGS = {
@@ -117,6 +116,7 @@ class FakeHost(RealHost):
         self.lock_releases = 0
         self.model_records_holder: str | None = None
         self.model_records_releases = 0
+        self.matters_holder: str | None = None
         self.manifest_text: str | None = "models: []\n"
         self.reseed_entries: list[str] = []
         self.reseed_lock_reads: list[str | None] = []
@@ -407,6 +407,11 @@ class FakeHost(RealHost):
                 return self.model_records_holder
             self.model_records_holder = record
             return None
+        if str(path) == backuplock.MATTERS_LOCK.path:
+            if self.matters_holder is not None:
+                return self.matters_holder
+            self.matters_holder = record
+            return None
         assert str(path) == backuplock.CORPUS_LOCK.path
         if self.lock_holder is not None:
             return self.lock_holder
@@ -421,6 +426,9 @@ class FakeHost(RealHost):
         if str(path) == backuplock.MODEL_RECORDS_LOCK.path:
             self.model_records_holder = None
             self.model_records_releases += 1
+            return
+        if str(path) == backuplock.MATTERS_LOCK.path:
+            self.matters_holder = None
             return
         assert str(path) == backuplock.CORPUS_LOCK.path
         self.lock_holder = None
@@ -1415,7 +1423,6 @@ class Install(unittest.TestCase):
         sources: tuple[SourceDefinition, ...] | None = None,
         clock: Callable[[], datetime] = lambda: NOW,
         stage_clock: build.StageClock | None = None,
-        client_factory: Callable[..., owui.Client] | None = None,
     ) -> tuple[int, str, str]:
         self.host.current_label = label or self.labels[0]
         out, err = io.StringIO(), io.StringIO()
@@ -1429,7 +1436,6 @@ class Install(unittest.TestCase):
                 host=self.host, rendered_dir=RENDERED, checkout=self.checkout,
                 snapshots_root=self.snapshots, work_root=self.work, stage_clock=stage_clock,
                 sources=sources if sources is not None else (self.source,),
-                client_factory=client_factory,
             )
         return code, out.getvalue(), err.getvalue()
 
@@ -1437,7 +1443,7 @@ class Install(unittest.TestCase):
         value = build.StageClock(clock=lambda: NOW, sleep=lambda _: None, monotonic=lambda: 0.0)
         code, out, err = self.run_install(stage_clock=value)
         self.assertEqual((code, err), (0, ""), out)
-        self.assertEqual(value.stage, "coverage")
+        self.assertEqual(value.stage, "retain")
         with patch.object(self.host, "geteuid", side_effect=KeyboardInterrupt):
             code, out, err = self.run_install(stage_clock=value)
         self.assertEqual(code, 1)
@@ -1570,7 +1576,6 @@ class Install(unittest.TestCase):
             f"installed: ok — {lockfile.label}: installed at {NOW.isoformat()}; none superseded",
             f"clean: ok — removed {self.work / lockfile.label}",
             f"retain: ok — 1 kept ({lockfile.label}), 0 removed, 1 unpinned",
-            NO_LEGAL_ROW,
             PROMOTION_SENTENCE,
             report.next_step(f"index promote {name}"),
         ])
@@ -1763,29 +1768,15 @@ class Install(unittest.TestCase):
         self.assertEqual(self.host.deferred_urls, [])
         self.assertEqual(self.host.record_writes, 0)
 
-    def test_no_legal_record_skips_the_model_lock_corpus_reader_and_frontend(self) -> None:
-        def unexpected_client(**_credentials: str) -> owui.Client:
-            self.fail("the coverage stage requested a frontend client")
-
-        with (
-            patch.object(coverage, "read_coverage", side_effect=AssertionError) as read,
-            patch.object(owui, "sync_legal_coverage", side_effect=AssertionError) as sync,
-        ):
-            code, out, err = self.run_install(client_factory=unexpected_client)
-
-        self.assertEqual((code, err), (0, ""), out)
-        self.assertLess(out.index("retain: ok"), out.index(NO_LEGAL_ROW))
-        name, = self.host.generations
-        self.assertEqual(out.splitlines()[-3:], [NO_LEGAL_ROW, PROMOTION_SENTENCE, report.next_step(f"index promote {name}")])
-        self.assertNotIn(backuplock.MODEL_RECORDS_LOCK.path, self.host.lock_paths)
-        self.assertNotIn(str(secrets.secret_path("gideon_admin_api_key")), self.host.secret_reads)
-        read.assert_not_called()
-        sync.assert_not_called()
-
     def test_ok_path_keeps_existing_file(self) -> None:
-        code, out, err = self.run_install()
+        with patch.object(owui, "ingress_client_factory", side_effect=AssertionError) as frontend:
+            code, out, err = self.run_install()
         self.assertEqual(code, 0, out + err)
         self.assertEqual(err, "")
+        self.assertNotIn("coverage:", out)
+        self.assertNotIn(backuplock.MODEL_RECORDS_LOCK.path, self.host.lock_paths)
+        self.assertNotIn(str(secrets.secret_path("gideon_admin_api_key")), self.host.secret_reads)
+        frontend.assert_not_called()
         self.assertIn("preconditions: ok", out)
         self.assertIn(f"{self.labels[0]}: example 2099-01-02; not yet recorded", out)
         pin = self._lockfile().sources[self.source.name]

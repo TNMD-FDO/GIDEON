@@ -20,6 +20,7 @@ from test_turn_endpoint import (
     scrape_metrics,
 )
 from test_turn_legs import turn_fixture
+from test_turn_prompt import RELEASE
 
 from gideon import guardrail
 from gideon.casecite.found import CaseCiteExtraction
@@ -31,7 +32,7 @@ from gideon.turn.fusion import PoolEntry
 from gideon.turn.generation import TURN_COLLECTION
 from gideon.turn.instruction import RETRIEVAL_INSTRUCTION
 from gideon.turn.passages import Passage
-from gideon.turn.prompt import LEGAL_INSTRUCTION_2, PromptProvenance, legal_messages
+from gideon.turn.prompt import PromptProvenance, legal_messages
 from gideon.turn.states import State, TurnFailure
 from gideon.turn.tier import Jurisdiction, authority_tier
 from gideon.turn.turnlog import record_turn
@@ -199,7 +200,7 @@ class TurnRerank(TurnEndpointFixture):
         shown = [{**hit, "authority_tier": header_tier} for hit in body["final_set"]]
         hits = [self.prompt_hit(hit, {**source, "text": texts[hit["chunk_id"]]}) for hit in shown]
         self.assertEqual(json.loads(generation_request.content)["messages"], legal_messages(
-            message, hits, PromptProvenance(body["generation"]["lockfiles"], "off"), version=LEGAL_INSTRUCTION_2, support_level="ok",
+            message, hits, PromptProvenance(body["generation"]["lockfiles"], "off"), version=RELEASE, support_level="ok",
         ))
         self.assertEqual(json.loads(self.turn_row()["evidence"]), shown)
 

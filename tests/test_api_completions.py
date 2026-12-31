@@ -33,6 +33,7 @@ from gideon.api.upstream import (
     EngineClient,
 )
 from gideon.casecite.found import CaseCiteExtraction
+from gideon.host import querytemplate
 from gideon.host.render.api import (
     API_CHAT_HEADER,
     API_USER_EMAIL_HEADER,
@@ -161,6 +162,10 @@ def whole_completion(choices: Sequence[object]) -> bytes:
         },
         separators=(",", ":"),
     ).encode()
+
+
+def _query_prompt(message: str) -> str:
+    return querytemplate.TEMPLATE.replace(querytemplate.MESSAGE_VARIABLE, querytemplate.ROLE_PREFIX + message)
 
 
 def _parse_event(body: bytes) -> dict[str, object] | str:
@@ -616,6 +621,7 @@ class ApiCompletions(unittest.TestCase):
         self,
         content_type: str,
         *,
+        body: bytes = b'{"model":"fixture-general","stream":true,"prompt":"fixture prompt secret"}',
         chunks: tuple[bytes, ...] = _STREAM_EVENTS,
         failure: httpx.HTTPError | None = None,
     ) -> tuple[Message, list[Message], GatedStream]:
@@ -634,7 +640,7 @@ class ApiCompletions(unittest.TestCase):
             app,
             "POST",
             "/v1/chat/completions",
-            b'{"model":"fixture-general","stream":true,"prompt":"fixture prompt secret"}',
+            body,
             {
                 "Authorization": f"Bearer {API_KEY}",
                 "Content-Type": "application/json",
@@ -1019,7 +1025,8 @@ class ApiCompletions(unittest.TestCase):
         self.assertEqual(rows, [])
 
     def test_search_query_row_precedes_window_refusal(self) -> None:
-        body = json.dumps({"model": MODEL_ID, "messages": [
+        # A streamed turn pasting the opening is no query call, so the window still refuses it.
+        body = json.dumps({"model": MODEL_ID, "stream": True, "messages": [
             {"role": "user", "content": searchturn.SEARCH_QUERY_TELL + "\nprivate fixture"},
         ]}).encode()
         rows: list[tuple[str | None, str | None, str]] = []
@@ -1029,6 +1036,21 @@ class ApiCompletions(unittest.TestCase):
             self.assertTrue(written.wait(_ASGI_WAIT_SECONDS))
         self.assert_window_refused(response, logs.records)
         self.assertEqual(rows, [(None, None, guardrail.USER_SOURCE)])
+
+    def test_query_call_the_window_cannot_fit_answers_the_empty_list_after_its_row(self) -> None:
+        body = json.dumps({"model": MODEL_ID, "messages": [
+            {"role": "user", "content": _query_prompt("Where is Fictitious Ferry?")},
+        ]}).encode()
+        for end, reply in (("refused", 1), ("unavailable", httpx.Response(503, content=b"private fixture"))):
+            with self.subTest(end=end):
+                rows: list[tuple[str | None, str | None, str]] = []
+                written = threading.Event()
+                with capture_logs() as captured, trip_driver(self.recording_connect([], written, rows)):
+                    response = self.fit_request(body, [(0, reply)])
+                    self.assertTrue(written.wait(_ASGI_WAIT_SECONDS))
+                self.assert_query_answer(response, [])
+                self.assertEqual(rows, [(None, None, guardrail.USER_SOURCE)])
+                self.assertNotIn(contextwindow.REFUSED_LOG_TEXT, [r.getMessage() for r in captured.records])
 
     def test_trip_row_has_branch_family_pattern_and_source_on_both_paths(self) -> None:
         headers = {
@@ -1287,7 +1309,7 @@ class ApiCompletions(unittest.TestCase):
                 {"model": model, "messages": [{"role": "user", "content": content}]}
             ).encode()
 
-        query_body = body(searchturn.SEARCH_QUERY_TELL + "\n" + body_sentinel)
+        query_body = body(_query_prompt(body_sentinel))
         chat_body = body("Fictitious chat.\n" + searchturn.SEARCH_QUERY_TELL)
         title_body = body("### Task:\nGenerate a fictional title.")
         refused_body = body(searchturn.SEARCH_QUERY_TELL, "fixture-other-model")
@@ -1332,8 +1354,11 @@ class ApiCompletions(unittest.TestCase):
 
         self.assertEqual(
             [reply.status_code for reply in (success, failure, chat, title, refused)],
-            [200, 502, 200, 200, 404],
+            [200, 200, 200, 200, 404],
         )
+        self.assert_query_answer(failure, [])
+        self.assertEqual(chat.body, whole_completion([]))
+        self.assertEqual(title.body, whole_completion([]))
         self.assertEqual(len(search_rows), 2)
         self.assertEqual(search_rows[0], search_rows[1])
         self.assertEqual(trip_rows, [])
@@ -1349,6 +1374,110 @@ class ApiCompletions(unittest.TestCase):
             for sentinel in _SENTINEL_HEADERS.values():
                 self.assertNotIn(sentinel.encode(), call.content)
                 self.assertNotIn(sentinel, "\n".join(call.headers.values()))
+
+    def assert_query_answer(self, response: ASGIResponse, kept: list[str]) -> None:
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers[b"content-type"], b"application/json")
+        body = json.loads(response.body)
+        self.assertEqual(body["object"], "chat.completion")
+        self.assertEqual(len(body["choices"]), 1)
+        choice = body["choices"][0]
+        self.assertEqual(choice["index"], 0)
+        self.assertEqual(choice["finish_reason"], "stop")
+        self.assertEqual(choice["message"]["role"], "assistant")
+        self.assertEqual(json.loads(choice["message"]["content"]), {"queries": kept})
+
+    def test_query_answers_use_only_the_framed_message_and_record_each_call_once(self) -> None:
+        message = "Where is Fictitious Ferry?"
+        earlier_fact = "Moonbrook"
+        query = "Fictitious Ferry"
+        dropped = f"{query} {earlier_fact}"
+        prompt = _query_prompt(message)
+
+        def choice(queries: list[str]) -> dict[str, object]:
+            content = json.dumps({"queries": queries})
+            return {"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}
+
+        checked = whole_completion([choice([query, dropped])])
+        # The gates stay shut because a query call must close an event stream before reading it.
+        cases: tuple[tuple[str, FixtureStream | GatedStream | None, list[str]], ...] = (
+            ("mixed", FixtureStream(checked), [query]),
+            ("none pass", FixtureStream(whole_completion([choice([dropped])])), []),
+            ("trip", FixtureStream(whole_completion([_TRIP_CHOICE])), []),
+            ("later trip", FixtureStream(whole_completion([choice([query]), dict(_TRIP_CHOICE, index=1)])), []),
+            ("unjudged", FixtureStream(whole_completion([{"index": 0}])), []),
+            ("unreachable", None, []),
+            ("non-200", FixtureStream(checked), []),
+            ("read failure", FixtureStream(checked, httpx.ReadError(dropped)), []),
+            ("event stream", GatedStream(_STREAM_EVENTS), []),
+            ("error event stream", GatedStream(_STREAM_EVENTS), []),
+            ("missing frame", None, []),
+        )
+        for case, stream, expected in cases:
+            with self.subTest(case=case):
+                search_rows: list[tuple[str | None, str | None, str]] = []
+                trips: list[tuple[str, str, str, str, str | None]] = []
+                content = querytemplate.OPENING if case == "missing frame" else prompt
+                body = json.dumps({"model": MODEL_ID, "messages": [{"role": "user", "content": content}]}).encode()
+                calls: list[httpx.Request] = []
+
+                def engine(
+                    request: httpx.Request,
+                    reply: FixtureStream | GatedStream | None = stream,
+                    observed: list[httpx.Request] = calls,
+                    status: int = 503 if case in ("non-200", "error event stream") else 200,
+                ) -> httpx.Response:
+                    observed.append(request)
+                    if reply is None:
+                        raise httpx.ConnectError(dropped, request=request)
+                    media = "text/event-stream" if isinstance(reply, GatedStream) else "application/json"
+                    return httpx.Response(status, headers={"content-type": media}, stream=reply, request=request)
+
+                with capture_logs() as captured, trip_driver(
+                    self.recording_connect(trips, threading.Event(), search_rows)
+                ):
+                    response = self.request(
+                        httpx.MockTransport(engine), body=body, headers={"Authorization": f"Bearer {API_KEY}"}
+                    )
+
+                self.assert_query_answer(response, expected)
+                self.assertEqual(len(calls), 0 if case == "missing frame" else 1)
+                self.assertEqual(search_rows, [(None, None, guardrail.USER_SOURCE)])
+                if stream is not None:
+                    self.assertTrue(stream.closed)
+                if case in ("trip", "later trip"):
+                    self.assertEqual(trips, [self.expected_row(guardrail.USER_SOURCE)])
+                elif case == "unjudged":
+                    self.assertEqual(len(trips), 1)
+                else:
+                    self.assertEqual(trips, [])
+                if case in ("mixed", "none pass", "trip", "later trip"):
+                    self.assertEqual(json.loads(response.body)["id"], json.loads(checked)["id"])
+                if case in ("read failure", "unjudged"):
+                    warning = "upstream completion failed" if case == "read failure" else "completion unjudged"
+                    self.assertTrue(any(warning in record.getMessage() for record in captured.records))
+                for record in captured.records:
+                    formatted = logging.Formatter().format(record)
+                    for private in (query, message, earlier_fact, _TRIP_ANSWER):
+                        self.assertNotIn(private, formatted)
+
+    def test_streamed_turn_pasting_the_opening_keeps_its_stream_and_search_row(self) -> None:
+        body = json.dumps({
+            "model": MODEL_ID, "stream": True,
+            "messages": [{"role": "user", "content": searchturn.SEARCH_QUERY_TELL}],
+        }).encode()
+        trips: list[tuple[str, str, str, str, str | None]] = []
+        search_rows: list[tuple[str | None, str | None, str]] = []
+        with trip_driver(self.recording_connect(trips, threading.Event(), search_rows)):
+            start, bodies, stream = asyncio.run(self.gated_stream("text/event-stream", body=body))
+        self.assertEqual(start["status"], 200)
+        self.assertEqual(self.message_headers(start)[b"content-type"], b"text/event-stream")
+        events = [_parse_event(self.message_body(part)) for part in bodies[:-1]]
+        self.assertEqual("".join(_event_content(event) for event in events), _STREAM_ANSWER)
+        self.assertEqual(events[-1], DONE_EVENT)
+        self.assertTrue(stream.closed)
+        self.assertEqual(search_rows, [(None, None, guardrail.USER_SOURCE)])
+        self.assertEqual(trips, [])
 
     def test_stream_is_relayed_in_order_before_next_upstream_chunk(self) -> None:
         with self.assertLogs("gideon.api.request", level="INFO") as captured:

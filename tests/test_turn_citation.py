@@ -76,7 +76,7 @@ class RenderedCitation(unittest.TestCase):
 
     def test_recorded_citations(self) -> None:
         self.assertEqual(citation.CITATION_FORMAT, self.fixture["citation_format"])
-        self.assertEqual(citation.CITATION_FORMAT, 18)
+        self.assertEqual(citation.CITATION_FORMAT, 20)
         for form, example in self.fixture["examples"].items():
             with self.subTest(form=form):
                 hit = self.hit(form)
@@ -85,6 +85,22 @@ class RenderedCitation(unittest.TestCase):
                 self.assert_inline_citation(hit, example["expected"], short=short, pincite=pincite)
                 if "shown_cite" in example:
                     self.assertEqual(citation.shown_cite(hit), example["shown_cite"])
+
+    def test_reporter_rank_follows_the_shown_cite(self) -> None:
+        fallback = "999 Fictional Rep. 42"
+        vendor = "2020 WL 12345"
+        for rank, reporter in enumerate(citation._REPORTER_PREFERENCE):
+            with self.subTest(reporter=reporter):
+                name = reporter.upper().replace("'", "’")
+                cite = f"999 {name}. 42"
+                self.assertEqual(citation.reporter_rank((vendor, fallback, cite)), rank)
+        self.assertEqual(
+            citation.reporter_rank(("999 F.3d 42", "999 S. Ct. 42")),
+            citation.reporter_rank(("999 S.Ct. 42",)),
+        )
+        self.assertEqual(citation.reporter_rank((fallback,)), len(citation._REPORTER_PREFERENCE))
+        self.assertGreater(citation.reporter_rank((vendor,)), citation.reporter_rank((fallback,)))
+        self.assertEqual(citation.reporter_rank(()), citation.reporter_rank((vendor,)))
 
     def test_full_then_short_across_documents_of_one_case(self) -> None:
         full_slip, short_slip = "full borrowed reporter citation", "short borrowed reporter citation"
@@ -654,10 +670,69 @@ class SourceParty(unittest.TestCase):
             "first named, lost commas": ("John Beacon Mary Beacon", False, "Beacon"),
             "first named, ampersand": ("Beacon, Warden & Mary Lantern", False, "Beacon"),
         }
-        self.assertEqual(citation.PARTY_READINGS, (*cases, "reduced, the reporter's capitals"))
+        self.assertEqual(
+            citation.PARTY_READINGS,
+            (*cases, "reduced, the reporter's capitals", "first named, run together", "first named, the reporter's capitals"),
+        )
         for reason, (party, united_states, shown) in cases.items():
             with self.subTest(reason=reason):
                 self.assertEqual(citation.read_party(party, united_states), (shown or party, reason))
+        self.assertEqual(
+            citation.read_party("John Beacon Mary Lantern, Warden", False), ("Beacon", "first named, run together"),
+        )
+
+    def test_run_together_people_before_a_comma(self) -> None:
+        for head in (
+            "John Beacon Mary Lantern",
+            "E.P. Beacon Mary Lantern",
+            "Captain Beacon Mary Lantern",
+            "John Paul Beacon Mary Mary Lantern",
+            "Captain John Beacon Mary Mary Lantern",
+        ):
+            with self.subTest(head=head):
+                self.assertEqual(citation.read_party(f"{head}, Warden", False), ("Beacon", "first named, run together"))
+        self.assertEqual(
+            citation.read_party("John Beacon Mary Lantern, Jack Harbor", False), ("Beacon", "first named, lost commas"),
+        )
+
+    def test_run_together_opening_and_family_name_refusals(self) -> None:
+        for head in (
+            "Quillwhistle Beacon Mary Lantern",
+            "John Paul Q. Mary Lantern",
+            "John Captain Mary Lantern",
+            "John De Mary Lantern",
+            "John Jr. Mary Lantern",
+            "John Paul Mary Lantern",
+            "John Beacon Frostwick Lantern",
+            "John Beacon. Mary Lantern",
+        ):
+            with self.subTest(head=head):
+                self.assertIsNone(citation._first_person(head, False))
+                party = f"{head}, Warden"
+                self.assertEqual(citation.read_party(party, False), (party, "comma"))
+
+    def test_opener_needs_a_following_word(self) -> None:
+        head = "John Paul Beacon Mary"
+        self.assertIsNone(citation._first_person(head, False))
+        self.assertEqual(citation.read_party(f"{head}, Warden", False), ("Mary", "first named, comma"))
+
+    def test_run_together_rule_requires_a_comma_side_and_a_comma_split(self) -> None:
+        head = "John Beacon Mary Lantern"
+        for tail, reason in (
+            ("", "second name"),
+            (", Warden & Mosswicket", "ampersand"),
+            (", Warden a/k/a Mosswicket", "alias"),
+            (", Warden 2", "mark or digit"),
+            (", Warden (98-4242)", "mark or digit"),
+            (", Warden (98-4242) & Jack Harbor", "ampersand"),
+        ):
+            with self.subTest(tail=tail):
+                party = head + tail
+                self.assertEqual(citation.read_party(party, False), (party, reason))
+
+    def test_caption_with_two_respondents_run_together_before_a_role(self) -> None:
+        name = "Mary Lantern v. E.P. Quillwhistle John Lantern, Attorney General of Mosswicket"
+        self.assertEqual(citation._read_caption(name), ("Lantern v. Quillwhistle", "Lantern"))
 
     def test_rank_or_dotted_title_requires_one_person_after_it(self) -> None:
         for party, shown, reason in (
@@ -922,6 +997,49 @@ class ReporterFamilyNames(unittest.TestCase):
                 self.assertEqual(citation.read_party(party, False, family), (expected, "reduced, the reporter's capitals"))
                 self.assertEqual(citation.read_party(party, False, "Absentquill"), (party, reading))
 
+    def test_capitals_read_the_first_segment_under_each_of_the_five_guards(self) -> None:
+        for head, guard, family, shown in (
+            ("Fictitious Quillwhistle", "no given name", "QUILLWHISTLE", "Quillwhistle"),
+            ("John Bureau", "entity word", "Bureau", "Bureau"),
+            ("Garcia Quillwhistle", "family name first", "Quillwhistle", "Quillwhistle"),
+            ("John Beacon Mary Lantern", "second name", "Lantern", "Lantern"),
+            ("Fable Quillwhistle Frostwick Mosswicket Thistlewick", "long", "Mosswicket Thistlewick", "Mosswicket Thistlewick"),
+        ):
+            with self.subTest(head=head):
+                self.assertEqual(citation._guard(head, False)[0], guard)
+                self.assertEqual(
+                    citation.read_party(f"{head}, Warden", False, family), (shown, "first named, the reporter's capitals"),
+                )
+
+    def test_capitals_refusals_apply_inside_the_first_segment(self) -> None:
+        for head, family in (
+            ("Fictitious Quillwhistle", "Quill"),
+            ("Fictitious Quillwhistle", "Warden"),
+            ("Fictitious Quillwhistle Frostwick Mosswicket", "Quillwhistle Mosswicket"),
+            ("Quillwhistle Fictitious Quillwhistle", "Quillwhistle"),
+            ("Fictitious Van der Quillwhistle", "Quillwhistle"),
+            ("Fictitious Quillwhistle LLC", "Quillwhistle"),
+            ("Maria Trujillo Quillwhistle", "Quillwhistle"),
+            ("Frostwick Mosswicket Frostwick Quillwhistle", "Quillwhistle"),
+            ("John Quillwhistle Brewing Co.", "Quillwhistle"),
+            ("Fictitious Quillwhistle of Mosswicket", "Quillwhistle"),
+        ):
+            with self.subTest(head=head, family=family):
+                party = f"{head}, Warden"
+                self.assertEqual(citation.read_party(party, False, family), (party, "comma"))
+
+    def test_capitals_override_only_the_run_together_reduction(self) -> None:
+        party = "John Beacon Mary Lantern, Warden"
+        self.assertEqual(citation.read_party(party, False), ("Beacon", "first named, run together"))
+        self.assertEqual(citation.read_party(party, False, "Lantern"), ("Lantern", "first named, the reporter's capitals"))
+        self.assertEqual(citation.read_party(party, False, "Absentquill"), ("Beacon", "first named, run together"))
+        for family in (None, "Lantern"):
+            with self.subTest(family=family):
+                self.assertEqual(
+                    citation.read_party("John Beacon Mary Lantern, Jack Harbor", False, family),
+                    ("Beacon", "first named, lost commas"),
+                )
+
     def test_capitals_leave_the_other_readings_to_the_rule(self) -> None:
         for party, united_states, family, reading in (
             ("John Quillwhistle Mosswicket", False, "Quillwhistle", "reduced"),
@@ -1002,6 +1120,9 @@ class ReporterFamilyNames(unittest.TestCase):
 
     def test_caption_sides_keep_their_own_names_through_the_caption_step(self) -> None:
         for name, names, caption, party in (
+            ("Mary Lantern v. Fictitious Quillwhistle, Secretary of State, Mosswicket", (None, "Quillwhistle"),
+             "Lantern v. Quillwhistle", "Lantern"),
+            ("In re John Beacon Mary Lantern, Warden", ("Lantern", None), "In re Beacon", "In re Beacon"),
             ("Fictitious Quillwhistle, Plaintiff v. Fictitious Mosswicket, Defendant", ("Quillwhistle", "Mosswicket"),
              "Quillwhistle v. Mosswicket", "Quillwhistle"),
             ("United States of America, Plaintiff v. John Bureau, Defendant", ("States", "Bureau"),

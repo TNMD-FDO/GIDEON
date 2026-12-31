@@ -1,9 +1,10 @@
-"""The ``answer-gates@13`` definition for the three Research answer rows.
+"""The ``answer-gates@15`` definition for the three Research answer rows.
 
 The measure reads final text, the question, the numbered passages, their
-record facts, and five counts from the gate report. It excludes the fixed
-notices, closing paragraphs, and guardrail refusals from the generator text
-before scanning. The fixed un-pinciteable line is counted separately.
+record facts, and the paraphrase pincite arm beside the gate report's five
+counts. It excludes the fixed notices, closing paragraphs, and guardrail
+refusals from the generator text before scanning. The fixed un-pinciteable
+line is counted separately.
 
 A marker is a bracketed number. A footnote badge's label contains no square
 brackets, so a bracketed number after ``[fn `` is a marker. A marker's window
@@ -17,16 +18,24 @@ expanded to full page numbers.
 Citation precision requires each marker to name a passage of the turn
 (``marker-outside-evidence``) with its chunk and opinion in the record
 (``no-record``). A full own cite must be one of the case's non-vendor
-reporter cites. A short own cite matches its volume and reporter. The case is
-the opinion's own cluster, unless the opinion holds a docket and no non-vendor
-cite. It then borrows the cites and caption of the one cited sibling cluster
-sharing its court, docket, decision date, source, and source snapshot. Both
-dates must be exact, neither approximate nor contradicted. The sibling's ready
-rows must agree on caption, publication status, and citations, with an empty
-caption read as absent. No such cluster, or several, lends nothing.
-Each cluster's length is the largest passage end offset among its documents
-under the passage's pipeline. The shorter must be at least ``CASE_LENGTH_SHARE``
-of the longer. A missing length on either side lends nothing.
+reporter cites. A short own cite matches its volume and reporter.
+
+A case groups ready opinions from one source snapshot with the same court,
+exact decision date and nonempty sequence of docket digits. Neither date
+may be approximate or contradicted. Rows within a cluster must agree on
+caption (empty means absent), caption family names, publication status and
+citations to join.
+Cited clusters of equal status link transitively through shared non-vendor
+cites with whitespace runs folded. The preferred reporter renders the case,
+ties going to the lowest cluster id. A slip joins the sole cited case by
+length against its rendered cluster. A disputed cited cluster stands alone
+and blocks all slip joins. Remaining uncited clusters of equal status link
+transitively by length and render the lowest cluster id. Both length checks
+need both lengths, the shorter at least ``CASE_LENGTH_SHARE`` of the longer.
+Length is the largest passage end offset under the passage's pipeline.
+The rendered cluster supplies the case's cites and caption. The shown cite is
+borrowed only when the document lacks it after whitespace runs are folded.
+
 When the case has no non-vendor reporter cite, the opinion's docket is the
 reference when present. A different reference is ``cite-not-of-record``. An
 absent own cite is ``reference-missing`` when the record requires one. More
@@ -158,12 +167,29 @@ match is one placement, with each following piece taken at its first
 completing occurrence. The chunk's recorded start translates the pieces'
 offsets into canonical spans. A placement's pages are the union of the
 pages over those spans, provided numeric reporter-page rows of one scheme
-cover each span without a gap. A passage hash mismatch leaves only the whole
-chunk candidate. A shown page absent from the numeric rows intersecting the
+cover each span without a gap. Only a report naming ``on`` enables the run
+candidate. A located rendered citation supplies its sentence lead, shared
+across wordless separators. Identical citations of one passage supply their
+leads in display order. The lead's words must occur consecutively in the
+marker's paragraph before the citation. After cutting numeric markers, the
+measure normalizes to NFC and casefolds each run of letters and digits.
+Every occurrence in the passage of every six-word run from that lead belongs
+to one candidate. A single scheme must cover every occurrence without a gap
+and give exactly the shown pages. A mention explained only by this candidate
+adds one to ``narrowed``. The report's ``span`` and ``passage`` counts under
+``on`` are tallies only. Each supplied citation also carries the passed
+quotations the turn pairs with its tag run, the first run at or after a
+quotation's end or else the sentence's last, and that run's passages in
+order. A paired quotation goes to the first of those passages that places
+it. A mention that takes one reads no runs, since the turn
+pins it by the quotation, and one whose paired quotation places in none of
+them has no held lead. A passage hash mismatch leaves only the whole chunk
+candidate. A shown page absent from the numeric rows intersecting the
 chunk is immediately ``off-page``. A matching candidate explains the pages.
 An unexplained page set is ``unlocated`` when the hash differs, a quotation
 in the paragraph is unplaced in all turn passages, or the candidate bound
-is exceeded. Otherwise it is ``off-page``. Any page shown beside a borrowed
+is exceeded. Under ``on`` an unexplained set with no held lead is also
+``unlocated``. Otherwise it is ``off-page``. Any page shown beside a borrowed
 cite is ``off-page``, since the passage's rows number its own document and
 never the sibling's reporter. Pages below the own cite's first page give
 ``before-first-page``. The displayed page-showing citations and un-pinciteable
@@ -182,20 +208,21 @@ codes, and unread and unlocated ids where applicable. The rule-of-three
 bound is descriptive. A row with zero counted cases passes with no bound.
 
 The measure reads citation names only for the recorded-caption allowance.
-Courts and years remain unread. Its law-cite acceptance and pincite pairing
+Courts and years remain unread. Its law-cite acceptance and quotation pairing
 use the whole paragraph, so a different page quoted from the same passage
 in the same paragraph can explain a shown page.
 That pairing includes every sentence-level pairing used to render the
-answer. The shape rule is a starting list. A changed definition takes the
-next ``@N``.
+answer. The run reading over each marker's lead holds every paraphrase
+pairing the turn makes. The shape rule is a starting list. A changed
+definition takes the next ``@N``.
 """
 
 from __future__ import annotations
 
 import re
 from bisect import bisect_left
-from collections import Counter
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections import Counter, deque
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from itertools import chain, islice, product
@@ -214,7 +241,9 @@ from gideon.turn.notice import (
     VERIFYING_PLACEHOLDER,
 )
 
-DEFINITION_ID: Final[str] = "answer-gates@13"
+DEFINITION_ID: Final[str] = "answer-gates@15"
+# E98: starting length of a consecutive word run placing a paraphrase.
+PARAPHRASE_RUN_WORDS: Final[int] = 6
 # exempt: a version of the independent shape rule.
 SHAPE_RULE: Final[str] = "citation-shapes@2"
 # exempt: the measure's copy of the free-form citation setting, held equal by a test.
@@ -303,6 +332,10 @@ _REPORTER_TOKEN = r"(?:[A-Z][A-Za-z0-9.&'’]*|[0-9]+(?:d|st|nd|rd|th)|&)"
 _REPORTER_CITE = re.compile(
     rf"(?<![\w.])(?P<series>[0-9]+\s+{_REPORTER_TOKEN}(?:\s+{_REPORTER_TOKEN})*)\s+"
     rf"(?:at\s+(?P<short_pages>{_PAGES})|(?P<first>[0-9]+)(?:\s*,\s*(?P<full_pages>{_PAGES}))?)\Z"
+)
+# The measure ranks reporters independently of the turn's renderer.
+_REPORTER_PREFERENCE: Final = (
+    "us", "sct", "led2d", "led", "f4th", "f3d", "f2d", "f", "fsupp3d", "fsupp2d", "fsupp", "fapp'x",
 )
 _VENDOR_REPORTERS = frozenset({"wl", "lexis", "bl", "westlaw", "bloomberg"})
 _DOCKET_NUMBER = r"(?=[\w.:/–-]*[0-9])[\w:/–-]+(?:\.[\w:/–-]+)*"
@@ -441,7 +474,7 @@ class PassageInput(Protocol):
 
 
 class PlacedCitationInput(Protocol):
-    """A passage number and the citation rendered for it in the answer."""
+    """A passage number, rendered citation, sentence lead, and its tag run's quotations."""
 
     @property
     def passage(self) -> int: ...
@@ -449,16 +482,26 @@ class PlacedCitationInput(Protocol):
     @property
     def text(self) -> str: ...
 
+    @property
+    def lead(self) -> str | None: ...
+
+    @property
+    def paired(self) -> tuple[str, ...]: ...
+
+    @property
+    def run(self) -> tuple[int, ...]: ...
+
 
 @dataclass(frozen=True, slots=True)
 class OpinionFacts:
-    """An opinion's recorded references and caption and any borrowed case facts."""
+    """An opinion's record and the cites and caption shown when another cluster renders its case."""
 
     reporter_cites: tuple[str, ...] = field(repr=False)
     docket: str | None = field(repr=False)
     caption: str | None = field(default=None, repr=False)
     case_cites: tuple[str, ...] = field(default=(), repr=False)
     case_caption: str | None = field(default=None, repr=False)
+    rendered_elsewhere: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -470,6 +513,16 @@ class CaseSibling:
     caption: str | None = field(repr=False)
     precedential: str
     length: int | None = None
+    family_names: tuple[str | None, str | None] | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class OpinionCase:
+    """The rendered cluster, its row when different, and the sorted case membership."""
+
+    rendered_cluster_id: int
+    rendered_sibling: CaseSibling | None
+    cluster_ids: tuple[int, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -497,13 +550,16 @@ class ChunkFacts:
 
 @dataclass(frozen=True, slots=True)
 class ReportCounts:
-    """The gate report's displayed citation and page counts."""
+    """The gate report's citation counts and paraphrase pincite arm."""
 
     full: int
     short: int
     pinned: int
     ranged: int
     unpinciteable_lines: int
+    paraphrase_pincite: Literal["off", "on"] = "off"
+    span: int = 0
+    passage: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -587,6 +643,7 @@ class _Pincite:
     kind: Literal["pinned", "ranged"]
     codes: tuple[PinciteCode, ...]
     unlocated: bool = False
+    narrowed: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -679,7 +736,7 @@ def _overlaps(left: _Span, right: _Span) -> bool:
     return left[0] < right[1] and right[0] < left[1]
 
 
-def _cut_quotation_markers(text: str) -> tuple[str, Sequence[int]]:
+def _cut_markers(text: str) -> tuple[str, Sequence[int]]:
     offsets: Sequence[int] = range(len(text))
     while markers := tuple(_MARKER.finditer(text)):
         kept: list[str] = []
@@ -725,7 +782,7 @@ def _fold_quote(text: str, offsets: Sequence[int]) -> _FoldedQuotation:
 def _fold_passage(text: str) -> _FoldedQuotation:
     # Eligibility comes from the passage as stored, before bare markers move its offsets.
     marks = {match.start(1) for match in _REOPENING_MARK.finditer(text)}
-    folded = _fold_quote(*_cut_quotation_markers(text))
+    folded = _fold_quote(*_cut_markers(text))
     reopening = frozenset(index for index, (start, _) in enumerate(folded.origins) if start in marks)
     spaces = frozenset(index + 1 for index in reopening if folded.text[index + 1:index + 2] == " ")
     return replace(folded, reopening=reopening, skippable=reopening | spaces)
@@ -782,7 +839,7 @@ def _quote_pattern(text: str, required: frozenset[int]) -> _QuotePattern:
 
 
 def _read_quotation(text: str, offset: int, required: frozenset[int] = frozenset()) -> _Quotation:
-    cut, origins = _cut_quotation_markers(text)
+    cut, origins = _cut_markers(text)
     # The answer offsets come from the typed text before normalization changes its length.
     alterations = tuple(
         (offset + origins[start], offset + origins[end - 1] + 1)
@@ -982,7 +1039,9 @@ def _windows(text: str, quotes: frozenset[_Span]) -> Iterator[_Window]:
             start = marker.end()
 
 
-def _take_placed_citation(text: str, marker: _Span, candidates: Counter[str]) -> _Span | None:
+def _take_placed_citation(
+    text: str, marker: _Span, candidates: dict[str, deque[PlacedCitationInput | None]],
+) -> tuple[_Span, PlacedCitationInput | None] | None:
     """Consume one occurrence of the longest supplied citation ending at the marker."""
 
     start, end = marker
@@ -992,10 +1051,10 @@ def _take_placed_citation(text: str, marker: _Span, candidates: Counter[str]) ->
     )
     if rendered is None:
         return None
-    candidates[rendered] -= 1
+    supplied = candidates[rendered].popleft()
     if not candidates[rendered]:
         del candidates[rendered]
-    return end - len(rendered), end
+    return (end - len(rendered), end), supplied
 
 
 def _reference_head(window: str) -> str:
@@ -1060,42 +1119,87 @@ def _non_vendor_cites(cites: tuple[str, ...]) -> tuple[str, ...]:
     )
 
 
-def cited_sibling(opinion: OpinionFacts, cluster_id: int, siblings: Iterable[CaseSibling]) -> CaseSibling | None:
-    """Find the single cited sibling with agreeing facts that meets ``CASE_LENGTH_SHARE``."""
+def _reporter_rank(cite: str) -> int:
+    series = "".join(cite.split()[1:-1]).replace(".", "").replace("’", "'").casefold()
+    try:
+        return _REPORTER_PREFERENCE.index(series)
+    except ValueError:
+        return len(_REPORTER_PREFERENCE)
 
-    if not (opinion.docket or "").strip() or _non_vendor_cites(opinion.reporter_cites):
-        return None
-    clusters: dict[int, set[CaseSibling]] = {}
+
+def _component(start: int, candidates: set[int], linked: Callable[[int, int], bool]) -> set[int]:
+    members = {start}
+    frontier = {start}
+    while frontier:
+        frontier = {other for other in candidates - members if any(linked(key, other) for key in frontier)}
+        members.update(frontier)
+    return members
+
+
+def _lengths_match(left: int | None, right: int | None) -> bool:
+    return left is not None and right is not None and min(left, right) / max(left, right) >= CASE_LENGTH_SHARE
+
+
+def opinion_case(opinion: OpinionFacts, cluster_id: int, siblings: Iterable[CaseSibling]) -> OpinionCase:
+    """Read one opinion's case from all eligible rows, including its own cluster's."""
+
+    single = OpinionCase(cluster_id, None, (cluster_id,))
+    if not re.search(r"[0-9]", opinion.docket or ""):
+        return single
+    rows: dict[int, set[CaseSibling]] = {}
     lengths: dict[int, int] = {}
-    for sibling in siblings:
-        if sibling.length is not None:
-            lengths[sibling.cluster_id] = max(lengths.get(sibling.cluster_id, 0), sibling.length)
-        if sibling.cluster_id == cluster_id:
-            continue
-        facts = replace(sibling, caption=sibling.caption or None, length=None)
-        clusters.setdefault(sibling.cluster_id, set()).add(facts)
-    cited = [
-        rows for rows in clusters.values()
-        if any(_non_vendor_cites(row.reporter_cites) for row in rows)
-    ]
-    if len(cited) == 1 and len(cited[0]) == 1:
-        sibling = next(iter(cited[0]))
-        own_length = lengths.get(cluster_id)
-        sibling_length = lengths.get(sibling.cluster_id)
-        if (
-            own_length is not None and sibling_length is not None
-            and min(own_length, sibling_length) / max(own_length, sibling_length) >= CASE_LENGTH_SHARE
-        ):
-            return replace(sibling, length=sibling_length)
-    return None
+    for candidate in siblings:
+        key = candidate.cluster_id
+        if candidate.length is not None:
+            lengths[key] = max(lengths.get(key, 0), candidate.length)
+        facts = replace(candidate, caption=candidate.caption or None, length=None)
+        rows.setdefault(key, set()).add(facts)
+    clusters = {key: next(iter(facts)) for key, facts in rows.items() if len(facts) == 1}
+    if cluster_id not in clusters or clusters[cluster_id].reporter_cites != opinion.reporter_cites:
+        return single
+    # A conflicting cited cluster still rules out a unique lender for the key.
+    disputed = any(
+        len(facts) > 1 and any(_non_vendor_cites(row.reporter_cites) for row in facts)
+        for facts in rows.values()
+    )
+    cited = {
+        key: set(reporters) for key, row in clusters.items() if (reporters := _non_vendor_cites(row.reporter_cites))
+    }
+    uncited = clusters.keys() - cited.keys()
+
+    def linked(left: int, right: int) -> bool:
+        return clusters[left].precedential == clusters[right].precedential and not cited[left].isdisjoint(cited[right])
+
+    def result(rendered: int, members: set[int]) -> OpinionCase:
+        sibling = None if rendered == cluster_id else replace(clusters[rendered], length=lengths.get(rendered))
+        return OpinionCase(rendered, sibling, tuple(sorted(members)))
+
+    if cited and (cluster_id in cited or not disputed):
+        # For a slip, any starting point establishes whether all cited clusters are connected.
+        start = cluster_id if cluster_id in cited else next(iter(cited))
+        members = _component(start, set(cited), linked)
+        rendered = min(members, key=lambda key: (min(map(_reporter_rank, cited[key])), key))
+        if not disputed and len(members) == len(cited):
+            slips = {key for key in uncited if _lengths_match(lengths.get(key), lengths.get(rendered))}
+            members.update(slips)
+            uncited.difference_update(slips)
+        if cluster_id in members:
+            return result(rendered, members)
+
+    remaining = {key for key in uncited if clusters[key].precedential == clusters[cluster_id].precedential}
+    members = _component(cluster_id, remaining, lambda left, right: _lengths_match(lengths.get(left), lengths.get(right)))
+    return result(min(members), members)
 
 
 def _borrows_citation(opinion: OpinionFacts) -> bool:
-    return not _non_vendor_cites(opinion.reporter_cites) and bool(_non_vendor_cites(opinion.case_cites))
+    if not opinion.rendered_elsewhere:
+        return False
+    shown = min(_non_vendor_cites(opinion.case_cites), key=_reporter_rank, default=None)
+    return shown is not None and shown not in _non_vendor_cites(opinion.reporter_cites)
 
 
 def _citation_facts(opinion: OpinionFacts) -> tuple[tuple[str, ...], str | None]:
-    if _borrows_citation(opinion):
+    if opinion.rendered_elsewhere:
         return _non_vendor_cites(opinion.case_cites), opinion.case_caption
     return _non_vendor_cites(opinion.reporter_cites), opinion.caption
 
@@ -1522,10 +1626,92 @@ def _quote_pages_match(rows: list[_NumberedPage], groups: list[tuple[_Placement,
     return any(frozenset().union(*candidate) == shown for candidate in product(*choices))
 
 
+@dataclass(frozen=True, slots=True)
+class _RunWord:
+    text: str = field(repr=False)
+    bounds: _Span = field(repr=False)
+
+
+def _run_words(text: str) -> list[_RunWord]:
+    """Read casefolded words with their bounds in the original text."""
+    clean, origins = _cut_markers(text)
+    normalized = normalize("NFC", clean)
+    starts = ends = origins
+    if normalized != clean:
+        # Each composed character consumes its decomposition's length in the common NFD text.
+        offsets = [origins[i] for i, char in enumerate(clean) for _ in normalize("NFD", char)]
+        starts, ends = [], []
+        cursor = 0
+        for char in normalized:
+            starts.append(offsets[cursor])
+            cursor += len(normalize("NFD", char))
+            ends.append(offsets[cursor - 1])
+    return [
+        _RunWord(match[0].casefold(), (starts[match.start()], ends[match.end() - 1] + 1))
+        for match in re.finditer(r"[^\W_]+", normalized)
+    ]
+
+
+def _held_lead(lead: str, before: str) -> tuple[str, ...] | None:
+    """Require the lead's words to occur together before this citation."""
+    words = tuple(word.text for word in _run_words(lead))
+    if not words:
+        return None
+    prose = tuple(word.text for word in _run_words(before))
+    return words if any(prose[i:i + len(words)] == words for i in range(len(prose) - len(words) + 1)) else None
+
+
+def _evidence_chunk(passage: PassageInput | None, chunks: Mapping[str, ChunkFacts]) -> ChunkFacts | None:
+    chunk = None if passage is None else chunks.get(passage.chunk_id)
+    return None if chunk is None or passage is None or chunk.doc_id != passage.doc_id else chunk
+
+
+def _quotation_owner(
+    supplied: PlacedCitationInput, by_number: Mapping[str, PassageInput], chunks: Mapping[str, ChunkFacts],
+    sources: Mapping[str, _FoldedQuotation],
+) -> Literal["own", "other", "unplaced"]:
+    """Replay which passage of the tag run takes each paired quotation: the first, in run order, holding it."""
+    owner: Literal["own", "other", "unplaced"] = "other"
+    for paired in supplied.paired:
+        quote = _read_quotation(paired[1:-1], 0)
+        # A later passage of the run can take the quotation too, leaving this mention to its runs.
+        for number in supplied.run or (supplied.passage,):
+            key = str(number)
+            source, chunk = sources.get(key), _evidence_chunk(by_number.get(key), chunks)
+            if source is not None and chunk is not None and next(_canonical_placements(quote, source, chunk), None):
+                # The turn keys a quotation's ranges by its run and passage, so every mention of that passage takes them.
+                if number == supplied.passage:
+                    return "own"
+                break
+        else:
+            owner = "unplaced"
+    return owner
+
+
+def _run_places(lead: Sequence[str], text: str, char_start: int) -> _Placement:
+    """Collect every matching window in passage order, merging overlaps in canonical offsets."""
+    width = PARAPHRASE_RUN_WORDS
+    runs = {tuple(lead[i:i + width]) for i in range(len(lead) - width + 1)}
+    if not runs:
+        return ()
+    words = _run_words(text)
+    places: list[_Span] = []
+    for i in range(len(words) - width + 1):
+        if tuple(word.text for word in words[i:i + width]) not in runs:
+            continue
+        start = char_start + words[i].bounds[0]
+        end = char_start + words[i + width - 1].bounds[1]
+        if places and places[-1][1] >= start:
+            start = places.pop()[0]
+        places.append((start, end))
+    return tuple(places)
+
+
 def _pincite_location(
     ranges: tuple[_Span, ...], size: int, passage: PassageInput, chunk: ChunkFacts,
     paragraph_quotes: Mapping[_Span, _Quotation], verified: frozenset[_Span], source: _FoldedQuotation | None,
-) -> Literal["off-page", "unlocated"] | None:
+    lead: tuple[str, ...] | None, paraphrase_on: bool,
+) -> Literal["off-page", "unlocated", "narrowed"] | None:
     hash_matches = _hash_matches(passage, chunk)
     schemes = _page_schemes(chunk)
     shown = frozenset(
@@ -1541,12 +1727,22 @@ def _pincite_location(
     choices = _quote_choices(paragraph_quotes.values(), source, chunk) if source is not None else []
     if choices is not None and any(_quote_pages_match(rows, choices, shown) for rows in schemes.values()):
         return None
+    if lead:
+        places = _run_places(lead, passage.text, chunk.char_start)
+        if places and places[-1][1] <= chunk.char_end and any(
+            _placement_pages(rows, places) == shown for rows in schemes.values()
+        ):
+            return "narrowed"
+    # Under the run reading, a marker whose lead was not held could not be replayed.
+    if paraphrase_on and lead is None:
+        return "unlocated"
     return "unlocated" if choices is None or any(span not in verified for span in paragraph_quotes) else "off-page"
 
 
 def _read_pincite(
     own: _Reference, passage: PassageInput | None, chunk: ChunkFacts | None,
     paragraph_quotes: Mapping[_Span, _Quotation], verified: frozenset[_Span], source: _FoldedQuotation | None,
+    *, lead: tuple[str, ...] | None, paraphrase_on: bool,
 ) -> _Pincite:
     assert own.pages is not None
     ranges = _shown_ranges(own.pages)
@@ -1556,7 +1752,7 @@ def _read_pincite(
     borrowed = opinion is not None and _borrows_citation(opinion)
     location = (
         "off-page" if passage is None or chunk is None or borrowed
-        else _pincite_location(ranges, size, passage, chunk, paragraph_quotes, verified, source)
+        else _pincite_location(ranges, size, passage, chunk, paragraph_quotes, verified, source, lead, paraphrase_on)
     )
     codes: list[PinciteCode] = []
     if location == "off-page":
@@ -1564,7 +1760,10 @@ def _read_pincite(
     first = _first_page(own, opinion)
     if ranges and first is not None and ranges[0][0] < first:
         codes.append("before-first-page")
-    return _Pincite("pinned" if size == 1 else "ranged", tuple(codes), unlocated=location == "unlocated" and not codes)
+    return _Pincite(
+        "pinned" if size == 1 else "ranged", tuple(codes),
+        unlocated=location == "unlocated" and not codes, narrowed=location == "narrowed",
+    )
 
 
 def _pincite_row(mentions: list[_Pincite], lines: int, report: ReportCounts | None) -> RowReading[PinciteCode]:
@@ -1580,10 +1779,13 @@ def _pincite_row(mentions: list[_Pincite], lines: int, report: ReportCounts | No
     counted = (exercised and (not mentions or unlocated < len(mentions))) or "page-count-differs" in codes
     if counted and report is None:
         codes["no-report"] = None
+    span, passage = (report.span, report.passage) if report is not None and report.paraphrase_pincite == "on" else (0, 0)
+    narrowed = sum(mention.narrowed for mention in mentions)
     tallies = tuple(
         (name, value) for name, value in zip(
-            ("pinned", "ranged", "unpinciteable_lines", "unlocated"), (*shown, unlocated), strict=True,
-        ) if value
+            ("pinned", "ranged", "unpinciteable_lines", "unlocated", "narrowed", "span", "passage"),
+            (*shown, unlocated, narrowed, span, passage), strict=True,
+        ) if value > 0
     )
     return RowReading(counted, tallies, tuple(codes))
 
@@ -1602,9 +1804,12 @@ def measure(
     } if quotations else {}
     verified = _verified_quotes(quotations, sources.values())
     scans, tag_literals = _UNFINISHED_TAG.subn(lambda match: " " * len(match[0]), text)
-    unplaced: dict[str, Counter[str]] = {}
+    paraphrase_on = report is not None and report.paraphrase_pincite == "on"
+    unplaced: dict[str, dict[str, deque[PlacedCitationInput | None]]] = {}
     for citation in placed_citations:
-        unplaced.setdefault(str(citation.passage), Counter())[_INLINE_NOTICE.sub(" ", citation.text)] += 1
+        rendered = _INLINE_NOTICE.sub(" ", citation.text)
+        group = unplaced.setdefault(str(citation.passage), {})
+        group.setdefault(rendered, deque()).append(citation if paraphrase_on else None)
     located_citations: list[_LocatedCitation] = []
     markers = 0
     codes: dict[CitationCode, None] = {}
@@ -1624,14 +1829,25 @@ def measure(
         if own is not None:
             own_span = (window.start + own.span[0], window.start + own.span[1])
             owned.append(own_span)
-            if own.pages is not None:
-                paragraph_quotes = {span: quote for span, quote in quotations.items() if _contains(window.paragraph, span)}
-                pincites.append(_read_pincite(own, passage, chunk, paragraph_quotes, verified, sources.get(window.number)))
-        if (candidates := unplaced.get(window.number)) and (span := _take_placed_citation(text, window.marker, candidates)):
+        lead = None
+        if (candidates := unplaced.get(window.number)) and (placed := _take_placed_citation(text, window.marker, candidates)):
+            span, supplied = placed
             # An own cite typed outside the rendered string divides nothing inside it.
             inside = own_span is not None and _contains(span, own_span)
             caption = None if opinion is None else _citation_facts(opinion)[1]
             located_citations.append(_LocatedCitation(span, own_span if inside else None, caption))
+            if supplied is not None and supplied.lead is not None and inside:
+                lead = _held_lead(supplied.lead, text[window.paragraph[0]:span[0]])
+                if lead is not None:
+                    owner = _quotation_owner(supplied, by_number, chunks, sources)
+                    # A mention its quotation pairs with is pinned by the quotation, so no run reads it.
+                    lead = () if owner == "own" else None if owner == "unplaced" else lead
+        if own is not None and own.pages is not None:
+            paragraph_quotes = {span: quote for span, quote in quotations.items() if _contains(window.paragraph, span)}
+            pincites.append(_read_pincite(
+                own, passage, chunk, paragraph_quotes, verified, sources.get(window.number),
+                lead=lead, paraphrase_on=paraphrase_on,
+            ))
         if passage is not None:
             cited.setdefault(window.paragraph, set()).add(window.number)
         if (code := _citation_code(passage, opinion, own, docket)) is not None:
@@ -1649,7 +1865,7 @@ def measure(
         label = f"{shape_code}.{detector}"
         fabrication_tallies[label] += count
         finds.append((f"{label}/{form}/{place}/{near}", count))
-    if unplaced_count := sum(candidates.total() for candidates in unplaced.values()):
+    if unplaced_count := sum(len(queue) for group in unplaced.values() for queue in group.values()):
         fabrication_tallies["citations_unplaced"] = unplaced_count
     if lawbooks_held:
         fabrication_tallies["lawbooks_held"] = lawbooks_held

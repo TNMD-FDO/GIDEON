@@ -1,5 +1,5 @@
 {
-  "citation_format": 18,
+  "citation_format": 20,
   "matter": [
     {
       "stored": "  Fictitious [7]  |\tInventory [matter].pdf  ",
@@ -866,6 +866,14 @@
     }
   },
   "names": {
+    "first segment with a family name": {
+      "hit": {"case_name": "Fictitious Quillwhistle, Warden v. Mary Lantern", "family_names": ["Quillwhistle", null]},
+      "expected": "Quillwhistle (6th Cir. 2020) [1]"
+    },
+    "first segment with people run together and no pair": {
+      "hit": {"case_name": "John Beacon Mary Lantern, Warden v. Jack Harbor"},
+      "expected": "Beacon (6th Cir. 2020) [1]"
+    },
     "second party with a family name": {
       "hit": {"case_name": "United States v. John Bureau", "family_names": [null, "Bureau"]},
       "expected": "Bureau (6th Cir. 2020) [1]"

@@ -83,11 +83,15 @@ from gideon.turn.quotes import (
 from gideon.turn.research import (
     ANALYSIS_REPAIR,
     ANALYSIS_REPAIR_ARMS,
+    PARAPHRASE_PINCITE,
+    PARAPHRASE_PINCITE_ARMS,
     RELEASE_UNIT,
     RESEARCH_CONFIG,
     AnalysisRepairArm,
+    ParaphrasePinciteArm,
     ReleaseUnit,
     valid_analysis_repair,
+    valid_paraphrase_pincite,
     valid_release_unit,
 )
 
@@ -1107,6 +1111,7 @@ class HoldReport:
     headings: HeadingCounts = field(default=HeadingCounts(), kw_only=True)
     release_unit: ReleaseUnit
     analysis_repair: AnalysisRepairArm = field(default=ANALYSIS_REPAIR_ARMS[0], kw_only=True)
+    paraphrase_pincite: ParaphrasePinciteArm = field(default=PARAPHRASE_PINCITE_ARMS[0], kw_only=True)
     paragraphs_released: int
     sentences_checked: int
     source_claims: int
@@ -1123,9 +1128,11 @@ class HoldReport:
 class _Progress:
     def __init__(
         self, release_unit: ReleaseUnit, hits: Mapping[int, CitationHit], *, analysis_repair: AnalysisRepairArm,
+        paraphrase_pincite: ParaphrasePinciteArm,
     ) -> None:
         self.release_unit = release_unit
         self.analysis_repair = analysis_repair
+        self.paraphrase_pincite = paraphrase_pincite
         self.renderer = CitationRenderer()
         self.tags = TagTally({number: hit.chunk_id for number, hit in hits.items()})
         self.paragraphs = 0
@@ -1206,7 +1213,7 @@ class _Progress:
                 for check in CHECKS
             }),
             tuple(self.entries), self.entries_truncated, self.renderer.report(self.tags),
-            analysis_repair=self.analysis_repair,
+            analysis_repair=self.analysis_repair, paraphrase_pincite=self.paraphrase_pincite,
             lean=LeanCounts(
                 read={shape: self.lean_read[shape] for shape in LEAN_SHAPES},
                 removed={shape: self.lean_removed[shape] for shape in LEAN_SHAPES},
@@ -1523,10 +1530,10 @@ def _spliced_text(
 
 
 def _render_sentence(
-    sentence: Sentence, evidence: Evidence, renderer: CitationRenderer,
+    sentence: Sentence, evidence: Evidence, renderer: CitationRenderer, *, paraphrase_pincite: ParaphrasePinciteArm,
 ) -> tuple[RenderedSentence, tuple[QuotationSpan, ...]]:
     entries = read_quotations(sentence.pieces, evidence.hits)
-    pincites = read_pincites(sentence.pieces, entries, evidence.hits)
+    pincites = read_pincites(sentence.pieces, entries, evidence.hits, paraphrase_pincite=paraphrase_pincite)
     rendered = renderer.render(sentence.pieces, pincites=pincites)
     quotations = []
     for entry in entries:
@@ -1537,12 +1544,12 @@ def _render_sentence(
 
 
 def _render_rewrite(
-    original: Sentence, rewrite: _Rewrite, evidence: Evidence, renderer: CitationRenderer,
+    original: Sentence, rewrite: _Rewrite, evidence: Evidence, renderer: CitationRenderer, *, paraphrase_pincite: ParaphrasePinciteArm,
 ) -> tuple[_Rendered, tuple[CitationUse, ...]]:
     parts: list[_Rendered] = []
     citations: list[CitationUse] = []
     for checked in rewrite.sentences:
-        rendered, quotations = _render_sentence(checked.sentence, evidence, renderer)
+        rendered, quotations = _render_sentence(checked.sentence, evidence, renderer, paraphrase_pincite=paraphrase_pincite)
         citations.extend(rendered.citations)
         matched = () if rendered.bare_markers_removed else checked.matched_spans
         parts.append(_sentence_display(rendered, checked.kind, "sentence", matched, quotations))
@@ -1605,10 +1612,15 @@ class ParagraphHold[RefusalToken]:
         if not valid_analysis_repair(analysis_repair):
             raise ValueError("unsupported analysis_repair")
         self._analysis_repair = analysis_repair == ANALYSIS_REPAIR_ARMS[1]
+        paraphrase_pincite = config.get(PARAPHRASE_PINCITE)
+        if not valid_paraphrase_pincite(paraphrase_pincite):
+            raise ValueError("unsupported paraphrase_pincite")
         self._evidence = Evidence(
             MappingProxyType({hit.number: hit for hit in hits}), citation_evidence, finder,
         )
-        self._delivery = _Progress(release_unit, self._evidence.hits, analysis_repair=analysis_repair)
+        self._delivery = _Progress(
+            release_unit, self._evidence.hits, analysis_repair=analysis_repair, paraphrase_pincite=paraphrase_pincite,
+        )
         self._lines = _LineReader()
         self._lean_reader = LeanReader()
         self._leading = ""
@@ -1861,6 +1873,7 @@ class ParagraphHold[RefusalToken]:
 
         progress = _Progress(
             self._delivery.release_unit, self._evidence.hits, analysis_repair=self._delivery.analysis_repair,
+            paraphrase_pincite=self._delivery.paraphrase_pincite,
         )
         paragraphs: list[_Rendered] = []
         releases: list[Release] = []
@@ -2010,6 +2023,7 @@ class ParagraphHold[RefusalToken]:
         self._checked_rewrites.clear()
         progress = _Progress(
             self._delivery.release_unit, self._evidence.hits, analysis_repair=self._delivery.analysis_repair,
+            paraphrase_pincite=self._delivery.paraphrase_pincite,
         )
         states, _, verdicts = self._final_states({}, release_states=self._states_for_release())
         self._early.clear()
@@ -2483,7 +2497,10 @@ class ParagraphHold[RefusalToken]:
             if state == "repaired":
                 assert rewrites is not None
                 end = state
-                part, citations = _render_rewrite(sentence, rewrites[sentence.position], self._evidence, progress.renderer)
+                part, citations = _render_rewrite(
+                    sentence, rewrites[sentence.position], self._evidence, progress.renderer,
+                    paraphrase_pincite=progress.paraphrase_pincite,
+                )
             else:
                 shown: SentenceShown = "sentence"
                 quotations: tuple[QuotationSpan, ...] = ()
@@ -2506,7 +2523,9 @@ class ParagraphHold[RefusalToken]:
                     rendered, quotations = prior
                     progress.renderer.keep(rendered)
                 else:
-                    rendered, quotations = _render_sentence(sentence, self._evidence, progress.renderer)
+                    rendered, quotations = _render_sentence(
+                        sentence, self._evidence, progress.renderer, paraphrase_pincite=progress.paraphrase_pincite,
+                    )
                     if rewrites is None:
                         self._shown[sentence.position] = (rendered, quotations)
                 citations = rendered.citations

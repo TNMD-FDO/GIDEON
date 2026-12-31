@@ -5,6 +5,7 @@ import unittest
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 
+from gideon.turn import finalset
 from gideon.turn.amendment import AMENDMENT_SEATS
 from gideon.turn.casenames import CASE_NAME_MAX_CASES
 from gideon.turn.config import OverrideRefusal, RetrievalConfig, effective_config
@@ -52,6 +53,63 @@ def found_pins(entries: Sequence[PoolEntry]) -> dict[int, set[str]]:
 
 
 class FinalSet(unittest.TestCase):
+    def test_prior_orders_only_survivors_and_records_the_same_turn_without_factors(self) -> None:
+        pool = (
+            entry("pin", 1, 0.1, pinned=True), entry("high", 2, 0.75, tier="scotus"),
+            entry("first", 3, 0.80), entry("lifted", 4, 0.79), entry("evicted", 5, 0.74),
+            entry("unselected", 6, 0.73), entry("below", 7, 0.49),
+        )
+        passages = documents(pool)
+        amendment = (entry("added", 1, 0.6),)
+        factors = {"lifted": 1.08, "evicted": 1.08, "unselected": 1.08, "below": 1.08, "added": 1.08}
+        weights = {**config_for(stage_scored=True)["hierarchy.weights"], "scotus": 1.0, "persuasive": 0.94}
+        for mode, expected in (
+            ("weighted", ["lifted", "first", "high"]),
+            ("lexicographic", ["high", "lifted", "first"]),
+            ("off", ["lifted", "first", "high"]),
+        ):
+            with self.subTest(mode=mode):
+                config = config_for({
+                    "hierarchy.mode": mode, "hierarchy.weights": weights, "citation_prior": "on",
+                    "final_k": 4, "final_reserved_controlling": 0, "abstention.floor": 0.5,
+                    "context_budget_tokens": 5 * passages["pin"].token_count,
+                }, stage_scored=True)
+
+                def select(settings: RetrievalConfig, mapping: Mapping[str, float] | None = None) -> finalset.FinalSet:
+                    return choose(
+                        pool, passages, settings, {}, found_pins(pool), stage_scored=True,
+                        amendment_entries=amendment, amendment_passages=documents(amendment), amendment_seats=1,
+                        prior_factors=mapping,
+                    )
+
+                off = select({**config, "citation_prior": "off"})
+                self.assertEqual(select(config), off)
+                self.assertFalse({"prior_unfactored", "prior_moved"} & off.counts.keys())
+                self.assertEqual(off.floor_dropped, ("below",))
+                self.assertEqual(off.counts["budget_dropped"], 1)
+                result = select(config, factors)
+                self.assertEqual([hit.chunk_id for hit in result.hits], ["pin", "added", *expected])
+                numbers = {hit.chunk_id: hit.number for hit in result.hits}
+                order = [numbers[hit.chunk_id] for hit in off.hits]
+                self.assertEqual(result.counts, {
+                    **off.counts, "prior_unfactored": order,
+                    "prior_moved": sum(hit.number != number for hit, number in zip(off.hits, order, strict=True)),
+                })
+                self.assertEqual(tuple(replace(result.hits[n - 1], number=i) for i, n in enumerate(order, 1)), off.hits)
+                self.assertEqual((result.support_level, result.floor_dropped), (off.support_level, off.floor_dropped))
+                empty = emptied_by_scope(result)
+                self.assertEqual((empty.counts["prior_unfactored"], empty.counts["prior_moved"]), ([], 0))
+                self.assertNotIn("prior_unfactored", emptied_by_scope(off).counts)
+
+    def test_prior_keeps_every_number_above_release_depth_and_requires_scores(self) -> None:
+        pool = [entry(f"fixture-{rank}", rank, 0.8) for rank in range(1, 71)]
+        config = config_for({"final_k": len(pool), "citation_prior": "on"}, stage_scored=True)
+        result = choose(pool, documents(pool), config, {}, {}, stage_scored=True, prior_factors={pool[-1].chunk_id: 1.05})
+        self.assertEqual(result.counts["prior_unfactored"], [*range(2, len(pool) + 1), 1])
+        self.assertEqual(result.counts["prior_moved"], len(pool))
+        with self.assertRaises(AssertionError):
+            choose((), {}, config_for(stage_scored=False), {}, {}, stage_scored=False, prior_factors={})
+
     def test_own_set_defaults_and_carried_fields(self) -> None:
         config = config_for(stage_scored=False)
         pool = (entry("fixture-own", 1, None),)

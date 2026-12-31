@@ -2,10 +2,14 @@
 
 import re
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
 from typing import Final
+from unicodedata import normalize
 
 from gideon.turn.citation import (
+    BARE_MARKER,
+    CanonicalSpan,
     CitationHit,
     MentionPincite,
     PageRow,
@@ -13,12 +17,23 @@ from gideon.turn.citation import (
     PinciteBasis,
     PinciteCause,
     ResolvedTag,
+    TextRun,
     is_vendor_reporter,
+    remove_bare_markers,
     shown_cite,
 )
-from gideon.turn.quotes import QuotationEntry, quotation_run_index, tag_runs
+from gideon.turn.quotes import (
+    QuotationEntry,
+    TagRun,
+    opaque_sentence_text,
+    quotation_run_index,
+    tag_runs,
+)
+from gideon.turn.research import ParaphrasePinciteArm
 
-PINCITE_RULE: Final = 1
+PINCITE_RULE: Final = 3
+# E98: starting number of consecutive words needed to place a paraphrase.
+PARAPHRASE_RUN_WORDS: Final = 6
 # E52: starting window in pages, read by the unbound count and the binding instrument.
 PAGE_FIT_WINDOW: Final = 60
 
@@ -46,7 +61,7 @@ def _binding_cause(hit: CitationHit) -> PinciteCause | None:
     lowest = facts.lowest_numeric_label
     if facts.scheme_count != 1 or first is None or lowest is None or not 0 <= lowest - first <= PAGE_FIT_WINDOW:
         return "unbound"
-    for parallel in hit.reporter_cites:
+    for parallel in hit.reporter_cites + hit.own_cites:
         tokens = parallel.split()
         if is_vendor_reporter(tokens[1:-1]):
             continue
@@ -96,8 +111,83 @@ def _page_text(pages: Mapping[int, str]) -> str:
     return ", ".join(runs)
 
 
+@dataclass(frozen=True, slots=True)
+class _Word:
+    text: str = field(repr=False)
+    start: int = field(repr=False)
+    end: int = field(repr=False)
+
+
+def _words(text: str) -> list[_Word]:
+    """Keep the uncut code-point bounds of each normalized word."""
+    cut = remove_bare_markers(TextRun(text, tuple(match.span() for match in BARE_MARKER.finditer(text))))
+    offsets: Sequence[int] = range(len(text))
+    if cut.removed:
+        kept: list[int] = []
+        cursor = 0
+        for segment in cut.segments:
+            if isinstance(segment, int):
+                cursor += segment
+            else:
+                kept.extend(range(cursor, cursor + len(segment)))
+                cursor += len(segment)
+        offsets = kept
+
+    normalized = normalize("NFC", cut.text)
+    starts = ends = offsets
+    # Composition can shorten a word. Align the two texts by their common decomposition.
+    if normalized != cut.text:
+        origins = [offsets[i] for i, char in enumerate(cut.text) for _ in normalize("NFD", char)]
+        first: list[int] = []
+        last: list[int] = []
+        cursor = 0
+        for char in normalized:
+            first.append(origins[cursor])
+            cursor += len(normalize("NFD", char))
+            last.append(origins[cursor - 1])
+        starts, ends = first, last
+    return [
+        _Word(match.group().casefold(), starts[match.start()], ends[match.end() - 1] + 1)
+        for match in re.finditer(r"[^\W_]+", normalized)
+    ]
+
+
+def _mention_texts(pieces: Sequence[Piece], runs: Sequence[TagRun]) -> Iterator[list[_Word]]:
+    """Carry the previous mention across a wordless separator."""
+    sentence = opaque_sentence_text(pieces)
+    previous: list[_Word] = []
+    start = 0
+    for run in runs:
+        previous = _words(sentence[start:run.start]) or previous
+        yield previous
+        start = run.start
+
+
+def _runs(words: Sequence[_Word]) -> Iterator[tuple[str, ...]]:
+    for i in range(len(words) - PARAPHRASE_RUN_WORDS + 1):
+        yield tuple(word.text for word in words[i:i + PARAPHRASE_RUN_WORDS])
+
+
+def _places(mention: Sequence[_Word], span: CanonicalSpan) -> list[tuple[int, int]]:
+    """Merge all matching runs in passage order, including repeated occurrences."""
+    runs = set(_runs(mention))
+    if not runs:
+        return []
+    words = _words(span.text)
+    places: list[tuple[int, int]] = []
+    for i, run in enumerate(_runs(words)):
+        if run in runs:
+            start = span.char_start + words[i].start
+            end = span.char_start + words[i + PARAPHRASE_RUN_WORDS - 1].end
+            if places and start <= places[-1][1]:
+                start = places.pop()[0]
+            places.append((start, end))
+    return places
+
+
 def _read_pincite(
     hit: CitationHit, cause: PinciteCause | None, ranges: Sequence[tuple[int, int]],
+    places: Sequence[tuple[int, int]],
 ) -> MentionPincite:
     basis: PinciteBasis = "quotation" if ranges else "passage"
     if cause is not None:
@@ -106,6 +196,11 @@ def _read_pincite(
     if not ranges and hit.span is not None:
         ranges = ((hit.span.char_start, hit.span.char_end),)
     pages = _covered_pages(hit.page_facts.rows, ranges)
+    if places and basis == "passage":
+        narrowed = _covered_pages(hit.page_facts.rows, places)
+        if narrowed and narrowed.keys() != pages.keys():
+            pages = narrowed
+            basis = "span"
     if not pages:
         return MentionPincite("unpinciteable", "uncovered", basis, None)
     return MentionPincite("pinned" if len(pages) == 1 else "ranged", None, basis, _page_text(pages))
@@ -113,6 +208,7 @@ def _read_pincite(
 
 def read_pincites(
     pieces: Sequence[Piece], entries: Sequence[QuotationEntry], hits: Mapping[int, CitationHit],
+    *, paraphrase_pincite: ParaphrasePinciteArm = "off",
 ) -> tuple[MentionPincite, ...]:
     """Read a pincite for each resolved tag in sentence order."""
 
@@ -127,8 +223,10 @@ def read_pincites(
             matched[index, entry.hit_number].extend(entry.matched_ranges)
 
     bindings: dict[int, PinciteCause | None] = {}
+    texts = _mention_texts(pieces, runs) if paraphrase_pincite == "on" else None
     pincites = []
     for index, run in enumerate(runs):
+        mention = next(texts) if texts is not None else []
         for tag in run.tags:
             if not isinstance(tag, ResolvedTag):
                 continue
@@ -136,5 +234,7 @@ def read_pincites(
             hit = hits[number]
             if number not in bindings:
                 bindings[number] = _binding_cause(hit)
-            pincites.append(_read_pincite(hit, bindings[number], matched.get((index, number), ())))
+            ranges = matched.get((index, number), ())
+            places = _places(mention, hit.span) if mention and not ranges and bindings[number] is None and hit.span else ()
+            pincites.append(_read_pincite(hit, bindings[number], ranges, places))
     return tuple(pincites)

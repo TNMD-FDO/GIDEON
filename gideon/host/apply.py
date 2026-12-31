@@ -1039,10 +1039,7 @@ def _manifest_detail(
         if legal.label is not None:
             changes.append(f"Legal coverage is from {legal.label}")
         else:
-            changes.append(
-                "Legal's description is its fixed text because no installed lockfile "
-                f"is on line {legal.line!r}"
-            )
+            changes.append(coverage.fixed_text_reason(legal.line))
     return "; ".join(changes)
 
 
@@ -1057,6 +1054,29 @@ def _load_frontend_manifest(
             f"manifest is unreadable: {manifest_path} ({exc})",
             _MANIFEST_FIX,
         )
+
+
+def _read_coverage_under_matters_lock(
+    io: ApplyHost,
+    rendered_dir: PathLike,
+    context: _ApplyContext,
+    *,
+    now: datetime,
+    sleep: Callable[[float], None],
+) -> coverage.CoverageOutcome | report.Problem:
+    """Read Legal's coverage line while no matters check can write the generation record."""
+
+    outcome = take_matters_lock(io, command_path="apply", now=now, sleep=sleep)
+    if outcome.problem is not None:
+        return outcome.problem
+    try:
+        return coverage.read_coverage(
+            io, rendered_dir, Path(context.inputs.checkout), context.inputs.profile.corpus_line,
+            command_path="apply",
+        )
+    finally:
+        if outcome.state is backuplock.State.HELD:
+            backuplock.release(io, lock=backuplock.MATTERS_LOCK)
 
 
 def _apply_manifest_stage(
@@ -1112,9 +1132,8 @@ def _apply_manifest_stage(
     legal: coverage.CoverageOutcome | None = None
     try:
         if owui.has_legal_record(manifest):
-            source = coverage.read_coverage(
-                io, rendered_dir, Path(context.inputs.checkout), context.inputs.profile.corpus_line,
-                command_path="apply",
+            source = _read_coverage_under_matters_lock(
+                io, rendered_dir, context, now=instant, sleep=sleep,
             )
             if isinstance(source, report.Problem):
                 return StageResult("apply-manifest", False, source.problem, source.fix)

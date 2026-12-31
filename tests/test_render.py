@@ -55,8 +55,13 @@ from gideon.host.render.api import (
     API_METRICS_JOB_NAME,
     API_SERVICE_NAME,
     EXTRACTION_SECRET_NAME,
+    OPINION_INGRESS_PREFIX,
+    OPINION_POLICY_HEADERS,
+    OPINION_UNAVAILABLE_TEXT,
     api_base_url,
     api_health_url,
+    opinion_ingress_matcher,
+    opinion_upstream_address,
 )
 from gideon.host.render.caddy import CaddyfileArtifact
 from gideon.host.render.ci import ci_compose_document
@@ -1350,6 +1355,88 @@ class Engine(unittest.TestCase):
 
 
 class Caddyfile(unittest.TestCase):
+    def test_opinions_take_precedence_over_all_cleaned_paths_only_with_the_api(self) -> None:
+        prefix = OPINION_INGRESS_PREFIX
+        matcher = opinion_ingress_matcher()
+        expected = [
+            f"@opinion {matcher}",
+            "@invalid_opinion {",
+            f"expression `{{http.request.orig_uri}}.startsWith('{prefix}') || path('{prefix}*')`",
+            f"not {matcher}",
+            "}",
+            "log_skip @invalid_opinion",
+            "handle_errors {",
+            f"@opinion_unavailable {matcher}",
+            "handle @opinion_unavailable {",
+            "header {",
+            *(f'{key} "{value}"' for key, value in OPINION_POLICY_HEADERS.items()),
+            'Content-Type "text/plain; charset=utf-8"',
+            "}",
+            f'respond "{OPINION_UNAVAILABLE_TEXT}" 503',
+            "}",
+            "}",
+            "route {",
+            "handle @opinion {",
+            f"reverse_proxy {opinion_upstream_address()} {{",
+            "flush_interval -1",
+            "}",
+            "}",
+            "handle @invalid_opinion {",
+            "header {",
+            *(f'{key} "{value}"' for key, value in OPINION_POLICY_HEADERS.items()),
+            "}",
+            "respond 404",
+            "}",
+            "redir /grafana /grafana/",
+            "handle /grafana/* {",
+        ]
+        for site_path in (EXAMPLE, SECOND):
+            with self.subTest(site=site_path.name):
+                text = CaddyfileArtifact().emit(inputs(site_path))
+                site = text.split("\nhttps://", 1)[1].split("\n}\n", 1)[0]
+                rules = [line for line in site.splitlines() if not line.lstrip().startswith("#")]
+                start = rules.index("\tlog {")
+                end = rules.index("\t}", start)
+                self.assertEqual([line.strip() for line in rules[end + 1:end + 1 + len(expected)]], expected)
+                route = rules.index("\troute {")
+                self.assertTrue(all(line.startswith("\t\t") for line in rules[route + 1:-1]))
+                self.assertEqual(rules[-1], "\t}")
+                self.assertLess(rules.index("\t\thandle /grafana/* {"), rules.index("\t\thandle @caller_url_fetch {"))
+                self.assertLess(rules.index("\t\thandle @caller_url_fetch {"), rules.index("\t\thandle {"))
+                self.assertEqual(text.count("log_skip "), 1)
+                self.assertEqual(text.count(f"reverse_proxy {opinion_upstream_address()} "), 1)
+
+        no_gpu = CaddyfileArtifact().emit(inputs(no_gpu=True))
+        for word in (prefix, "@opinion", "@invalid_opinion", "log_skip", opinion_upstream_address()):
+            self.assertNotIn(word, no_gpu)
+        self.assertIn("\troute {\n\t\tredir /grafana /grafana/\n", no_gpu)
+
+    def test_only_plain_opinion_targets_can_reach_the_proxy_and_write_an_access_line(self) -> None:
+        prefix = OPINION_INGRESS_PREFIX
+        passage = "abcdef01" * 8
+        entry = prefix + passage
+        for site_path in (EXAMPLE, SECOND):
+            text = CaddyfileArtifact().emit(inputs(site_path))
+            match_line, = [line.split() for line in text.splitlines() if line.lstrip().startswith("@opinion ")]
+            name, kind, source, pattern = match_line
+            self.assertEqual((name, kind, source), ("@opinion", "vars_regexp", "{http.request.orig_uri}"))
+            self.assertTrue(pattern.startswith("^") and pattern.endswith("$"))
+            self.assertIn(f"not {kind} {source} {pattern}", text)
+            for path in (entry, entry + "/text"):
+                for query in ("", "?", "?fixture=private&other=/more?words"):
+                    with self.subTest(site=site_path.name, target=path + query):
+                        self.assertIsNotNone(re.search(pattern, path + query))
+            for target in (
+                prefix, prefix + "planted-private-value", prefix + "Fixture v. Sample/Opinion",
+                entry[:-1], prefix + passage.upper(), entry + "/", entry + "/text/", entry + "/extra",
+                entry + "/text/extra", entry + "extra", entry + "%3Fprivate", entry + "%2Ftext",
+                prefix + "%61" + passage[1:], prefix + "planted/../" + passage,
+                prefix + "planted/../../grafana", prefix + "planted/../../api/v1/retrieval/process/url",
+            ):
+                with self.subTest(site=site_path.name, refused=target):
+                    self.assertTrue(target.startswith(prefix))
+                    self.assertIsNone(re.search(pattern, target))
+
     def test_unset_address_serves_the_hostname_alone(self) -> None:
         base = inputs()
         off = replace(base, site=replace(base.site, web=replace(base.site.web, search="off")))
@@ -1359,7 +1446,7 @@ class Caddyfile(unittest.TestCase):
             [f"https://{base.site.hostname} {{"],
         )
         self.assertNotIn("default_sni", text)
-        self.assertNotIn("$", text)
+        self.assertNotIn("$", text.replace(opinion_ingress_matcher(), ""))
         self.assertIn("auto_https disable_certs", text)
         self.assertIn("tls /etc/gideon/tls/cert.pem /run/secrets/tls_key", text)
         self.assertIn("max_size 2GB", text)
@@ -1372,7 +1459,7 @@ class Caddyfile(unittest.TestCase):
         self.assertIn("http://:2020", text)
         self.assertIn("metrics\n}", text)
         self.assertIn("flush_interval -1", text)
-        self.assertNotIn("503", text)
+        self.assertNotIn("not yet installed", text)
         self.assertNotIn(":80\n", text)
 
     def test_unset_address_keeps_the_committed_caddyfiles(self) -> None:
@@ -1442,7 +1529,7 @@ class Caddyfile(unittest.TestCase):
                 base = inputs(site_path)
                 enabled = replace(base.site, web=replace(base.site.web, search="on"))
                 text = CaddyfileArtifact().emit(replace(base, site=enabled))
-                self.assertNotIn("$", text)
+                self.assertNotIn("$", text.replace(opinion_ingress_matcher(), ""))
                 self.assertEqual(text.count(f"\n{address}\n"), 1)
                 self.assertEqual(text.count(f"reverse_proxy {searxng_upstream_address()}"), 1)
                 main, _, hop_body = text.partition(f"\n{address}\n")
@@ -1481,9 +1568,9 @@ class Caddyfile(unittest.TestCase):
                 if base.site.https_address:
                     origins.append(f"https://{base.site.https_address}")
                 self.assertIn(f"{', '.join(origins)} {{", text)
-                self.assertNotIn("$", text)
+                self.assertNotIn("$", text.replace(opinion_ingress_matcher(), ""))
                 block_start = text.index("\tlog {\n")
-                block_end = text.index("\t}\n\tredir /grafana", block_start) + len("\t}\n")
+                block_end = text.index("\n\t}\n", block_start) + len("\n\t}\n")
                 block = text[block_start:block_end]
                 lines = block.splitlines()
                 self.assertIn("\t\tformat filter {", lines)
@@ -1561,17 +1648,17 @@ class Caddyfile(unittest.TestCase):
                     lines = [
                         line for line in text.splitlines() if not line.lstrip().startswith("#")
                     ]
-                    start = lines.index("\thandle /grafana/* {")
-                    end = lines.index("\t}", start)
+                    start = lines.index("\t\thandle /grafana/* {")
+                    end = lines.index("\t\t}", start)
                     self.assertEqual(
                         lines[start:end + 1],
                         [
-                            "\thandle /grafana/* {",
-                            "\t\treverse_proxy grafana:3000 {",
-                            "\t\t\tflush_interval -1",
-                            "\t\t\theader_up Referer \\?.* ?redacted",
+                            "\t\thandle /grafana/* {",
+                            "\t\t\treverse_proxy grafana:3000 {",
+                            "\t\t\t\tflush_interval -1",
+                            "\t\t\t\theader_up Referer \\?.* ?redacted",
+                            "\t\t\t}",
                             "\t\t}",
-                            "\t}",
                         ],
                     )
                     self.assertEqual(text.count("header_up"), 1)

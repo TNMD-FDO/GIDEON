@@ -47,7 +47,7 @@ from gideon.host.report import Problem
 from gideon.host.sysio import PathLike
 from gideon.turn import scope
 from gideon.worker import treatment
-from gideon.worker.citations import NewCitation
+from gideon.worker.citations import PICK_RULE_ID, NewCitation, NewPick
 from tools import kits, recordread
 from tools.synthetic import draft, intake, manifest
 
@@ -295,15 +295,16 @@ class PairHost(SyntheticHost):
                 cast(int, self.pair_rows[-1]["overruled_cluster"]), "fictitious/edges@1",
             ))]
 
-    def set_overruling_text(self, index: int, text: str) -> None:
+    def set_overruling_text(self, index: int, text: str, *, raw_cite: str | None = None) -> None:
         """Replace a fictitious successor's text and its recorded citation span."""
 
         pair = self.pair_rows[index]
         overruling = cast(dict[str, object], pair["overruling"])
         doc_id = cast(str, overruling["doc_id"])
-        name = cast(str, pair["overruled_name"])
-        start = text.index(name)
-        end = start + len(name)
+        if raw_cite is None:
+            raw_cite = cast(str, pair["overruled_name"])
+        start = text.index(raw_cite)
+        end = start + len(raw_cite)
         digest = hashlib.sha256(text.encode()).hexdigest()
         self.texts[cast(int, overruling["opinion_id"])] = text
         self.objects[digest] = text.encode()
@@ -1995,6 +1996,33 @@ class PairDraft(unittest.TestCase):
                 self.assertEqual(host.released, [backuplock.ENGINE_LOCK.path])
                 self.assert_private_absent(host, output + errors + provenance_text)
 
+    def test_picked_holding_citation_alone_anchors_the_trap(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            host = PairHost()
+            pair = host.pair_rows[0]
+            # Only the reporter cite occurs in the holding, so neither party can anchor it.
+            cite = "987 Fict. 654"
+            host.set_overruling_text(0, f"We overrule {cite} on the invented notice issue.", raw_cite=cite)
+            overruling = cast(dict[str, object], pair["overruling"])
+            pick = NewPick(
+                cast(str, overruling["citation_id"]), cast(str, overruling["doc_id"]), cast(int, pair["overruled_cluster"]),
+            )
+            host.citation_rows[pick.doc_id][0].update(reporter_cite=cite, to_cluster=pick.to_cluster)
+            with patch.object(synthetic, "repudiation_anchor", wraps=synthetic.repudiation_anchor) as anchor:
+                code, output, errors = _run(host, root, root / "draft", category="trap", count=1)
+            self.assertEqual((code, errors), (0, ""), output)
+            anchor.assert_called_once()
+            text, sections, citations, words, cluster = anchor.call_args.args
+            picked, = citations
+            self.assertEqual((picked.citation_id, picked.doc_id), (pick.citation_id, pick.doc_id))
+            self.assertEqual(picked.to_cluster, pick.to_cluster)
+            unresolved = replace(picked, to_cluster=None)
+            self.assertIsNone(synthetic.repudiation_anchor(text, sections, [unresolved], words, cluster))
+            provenance = json.loads((root / "draft/manifest.json").read_bytes())
+            self.assertEqual(provenance["entries"][0]["listed"], pair["row_id"])
+            self.assertEqual(provenance["discards"], [])
+
     def test_contentions_discard_but_they_are_overruled_anchors(self) -> None:
         for phrase, kept in (
             (f"In {CASE_NAME}, the contentions are overruled.", False),
@@ -2195,6 +2223,7 @@ class PairDraft(unittest.TestCase):
             expected = {
                 "generation": host.generations[0].gen_id, "treatment_source": source,
                 "treatment_snapshot_date": snapshot_date, "pipeline": PIPELINE_VERSION,
+                "pick_rule": PICK_RULE_ID,
             }
             self.assertEqual({
                 key: read_psql_set(next(line for line in sql.splitlines() if line.startswith(f"\\set {key} ")), key)
@@ -2209,9 +2238,12 @@ class PairDraft(unittest.TestCase):
                 "d.source = k.caselaw_source AND d.source_snapshot = k.caselaw_snapshot",
                 "gd.gen_id = :'generation'", "d.status = 'ready'", "o.precedential = 'published'",
                 "o.case_name ~ '[^[:space:]]'", "d.canonical_text_sha256 = gd.canonical_text_sha256",
-                "pipeline = :'pipeline'", "cite_type = 'case_cite' AND to_cluster = k.overruled_cluster",
-                "section_type IN (" + ", ".join(f"'{standing}'" for standing in treatment.HOLDING_SECTIONS) + ")",
-                "ORDER BY ordinal LIMIT 1", "ORDER BY o.decided_date, o.opinion_id LIMIT 1",
+                "edge.doc_id = d.doc_id AND edge.pipeline = :'pipeline'",
+                "LEFT JOIN citation_picks pick ON pick.citation_id = edge.citation_id AND pick.pipeline = edge.pipeline",
+                "pick.rule = :'pick_rule' AND edge.to_cluster IS NULL",
+                "edge.cite_type = 'case_cite' AND COALESCE(edge.to_cluster, pick.to_cluster) = k.overruled_cluster",
+                "edge.section_type IN (" + ", ".join(f"'{standing}'" for standing in treatment.HOLDING_SECTIONS) + ")",
+                "ORDER BY edge.ordinal LIMIT 1", "ORDER BY o.decided_date, o.opinion_id LIMIT 1",
                 "ORDER BY c.citation_id IS NULL, o.decided_date, o.opinion_id, c.ordinal LIMIT 1",
                 "ORDER BY k.list_order, k.ordinal",
             ):
@@ -2332,6 +2364,35 @@ class TreatmentDraft(unittest.TestCase):
     def assert_private_absent(self, value: str) -> None:
         for private in (QUESTION, ANSWER, CLOSED, REASON, TREATMENT_SENTENCE, "Fable v. Example"):
             self.assertNotIn(private, value)
+
+    def test_picked_edges_keep_the_cited_opinion_cluster_state_and_listed_row(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            host = TreatmentHost(2)
+            listed, caution = host.edge_rows
+            listed.update(listed=True, listed_row=hashlib.sha256(b"fictitious picked list row").hexdigest())
+            for cluster, row in enumerate(host.edge_rows, start=8000):
+                pick = NewPick(cast(str, row["citation_id"]), cast(str, row["doc_id"]), cluster)
+                host.citation_rows[pick.doc_id][0]["to_cluster"] = pick.to_cluster
+                row["cluster"] = pick.to_cluster
+                cited = cast(dict[str, object], row["cited"])
+                cited["case_name"] = f"Fictitious Pick {cluster} v. Example"
+            out = root / "draft"
+            code, output, errors = _run(host, root, out, category="treatment", count=2)
+            self.assertEqual((code, errors), (0, ""), output)
+            provenance = json.loads((out / "manifest.json").read_bytes())
+            self.assertEqual(provenance["discards"], [])
+            sheet = (out / "sheet.txt").read_text()
+            cases = [json.loads(line) for line in (out / "drafts.jsonl").read_text().splitlines()]
+            self.assertEqual(len(cases), 2)
+            for case, entry, row in zip(cases, provenance["entries"], (listed, caution), strict=True):
+                self.assertEqual(case["gold"][0]["citation_id"], row["citation_id"])
+                self.assertEqual(case["expected"]["relation"]["cited"], row["cluster"])
+                self.assertEqual(case["expected"]["state"], row["cluster_state"])
+                self.assertEqual(entry["listed"], row["listed_row"])
+                cited = cast(dict[str, object], row["cited"])
+                self.assertIn(f"Cited parties: {cited['case_name']}", sheet)
+            self.assertEqual(cases[0]["notes"], f"known-overruled row {listed['listed_row']}")
 
     def test_live_production_default_and_named_built_or_live_generation(self) -> None:
         for explicit in (None, "built", "live"):
@@ -3164,16 +3225,25 @@ class TreatmentDraft(unittest.TestCase):
             self.assertNotIn(b"Cited court: fictionalcourt |", sheet)
             self.assertIn("kinds negative=1, caution=1, none=1", output)
             sql = next(sql for _, sql in host.calls if sql is not None and "AS treatment_edges" in sql)
-            risk = sql.split("FROM citation_signals risk", 1)[1].split(") AS cluster_state", 1)[0]
-            self.assertIn("resolved.to_cluster = c.to_cluster", risk)
-            self.assertIn("JOIN citations resolved ON resolved.citation_id = risk.citation_id "
-                          "AND resolved.pipeline = :'pipeline'", risk)
+            risk = sql.split("(SELECT CASE WHEN", 1)[1].split(") AS cluster_state", 1)[0]
+            own, picked = risk.split("UNION ALL")
+            self.assertIn("FROM citations resolved", own)
+            self.assertIn("resolved.pipeline = :'pipeline' AND resolved.to_cluster = target.cluster", own)
+            self.assertIn("FROM citation_picks picked", picked)
+            self.assertIn("JOIN citations resolved ON resolved.citation_id = picked.citation_id "
+                          "AND resolved.pipeline = picked.pipeline", picked)
+            self.assertIn("picked.pipeline = :'pipeline' AND picked.rule = :'pick_rule'", picked)
+            self.assertIn("picked.to_cluster = target.cluster AND resolved.to_cluster IS NULL", picked)
+            self.assertIn("JOIN citation_signals risk ON risk.citation_id = edges.citation_id", risk)
+            self.assertIn("risk.signal_source = 'pattern' AND risk.pattern_set = :'pattern_set'", risk)
+            self.assertIn("c.section_id, c.section_type, target.cluster", sql)
+            self.assertIn("COALESCE(c.to_cluster, pick.to_cluster) AS cluster", sql)
             self.assertIn("JOIN citations c ON c.citation_id = s.citation_id "
                           "AND c.pipeline = :'pipeline'", sql)
             for marker, condition in (
                 ("AS treatment_edges", "c.pipeline = :'pipeline'"),
                 ("AS section_rows", "doc_id = :'doc_id' AND pipeline = :'pipeline'"),
-                ("AS citation_rows", "doc_id = :'doc_id' AND pipeline = :'pipeline'"),
+                ("AS citation_rows", "c.doc_id = :'doc_id' AND c.pipeline = :'pipeline'"),
             ):
                 reads = [(argv, statement) for argv, statement in host.calls
                          if statement is not None and marker in statement]
@@ -3184,14 +3254,24 @@ class TreatmentDraft(unittest.TestCase):
                     self.assertIn(worker.bind("pipeline", PIPELINE_VERSION), statement)
                     self.assertNotIn(PIPELINE_VERSION, " ".join(argv))
                     self.assertIn(condition, statement)
+                    if marker != "AS section_rows":
+                        self.assertEqual(statement.count("\\set pick_rule "), 1)
+                        self.assertIn(worker.bind("pick_rule", PICK_RULE_ID), statement)
+                        self.assertNotIn(PICK_RULE_ID, " ".join(argv))
+                        self.assertIn("LEFT JOIN citation_picks pick ON pick.citation_id = c.citation_id "
+                                      "AND pick.pipeline = c.pipeline", statement)
+                        self.assertIn("pick.rule = :'pick_rule' AND c.to_cluster IS NULL", statement)
+                    if marker == "AS citation_rows":
+                        self.assertIn("COALESCE(c.to_cluster, pick.to_cluster) AS to_cluster", statement)
             self.assertNotIn("opinion_ids", risk)
             self.assertIn("ready.status = 'ready'", sql)
             self.assertIn("ORDER BY cited.decided_date, cited.opinion_id LIMIT 1", sql)
             cited_object = sql.split("(SELECT jsonb_build_object(", 1)[1].split("FROM opinions cited", 1)[0]
             self.assertNotIn("decided_date", cited_object)
-            self.assertIn("known.overruled_cluster = c.to_cluster", sql)
+            self.assertIn("known.overruled_cluster = target.cluster) AS listed", sql)
+            self.assertIn("cited.cluster_id = target.cluster AND ready.status = 'ready'", sql)
             listed = sql.split("(SELECT known.row_id", 1)[1].split(") AS listed_row", 1)[0]
-            self.assertIn("known.overruled_cluster = c.to_cluster AND known.overruling_cluster = o.cluster_id", listed)
+            self.assertIn("known.overruled_cluster = target.cluster AND known.overruling_cluster = o.cluster_id", listed)
             self.assertIn("ORDER BY known.caselaw_snapshot DESC, known.source_snapshot DESC, known.row_id", listed)
             self.assertIn("LIMIT 1", listed)
             self.assert_private_absent(output + errors + (root / "draft/manifest.json").read_text())

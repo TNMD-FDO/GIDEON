@@ -203,6 +203,7 @@ class Registry(unittest.TestCase):
                     "gideon/api", "gideon/guardrail", "gideon/turn", "gideon/extraction", "gideon/casecite",
                     "gideon/parse/allowlist.py",
                     "gideon/host/index/serving.py", "gideon/host/cas.py", "gideon/host/sysio.py", "gideon/host/report.py",
+                    "gideon/host/querytemplate.py",
                 ),
                 WORKER_SERVICE_NAME: (
                     "gideon/worker", "gideon/parse", "gideon/host/cas.py", "gideon/host/sysio.py",

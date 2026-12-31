@@ -1,4 +1,4 @@
-"""The ``research-qa@26`` definition over a Research turn.
+"""The ``research-qa@28`` definition over a Research turn.
 
 The report head names the sampling set and instruction version after any
 thinking budget. Each setting the run cannot name reads ``shipped``.
@@ -76,7 +76,7 @@ carry the sentence, and the slice fails when the rule reads no case.
 
 A slice passes when at least one counted case ran, every counted case is
 free of problems, and every counted answer passes the rows defined by
-``answer-gates@13``. The zero-tolerance slices, lookup, unanswerable,
+``answer-gates@15``. The zero-tolerance slices, lookup, unanswerable,
 section attribution, treatment, and existence, also require every counted
 case to pass its category rule. Unanswerable reports the gated count and
 fails as unproven when no case was gated. Treatment counts flagged cases
@@ -171,7 +171,7 @@ from gideon.turn.notice import (
 from gideon.turn.plan import PLAN_INTENTS
 from gideon.turn.research import THINKING_BUDGET
 
-DEFINITION_ID: Final[str] = "research-qa@26"
+DEFINITION_ID: Final[str] = "research-qa@28"
 RUN_KEY: Final[str] = "research-qa"
 # exempt: an identifier of the definition.
 FIRST_STRIPPED_DEFINITION_NUMBER: Final[int] = 21
@@ -972,12 +972,7 @@ def _measure(
             return {}, problems | dict.fromkeys(ranked, "record-unreachable"), listed
         listed_clusters = listed
         clusters = set(cited_clusters.values())
-        clusters.update(
-            cluster for chunk in displayed.values()
-            if (cluster := report_readings.case_cluster_id(
-                chunk.opinion.cluster_id if chunk.opinion is not None else None, chunk.cited_sibling_cluster_id,
-            )) is not None
-        )
+        clusters.update(cluster for chunk in displayed.values() for cluster in chunk.cluster_ids)
         context.checkpoint()
         states = answer_record.read_cluster_states(generation.name, clusters, context)
         if isinstance(states, Problem):
@@ -1033,7 +1028,7 @@ def _measure(
                     by_chunk_id[chunk_id][0] if chunk_id in by_chunk_id else None, chunk.section_type,
                     chunk.opinion.cluster_id if chunk.opinion is not None else None,
                     _decision_key(chunk.opinion),
-                    cited_sibling_cluster_id=chunk.cited_sibling_cluster_id,
+                    rendered_cluster_id=chunk.rendered_cluster_id, cluster_ids=chunk.cluster_ids,
                 )
                 for chunk_id in displayed_by_case.get(case_id, ())
                 if (chunk := displayed.get(chunk_id)) is not None

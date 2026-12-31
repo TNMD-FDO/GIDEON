@@ -21,6 +21,10 @@ MISSING = (
     "Legal found no match for a reference in your question. "
     "Check how it is typed, or ask about the point of law without it."
 )
+MISSING_MANY = (
+    "Legal found no match for some references in your question. "
+    "Check how each is typed, or ask about the point of law without them."
+)
 NAMED = (
     "Your question named a court, so Legal searched only the courts listed above. "
     "To search every court GIDEON holds, ask again without naming a court."
@@ -487,6 +491,48 @@ class TurnNotice(unittest.TestCase):
                 self.assertEqual(empty[1:], [*parts[1:-1], notice.EXISTENCE_SCOPE])
                 self.assertEqual(len(empty), 4 + int(skipped))
 
+    def test_a_recognized_reference_that_lists_nothing_takes_no_paragraph_and_the_plain_suggestion(self) -> None:
+        corpus = SearchedCorpus(("Northern Court of Example",), "2099-09-07")
+        searched = notice.searched_sentence(corpus.court_names, corpus.case_law_date)
+        facts = LookedForFacts(True)
+        self.assertEqual(notice.looked_for_paragraph(facts), "")
+        abstention = notice.abstention_notice(corpus, (), facts=facts, overflow=OverflowCounts())
+        empty = notice.empty_result(corpus, (), facts=facts, overflow=OverflowCounts())
+        self.assertEqual(abstention.split("\n\n")[1:], [searched, f"{PLAIN} {KEPT}"])
+        self.assertEqual(empty.split("\n\n")[1:], [searched, notice.EXISTENCE_SCOPE])
+        for text in (abstention, empty):
+            self.assertNotIn(NONE_RECOGNIZED, text)
+            self.assertNotIn(GIVE_CITE, text)
+            self._assert_notice_constraints(text)
+
+    def test_no_match_suggestion_counts_the_missed_references(self) -> None:
+        corpus = SearchedCorpus(("Northern Court of Example",), "2099-09-07")
+        statutes = tuple(LookedForItem("statute", f"18 U.S.C. § {9901 + index}") for index in range(notice.LOOKED_FOR_CAP))
+        one_docket, two_dockets = (LookedForItem("docket"),), (LookedForItem("docket", count=2),)
+        for name, facts, advice in (
+            ("one miss", LookedForFacts(True, statutes[:2], not_found=statutes[:1]), MISSING),
+            ("one counted miss", LookedForFacts(True, one_docket, not_found=one_docket), MISSING),
+            ("two shown misses", LookedForFacts(True, statutes[:2], not_found=statutes[:2]), MISSING_MANY),
+            ("a counted kind of two", LookedForFacts(True, two_dockets, not_found=two_dockets), MISSING_MANY),
+            (
+                "a list ending in others",
+                LookedForFacts(True, statutes, True, statutes, not_found_others=True),
+                MISSING_MANY,
+            ),
+            ("mixed misses", MIXED_FACTS, MISSING_MANY),
+        ):
+            for scoped, skipped in product((False, True), (False, True)):
+                with self.subTest(facts=name, scoped=scoped, skipped=skipped):
+                    facts = LookedForFacts(
+                        facts.recognized, facts.items, facts.others, facts.not_found, facts.not_found_others,
+                        scoped=scoped,
+                    )
+                    overflow = OverflowCounts(searched=1, past_cap=1) if skipped else OverflowCounts()
+                    suggestions = [advice, *((NAMED,) if scoped else ()), *((PAST_CAP,) if skipped else ())]
+                    close = notice.abstention_notice(corpus, (), facts=facts, overflow=overflow).split("\n\n")[-1]
+                    self.assertEqual(close, " ".join((*suggestions, KEPT)))
+                    self.assertIsNotNone(re.fullmatch(notice.FIXED_PARAGRAPH_PATTERN, close))
+
     def test_patterns_refuse_malformed_lists_forms_and_sentence_orders(self) -> None:
         names = [f"18 U.S.C. § {9900 + index}" for index in range(notice.LOOKED_FOR_CAP + 1)]
         too_many = ", ".join(names[:-1]) + f", and {names[-1]}"
@@ -505,6 +551,8 @@ class TurnNotice(unittest.TestCase):
         for text in (
             f"{PAST_CAP} {NAMED} {KEPT}", f"{PLAIN} {MISSING} {KEPT}", f"{MISSING} {PLAIN} {KEPT}",
             f"{MISSING} {GIVE_CITE} {KEPT}", f"{NAMED} {NAMED} {KEPT}", KEPT, PLAIN, f"Rephrasing may help. {KEPT}",
+            f"{MISSING} {MISSING_MANY} {KEPT}", f"{MISSING_MANY} {MISSING} {KEPT}", f"{MISSING_MANY} {PLAIN} {KEPT}",
+            f"{NAMED} {MISSING_MANY} {KEPT}",
         ):
             with self.subTest(text=text):
                 self.assertIsNone(re.fullmatch(notice.FIXED_PARAGRAPH_PATTERN, text))

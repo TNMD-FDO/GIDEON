@@ -39,6 +39,7 @@ from gideon.turn import (
     casenameread,
     casenames,
     chip,
+    citationprior,
     denial,
     dense,
     events,
@@ -289,6 +290,9 @@ class TurnEndpoint:
         )
         self._read_case_names = (
             casenameread.read_case_names if connect is None else partial(casenameread.read_case_names, connect=connect)
+        )
+        self._read_citation_prior = (
+            citationprior.read_citation_prior if connect is None else partial(citationprior.read_citation_prior, connect=connect)
         )
         self._read_thread = carry.read_thread if connect is None else partial(carry.read_thread, connect=connect)
         self._bind = attachments.bind if connect is None else partial(attachments.bind, connect=connect)
@@ -1255,6 +1259,25 @@ class TurnEndpoint:
                     turn_log.timings_ms["rerank"] = rerank_seconds * 1000
             ranked = replace(fusion, entries=rerank.order(fusion.entries, scores))
 
+        prior_span = None
+        prior_factors = None
+        prior_counts = None
+        if config["citation_prior"] == "on" and run_rerank and corpus_by_id:
+            prior_started = self._clock()
+            try:
+                try:
+                    court_ids, pinned_dates = self._court_file.pinned_corpus(generation.lockfiles)
+                except LockfileOutsideRelease:
+                    raise TurnFailure(State.LOCKFILE_OUTSIDE_RELEASE) from None
+                prior = await self._read_citation_prior(
+                    settings.corpus_record, (doc.doc_id for doc in corpus_by_id.values()), court_ids, pinned_dates,
+                    clock=self._clock,
+                )
+                prior_span = prior.span
+            finally:
+                turn_log.timings_ms["citation_prior"] = (self._clock() - prior_started) * 1000
+            prior_factors, prior_counts = citationprior.chunk_factors(corpus_by_id.values(), prior.rows)
+
         held_chunk_ids = {
             obj.index: frozenset(
                 hit.chunk_id for result in object_leg.by_object.get(obj.index, ())
@@ -1277,6 +1300,7 @@ class TurnEndpoint:
         final_set = finalset.choose(
             ranked.entries, by_chunk_id, config, held_chunk_ids, found_chunk_ids, stage_scored=stage_scored, route=route,
             case_groups=case_groups,
+            prior_factors=prior_factors,
         )
         out_of_corpus_scope = False
         scope_courts: tuple[str, ...] = ()
@@ -1306,7 +1330,7 @@ class TurnEndpoint:
                 ranked.entries, by_chunk_id, config, held_chunk_ids, found_chunk_ids, stage_scored=stage_scored, route=route,
                 amendment_entries=search.entries, amendment_passages=amendment_passages,
                 amendment_seats=amendment.AMENDMENT_SEATS,
-                case_groups=case_groups,
+                case_groups=case_groups, prior_factors=prior_factors,
             )
         exemption = finalset.support_exemption(route, final_set)
         turn_log.evidence = final_set.hits
@@ -1381,7 +1405,7 @@ class TurnEndpoint:
         body = reply_body(
             generation, ranked, final_set, config=config, plan_outcome=plan_outcome, route=route, exemption=exemption,
             out_of_corpus_scope=out_of_corpus_scope, history_counts=history_counts, every_instance=every_instance,
-            later_copies=later_copies, amendment_run=amendment_run,
+            later_copies=later_copies, amendment_run=amendment_run, prior_counts=prior_counts,
             matter_run=matters.provenance(matter_reservation) if matters is not None else None,
             floor_collections=floor.collections, granted=floor.granted, case_name_run=case_name_run,
             attachments=attachment_entry,
@@ -1404,7 +1428,7 @@ class TurnEndpoint:
                 dense=dense_spans, lexical=lexical_spans, objects=object_leg.span, controlling=controlling_span,
                 fusion=fusion_seconds, rerank_passages=rerank_passages, rerank_queue=rerank_queue,
                 rerank=rerank_seconds, passages=passages_seconds, total=finished - started, plan=plan_seconds,
-                servable=servable_spans, later_copies=later_copies_span,
+                servable=servable_spans, later_copies=later_copies_span, citation_prior=prior_span,
                 matters=matter_seconds, matter_spans=matter_spans, case_name_spans=case_name_spans,
                 attachments=attachment_seconds,
                 carry=(turn_log.timings_ms.get("carry") or 0.0) / 1000, amendment_search=amendment_seconds,
@@ -1493,7 +1517,7 @@ class TurnEndpoint:
             finally:
                 turn_log.timings_ms["opinions"] = (self._clock() - opinions_started) * 1000
 
-        signals: Mapping[int, risk.TreatmentSignal] = {}
+        treatment = None
         panels_by_cluster: dict[int, panel.Panel] = {}
         if evidence_record is not None and risk.RISK_DISPLAY:
             treatment_started = self._clock()
@@ -1502,9 +1526,8 @@ class TurnEndpoint:
                 binding = risk.TreatmentBinding(generation.gen_id, frozenset(court_ids), frozenset(snapshot_dates))
                 treatment = await self._read_treatment(
                     settings.record, settings.corpus_record, binding,
-                    {case.cluster_id for case in evidence_record.cases.values()},
+                    {cluster for case in evidence_record.cases.values() for cluster in case.cluster_ids},
                 )
-                signals = treatment.named_signals
             finally:
                 turn_log.timings_ms["treatment"] = (self._clock() - treatment_started) * 1000
             if treatment.recorded:
@@ -1557,11 +1580,14 @@ class TurnEndpoint:
             assert evidence_record is not None and canonical is not None and isinstance(passage, passages.Passage)
             header = evidence_record.headers[hit.doc_id]
             case = evidence_record.cases[hit.doc_id]
-            treatment_panels.append(panels_by_cluster.get(case.cluster_id))
+            cluster = case.cluster_id
+            if treatment is not None:
+                cluster = risk.risk_cluster(treatment, case.cluster_ids, case.cluster_id)
+            treatment_panels.append(panels_by_cluster.get(cluster))
             tier = authority_tier(TURN_COLLECTION, header.court_id, case.precedential, self._jurisdiction)
             hits.append(replace(hit, authority_tier=tier))
             citation_risk = None
-            if (signal := signals.get(case.cluster_id)) is not None:
+            if treatment is not None and (signal := treatment.named_signals.get(cluster)) is not None:
                 court_form = self._court_file.find_citation_form(signal.court_id) if signal.court_id is not None else None
                 citation_risk = RiskSignal(
                     signal.state, signal.source, signal.signal, signal.qualifier, signal.name, court_form, signal.year,
@@ -1578,6 +1604,7 @@ class TurnEndpoint:
             citation_hits.append(CitationHit(
                 number=hit.number, chunk_id=hit.chunk_id, doc_id=hit.doc_id, case_name=case.case_name,
                 reporter_cites=case.reporter_cites, docket=header.docket,
+                own_cites=header.reporter_cites,
                 court_form=self._court_file.find_citation_form(header.court_id), decided_date=header.decided_date,
                 section_type=passage.section_type, footnote_label=evidence_record.footnote_labels.get(passage.section_id),
                 section_author=evidence_record.section_author(hit.doc_id, passage.section_id, passage.section_type),

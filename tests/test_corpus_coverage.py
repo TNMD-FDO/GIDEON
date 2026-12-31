@@ -1,17 +1,21 @@
-"""Legal's coverage sentence and its source in the corpus record."""
+"""Legal's coverage sentence and its source in the generation record."""
 
 import json
 import shutil
 import unittest
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+from derivedstores_fake import matters_generation
 from test_corpus_record import FakeHost
+from test_index_record import row_for
 
 from gideon.host import courts, report
 from gideon.host.corpus import coverage, lockfile
+from gideon.host.index.generations import generation_name
+from gideon.host.index.record import GenerationRow
 
 FIXTURES = Path(__file__).parent / "fixtures/corpus-coverage"
 RENDERED = "/rendered"
@@ -104,19 +108,20 @@ class CoverageSentence(unittest.TestCase):
                 coverage.build_coverage(source, court_map)
 
 
-def record_row(source: lockfile.Lockfile, state: str = "installed") -> dict[str, object]:
-    return {
-        "label": source.label, "schema": source.schema, "pipeline": source.pipeline,
-        "cut_at": source.cut_at, "reason": source.reason, "base": source.base,
-        "installed_at": source.cut_at if state in ("installed", "superseded") else None,
-        "state": state, "sources": [
-            {"source": name, "snapshot_date": pin.snapshot_date} for name, pin in source.sources.items()
-        ],
-    }
+def generation_row(source: lockfile.Lockfile, state: str = "live") -> GenerationRow:
+    row = row_for()
+    stamp = row.lexical_built_at
+    return replace(
+        row, gen_id=generation_name(row.collection, source.label, row.embedding_space),
+        corpus_lockfile=source.label, lockfiles=(source.label,), pipeline=source.pipeline,
+        state=state, dense_built_at=stamp, built_at=stamp,
+        promoted_at=stamp if state in ("live", "retired") else None,
+        retired_at=stamp if state == "retired" else None,
+    )
 
 
-def _host_with_rows(*rows: dict[str, object]) -> FakeHost:
-    return FakeHost(stdout="".join(f"{json.dumps(row)}\n" for row in rows))
+def _host_with_rows(*rows: GenerationRow) -> FakeHost:
+    return FakeHost(stdout="".join(f"{json.dumps(asdict(row))}\n" for row in rows))
 
 
 class CoverageReader(unittest.TestCase):
@@ -139,32 +144,52 @@ class CoverageReader(unittest.TestCase):
             source.label, len(source.courts), snapshot_date,
         )
 
-    def test_newest_installed_label_wins_even_when_the_older_label_was_installed_later(self) -> None:
-        earlier = record_row(self.small) | {"installed_at": "2099-01-01T00:00:00Z"}
-        host = _host_with_rows(earlier, record_row(self.large))
-        result = coverage.read_coverage(host, RENDERED, self.checkout, None, command_path="apply")
-        self.assertEqual(result, self._expected(self.large))
-        self.assertEqual(len(host.calls), 1)
+    def test_newest_live_label_wins_regardless_of_append_order(self) -> None:
+        for first, appended in ((self.small, self.large), (self.large, self.small)):
+            with self.subTest(first=first.label):
+                row = generation_row(first)
+                host = _host_with_rows(replace(row, lockfiles=(*row.lockfiles, appended.label)))
+                result = coverage.read_coverage(host, RENDERED, self.checkout, None, command_path="apply")
+                self.assertEqual(result, self._expected(self.large))
+                self.assertEqual(len(host.calls), 1)
+                self.assertIn("FROM public.index_generations", host.calls[0][1] or "")
 
-    def test_noninstalled_rows_passed_over(self) -> None:
-        for state in ("superseded", "cut", "installing"):
+    def test_newer_label_on_a_built_or_retired_generation_is_ignored(self) -> None:
+        for state in ("built", "retired"):
             with self.subTest(state=state):
-                host = _host_with_rows(record_row(self.small), record_row(self.large, state))
+                host = _host_with_rows(generation_row(self.small), generation_row(self.large, state))
                 result = coverage.read_coverage(host, RENDERED, self.checkout, None, command_path="apply")
                 self.assertEqual(result, self._expected(self.small))
+
+    def test_live_matters_generation_does_not_compete_with_caselaw(self) -> None:
+        row = generation_row(self.small)
+        host = _host_with_rows(row, matters_generation(row.embedding_space, "live"))
+        result = coverage.read_coverage(host, RENDERED, self.checkout, None, command_path="apply")
+        self.assertEqual(result, self._expected(self.small))
+
+    def test_two_live_caselaw_generations_refuse(self) -> None:
+        host = _host_with_rows(generation_row(self.small), generation_row(self.large))
+        self._assert_refusal(host, "collection caselaw has multiple live generations", "logs postgres")
 
     def test_off_line_and_uncommitted_rows_passed_over(self) -> None:
         off_line = replace(self.large, line="example-line")
         self._replace_lockfile(off_line)
         uncommitted = replace(self.large, label="corpus-2099-01-01")
-        host = _host_with_rows(record_row(self.small), record_row(off_line), record_row(uncommitted))
+        host = _host_with_rows(replace(
+            generation_row(self.small), lockfiles=(self.small.label, off_line.label, uncommitted.label),
+        ))
         for source in (self.small, off_line):
             with self.subTest(line=source.line):
                 result = coverage.read_coverage(host, RENDERED, self.checkout, source.line, command_path="apply")
                 self.assertEqual(result, self._expected(source))
 
     def test_no_source_keeps_only_the_line_name(self) -> None:
-        for line, host in ((None, FakeHost()), ("example-line", _host_with_rows(record_row(self.small)))):
+        for line, host in (
+            (None, FakeHost()),
+            (None, _host_with_rows(generation_row(self.small, "built"))),
+            (None, _host_with_rows(generation_row(replace(self.small, label="corpus-2099-01-01")))),
+            ("example-line", _host_with_rows(generation_row(self.small))),
+        ):
             with self.subTest(line=line):
                 result = coverage.read_coverage(host, RENDERED, self.checkout, line, command_path="apply")
                 self.assertEqual(result, coverage.CoverageOutcome(line or lockfile.DEFAULT_LINE_WORD))
@@ -180,9 +205,9 @@ class CoverageReader(unittest.TestCase):
                     self.assertTrue(result.fix.endswith(f"{prefix} {command_path} again."), result.fix)
 
     def test_unreadable_record_refuses_even_when_stdout_has_rows(self) -> None:
-        host = _host_with_rows(record_row(self.small))
+        host = _host_with_rows(generation_row(self.small))
         host.code = 1
-        self._assert_refusal(host, "corpus record read failed (exit 1)", "logs postgres")
+        self._assert_refusal(host, "generation record read failed (exit 1)", "logs postgres")
 
     def test_record_tool_that_cannot_run_refuses(self) -> None:
         self._assert_refusal(FakeHost(error=FileNotFoundError()), "could not run", "Restore Docker Compose and psql")
@@ -190,17 +215,17 @@ class CoverageReader(unittest.TestCase):
     def test_unloadable_lockfiles_refuse(self) -> None:
         sidecar = self.checkout / "corpus/lockfiles" / self.small.label / "caselaw.sha256"
         sidecar.unlink()
-        self._assert_refusal(_host_with_rows(record_row(self.small)), "file is missing", "Restore the lockfile and its companion files")
+        self._assert_refusal(_host_with_rows(generation_row(self.small)), "file is missing", "Restore the lockfile and its companion files")
 
     def test_missing_lockfile_directory_refuses_rather_than_clearing_the_line(self) -> None:
         shutil.rmtree(self.checkout / "corpus/lockfiles")
-        self._assert_refusal(_host_with_rows(record_row(self.small)), "is missing", "Restore corpus/lockfiles/")
+        self._assert_refusal(_host_with_rows(generation_row(self.small)), "is missing", "Restore corpus/lockfiles/")
 
     def test_unloadable_court_map_refuses(self) -> None:
         (self.checkout / "courts.yaml").unlink()
-        self._assert_refusal(_host_with_rows(record_row(self.small)), "court map is missing", "Restore courts.yaml")
+        self._assert_refusal(_host_with_rows(generation_row(self.small)), "court map is missing", "Restore courts.yaml")
 
     def test_builder_failure_refuses(self) -> None:
         source = _with_courts(self.small, ("fictitious-court",))
         self._replace_lockfile(source)
-        self._assert_refusal(_host_with_rows(record_row(source)), "'fictitious-court' is missing", "Restore the lockfile and court map")
+        self._assert_refusal(_host_with_rows(generation_row(source)), "'fictitious-court' is missing", "Restore the lockfile and court map")

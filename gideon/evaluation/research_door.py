@@ -5,10 +5,12 @@
 
 import json
 import re
+from bisect import bisect_left
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import partial
 from http import HTTPStatus
+from itertools import pairwise
 from sys import float_info
 from types import MappingProxyType
 from typing import Final, Literal, TypeGuard, cast, get_args, overload
@@ -102,10 +104,15 @@ class Passage:
 
 @dataclass(frozen=True, slots=True)
 class PlacedCitation:
-    """A passage number and its rendered citation from a terminal span."""
+    """A passage number, rendered citation, optional sentence lead, and its tag run's quotations."""
 
     passage: int
     text: str = field(repr=False)
+    lead: str | None = field(default=None, repr=False)
+    # The passed quotations the turn pairs with this citation's tag run, marks included.
+    paired: tuple[str, ...] = field(default=(), repr=False)
+    # The passages of this citation's tag run in order, which a paired quotation tries in turn.
+    run: tuple[int, ...] = field(default=(), repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -467,22 +474,78 @@ def _read_quotation_spans(quotations: object, start: int, end: int) -> tuple[Quo
     return tuple(spans)
 
 
-def _read_sentence_span(span: Mapping[str, object]) -> SentenceSpan:
+def _read_sentence_span(span: Mapping[str, object], text: str) -> SentenceSpan:
     # Inline composition has already checked offsets and any supplied citations.
     kind, shown, citations = span.get("kind"), span.get("shown"), span.get("citations")
     start, end = cast(int, span["start"]), cast(int, span["end"])
-    placed = (
-        tuple(PlacedCitation(citation["passage"], citation["text"]) for citation in citations)
-        if isinstance(citations, list) else None
-    )
+    quotations = _read_quotation_spans(span.get("quotations"), start, end)
+    placed = None
+    if isinstance(citations, list):
+        cursor = start
+        lead: str | None = None
+        readings = []
+        # Inline composition sorts insertions, but reversed wire offsets lose the pairing.
+        readable = quotations is not None and all(
+            left["offset"] <= right["offset"] for left, right in pairwise(citations)
+        )
+        runs = _tag_runs(citations, text) if readable else []
+        paired = _paired_quotations(runs, citations, quotations or (), text)
+        for index, citation in enumerate(citations):
+            members: tuple[int, ...] = ()
+            quoted: tuple[str, ...] = ()
+            if readable:
+                offset = citation["offset"]
+                candidate = text[cursor:offset]
+                if "[SRC:" in candidate:
+                    lead = None
+                elif any(char.isalnum() for char in candidate):
+                    lead = candidate
+                cursor = offset
+                run = next(number for number, members in enumerate(runs) if index in members)
+                members = tuple(citations[member]["passage"] for member in runs[run])
+                quoted = paired[run]
+            readings.append(PlacedCitation(
+                citation["passage"], citation["text"], lead if readable else None, quoted, members,
+            ))
+        placed = tuple(readings)
     return SentenceSpan(
         start=start, end=end,
         kind=cast(events.SentenceKind, kind) if kind in _SENTENCE_KINDS else None,
         shown=cast(events.SentenceShown, shown) if shown in _SENTENCE_SHOWN else None,
         passages=tuple(citation.passage for citation in placed) if placed is not None else None,
         citations=placed,
-        quotations=_read_quotation_spans(span.get("quotations"), start, end),
+        quotations=quotations,
     )
+
+
+def _tag_runs(citations: Sequence[Mapping[str, object]], text: str) -> list[list[int]]:
+    """Group consecutive citations the turn read as one tag run: only whitespace lies between them."""
+
+    runs: list[list[int]] = []
+    for index, citation in enumerate(citations):
+        previous = runs[-1][-1] if runs else None
+        if previous is not None and not text[
+            cast(int, citations[previous]["offset"]):cast(int, citation["offset"])
+        ].strip():
+            runs[-1].append(index)
+        else:
+            runs.append([index])
+    return runs
+
+
+def _paired_quotations(
+    runs: Sequence[Sequence[int]], citations: Sequence[Mapping[str, object]],
+    quotations: Sequence[QuotationSpan], text: str,
+) -> list[tuple[str, ...]]:
+    """Pair each quotation with the first tag run at or after its end, else the sentence's last run."""
+
+    paired: list[list[str]] = [[] for _ in runs]
+    if not runs:
+        return []
+    starts = [cast(int, citations[run[0]]["offset"]) for run in runs]
+    for quotation in quotations:
+        paired[min(bisect_left(starts, quotation.end), len(starts) - 1)].append(text[quotation.start:quotation.end])
+    return [tuple(quotes) for quotes in paired]
 
 
 def _cites_outside(spans: Sequence[SentenceSpan], supplied: int) -> bool:
@@ -548,7 +611,7 @@ def _parse_answer(
             part.kind == "reach" and notice.EXISTENCE_SCOPE in part.text
             for part in parts
         )
-    spans = tuple(_read_sentence_span(span) for span in cast(list[dict[str, object]], sentences))
+    spans = tuple(_read_sentence_span(span, released) for span in cast(list[dict[str, object]], sentences))
     if isinstance(retrieval, FrozenRetrieval) and _cites_outside(spans, len(passages)):
         return Failure("turn-reply-invalid")
     build = partial(FullReply, retrieval) if isinstance(retrieval, Reply) else partial(FrozenReply, retrieval)
@@ -643,7 +706,7 @@ def _parse_full_reply(
                 except ValueError:
                     return Failure("turn-reply-invalid")
                 if evidence is not None and _cites_outside(
-                    tuple(_read_sentence_span(span) for span in cast(list[dict[str, object]], data.get("sentences", []))),
+                    tuple(_read_sentence_span(span, text) for span in cast(list[dict[str, object]], data.get("sentences", []))),
                     len(evidence.passages),
                 ):
                     return Failure("turn-reply-invalid")
@@ -724,10 +787,7 @@ def send_frozen(
     if message_id is not None:
         body["message_id"] = message_id
     if overrides:
-        if overrides.keys() - {
-            research.THINKING_BUDGET, research.REPAIR_THINKING, research.ANALYSIS_REPAIR,
-            research.SAMPLING, research.INSTRUCTION, research.RELEASE_UNIT,
-        }:
+        if overrides.keys() - set(research.RESEARCH_OVERRIDE_KEYS):
             return Failure("turn-failed", State.OVERRIDE_NOT_ALLOWED)
         body["overrides"] = dict(overrides)
     reply = door.request(

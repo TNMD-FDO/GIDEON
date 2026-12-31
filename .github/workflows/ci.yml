@@ -141,8 +141,14 @@ jobs:
     # from the mirrored digests proves a hand-added Function is removed by the apply manifest and that a second
     # push changes nothing. Same trust posture as mirror-images: pushes to
     # main only, after the mirror, using the runner's own rootless daemon.
+    # The fourth module holds the rows for a file's upload, add, remove, and
+    # deletion, a knowledge base's share and unshare, and a deleted chat's files.
+    # Its step runs after an earlier module's failure too, so a frontend change
+    # still fails naming its row; a cancelled or timed-out job runs nothing more.
+    # The job stops at 30 minutes, the limit a private push's checks job carries.
     if: github.event_name == 'push' && github.event.repository.private
     needs: mirror-images
+    timeout-minutes: 30
     runs-on: [self-hosted, linux, x64, gpu, dl385-gen11]
     env:
       DOCKER_CONTEXT: gideon-runner
@@ -154,6 +160,9 @@ jobs:
         run: python3 -m unittest tests/contract/owui_legal_pipe.py
       - name: Frontend reconcile contract (stdlib unittest, no pip)
         run: python3 -m unittest tests/contract/owui_reconcile_tables.py
+      - name: Frontend files and matters contract (stdlib unittest, no pip)
+        if: ${{ !cancelled() }}
+        run: python3 -m unittest tests/contract/owui_files_matters.py
 
   search-sentinel:
     # The search sentinel proves the query marker is absent from every log the

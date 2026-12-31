@@ -3,6 +3,7 @@
 import asyncio
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import date, datetime
 from functools import partial
 from http import HTTPStatus
@@ -16,7 +17,7 @@ from test_turn_citation import INVALID_FAMILY_NAMES
 from test_turn_generation import record_with_rows
 
 from gideon.api.settings import RecordCoordinates
-from gideon.turn import citation
+from gideon.turn import citation, opinions
 from gideon.turn.opinions import TYPED_BY, CaseFacts, OpinionHeader, read_opinions
 from gideon.turn.states import State, TurnFailure
 from gideon.worker import sectionauthors, sections
@@ -28,6 +29,7 @@ _ROW = (
     _DOCUMENT, _CASE_NAME, "fxcourt", date(2099, 3, 4), False, "99-900", "published", ["999 F.4th 900", "999 F.3d 800"], 99001,
     _AUTHOR, True, None, None,
 )
+_NO_DOCKET = (*_ROW[:5], None, *_ROW[6:])
 _SLIP = "fixture-moonbell-slip"
 _SLIP_CITES: list[str] = []
 _SLIP_ROW = (_SLIP, "Moonbell v. Harbor", *_ROW[2:6], "unknown", _SLIP_CITES, _ROW[8] + 1, None, None, None, None)
@@ -45,7 +47,9 @@ _SIBLINGS_QUERY = (
     "(SELECT max(c.char_end) FROM public.chunks AS c WHERE c.doc_id = s.doc_id AND c.pipeline = %s), s.caption_family_names "
     "FROM public.opinions AS o "
     "JOIN public.documents AS d ON d.doc_id = o.doc_id "
-    "JOIN public.opinions AS s ON s.court = o.court AND s.docket = o.docket AND s.decided_date = o.decided_date "
+    "JOIN public.opinions AS s ON s.court = o.court AND s.decided_date = o.decided_date "
+    "AND regexp_replace(COALESCE(s.docket, ''), '[^0-9]', '', 'g') "
+    "= regexp_replace(COALESCE(o.docket, ''), '[^0-9]', '', 'g') "
     "JOIN public.documents AS sd ON sd.doc_id = s.doc_id "
     "AND sd.source = d.source AND sd.source_snapshot = d.source_snapshot AND sd.status = 'ready' "
     "WHERE o.doc_id = ANY(%s) "
@@ -86,11 +90,11 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
         doc_id, name, court, decided, approximate, docket, precedential, cites, cluster_id, author, en_banc, _, _ = _ROW
         unnamed, blank = "fixture-unnamed-opinion", "fixture-blank-opinion"
         other_cluster = cluster_id + 1
-        self.cursor.fetchall.return_value = [
+        self.cursor.fetchall.side_effect = ([
             (blank, "", court, decided, True, None, "unpublished", [], other_cluster, "", None, False, None),
             _ROW,
             (unnamed, None, court, decided, approximate, None, "unknown", cites, cluster_id, None, False, False, None),
-        ]
+        ], [])
 
         record = await read_opinions(self.record, (doc_id, unnamed, doc_id, blank), (), pipeline=FICTITIOUS_PIPELINE, connect=self.connect)
 
@@ -116,8 +120,11 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
             host=self.record.host, port=self.record.port, dbname=self.record.database_name,
             user=self.record.role, password=self.record.password_file.read_text(encoding="utf-8").strip(), autocommit=True,
         )
-        self.cursor.execute.assert_awaited_once_with(_OPINIONS_QUERY, ([doc_id, unnamed, blank],))
-        self.cursor.fetchall.assert_awaited_once()
+        self.assertEqual(self.cursor.execute.await_args_list, [
+            call(_OPINIONS_QUERY, ([doc_id, unnamed, blank],)),
+            call(_SIBLINGS_QUERY, (FICTITIOUS_PIPELINE, [doc_id])),
+        ])
+        self.assertEqual(self.cursor.fetchall.await_count, 2)
         self.connection.close.assert_awaited_once()
 
     async def test_header_year_and_date_follow_the_contradiction_mark(self) -> None:
@@ -125,7 +132,7 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
         for mark, expected_year, expected_date in ((True, None, None), (False, decided.year, decided),
                                                    (None, decided.year, decided)):
             with self.subTest(mark=mark):
-                self.cursor.fetchall.return_value = [(*_ROW[:-2], mark, None)]
+                self.cursor.fetchall.side_effect = ([(*_ROW[:-2], mark, None)], [])
                 record = await read_opinions(self.record, (_DOCUMENT,), (), pipeline=FICTITIOUS_PIPELINE, connect=self.connect)
                 header = record.headers[_DOCUMENT]
                 self.assertEqual((header.year, header.decided_date), (expected_year, expected_date))
@@ -149,9 +156,11 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
         )
 
         _, cluster, name, status, cites, _, _ = _SIBLING_ROW
-        reported = CaseFacts(str(cluster), cluster, name, status, tuple(cites), False)
-        borrowed = CaseFacts(str(cluster), cluster, name, status, tuple(cites), True)
-        self.assertEqual(record.cases, {_SLIP: borrowed, _DOCUMENT: reported, other_slip: borrowed})
+        reported = CaseFacts(str(cluster), cluster, name, status, tuple(cites), False, (cluster,))
+        borrowed = replace(reported, borrowed=True, cluster_ids=(cluster, _SLIP_ROW[8]))
+        self.assertEqual(record.cases, {
+            _SLIP: borrowed, _DOCUMENT: reported, other_slip: replace(borrowed, cluster_ids=(cluster, vendor[8])),
+        })
         self.assertEqual(record.headers[_SLIP].case_name, _SLIP_ROW[1])
         self.assertEqual(record.headers[_SLIP].precedential, _SLIP_ROW[6])
         self.assertEqual(record.headers[_SLIP].reporter_cites, ())
@@ -164,13 +173,13 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
         self.connection.cursor.assert_called_once_with()
         self.assertEqual(self.cursor.execute.await_args_list, [
             call(_OPINIONS_QUERY, ([_SLIP, _DOCUMENT, other_slip],)),
-            call(_SIBLINGS_QUERY, (FICTITIOUS_PIPELINE, [_SLIP, other_slip])),
+            call(_SIBLINGS_QUERY, (FICTITIOUS_PIPELINE, [_SLIP, _DOCUMENT, other_slip])),
             call(_SECTIONS_QUERY, ([_SECTION],)),
         ])
         self.connection.close.assert_awaited_once()
 
     async def test_docket_and_exact_date_are_required_to_read_siblings(self) -> None:
-        for index, value in ((4, True), (5, None), (5, ""), (5, " \t"), (11, True)):
+        for index, value in ((4, True), (5, None), (5, ""), (5, " \t"), (5, "No. ABC"), (5, "９"), (11, True)):
             with self.subTest(index=index, value=value):
                 row = (*_SLIP_ROW[:index], value, *_SLIP_ROW[index + 1:])
                 self.cursor.fetchall.return_value = [row]
@@ -181,7 +190,7 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
                 self.cursor.execute.assert_awaited_once_with(_OPINIONS_QUERY, ([_SLIP],))
                 self.assertEqual(
                     record.cases[_SLIP],
-                    CaseFacts(str(_SLIP_ROW[8]), _SLIP_ROW[8], _SLIP_ROW[1], _SLIP_ROW[6], (), False),
+                    CaseFacts(str(_SLIP_ROW[8]), _SLIP_ROW[8], _SLIP_ROW[1], _SLIP_ROW[6], (), False, (_SLIP_ROW[8],)),
                 )
 
     async def test_family_names_follow_the_case_including_a_borrowed_sibling(self) -> None:
@@ -207,39 +216,218 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(record.cases[_SLIP].borrowed)
         self.assertEqual(record.cases[_SLIP].family_names, ("Moonbell", None))
 
-    async def test_only_one_cited_cluster_with_agreeing_rows_can_be_borrowed(self) -> None:
+    def test_sibling_join_uses_the_index_expression_on_both_dockets(self) -> None:
+        migration = Path(__file__).resolve().parents[1] / "migrations/0103_opinions_case_digits_index.sql"
+        expression = migration.read_text(encoding="utf-8").split("(court, decided_date, ")[1].removesuffix(");\n")
+        self.assertIn(
+            expression.replace("docket", "s.docket") + " = " + expression.replace("docket", "o.docket"),
+            opinions._SIBLINGS_SQL,
+        )
+        for condition in (
+            "s.court = o.court", "s.decided_date = o.decided_date", "sd.source = d.source",
+            "sd.source_snapshot = d.source_snapshot", "sd.status = 'ready'",
+            "NOT s.decided_date_is_approximate", "s.decided_date_contradicted IS NOT TRUE",
+            "NOT o.decided_date_is_approximate", "o.decided_date_contradicted IS NOT TRUE",
+        ):
+            with self.subTest(condition=condition):
+                self.assertIn(condition, opinions._SIBLINGS_SQL)
+
+    async def test_shared_cites_link_a_chain_and_the_preferred_cluster_renders_for_every_document(self) -> None:
+        bridge = "fixture-moonbell-bridge"
+        last = "fixture-moonbell-last"
+        first_id = _ROW[8]
+        preferred = "999 U.S. 901"
+        parallel = "999 S. Ct. 902"
+        names = ["Moonbell", "Harbor"]
+        headers = [
+            _ROW,
+            (bridge, "Moonbell v. Harbor", *_ROW[2:5], "No. 99900", _ROW[6],
+             [parallel, " 999   F.3d\t800 ", preferred], first_id + 2, *_ROW[9:]),
+            (last, "Moonbell v. Cobalt", *_ROW[2:5], "No. 99 / 900", _ROW[6],
+             [preferred, parallel], first_id + 1, *_ROW[9:-1], names),
+        ]
+        ids = [last, _DOCUMENT, bridge]
+        self.cursor.fetchall.side_effect = (headers, [
+            (doc, row[8], row[1], row[6], row[7], None, row[12]) for doc in ids for row in reversed(headers)
+        ])
+        record = await read_opinions(self.record, ids, (), pipeline=FICTITIOUS_PIPELINE, connect=self.connect)
+        self.assertEqual(self.cursor.execute.await_args_list[-1], call(_SIBLINGS_QUERY, (FICTITIOUS_PIPELINE, ids)))
+        expected = CaseFacts(
+            str(first_id + 1), first_id + 1, headers[2][1], _ROW[6], (preferred, parallel), False,
+            (first_id, first_id + 1, first_id + 2), ("Moonbell", "Harbor"),
+        )
+        self.assertEqual(record.cases, {last: expected, bridge: expected, _DOCUMENT: replace(expected, borrowed=True)})
+        self.assertEqual(record.headers[_DOCUMENT].reporter_cites, tuple(_ROW[7]))
+
+    async def test_a_shared_parallel_cite_can_render_another_cluster_without_borrowing(self) -> None:
+        cluster = _ROW[8]
+        other = cluster - 1
+        shown = "999  F.4th 900"
+        self.cursor.fetchall.side_effect = ([_ROW], [
+            (_DOCUMENT, other, "Moonbell v. Harbor", _ROW[6], [shown], None, None),
+            (_DOCUMENT, cluster + 1, "Moonbell v. Cobalt", _ROW[6], ["999 U.S. 901"], None, None),
+        ])
+        record = await read_opinions(self.record, (_DOCUMENT,), (), pipeline=FICTITIOUS_PIPELINE, connect=self.connect)
+        self.assertEqual(record.cases[_DOCUMENT], CaseFacts(
+            str(other), other, "Moonbell v. Harbor", _ROW[6], (shown,), False, (other, cluster),
+        ))
+
+    async def test_status_or_no_shared_non_vendor_cite_keeps_cited_clusters_apart(self) -> None:
+        cluster = _ROW[8]
+        own = (*_ROW[:7], [*_ROW[7], *_VENDOR_CITES], *_ROW[8:])
+        for status, cites in (
+            ("unpublished", _ROW[7]), ("published", ["999 F.3d 801"]),
+            ("published", ["999 F.3d 801", *_VENDOR_CITES]), ("published", ["999 f.3d 800"]),
+        ):
+            with self.subTest(status=status, cites=cites):
+                self.cursor.fetchall.side_effect = ([own], [
+                    (_DOCUMENT, cluster, _CASE_NAME, _ROW[6], own[7], 800, None),
+                    (_DOCUMENT, cluster + 1, "Moonbell v. Harbor", status, cites, 800, None),
+                ])
+                record = await read_opinions(self.record, (_DOCUMENT,), (), pipeline=FICTITIOUS_PIPELINE, connect=self.connect)
+                self.assertEqual(record.cases[_DOCUMENT], CaseFacts(
+                    str(cluster), cluster, _CASE_NAME, _ROW[6], tuple(own[7]), False, (cluster,),
+                ))
+
+    async def test_disagreeing_rows_cannot_lend_or_borrow_even_in_the_requested_cluster(self) -> None:
+        cluster = _ROW[8]
+        own = (_DOCUMENT, cluster, _CASE_NAME, _ROW[6], _ROW[7], 1000, None)
+        sibling = (_DOCUMENT, cluster + 1, "Moonbell v. Harbor", _ROW[6], _ROW[7], 1000, None)
+        for row in (own, sibling):
+            for index, value in ((2, None), (3, "unpublished"), (4, _ROW[7][::-1]), (6, ["Moonbell", None])):
+                with self.subTest(cluster=row[1], field=index):
+                    conflict = (*row[:index], value, *row[index + 1:])
+                    self.cursor.fetchall.side_effect = ([_ROW], [own, sibling, conflict])
+                    record = await read_opinions(self.record, (_DOCUMENT,), (), pipeline=FICTITIOUS_PIPELINE, connect=self.connect)
+                    self.assertEqual(record.cases[_DOCUMENT], CaseFacts(
+                        str(cluster), cluster, _CASE_NAME, _ROW[6], tuple(_ROW[7]), False, (cluster,),
+                    ))
+
+    async def test_slip_requires_one_cited_case_with_agreeing_rows(self) -> None:
         slip, cluster, name, status, cites, length, _ = _SIBLING_ROW
         own_cluster = _SLIP_ROW[8]
         other_cluster = own_cluster + 1
-        own = (slip, own_cluster, name, status, cites, length, None)
         vendor = (slip, other_cluster, None, "unknown", _VENDOR_CITES, length, None)
         another_cited = (slip, other_cluster, None, "unknown", cites, length, None)
-        own_facts = CaseFacts(str(own_cluster), own_cluster, _SLIP_ROW[1], _SLIP_ROW[6], (), False)
-        borrowed = CaseFacts(str(cluster), cluster, name, status, tuple(cites), True)
+        own_facts = CaseFacts(str(own_cluster), own_cluster, _SLIP_ROW[1], _SLIP_ROW[6], (), False, (own_cluster,))
+        borrowed = CaseFacts(str(cluster), cluster, name, status, tuple(cites), True, (cluster, own_cluster))
         for rows, expected in (
             ([], own_facts),
-            ([own, vendor], own_facts),
-            ([own, vendor, _SIBLING_ROW], borrowed),
-            ([own, (slip, cluster, "", status, cites, length, None)], CaseFacts(str(cluster), cluster, None, status, tuple(cites), True)),
-            ([own, another_cited, _SIBLING_ROW], own_facts),
-            ([own, _SIBLING_ROW, (slip, cluster, None, status, cites, length, None)], own_facts),
-            ([own, _SIBLING_ROW, (slip, cluster, name, "unpublished", cites, length, None)], own_facts),
-            ([own, _SIBLING_ROW, (slip, cluster, name, status, cites[::-1], length, None)], own_facts),
-            ([own, _SIBLING_ROW, (slip, cluster, name, status, _VENDOR_CITES, length, None)], own_facts),
-            ([own, _SIBLING_ROW, (slip, cluster, name, status, _VENDOR_CITES, length, None), another_cited], own_facts),
+            ([_OWN_ROW, vendor], replace(own_facts, cluster_ids=(own_cluster, other_cluster))),
+            ([_OWN_ROW, vendor, _SIBLING_ROW], replace(borrowed, cluster_ids=(cluster, own_cluster, other_cluster))),
+            ([_OWN_ROW, (slip, cluster, "", status, cites, length, None)], replace(borrowed, case_name=None)),
+            ([_OWN_ROW, another_cited, _SIBLING_ROW], own_facts),
+            ([_OWN_ROW, _SIBLING_ROW, (slip, cluster, None, status, cites, length, None)], own_facts),
+            ([_OWN_ROW, _SIBLING_ROW, (slip, cluster, name, "unpublished", cites, length, None)], own_facts),
+            ([_OWN_ROW, _SIBLING_ROW, (slip, cluster, name, status, cites[::-1], length, None)], own_facts),
+            ([_OWN_ROW, _SIBLING_ROW, (slip, cluster, name, status, _VENDOR_CITES, length, None)], own_facts),
+            ([_OWN_ROW, _SIBLING_ROW, (slip, other_cluster, name, status, cites, length, None),
+              (slip, other_cluster, None, status, cites, length, None)], own_facts),
         ):
             with self.subTest(rows=rows):
                 self.cursor.fetchall.side_effect = ([_SLIP_ROW], rows)
-
                 record = await read_opinions(self.record, (_SLIP,), (), pipeline=FICTITIOUS_PIPELINE, connect=self.connect)
-
                 self.assertEqual(record.cases, {_SLIP: expected})
+
+    async def test_slip_and_cited_sibling_share_a_case_across_docket_forms(self) -> None:
+        slip = (*_SLIP_ROW[:5], "No. 99900", *_SLIP_ROW[6:])
+        ids = [_SLIP, _DOCUMENT]
+        self.cursor.fetchall.side_effect = ([slip, _ROW], [
+            (doc, *row[1:]) for doc in ids for row in (_OWN_ROW, _SIBLING_ROW)
+        ])
+        record = await read_opinions(self.record, ids, (), pipeline=FICTITIOUS_PIPELINE, connect=self.connect)
+        self.assertEqual(self.cursor.execute.await_args_list[-1], call(_SIBLINGS_QUERY, (FICTITIOUS_PIPELINE, ids)))
+        self.assertEqual(tuple(record.headers[doc].docket for doc in ids), (slip[5], _ROW[5]))
+        cluster = _ROW[8]
+        rendered = CaseFacts(
+            str(cluster), cluster, _CASE_NAME, _ROW[6], tuple(_ROW[7]), False, (cluster, _SLIP_ROW[8]),
+        )
+        self.assertEqual(record.cases, {_DOCUMENT: rendered, _SLIP: replace(rendered, borrowed=True)})
+
+    async def test_slip_compares_length_only_with_the_rendered_cluster_of_the_sole_cited_case(self) -> None:
+        slip, cluster, _, status, cites, _, _ = _SIBLING_ROW
+        own = _SLIP_ROW[8]
+        preferred = own + 1
+        name = "Moonbell v. Fictitious Wharf"
+        parallel = ["999 U.S. 901", cites[0]]
+        own_facts = CaseFacts(str(own), own, _SLIP_ROW[1], _SLIP_ROW[6], (), False, (own,))
+        joined = CaseFacts(str(preferred), preferred, name, status, tuple(parallel), True, (cluster, own, preferred))
+        for rendered_length, other_length, expected in (
+            (1000, 2000, joined),
+            (2000, 1000, own_facts),
+            (None, 1000, own_facts),
+        ):
+            with self.subTest(rendered_length=rendered_length, other_length=other_length):
+                self.cursor.fetchall.side_effect = ([_SLIP_ROW], [
+                    _OWN_ROW, (*_SIBLING_ROW[:5], other_length, None),
+                    (slip, preferred, name, status, parallel, rendered_length, None),
+                ])
+                record = await read_opinions(self.record, (_SLIP,), (), pipeline=FICTITIOUS_PIPELINE, connect=self.connect)
+                self.assertEqual(record.cases[_SLIP], expected)
+
+    async def test_two_separate_cited_cases_on_the_key_cannot_lend_to_a_slip(self) -> None:
+        own = _SLIP_ROW[8]
+        self.cursor.fetchall.side_effect = ([_SLIP_ROW], [
+            _OWN_ROW, _SIBLING_ROW, (_SLIP, own + 1, None, _ROW[6], ["999 U.S. 901"], _OWN_ROW[5], None),
+        ])
+        record = await read_opinions(self.record, (_SLIP,), (), pipeline=FICTITIOUS_PIPELINE, connect=self.connect)
+        self.assertEqual(record.cases[_SLIP], CaseFacts(str(own), own, _SLIP_ROW[1], _SLIP_ROW[6], (), False, (own,)))
+
+    async def test_uncited_pair_needs_equal_status_and_both_lengths_within_the_share(self) -> None:
+        own = _SLIP_ROW[8]
+        lower = own - 1
+        name = "Moonbell v. Fictitious Wharf"
+        status = _SLIP_ROW[6]
+        separate = CaseFacts(str(own), own, _SLIP_ROW[1], status, (), False, (own,))
+        joined = CaseFacts(str(lower), lower, name, status, tuple(_VENDOR_CITES), False, (lower, own))
+        for other_status, length, expected in (
+            (status, 400, joined),
+            (status, 399, separate),
+            (status, None, separate),
+            ("unpublished", 800, separate),
+        ):
+            with self.subTest(status=other_status, length=length):
+                self.cursor.fetchall.side_effect = ([_SLIP_ROW], [
+                    _OWN_ROW, (_SLIP, lower, name, other_status, _VENDOR_CITES, length, None),
+                ])
+                record = await read_opinions(self.record, (_SLIP,), (), pipeline=FICTITIOUS_PIPELINE, connect=self.connect)
+                self.assertEqual(record.cases[_SLIP], expected)
+                self.assertFalse(record.cases[_SLIP].borrowed)
+
+    async def test_uncited_chain_renders_the_lowest_cluster_for_every_member(self) -> None:
+        low = _SLIP_ROW[8]
+        bridge, high = "fixture-moonbell-middle", "fixture-moonbell-last"
+        headers = [
+            (high, "Moonbell v. Fictitious Quay", *_SLIP_ROW[2:8], low + 2, *_SLIP_ROW[9:]),
+            _SLIP_ROW,
+            (bridge, "Moonbell v. Fictitious Wharf", *_SLIP_ROW[2:8], low + 1, *_SLIP_ROW[9:]),
+        ]
+        ids = [high, _SLIP, bridge]
+        lengths = {high: 400, _SLIP: 1600, bridge: 800}
+        self.cursor.fetchall.side_effect = (headers, [
+            (doc, row[8], row[1], row[6], row[7], lengths[row[0]], None) for doc in ids for row in headers
+        ])
+        record = await read_opinions(self.record, ids, (), pipeline=FICTITIOUS_PIPELINE, connect=self.connect)
+        expected = CaseFacts(str(low), low, _SLIP_ROW[1], _SLIP_ROW[6], (), False, (low, low + 1, low + 2))
+        self.assertEqual(record.cases, dict.fromkeys(ids, expected))
+
+    async def test_remaining_uncited_clusters_cannot_link_back_through_a_slip_that_joined(self) -> None:
+        own = _SLIP_ROW[8]
+        self.cursor.fetchall.side_effect = ([_SLIP_ROW], [
+            (*_OWN_ROW[:5], 400, None), _SIBLING_ROW,
+            (_SLIP, own - 2, None, _SLIP_ROW[6], [], 600, None),
+            (_SLIP, own + 1, None, _SLIP_ROW[6], [], 300, None),
+        ])
+        record = await read_opinions(self.record, (_SLIP,), (), pipeline=FICTITIOUS_PIPELINE, connect=self.connect)
+        self.assertEqual(record.cases[_SLIP], CaseFacts(
+            str(own), own, _SLIP_ROW[1], _SLIP_ROW[6], (), False, (own, own + 1),
+        ))
 
     async def test_join_requires_both_cluster_lengths_and_at_least_half_the_longer(self) -> None:
         _, own_cluster, own_name, own_status, own_cites, _, _ = _OWN_ROW
         _, cluster, name, status, cites, _, _ = _SIBLING_ROW
-        own = CaseFacts(str(own_cluster), own_cluster, own_name, own_status, tuple(own_cites), False)
-        borrowed = CaseFacts(str(cluster), cluster, name, status, tuple(cites), True)
+        own = CaseFacts(str(own_cluster), own_cluster, own_name, own_status, tuple(own_cites), False, (own_cluster,))
+        borrowed = CaseFacts(str(cluster), cluster, name, status, tuple(cites), True, (cluster, own_cluster))
         for own_lengths, sibling_lengths, expected in (
             ((501,), (1000,), borrowed),
             ((500,), (1000,), borrowed),
@@ -269,7 +457,7 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
         parent_author = "Fictitiousquillwhistle"
         parent_form = "concurring in the judgment"
         parent = ("concurrence", "line", parent_author, parent_form)
-        self.cursor.fetchall.side_effect = ([_ROW], [
+        self.cursor.fetchall.side_effect = ([_NO_DOCKET], [
             (unnumbered, None, "markup", None, None, None, None, None, None),
             (_SECTION, label, "markup", None, None, *parent),
         ])
@@ -301,7 +489,7 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
         section_sources.update(empty | absent)
         section_name = "Fictitiousquillwhistle"
         saved_authors = {f"fixture-separate-{source}": section_name for source in ("row", "line", "element")}
-        self.cursor.fetchall.side_effect = ([_ROW], [
+        self.cursor.fetchall.side_effect = ([_NO_DOCKET], [
             (section_id, None, source, "" if section_id in empty else saved_authors.get(section_id),
              None, None, None, None, None)
             for section_id, source in section_sources.items()
@@ -332,7 +520,7 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
             for source in sections.TYPED_BY
             for index, form in enumerate((*citation.SECTION_FORMS, None))
         ]
-        self.cursor.fetchall.side_effect = ([_ROW], rows)
+        self.cursor.fetchall.side_effect = ([_NO_DOCKET], rows)
         record = await read_opinions(
             self.record, (_DOCUMENT,), (row[0] for row in rows), pipeline=FICTITIOUS_PIPELINE, connect=self.connect,
         )
@@ -356,7 +544,7 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
             for source in sections.TYPED_BY
             for index, (stored, parent_form) in enumerate(((author, form), (None, form), ("", None)))
         ]
-        self.cursor.fetchall.side_effect = ([_ROW], rows)
+        self.cursor.fetchall.side_effect = ([_NO_DOCKET], rows)
         record = await read_opinions(
             self.record, (_DOCUMENT,), (row[0] for row in rows), pipeline=FICTITIOUS_PIPELINE, connect=self.connect,
         )
@@ -410,7 +598,7 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
             [(_SECTION, "1", None, *footnote[3:])], [(_SECTION, None, "line", 123, *footnote[4:])],
         ):
             with self.subTest(rows=rows):
-                self.cursor.fetchall.side_effect = ([_ROW], rows)
+                self.cursor.fetchall.side_effect = ([_NO_DOCKET], rows)
                 self.connection.close.reset_mock()
                 with self.assertRaises(TurnFailure) as caught:
                     await read_opinions(self.record, (_DOCUMENT,), (_SECTION,), pipeline=FICTITIOUS_PIPELINE, connect=self.connect)
@@ -425,7 +613,7 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
             ("dissent", "row", 123), (None, None, private), (None, "row", None),
         ):
             with self.subTest(parent=parent):
-                self.cursor.fetchall.side_effect = ([_ROW], [(_SECTION, "1", "markup", None, None, *parent, None)])
+                self.cursor.fetchall.side_effect = ([_NO_DOCKET], [(_SECTION, "1", "markup", None, None, *parent, None)])
                 self.connection.close.reset_mock()
                 with self.assertRaises(TurnFailure) as caught:
                     await read_opinions(self.record, (_DOCUMENT,), (_SECTION,), pipeline=FICTITIOUS_PIPELINE, connect=self.connect)
@@ -441,7 +629,7 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
         for index in (4, 8):
             for value in bad_values:
                 with self.subTest(index=index, value=value):
-                    self.cursor.fetchall.side_effect = ([_ROW], [(*footnote[:index], value, *footnote[index + 1:])])
+                    self.cursor.fetchall.side_effect = ([_NO_DOCKET], [(*footnote[:index], value, *footnote[index + 1:])])
                     self.connection.close.reset_mock()
                     with self.assertRaises(TurnFailure) as caught:
                         await read_opinions(self.record, (_DOCUMENT,), (_SECTION,), pipeline=FICTITIOUS_PIPELINE, connect=self.connect)
@@ -449,7 +637,7 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn(private, str(caught.exception.to_body()))
                     self.assertNotIn(private, repr(caught.exception))
                     self.connection.close.assert_awaited_once()
-        self.cursor.fetchall.side_effect = ([_ROW], [(*footnote[:5], None, None, None, "concurring")])
+        self.cursor.fetchall.side_effect = ([_NO_DOCKET], [(*footnote[:5], None, None, None, "concurring")])
         self.connection.close.reset_mock()
         with self.assertRaises(TurnFailure) as caught:
             await read_opinions(self.record, (_DOCUMENT,), (_SECTION,), pipeline=FICTITIOUS_PIPELINE, connect=self.connect)
@@ -458,7 +646,7 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
 
     async def test_malformed_sibling_rows_refuse_even_after_a_valid_candidate(self) -> None:
         invalid_fields = (
-            (0, _DOCUMENT), (0, 0), (1, True), (1, str(_SIBLING_ROW[1])), (2, 0),
+            (0, "fixture-unrequested"), (0, 0), (1, True), (1, str(_SIBLING_ROW[1])), (2, 0),
             (3, None), (3, "fictitious status"), (4, None), (4, tuple(_SIBLING_ROW[4])),
             (4, [0]), (4, [" \t"]), (5, 0), (5, -1), (5, True), (5, "1000"),
             *((6, value) for value in INVALID_FAMILY_NAMES),
@@ -475,8 +663,8 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
 
     async def test_footnote_statement_and_decoding_failures_use_the_opinions_word(self) -> None:
         for execute, rows, state, status in (
-            ((None, OperationalError(_CASE_NAME)), ([_ROW],), State.RECORD_UNAVAILABLE, HTTPStatus.SERVICE_UNAVAILABLE),
-            ((None, None), ([_ROW], DataError(_CASE_NAME)), State.RECORD_REPLY_INVALID, HTTPStatus.BAD_GATEWAY),
+            ((None, OperationalError(_CASE_NAME)), ([_NO_DOCKET],), State.RECORD_UNAVAILABLE, HTTPStatus.SERVICE_UNAVAILABLE),
+            ((None, None), ([_NO_DOCKET], DataError(_CASE_NAME)), State.RECORD_REPLY_INVALID, HTTPStatus.BAD_GATEWAY),
         ):
             with self.subTest(state=state):
                 self.cursor.execute.side_effect = execute

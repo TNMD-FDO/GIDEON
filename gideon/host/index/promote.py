@@ -3,6 +3,7 @@
 import argparse
 import re
 import sys
+import time
 from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass
@@ -11,12 +12,14 @@ from pathlib import Path
 from typing import Literal
 from uuid import uuid4
 
-from gideon.host import backuplock, derivedstores, models, report, secrets, stack
+from gideon.host import backuplock, derivedstores, models, owui, report, secrets, stack
 from gideon.host.index import (
     aliases,
     bindingcheck,
     build,
     buildreport,
+    coveragestage,
+    generations,
     guards,
     inventory,
     lexical,
@@ -34,7 +37,7 @@ from gideon.host.render.worker import (
     WORKER_SERVICE_NAME,
 )
 from gideon.host.report import Problem, StageResult
-from gideon.host.sysio import Host, LockingHost, PathLike, RealHost
+from gideon.host.sysio import Host, LockingHost, PathLike, ReadBytesHost, RealHost
 
 COMMAND_PATH = "index promote"
 _CI_UP = "sudo python3 -m tools.cistack up"
@@ -503,8 +506,10 @@ def run_index_promote(
     host: LockingHost | None = None, rendered_dir: PathLike = "/etc/gideon/rendered",
     checkout: PathLike | None = None, site_path: PathLike = "/etc/gideon/site.yaml",
     clock: Callable[[], datetime] = _utc_now,
+    sleep: Callable[[float], None] = time.sleep,
+    client_factory: Callable[..., owui.Client] | None = None,
 ) -> int:
-    """Check the candidate, run its gates, flip the record, then point each store alias."""
+    """Promote the record, converge the aliases, and refresh production caselaw coverage."""
 
     io = RealHost() if host is None else host
     root = Path(checkout) if checkout is not None else Path(__file__).parents[3]
@@ -694,6 +699,31 @@ def run_index_promote(
                 return refuse(active_stage, pointed, command_path)
             report.print_stage(StageResult(active_stage, True, pointed, ""))
 
+        coverage_ok = True
+        if not sibling and row.collection == generations.COLLECTIONS[0].name:
+            active_stage = "coverage"
+            if isinstance(io, ReadBytesHost):
+                try:
+                    result = coveragestage.coverage_stage(
+                        io, rendered_dir, root, site_path, name, clock, sleep, client_factory,
+                    )
+                except KeyboardInterrupt:
+                    # The generation is live, so the backup direction still prints.
+                    result = StageResult(
+                        active_stage, False,
+                        f"interrupted; {name} is live and both aliases point to it; "
+                        "Legal's description may not be written",
+                        f"Run {report.command('apply')} or run {report.command(command_path)} again.",
+                    )
+            else:
+                result = StageResult(
+                    active_stage, False,
+                    f"{name} is live and Legal's description was not written because this host cannot read lockfile bytes",
+                    f"Run {report.command('apply')} to write and verify Legal's description.",
+                )
+            report.print_stage(result)
+            coverage_ok = result.ok
+
         active_stage = "next"
         if is_sample:
             report.print_stage(StageResult(active_stage, True, "the sibling's stores are outside every backup set", ""))
@@ -704,7 +734,7 @@ def run_index_promote(
                 "",
             ))
             print(report.next_step("backup run --full"))
-        return 0
+        return int(not coverage_ok)
     except KeyboardInterrupt:
         if is_matters:
             return refuse(active_stage, Problem("interrupted", f"Run {report.command(command_path)} again."), command_path)

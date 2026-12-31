@@ -30,7 +30,7 @@ from gideon.evaluation import answer_gates, answer_record, bound, research_door
 from gideon.extraction.contract import ObjectType
 from gideon.extraction.grammar import PATTERN_REGISTRY
 from gideon.guardrail.families import REFUSALS
-from gideon.turn import citation, freeform, notice, opinions, quotes
+from gideon.turn import citation, freeform, notice, opinions, pincite, quotes
 from tools.exportboundary import absent_from_export
 
 FIXTURE = Path(__file__).with_name("fixtures") / "eval" / "answer-gates.json"
@@ -76,6 +76,9 @@ class AnswerGates(unittest.TestCase):
             full=stored_report["full"], short=stored_report["short"],
             pinned=stored_report["pincites"].get("pinned", 0), ranged=stored_report["pincites"].get("ranged", 0),
             unpinciteable_lines=stored_report["unpinciteable_lines"],
+            paraphrase_pincite=stored_report.get("hold", {}).get("paraphrase_pincite", "off"),
+            span=stored_report.get("pincite_basis", {}).get("span", 0),
+            passage=stored_report.get("pincite_basis", {}).get("passage", 0),
         )
         return passages, chunks, report
 
@@ -91,7 +94,8 @@ class AnswerGates(unittest.TestCase):
                 authority_tier="circuit_published", precedential="published",
             )
             pincite = citation.MentionPincite(**placed["pincite"]) if "pincite" in placed else None
-            placements.append(research_door.PlacedCitation(hit.number, citation.render_citation(hit, pincite=pincite)))
+            rendered = citation.render_citation(hit, short=placed.get("short", False), pincite=pincite)
+            placements.append(research_door.PlacedCitation(hit.number, rendered, placed.get("lead")))
         answer = case["answer"]
         return (answer.format(*(placed.text for placed in placements)) if placements else answer), tuple(placements)
 
@@ -203,7 +207,7 @@ class AnswerGates(unittest.TestCase):
                 answer, placed = self._case_answer(case_id)
                 private = [answer, case["question"], *(passage.text for passage in passages), *(item.text for item in placed)]
                 for item in case.get("placed_citations", ()):
-                    private.extend(item[field] for field in ("case_name", "court_form", "footnote_label") if field in item)
+                    private.extend(item[field] for field in ("case_name", "court_form", "footnote_label", "lead") if item.get(field))
                 for chunk in chunks.values():
                     if chunk.opinion is not None:
                         private.extend(chunk.opinion.reporter_cites)
@@ -423,8 +427,25 @@ class AnswerGates(unittest.TestCase):
         )
         self.assertIn("free-short-form", reading.fabrication.codes)
 
+    def test_paraphrase_places_follow_the_shared_canonical_offsets(self) -> None:
+        path = FIXTURE.parents[1] / "turn" / "paraphrase-runs.json"
+        fixture = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(answer_gates.PARAPHRASE_RUN_WORDS, pincite.PARAPHRASE_RUN_WORDS)
+        self.assertEqual(answer_gates.PARAPHRASE_RUN_WORDS, fixture["run_words"])
+        for case in fixture["cases"]:
+            with self.subTest(case=case["name"]):
+                lead = tuple(word.text for word in answer_gates._run_words(case["text"]))
+                span = case["span"]
+                self.assertEqual(
+                    answer_gates._run_places(lead, span["text"], span["start"]),
+                    tuple(tuple(place) for place in case["places"]),
+                )
+
     def test_quotation_bracket_bound_matches_check_two(self) -> None:
         self.assertEqual(answer_gates.BRACKET_GAP_LIMIT, quotes.BRACKET_GAP_LIMIT)
+
+    def test_reporter_preference_matches_the_renderer(self) -> None:
+        self.assertEqual(answer_gates._REPORTER_PREFERENCE, citation._REPORTER_PREFERENCE)
 
     def test_case_length_share_matches_the_turn(self) -> None:
         self.assertEqual(answer_gates.CASE_LENGTH_SHARE, opinions.CASE_LENGTH_SHARE)
@@ -588,7 +609,7 @@ class AnswerGates(unittest.TestCase):
         chunk = chunks[chunk_id]
         opinion = chunk.opinion
         assert opinion is not None
-        borrowed = replace(opinion, reporter_cites=("2099 WL 46",), case_cites=opinion.reporter_cites)
+        borrowed = replace(opinion, reporter_cites=("2099 WL 46",), case_cites=opinion.reporter_cites, rendered_elsewhere=True)
         chunks[chunk_id] = replace(chunk, opinion=borrowed)
 
         answer = case["answer"]
@@ -626,7 +647,7 @@ class AnswerGates(unittest.TestCase):
         chunk = chunks[chunk_id]
         opinion = chunk.opinion
         assert opinion is not None
-        chunks[chunk_id] = replace(chunk, opinion=replace(opinion, case_cites=("812 Fict. 51",)))
+        chunks[chunk_id] = replace(chunk, opinion=replace(opinion, case_cites=("812 Fict. 51",), rendered_elsewhere=True))
 
         for answer in (case["answer"], "Fictitious Beacon, 77 Imag. 993 [1]."):
             with self.subTest(answer=answer):
@@ -644,7 +665,7 @@ class AnswerGates(unittest.TestCase):
         reporter = "812 Fict. 51"
         cited = {
             "cluster_id": 92, "reporter_cites": [reporter], "caption": "Fictitious reported caption",
-            "precedential": "published", "length": 1000,
+            "precedential": "published", "length": 1000, "family_names": None,
         }
         borrowed_answer = f"{cited['caption']}, {reporter} [1]."
         for length, answer, expected in (
@@ -655,7 +676,7 @@ class AnswerGates(unittest.TestCase):
             with self.subTest(length=length, answer=answer):
                 opinion = answer_record._opinion_row({
                     **own, "docket": stored["docket"],
-                    "siblings": [{**own, "precedential": "unpublished", "length": length}, cited],
+                    "siblings": [{**own, "precedential": "unpublished", "length": length, "family_names": None}, cited],
                 })
                 self.assertIsNotNone(opinion)
                 chunks[chunk_id] = replace(chunk, opinion=opinion)
@@ -672,7 +693,7 @@ class AnswerGates(unittest.TestCase):
         chunk = chunks[chunk_id]
         opinion = chunk.opinion
         assert opinion is not None and opinion.caption is not None
-        common = replace(opinion, reporter_cites=(), docket="99-900", case_cites=opinion.reporter_cites)
+        common = replace(opinion, reporter_cites=(), docket="99-900", case_cites=opinion.reporter_cites, rendered_elsewhere=True)
         for slip in (
             replace(common, caption="Fictitious slip caption", case_caption=opinion.caption),
             replace(common, case_caption=None),
@@ -682,6 +703,65 @@ class AnswerGates(unittest.TestCase):
                 reading = answer_gates.measure(answer, case["question"], passages, chunks, report=report, placed_citations=placed)
                 self.assertEqual(reading.citation_precision.codes, ())
                 self.assertEqual(reading.fabrication.codes, () if slip.case_caption else ("free-exact-object",))
+
+    def test_citation_and_caption_follow_the_rendered_record_from_both_cited_documents(self) -> None:
+        case_id = "recorded-caption-holds-local-lead"
+        case = self.data["cases"][case_id]
+        answer, placed = self._case_answer(case_id)
+        passages, chunks, report = self._case_evidence(case_id)
+        chunk_id, = chunks
+        chunk = chunks[chunk_id]
+        opinion = chunk.opinion
+        assert opinion is not None and opinion.caption is not None
+        shown, = opinion.reporter_cites
+        shared = "991 Fict. 202"
+        rendered = answer_gates.CaseSibling(91, (shown, shared), opinion.caption, "published")
+        other = replace(rendered, cluster_id=92, caption="Fictitious parallel caption", reporter_cites=(shared,))
+        for row in (rendered, other):
+            with self.subTest(cluster=row.cluster_id):
+                measured = answer_record._opinion_row({
+                    "docket": "99-900", "caption": row.caption, "reporter_cites": list(row.reporter_cites),
+                    "cluster_id": row.cluster_id, "siblings": [
+                        {"cluster_id": peer.cluster_id, "reporter_cites": list(peer.reporter_cites),
+                         "caption": peer.caption, "precedential": peer.precedential, "length": peer.length,
+                         "family_names": None}
+                        for peer in (rendered, other)
+                    ],
+                })
+                assert measured is not None
+                chunks[chunk_id] = replace(chunk, opinion=measured)
+                reading = answer_gates.measure(answer, case["question"], passages, chunks, report=report, placed_citations=placed)
+                self.assertEqual(reading.citation_precision.codes, ())
+                self.assertEqual(reading.fabrication.codes, ())
+                unknown = answer.replace(shown, "998 Fict. 203")
+                self.assertNotEqual(answer, unknown)
+                reading = answer_gates.measure(unknown, case["question"], passages, chunks, report=report)
+                self.assertEqual(reading.citation_precision.codes, ("cite-not-of-record",))
+
+    def test_a_reported_document_keeps_its_pages_only_when_it_holds_the_shown_cite(self) -> None:
+        case_id = "clean-full-short"
+        case = self.data["cases"][case_id]
+        baseline, passages, chunks = self.read_case(case_id)
+        _, _, report = self._case_evidence(case_id)
+        chunk_id, = chunks
+        chunk = chunks[chunk_id]
+        opinion = chunk.opinion
+        assert opinion is not None
+        self.assertEqual(baseline.citation_precision.codes, ())
+        self.assertEqual(baseline.pincite_precision.codes, ())
+        self.assertEqual(answer_gates._citation_facts(opinion), (opinion.reporter_cites, opinion.caption))
+        for cites, expected in (
+            (opinion.reporter_cites[1:], ("off-page",)),
+            (tuple(reversed(opinion.reporter_cites)), ()),
+        ):
+            with self.subTest(cites=cites):
+                joined = replace(
+                    opinion, reporter_cites=cites, case_cites=opinion.reporter_cites, rendered_elsewhere=True,
+                )
+                chunks[chunk_id] = replace(chunk, opinion=joined)
+                reading = answer_gates.measure(case["answer"], case["question"], passages, chunks, report=report)
+                self.assertEqual(reading.citation_precision.codes, ())
+                self.assertEqual(reading.pincite_precision.codes, expected)
 
     def test_the_turn_and_the_measure_agree_on_which_sibling_to_borrow(self) -> None:
         doc_id, own_cluster = "fixture-slip", 91
@@ -697,7 +777,7 @@ class AnswerGates(unittest.TestCase):
             ("one cited", (own, cited, vendor), cited),
             ("agreeing rows", (own, cited, cited), cited),
             ("empty and absent captions agree", (own, replace(cited, caption=""), absent_caption), absent_caption),
-            ("two cited clusters", (own, cited, replace(cited, cluster_id=94)), None),
+            ("two linked cited clusters", (own, cited, replace(cited, cluster_id=94)), cited),
             ("different caption", (own, cited, absent_caption), None),
             ("different status", (own, cited, replace(cited, precedential="unknown")), None),
             ("different cites", (own, cited, replace(cited, reporter_cites=cited.reporter_cites[::-1])), None),
@@ -714,7 +794,7 @@ class AnswerGates(unittest.TestCase):
             ("longest own document", (replace(own, length=300), own, replace(own, length=400), cited), cited),
             ("agreeing cited rows take the longest", (own, cited_below, cited, cited_at), cited),
             ("longest cited document prevents a join", (own, cited, replace(cited, length=2100), cited), None),
-            ("two cited clusters with only one fitting length", (own, cited, replace(cited_below, cluster_id=94)), None),
+            ("two linked cited clusters with only one fitting length", (own, cited, replace(cited_below, cluster_id=94)), cited),
         )
         for own_cites in ((), vendor.reporter_cites):
             slip = answer_gates.OpinionFacts(own_cites, "99-900", own.caption)
@@ -722,8 +802,12 @@ class AnswerGates(unittest.TestCase):
                 doc_id, slip.caption, "ca1", date(2099, 3, 4), False, slip.docket, "unknown",
                 list(slip.reporter_cites), own_cluster, None, None, None, None,
             )], {doc_id})
-            for label, rows, expected in cases:
+            for label, candidates, expected in cases:
                 with self.subTest(case=label, has_vendor_cites=bool(own_cites)):
+                    rows = tuple(
+                        replace(row, reporter_cites=own_cites) if row.cluster_id == own_cluster and not row.reporter_cites else row
+                        for row in candidates
+                    )
                     siblings = opinions._siblings([
                         (doc_id, row.cluster_id, row.caption, row.precedential, list(row.reporter_cites), row.length, None) for row in rows
                     ], {doc_id})
@@ -732,15 +816,83 @@ class AnswerGates(unittest.TestCase):
                         turn_case.cluster_id, turn_case.reporter_cites, turn_case.case_name, turn_case.precedential,
                     ) if turn_case.borrowed else None
                     self.assertEqual(turn_sibling, replace(expected, length=None) if expected is not None else None)
-                    self.assertEqual(answer_gates.cited_sibling(slip, own_cluster, rows), expected)
+                    measured = answer_gates.opinion_case(slip, own_cluster, rows)
+                    self.assertEqual(measured.rendered_sibling, expected)
+                    self.assertEqual(measured.cluster_ids, turn_case.cluster_ids)
 
-    def test_cited_sibling_requires_a_docket_and_no_own_reporter(self) -> None:
+    def test_only_dockets_with_digits_can_join(self) -> None:
         own = answer_gates.CaseSibling(91, (), None, "unknown", 800)
         sibling = answer_gates.CaseSibling(92, ("812 Fict. 51",), None, "published", 1000)
-        for docket, cites in ((None, ()), (" \t", ()), ("99-900", ("59 Imag. 711",))):
+        for docket, cites in ((None, ()), (" \t", ()), ("No. XYZ", ()), ("99-900", ("59 Imag. 711",))):
             with self.subTest(docket=docket, cites=cites):
                 opinion = answer_gates.OpinionFacts(cites, docket)
-                self.assertIsNone(answer_gates.cited_sibling(opinion, own.cluster_id, (own, sibling)))
+                rows = (replace(own, reporter_cites=cites), sibling)
+                self.assertEqual(answer_gates.opinion_case(opinion, own.cluster_id, rows), answer_gates.OpinionCase(
+                    own.cluster_id, None, (own.cluster_id,),
+                ))
+
+    def test_case_members_and_rendered_cluster_match_the_turn_from_every_document(self) -> None:
+        first = answer_gates.CaseSibling(91, ("999 F.3d 201",), "Fictitious Lantern", "published", 400)
+        middle = replace(first, cluster_id=92, reporter_cites=("999  F.3d  201", "998 S. Ct. 202"))
+        last = replace(first, cluster_id=93, reporter_cites=("998 S. Ct. 202", "999 U.S. 203"), length=1000)
+        slip = replace(first, cluster_id=94, reporter_cites=(), precedential="unknown", length=700)
+        other = replace(slip, cluster_id=95, length=350)
+        end = replace(other, cluster_id=96, length=180)
+        separate = replace(last, reporter_cites=("999 U.S. 204",))
+        vendor = "2099 WL 99009"
+        table = (
+            ("parallel cite held by both", (first, replace(middle, reporter_cites=("999  F.3d  201",))),
+             ((91, (91, 92)),)),
+            ("chain and slip", (first, middle, last, slip), ((93, (91, 92, 93, 94)),)),
+            ("rendered length only", (first, middle, last, replace(slip, length=400)), ((93, (91, 92, 93)), (94, (94,)))),
+            ("two cited cases", (first, separate, slip), ((91, (91,)), (93, (93,)), (94, (94,)))),
+            ("vendor-only slips", (replace(slip, reporter_cites=(vendor,)), other), ((94, (94, 95)),)),
+            ("uncited pair", (slip, other), ((94, (94, 95)),)),
+            ("uncited chain", (end, other, slip), ((94, (94, 95, 96)),)),
+            ("slip already joined", (last, slip, other, end), ((93, (93, 94)), (95, (95, 96)))),
+            ("different status", (slip, replace(other, precedential="published")), ((94, (94,)), (95, (95,)))),
+            ("length missing", (slip, replace(other, length=None)), ((94, (94,)), (95, (95,)))),
+            ("disputed cited cluster", (first, first, replace(first, caption=None), last, slip),
+             ((91, (91,)), (93, (93,)), (94, (94,)))),
+            ("same rank", (replace(first, reporter_cites=middle.reporter_cites), middle), ((91, (91, 92)),)),
+            ("vendor alone", (replace(first, reporter_cites=(*first.reporter_cites, vendor)),
+                               replace(last, reporter_cites=(*last.reporter_cites, vendor))), ((91, (91,)), (93, (93,)))),
+            ("cited status differs", (first, replace(middle, precedential="unknown")), ((91, (91,)), (92, (92,)))),
+            ("family names disagree", (first, replace(first, family_names=("Lantern", None)), last, slip),
+             ((91, (91,)), (93, (93,)), (94, (94,)))),
+            ("family names agree", (replace(first, family_names=("Lantern", None)),
+                                    replace(middle, family_names=("Lantern", None))), ((92, (91, 92)),)),
+        )
+        for label, rows, components in table:
+            expected = {key: (rendered, ids) for rendered, ids in components for key in ids}
+            for index, row in enumerate(rows):
+                with self.subTest(case=label, document=index):
+                    doc_id = f"fixture-lantern-{index}"
+                    facts = answer_gates.OpinionFacts(row.reporter_cites, "99-900", row.caption)
+                    measured = answer_gates.opinion_case(facts, row.cluster_id, rows)
+                    self.assertEqual((measured.rendered_cluster_id, measured.cluster_ids), expected[row.cluster_id])
+                    headers = opinions._headers([(
+                        doc_id, row.caption, "ca1", date(2099, 3, 4), False, facts.docket, row.precedential,
+                        list(row.reporter_cites), row.cluster_id, None, None, None,
+                        list(row.family_names) if row.family_names is not None else None,
+                    )], {doc_id})
+                    siblings = opinions._siblings([
+                        (doc_id, peer.cluster_id, peer.caption, peer.precedential, list(peer.reporter_cites), peer.length,
+                         list(peer.family_names) if peer.family_names is not None else None)
+                        for peer in rows
+                    ], {doc_id})
+                    turn_case = opinions._cases(headers, siblings)[doc_id]
+                    self.assertEqual(
+                        (measured.rendered_cluster_id, measured.cluster_ids),
+                        (turn_case.cluster_id, turn_case.cluster_ids),
+                    )
+                    self.assertEqual(measured.rendered_sibling is None, turn_case.cluster_id == row.cluster_id)
+                    if measured.rendered_sibling is not None:
+                        facts = replace(
+                            facts, case_cites=measured.rendered_sibling.reporter_cites,
+                            case_caption=measured.rendered_sibling.caption, rendered_elsewhere=True,
+                        )
+                    self.assertEqual(answer_gates._borrows_citation(facts), turn_case.borrowed)
 
     def test_rewriting_an_in_re_caption_preserves_answer_metrics(self) -> None:
         name = "In Re Mary Lantern, Movant"
@@ -908,6 +1060,208 @@ class AnswerGates(unittest.TestCase):
             "counted": False, "tallies": {"pinned": 1, "unlocated": 1}, "codes": [],
         })
         self.assertFalse(guarded.failed)
+
+    def test_every_place_of_every_run_must_explain_the_exact_pages_in_one_scheme(self) -> None:
+        case_id = "paraphrase-on"
+        (passage,), chunks, report = self._case_evidence(case_id)
+        assert report is not None
+        chunk = chunks[passage.chunk_id]
+        case = self.data["cases"][case_id]
+        placed = case["placed_citations"][0]
+        first = placed["lead"]
+        for last in (first, "Nine green boats sailed Lake Scarlet"):
+            lead = first if last == first else f"{first} and {last}"
+            text = f"{first}. Again. {last}."
+            start = chunk.char_start
+            middle = start + len(first)
+            final = start + text.index(last, len(first))
+            end = start + len(text)
+            rows = (
+                answer_gates.PageRow("397", start, middle, "fixture"),
+                answer_gates.PageRow("398", middle, final, "fixture"),
+                answer_gates.PageRow("399", final, end, "fixture"),
+            )
+            facts = replace(chunk, char_end=end, content_hash=sha256(text.encode()).hexdigest(), pages=rows)
+            case["answer"] = f"{lead} {{0}}."
+            placed["lead"] = lead
+            for pages, anchors, expected in (
+                ("397, 399", rows, ()),
+                ("397", rows, ("off-page",)),
+                ("397, 399", (*rows[:2], replace(rows[-1], char_start=final + 1)), ("off-page",)),
+                ("397, 399", (*rows[:2], replace(rows[-1], scheme="other")), ("off-page",)),
+            ):
+                with self.subTest(last=last, pages=pages, anchors=anchors):
+                    placed["pincite"]["pages"] = pages
+                    answer, citations = self._case_answer(case_id)
+                    ranged = "," in pages
+                    counts = replace(report, pinned=int(not ranged), ranged=int(ranged))
+                    reading = answer_gates.measure(
+                        answer, "", (replace(passage, text=text),), {passage.chunk_id: replace(facts, pages=anchors)},
+                        report=counts, placed_citations=citations,
+                    )
+                    self.assertEqual(reading.pincite_precision.codes, expected)
+                    self.assertEqual(dict(reading.pincite_precision.tallies).get("narrowed", 0), int(not expected))
+
+    def test_chunk_and_quotation_matches_take_precedence_over_matching_runs(self) -> None:
+        case_id = "paraphrase-on"
+        case = self.data["cases"][case_id]
+        passages, chunks, report = self._case_evidence(case_id)
+        assert report is not None
+        lead = case["placed_citations"][0]["lead"]
+        chunk = chunks[passages[0].chunk_id]
+        for quoted in (True, False):
+            with self.subTest(quoted=quoted):
+                if quoted:
+                    case["answer"] = f"“{lead}” {{0}}."
+                else:
+                    case["answer"] = f"{lead} {{0}}."
+                    page = replace(chunk.pages[1], char_start=chunk.char_start, char_end=chunk.char_end)
+                    chunks[passages[0].chunk_id] = replace(chunk, pages=(page,))
+                answer, placed = self._case_answer(case_id)
+                row = answer_gates.measure(answer, "", passages, chunks, report=report, placed_citations=placed).pincite_precision
+                self.assertTrue(row.counted)
+                self.assertEqual(row.codes, ())
+                self.assertNotIn("narrowed", dict(row.tallies))
+
+    def test_a_quotation_paired_with_the_mention_stands_the_run_reading_down(self) -> None:
+        case_id = "paraphrase-on"
+        case = self.data["cases"][case_id]
+        passages, chunks, report = self._case_evidence(case_id)
+        lead = case["placed_citations"][0]["lead"]
+        # A second passage in the run takes a quotation it holds when it comes first or the cited one lacks it.
+        twin = replace(passages[0], number=2)
+        later = replace(passages[0], number=2, text="Harbor lights burned.")
+        quote, elsewhere = "“Prologue”", "“Harbor lights”"
+        # The quotation sits on page 397 and the run on 398, so a quotation the turn paired would show 397.
+        for name, prose, after, paired, run, other, codes, narrowed in (
+            ("before the tag", f"{quote} and {lead}", "", (quote,), (1,), twin, ("off-page",), 0),
+            ("after the tag", lead, f" {quote}", (quote,), (1,), twin, ("off-page",), 0),
+            ("the same passage twice in the run", f"{quote} and {lead}", "", (quote,), (1, 1), twin, ("off-page",), 0),
+            ("taken by an earlier passage", f"{quote} and {lead}", "", (quote,), (2, 1), twin, (), 1),
+            ("taken by a later passage", f"{elsewhere} and {lead}", "", (elsewhere,), (1, 2), later, (), 1),
+            ("unquoted", f"Prologue and {lead}", "", (), (1,), twin, (), 1),
+        ):
+            with self.subTest(name=name):
+                case["answer"] = f"{prose} {{0}}{after}."
+                answer, (placed,) = self._case_answer(case_id)
+                supplied = replace(placed, lead=prose, paired=paired, run=run)
+                row = answer_gates.measure(
+                    answer, "", (*passages, other), chunks, report=report, placed_citations=(supplied,),
+                ).pincite_precision
+                self.assertTrue(row.counted)
+                self.assertEqual(row.codes, codes)
+                self.assertEqual(dict(row.tallies).get("narrowed", 0), narrowed)
+
+    def test_a_paired_quotation_no_passage_places_leaves_no_lead(self) -> None:
+        case_id = "paraphrase-on"
+        case = self.data["cases"][case_id]
+        passages, chunks, report = self._case_evidence(case_id)
+        lead = case["placed_citations"][0]["lead"]
+        quote = "“Nowhere written”"
+        case["answer"] = f"{quote} and {lead} {{0}}."
+        answer, (placed,) = self._case_answer(case_id)
+        supplied = replace(placed, lead=f"{quote} and {lead}", paired=(quote,))
+        row = answer_gates.measure(answer, "", passages, chunks, report=report, placed_citations=(supplied,)).pincite_precision
+        self.assertNotIn("narrowed", dict(row.tallies))
+        self.assertNotIn("off-page", row.codes)
+
+    def test_only_the_cited_sentence_supplies_runs(self) -> None:
+        case_id = "paraphrase-on"
+        _, (placed,) = self._case_answer(case_id)
+        passages, chunks, report = self._case_evidence(case_id)
+        assert placed.lead is not None
+        short = " ".join(placed.lead.split()[1:])
+        other = "Only the fictitious log speaks here"
+        for answer, lead, missing in (
+            (f"{placed.lead}. {other} {placed.text}.", other, False),
+            (f"{other} {placed.text}. {placed.lead}.", other, False),
+            (f"{short} {placed.text}.", short, False),
+            (f"{other} {placed.text}.", placed.lead, True),
+            (f"{placed.lead}.\n\n{other} {placed.text}.", placed.lead, True),
+            (f"{placed.lead} {placed.text}.", None, True),
+        ):
+            with self.subTest(answer=answer, lead=lead):
+                reading = answer_gates.measure(
+                    answer, "", passages, chunks, report=report, placed_citations=(replace(placed, lead=lead),),
+                )
+                row = reading.pincite_precision
+                self.assertEqual(row.codes, () if missing else ("off-page",))
+                self.assertEqual(row.counted, not missing)
+                self.assertEqual(dict(row.tallies).get("unlocated", 0), int(missing))
+                self.assertNotIn("narrowed", dict(row.tallies))
+
+    def test_a_semicolon_shares_a_lead_and_identical_short_forms_consume_leads_in_order(self) -> None:
+        case_id = "paraphrase-on"
+        case = self.data["cases"][case_id]
+        case["placed_citations"][0]["short"] = True
+        _, (placed,) = self._case_answer(case_id)
+        passages, chunks, report = self._case_evidence(case_id)
+        assert report is not None and placed.lead is not None
+        counts = replace(report, full=0, short=2, pinned=2, span=2)
+        other = "Only the fictitious log speaks here"
+        for separator, following, narrowed, codes in (
+            (";", placed.lead, 2, ()),
+            (f". {other}", other, 1, ("off-page",)),
+        ):
+            with self.subTest(separator=separator):
+                answer = f"{placed.lead} {placed.text}{separator} {placed.text}."
+                reading = answer_gates.measure(
+                    answer, "", passages, chunks, report=counts, placed_citations=(placed, replace(placed, lead=following)),
+                )
+                self.assertEqual(dict(reading.pincite_precision.tallies), {"pinned": 2, "narrowed": narrowed, "span": 2})
+                self.assertEqual(reading.pincite_precision.codes, codes)
+
+    def test_no_lead_leaves_only_unexplained_pages_within_the_rows_unlocated(self) -> None:
+        case_id = "paraphrase-on"
+        answer, _ = self._case_answer(case_id)
+        (passage,), chunks, report = self._case_evidence(case_id)
+        assert report is not None
+        chunk = chunks[passage.chunk_id]
+        opinion = chunk.opinion
+        assert opinion is not None
+        borrowed = replace(opinion, reporter_cites=(), case_cites=opinion.reporter_cites, rendered_elsewhere=True)
+        for label, facts, codes in (
+            ("borrowed", replace(chunk, opinion=borrowed), ("off-page",)),
+            ("missing page", replace(chunk, pages=(chunk.pages[0], chunk.pages[-1])), ("off-page",)),
+            ("unexplained within rows", chunk, ()),
+        ):
+            with self.subTest(case=label):
+                row = answer_gates.measure(answer, "", (passage,), {passage.chunk_id: facts}, report=report).pincite_precision
+                self.assertEqual(row.codes, codes)
+                self.assertEqual(row.counted, bool(codes))
+                self.assertEqual(dict(row.tallies).get("unlocated", 0), int(not codes))
+
+    def test_paraphrase_reading_needs_the_arm_the_located_citation_and_the_passage_hash(self) -> None:
+        case_id = "paraphrase-on"
+        answer, placed = self._case_answer(case_id)
+        (passage,), chunks, report = self._case_evidence(case_id)
+        assert report is not None
+        for optional in ({}, {"report": None}, {"report": replace(report, paraphrase_pincite="off")}):
+            with self.subTest(options=optional):
+                row = answer_gates.measure(answer, "", (passage,), chunks, placed_citations=placed, **optional).pincite_precision
+                self.assertIn("off-page", row.codes)
+                self.assertEqual(dict(row.tallies), {"pinned": 1})
+        for evidence, supplied in (((replace(passage, text=passage.text + "!"),), placed), ((passage,), ())):
+            with self.subTest(evidence=evidence, supplied=supplied):
+                row = answer_gates.measure(answer, "", evidence, chunks, report=report, placed_citations=supplied).pincite_precision
+                self.assertFalse(row.counted)
+                self.assertEqual(row.codes, ())
+                self.assertEqual(dict(row.tallies), {"pinned": 1, "unlocated": 1, "span": 1})
+
+    def test_paraphrase_tallies_neither_count_a_case_nor_decide_its_verdict(self) -> None:
+        case_id = "paraphrase-on"
+        answer, placed = self._case_answer(case_id)
+        passages, chunks, report = self._case_evidence(case_id)
+        assert report is not None
+        counts = replace(report, span=0, passage=2)
+        reading = answer_gates.measure(answer, "", passages, chunks, report=counts, placed_citations=placed)
+        self.assertFalse(reading.failed)
+        self.assertEqual(dict(reading.pincite_precision.tallies), {"pinned": 1, "narrowed": 1, "passage": 2})
+        empty = answer_gates.measure("", "", (), {}, report=replace(counts, full=0, pinned=0, span=3))
+        self.assertEqual(empty.pincite_precision.metrics(), {
+            "counted": False, "tallies": {"span": 3, "passage": 2}, "codes": [],
+        })
+        self.assertFalse(empty.failed)
 
     def test_pincite_uses_the_union_of_pages_covering_one_quotations_pieces(self) -> None:
         case_id = "two-quotations-combine-without-middle-page"

@@ -211,6 +211,10 @@ MIGRATIONS = {
     f"{ROOT}/migrations/0099_text_encodings.sql": (ROOT / "migrations/0099_text_encodings.sql").read_text(),
     f"{ROOT}/migrations/0100_matter_imports.sql": (ROOT / "migrations/0100_matter_imports.sql").read_text(),
     f"{ROOT}/migrations/0101_document_file_types.sql": (ROOT / "migrations/0101_document_file_types.sql").read_text(),
+    f"{ROOT}/migrations/0102_opinions_reporter_cites_index.sql": (
+        ROOT / "migrations/0102_opinions_reporter_cites_index.sql"
+    ).read_text(),
+    f"{ROOT}/migrations/0103_opinions_case_digits_index.sql": (ROOT / "migrations/0103_opinions_case_digits_index.sql").read_text(),
     f"{ROOT}/migrations/README.md": "not a migration",
 }
 
@@ -522,6 +526,8 @@ class Converge(unittest.TestCase):
                 "0099_text_encodings",
                 "0100_matter_imports",
                 "0101_document_file_types",
+                "0102_opinions_reporter_cites_index",
+                "0103_opinions_case_digits_index",
             ),
         )
 
@@ -963,6 +969,8 @@ class Converge(unittest.TestCase):
                 "0099_text_encodings",
                 "0100_matter_imports",
                 "0101_document_file_types",
+                "0102_opinions_reporter_cites_index",
+                "0103_opinions_case_digits_index",
             ),
         )
 
@@ -5510,3 +5518,20 @@ class Migration0101(unittest.TestCase):
             self.assertIn(f"REVOKE ALL ON FUNCTION {signature} FROM PUBLIC;", sql)
             grants.append(f"GRANT EXECUTE ON FUNCTION {signature} TO {worker.WORKER_ROLE};")
         self.assertEqual(re.findall(r"GRANT [^;]+;", sql), grants)
+
+
+class Migration0102(unittest.TestCase):
+    def test_only_adds_a_rerunnable_reporter_cites_index(self) -> None:
+        text = MIGRATIONS[f"{ROOT}/migrations/0102_opinions_reporter_cites_index.sql"]
+        sql = " ".join(re.sub(r"--[^\n]*", "", text).split())
+        self.assertEqual(sql, "CREATE INDEX IF NOT EXISTS opinions_reporter_cites_idx ON public.opinions USING gin (reporter_cites);")
+
+
+class Migration0103(unittest.TestCase):
+    def test_only_adds_a_rerunnable_case_digits_index(self) -> None:
+        text = MIGRATIONS[f"{ROOT}/migrations/0103_opinions_case_digits_index.sql"]
+        sql = " ".join(re.sub(r"--[^\n]*", "", text).split())
+        self.assertEqual(sql, (
+            "CREATE INDEX IF NOT EXISTS opinions_case_digits_idx ON public.opinions "
+            "(court, decided_date, regexp_replace(COALESCE(docket, ''), '[^0-9]', '', 'g'));"
+        ))

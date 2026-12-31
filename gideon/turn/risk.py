@@ -1,4 +1,4 @@
-"""Read treatment facts and select the named signal for each flagged case."""
+"""Read corpus facts under the generation's recorded pick rule and name each flagged case's signal."""
 
 import asyncio
 import re
@@ -43,11 +43,13 @@ LIST_ELEMENT_KEYS: Final = frozenset({
 NO_STATE_REASONS: Final = ("non_holding", "lineage_unverified")
 _HOLDING_SECTIONS: Final = ("majority", "per_curiam")
 _PATTERN_SET = re.compile(r"treatment/patterns@[1-9][0-9]*")
+_PICK_RULE = re.compile(r"[a-z][a-z0-9_/-]*@[1-9][0-9]*")
 _PIPELINE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
 
 _PIPELINE_SQL: Final = "SELECT pipeline FROM public.index_generations WHERE gen_id = %s"
 _PATTERN_SET_SQL: Final = (
-    "SELECT treatment IS NOT NULL, treatment->'pattern_set', treatment->'signal_pattern' FROM public.build_reports "
+    "SELECT treatment IS NOT NULL, treatment->'pattern_set', treatment->'signal_pattern', treatment->'pick_rule' "
+    "FROM public.build_reports "
     "WHERE gen_id = %s ORDER BY written_at DESC LIMIT 1"
 )
 _TREATMENT_SQL: Final = (
@@ -75,13 +77,45 @@ _FINDINGS_SQL: Final = (
     "AND s.pattern_set = %s AND s.signal_source = 'pattern' AND s.state IS NULL "
     "AND s.no_state_reason = ANY(%s) ORDER BY c.to_cluster, s.citation_id"
 )
-_SOURCES_SQL: Final = (
+_SOURCES_SELECT: Final = (
     "SELECT o.doc_id, o.case_name, o.court, o.decided_date, o.decided_date_is_approximate, o.decided_date_contradicted, "
     "o.caption_family_names "
     "FROM public.opinions AS o JOIN public.documents AS d ON d.doc_id = o.doc_id "
-    "WHERE o.doc_id = ANY(%s) AND EXISTS (SELECT 1 FROM public.citations AS c "
+)
+_SOURCES_SQL: Final = (
+    f"{_SOURCES_SELECT}WHERE o.doc_id = ANY(%s) AND EXISTS (SELECT 1 FROM public.citations AS c "
     f"WHERE c.doc_id = o.doc_id AND {_CITATION_SCOPE}) AND {OPINION_SCOPE}"
 )
+# Each arm can use its own target index. Carry the pipeline for the signal join.
+_PICKED_EDGES: Final = f"""
+    SELECT c.to_cluster, c.citation_id, c.doc_id, c.pipeline
+    FROM public.citations AS c
+    WHERE {_CITATION_SCOPE}
+    UNION ALL
+    SELECT pick.to_cluster, c.citation_id, c.doc_id, c.pipeline
+    FROM public.citation_picks AS pick
+    JOIN public.citations AS c ON c.citation_id = pick.citation_id AND c.pipeline = pick.pipeline
+    WHERE pick.pipeline = %s AND pick.rule = %s AND pick.to_cluster = ANY(%s::bigint[])
+      AND c.to_cluster IS NULL
+"""
+_PICKED_COUNTS_SQL: Final = f"""SELECT c.to_cluster, count(DISTINCT c.doc_id)
+FROM ({_PICKED_EDGES}) AS c
+{_CITING_OPINIONS_JOIN}
+WHERE {OPINION_SCOPE}
+GROUP BY c.to_cluster"""
+_PICKED_FINDINGS_SQL: Final = f"""SELECT c.to_cluster, s.no_state_reason, s.treatment_signal, s.qualifier,
+       s.effective_section, s.citation_id, s.doc_id
+FROM ({_PICKED_EDGES}) AS c
+JOIN public.citation_signals AS s
+    ON s.citation_id = c.citation_id AND s.doc_id = c.doc_id AND s.pipeline = c.pipeline
+{_CITING_OPINIONS_JOIN}
+WHERE {OPINION_SCOPE}
+  AND s.pattern_set = %s AND s.signal_source = 'pattern' AND s.state IS NULL
+  AND s.no_state_reason = ANY(%s)
+ORDER BY c.to_cluster, s.citation_id"""
+_PICKED_SOURCES_SQL: Final = f"""{_SOURCES_SELECT}WHERE o.doc_id = ANY(%s)
+  AND EXISTS (SELECT 1 FROM ({_PICKED_EDGES}) AS c WHERE c.doc_id = o.doc_id)
+  AND {OPINION_SCOPE}"""
 _ACTORS_SQL: Final = (
     "SELECT DISTINCT ON (o.cluster_id) o.cluster_id, o.case_name, o.court, "
     "o.decided_date, o.decided_date_is_approximate, o.decided_date_contradicted, o.caption_family_names "
@@ -164,11 +198,22 @@ class TreatmentFacts:
 
 @dataclass(frozen=True, slots=True)
 class TreatmentRead:
-    """The generation's treatment availability, named signals, and case facts."""
+    """The generation's treatment availability, named signals, and corpus facts under its recorded pick rule."""
 
     recorded: bool
     named_signals: Mapping[int, TreatmentSignal]
     facts: Mapping[int, TreatmentFacts]
+
+
+def risk_cluster(treatment: TreatmentRead, cluster_ids: tuple[int, ...], rendered: int) -> int:
+    """Choose the strongest named signal, preferring the rendered cluster and then the lowest id."""
+
+    signals = treatment.named_signals
+    return min(
+        (cluster for cluster in cluster_ids if cluster in signals),
+        key=lambda cluster: (signals[cluster].state != "negative", cluster != rendered, cluster),
+        default=rendered,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -380,21 +425,22 @@ def _no_state_findings(rows: Sequence[tuple[object, ...]], requested: set[int]) 
     return findings
 
 
-def _pattern_set(rows: Sequence[tuple[object, ...]]) -> tuple[str, bool] | None:
-    """Return the report's pattern set and whether its pattern signals were materialized."""
+def _pattern_set(rows: Sequence[tuple[object, ...]]) -> tuple[str, bool, str | None] | None:
+    """Return the report's pattern set, pattern switch, and optional pick rule."""
 
     if not rows:
         return None
-    if len(rows) != 1 or not isinstance(rows[0], tuple) or len(rows[0]) != 3:
+    if len(rows) != 1 or not isinstance(rows[0], tuple) or len(rows[0]) != 4:
         raise TurnFailure(State.RECORD_REPLY_INVALID, "treatment")
-    recorded, pattern_set, signal_pattern = rows[0]
-    if recorded is False and pattern_set is None and signal_pattern is None:
+    recorded, pattern_set, signal_pattern, pick_rule = rows[0]
+    if recorded is False and pattern_set is None and signal_pattern is None and pick_rule is None:
         return None
     if (
         recorded is True and isinstance(pattern_set, str) and _PATTERN_SET.fullmatch(pattern_set)
         and isinstance(signal_pattern, bool)
+        and (pick_rule is None or isinstance(pick_rule, str) and _PICK_RULE.fullmatch(pick_rule))
     ):
-        return pattern_set, signal_pattern
+        return pattern_set, signal_pattern, pick_rule
     raise TurnFailure(State.RECORD_REPLY_INVALID, "treatment")
 
 
@@ -477,7 +523,7 @@ async def read_treatment(
         report = _pattern_set(await fetch(generation, _PATTERN_SET_SQL, (binding.gen_id,)))
         if report is None:
             return TreatmentRead(False, MappingProxyType({}), MappingProxyType({}))
-        pattern_set, signal_pattern = report
+        pattern_set, signal_pattern, pick_rule = report
         treatments = _treatments(
             await fetch(generation, _TREATMENT_SQL, (binding.gen_id, ids)), requested, pattern_set,
         )
@@ -491,10 +537,16 @@ async def read_treatment(
 
         corpus = await open_record(corpus_record)
         scope = (sorted(binding.snapshot_dates), sorted(binding.court_ids))
-        universe = (pipeline, ids, *scope)
-        counts = _citing_counts(await fetch(corpus, _COUNTS_SQL, universe), requested)
+        universe: tuple[object, ...]
+        if pick_rule is None:
+            counts_sql, findings_sql, sources_sql = _COUNTS_SQL, _FINDINGS_SQL, _SOURCES_SQL
+            universe = (pipeline, ids, *scope)
+        else:
+            counts_sql, findings_sql, sources_sql = _PICKED_COUNTS_SQL, _PICKED_FINDINGS_SQL, _PICKED_SOURCES_SQL
+            universe = (pipeline, ids, pipeline, pick_rule, ids, *scope)
+        counts = _citing_counts(await fetch(corpus, counts_sql, universe), requested)
         findings = _no_state_findings(
-            await fetch(corpus, _FINDINGS_SQL, (*universe, pattern_set, list(NO_STATE_REASONS))), requested,
+            await fetch(corpus, findings_sql, (*universe, pattern_set, list(NO_STATE_REASONS))), requested,
         )
         # Check distinct documents per cluster before reading their attributions.
         documents: set[str] = set()
@@ -507,7 +559,7 @@ async def read_treatment(
                 raise TurnFailure(State.RECORD_REPLY_INVALID, "treatment")
             documents.update(cluster_docs)
         sources = _source_opinions(
-            await fetch(corpus, _SOURCES_SQL, (sorted(documents), *universe)), documents,
+            await fetch(corpus, sources_sql, (sorted(documents), *universe)), documents,
         )
         # A list entry is always named, so a listed case's actors are never read.
         actor_clusters = {

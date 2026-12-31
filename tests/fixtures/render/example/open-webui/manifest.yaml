@@ -48,7 +48,7 @@ groups:
         continue_response: true
         regenerate_response: true
         rate_response: true
-        edit: true
+        edit: false
         share: false
         export: true
         import: true
@@ -121,7 +121,7 @@ groups:
         continue_response: true
         regenerate_response: true
         rate_response: true
-        edit: true
+        edit: false
         share: false
         export: true
         import: true
@@ -196,7 +196,7 @@ groups:
         continue_response: true
         regenerate_response: true
         rate_response: true
-        edit: true
+        edit: false
         share: false
         export: true
         import: true

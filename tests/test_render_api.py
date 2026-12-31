@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 import tempfile
 import unittest
 from collections import UserDict
@@ -22,6 +23,7 @@ from test_render import (
     trial_inputs,
 )
 
+from gideon.api import opinion, opinionpage
 from gideon.api.process import SIZE_LIMIT_BYTES
 from gideon.api.settings import RecordCoordinates, load_settings
 from gideon.host.cas import ROOT as CAS_ROOT
@@ -66,11 +68,17 @@ from gideon.host.render.api import (
     API_USER_ID_HEADER,
     EXTRACTION_SECRET_NAME,
     EXTRACTION_SIZE_LIMIT_MB,
+    OPINION_INGRESS_PREFIX,
+    OPINION_PATH_PATTERN,
+    OPINION_POLICY_HEADERS,
+    OPINION_UNAVAILABLE_TEXT,
     TURN_READER_ROLE,
     TURN_READER_SECRET_NAME,
     UPLOAD_ROLE,
     UPLOAD_SECRET_NAME,
     extraction_base_url,
+    opinion_ingress_matcher,
+    opinion_upstream_address,
 )
 from gideon.host.render.command import (
     AppliedManifest,
@@ -133,6 +141,24 @@ def applied_record(rendered_inputs: RenderInputs) -> AppliedManifest:
 
 
 class ApiRender(unittest.TestCase):
+    def test_opinion_ingress_adds_only_the_query_to_the_service_addresses(self) -> None:
+        self.assertEqual(OPINION_INGRESS_PREFIX, opinion.OPINION_PREFIX)
+        self.assertEqual(OPINION_PATH_PATTERN, opinion.OPINION_PREFIX + opinion._ADDRESS.pattern)
+        self.assertEqual(opinion_upstream_address(), f"{API_SERVICE_NAME}:{ENGINE_PORT}")
+        self.assertEqual(
+            opinion_ingress_matcher(), rf"vars_regexp {{http.request.orig_uri}} ^{OPINION_PATH_PATTERN}([?].*)?$",
+        )
+
+    def test_empty_ingress_refusal_needs_every_page_header_except_the_style_source(self) -> None:
+        policy = "Content-Security-Policy"
+        expected = dict(opinionpage.HEADERS)
+        expected[policy], count = re.subn(r" style-src 'sha256-[^']+';", "", expected[policy])
+        self.assertEqual(count, 1)
+        self.assertEqual(OPINION_POLICY_HEADERS, expected)
+        self.assertEqual(
+            OPINION_UNAVAILABLE_TEXT, f"{opinionpage.UNAVAILABLE_HEADING}. {opinionpage.UNAVAILABLE_FIX}",
+        )
+
     def test_extraction_base_url_has_no_path_because_the_frontend_appends_process(self) -> None:
         self.assertEqual(extraction_base_url(), f"http://{API_SERVICE_NAME}:{ENGINE_PORT}")
 
@@ -675,6 +701,7 @@ class SourceDigest(unittest.TestCase):
             ROOT / "gideon/casecite/adapter.py", ROOT / "gideon/host/index/serving.py",
             ROOT / "gideon/parse/allowlist.py",
             ROOT / "gideon/host/cas.py", ROOT / "gideon/host/sysio.py", ROOT / "gideon/host/report.py",
+            ROOT / "gideon/host/querytemplate.py",
         )
         files = {**checkout_files(), **{str(path): path.read_text(encoding="utf-8") for path in paths}}
         sources = declared_sources()[API_SERVICE_NAME]

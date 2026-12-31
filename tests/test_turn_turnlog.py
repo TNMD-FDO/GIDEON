@@ -40,8 +40,10 @@ from gideon.turn.heading import HEADING_RULE
 from gideon.turn.provenance import plan_provenance
 from gideon.turn.research import (
     ANALYSIS_REPAIR,
+    PARAPHRASE_PINCITE,
     RELEASE_UNIT,
     AnalysisRepairArm,
+    ParaphrasePinciteArm,
     ReleaseUnit,
 )
 from gideon.turn.snapshot import SNAPSHOT_VERDICTS
@@ -417,6 +419,7 @@ class TurnLog(unittest.TestCase):
             "hold": {
                 "release_unit": None,
                 ANALYSIS_REPAIR: "off",
+                PARAPHRASE_PINCITE: "off",
                 "lean_rule": lean.LEAN_RULE,
                 "lean": {key: dict.fromkeys(lean.LEAN_SHAPES, 0) for key in ("read", "removed")},
                 "heading_rule": HEADING_RULE,
@@ -523,7 +526,7 @@ class TurnLog(unittest.TestCase):
         self.turn.gate_report = replace(report, citations=replace(
             report.citations,
             pincites={**counts, "unpinciteable": 5, SENTINEL: 4},
-            pincite_basis={"quotation": 3, "passage": 18, SENTINEL: 2},
+            pincite_basis={"quotation": 3, "passage": 17, "span": 1, SENTINEL: 2},
             unpinciteable_lines=2,
             pincite_hits=(
                 citation.PinciteHitCounts(first.number, first.chunk_id, {"pinned": 1, SENTINEL: 1}),
@@ -538,7 +541,7 @@ class TurnLog(unittest.TestCase):
         citations = cast(dict[str, object], projected["citations"])
         expected = {
             "pincites": counts,
-            "pincite_basis": {"quotation": 3, "passage": 18},
+            "pincite_basis": {"quotation": 3, "passage": 17, "span": 1},
             "unpinciteable_lines": 2,
             "pincite_hits": [
                 {"number": first.number, "chunk_id": first.chunk_id, "pincites": {"pinned": 1}},
@@ -739,6 +742,16 @@ class TurnLog(unittest.TestCase):
         )
         self.assertEqual([miss["position"] for miss in json.loads(row["misses"])], [entry["position"] for entry in report["entries"]])
 
+    def test_gate_report_keeps_only_admitted_paraphrase_pincite_arms(self) -> None:
+        report = hold.ParagraphHold[object]((), PARAGRAPH_CONFIG, **citation_inputs()).report
+        for value, expected in (("off", "off"), ("on", "on"), (SENTINEL, None), (True, None), (None, None)):
+            with self.subTest(value=value):
+                self.turn.gate_report = replace(report, paraphrase_pincite=cast(ParaphrasePinciteArm, value))
+                kept = turnlog.kept_values(self.turn, elapsed_ms=lambda: 17.0)
+                projected = cast(dict[str, dict[str, object]], kept["gate_report"])
+                self.assertEqual(projected["hold"][PARAPHRASE_PINCITE], expected)
+                self.assertNotIn(SENTINEL, repr(projected))
+
     def test_gate_report_keeps_only_admitted_analysis_repair_arms(self) -> None:
         """Keep E57's arm as a vocabulary word in the turn's row."""
         report = hold.ParagraphHold[object]((), PARAGRAPH_CONFIG, **citation_inputs()).report
@@ -854,6 +867,19 @@ class TurnLog(unittest.TestCase):
         _, _, columns, values_written = self.dispatch.call_args.args
         row = dict(zip(columns, values_written, strict=True))
         self.assertEqual([entry["controlling_rank"] for entry in json.loads(row["pool"])], [None] * (len(values) - 1) + [2])
+
+    def test_citation_prior_keeps_the_whole_order_and_timing_on_the_row(self) -> None:
+        order = [*range(2, 71), 1]
+        self.turn.timings_ms = {"citation_prior": 12.5}
+        self.turn.provenance = {"citation_prior": {
+            "read": 12, "counted": 3, "shared": 1, "moved": len(order), "unfactored": order,
+        }}
+        turnlog.record_turn(self.turn, elapsed_ms=lambda: 17.0)
+        self.dispatch.assert_called_once()
+        _, _, columns, values = self.dispatch.call_args.args
+        row = dict(zip(columns, values, strict=True))
+        self.assertEqual(json.loads(row["provenance"]), self.turn.provenance)
+        self.assertEqual(json.loads(row["timings_ms"])["citation_prior"], 12.5)
 
     def test_amendment_pool_word_and_content_free_run_are_kept(self) -> None:
         self.turn.pool = [{"reserved": value} for value in ("controlling", "amendment", None, SENTINEL)]
@@ -1008,7 +1034,8 @@ class Imports(unittest.TestCase):
                             "gideon.turn.quotes.QUOTE_RULE",
                             "gideon.turn.repair.RepairOutcome", "gideon.turn.repair.RepairWord",
                             "gideon.turn.repair.RewriteTagCounts", "gideon.turn.research.valid_thinking_budget",
-                            "gideon.turn.research.ANALYSIS_REPAIR_ARMS", "gideon.turn.research.RELEASE_UNITS",
+                            "gideon.turn.research.ANALYSIS_REPAIR_ARMS", "gideon.turn.research.PARAPHRASE_PINCITE_ARMS",
+                            "gideon.turn.research.RELEASE_UNITS",
                             "gideon.turn.snapshot.SNAPSHOT_VERDICTS", "gideon.turn.tier.AUTHORITY_TIERS",
                         },
                     )

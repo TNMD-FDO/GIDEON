@@ -28,7 +28,7 @@ from gideon.turn.objectleg import (
     ObjectLegResult,
     SearchResult,
 )
-from gideon.turn.objects import ObjectSearch, TurnObject
+from gideon.turn.objects import CAPTION_PATTERN_ID, ObjectSearch, TurnObject
 from gideon.turn.plan import PlanFallback, QueryPlan
 from gideon.turn.prompt import (
     LEGAL_INSTRUCTION_2,
@@ -289,6 +289,30 @@ class TurnProvenance(unittest.TestCase):
                 self.assertEqual(facts.items, ())
                 self.assertEqual(facts.not_found, ())
                 self.assertEqual(notice.looked_for_paragraph(facts), paragraph)
+
+    def test_a_searched_case_name_alone_is_recognized_and_lists_nothing(self) -> None:
+        name = "Velquill v. Dusklark"
+        case_ids = (101001, 101002)
+        named = ExactObject("caption", 0, len(name), name, pattern_id=CASE_NAME_PATTERN_ID)
+        planned = replace(named, pattern_id=CAPTION_PATTERN_ID)
+        none_recognized = notice.looked_for_paragraph(notice.LookedForFacts(False))
+        for exact, searched, hits, recognized in (
+            (named, True, (_SELECTED,), True),
+            (named, True, (), True),
+            (named, False, (), False),
+            (planned, True, (_SELECTED,), False),
+        ):
+            with self.subTest(pattern=exact.pattern_id, searched=searched, found=bool(hits)):
+                obj = TurnObject(0, exact, None, case_ids=case_ids if exact is named else ())
+                results = (SearchResult(ObjectSearch("matched", "cluster_id", "term", (str(case_ids[0]),)), hits),)
+                leg = ObjectLegResult(
+                    {0: results} if searched else {}, None, 3, len(hits), int(searched), {0: 0} if searched else {},
+                    cap=1 if searched else 0, past_cap=() if searched else (0,), past_cap_legs=int(not searched),
+                )
+                facts = looked_for_facts(objects=(obj,), object_leg=leg, stated_scope=None)
+                self.assertIs(facts.recognized, recognized)
+                self.assertEqual((facts.items, facts.not_found, facts.not_searched), ((), (), ()))
+                self.assertEqual(notice.looked_for_paragraph(facts), "" if recognized else none_recognized)
 
     def test_repeated_statute_has_one_search_and_one_display_even_beside_a_party_name(self) -> None:
         statute = "18 U.S.C. § 9901"
@@ -735,6 +759,34 @@ class TurnProvenance(unittest.TestCase):
                     "no_case": 0, "too_many": 0, "past_bound": 0, "scope_moved": False, "rows": [],
                 })
                 self.assertEqual(timing_ms["amendment_search"], 0.0)
+                self.assertEqual(timing_ms["citation_prior"], 0.0)
+                self.assertEqual(provenance["citation_prior"], {
+                    "read": 0, "counted": 0, "shared": 0, "moved": 0, "unfactored": [],
+                })
+
+    def test_citation_prior_reports_the_final_order_with_the_documents_read_before_scope(self) -> None:
+        config = effective_config({"citation_prior": "on"}, reranker=True)
+        assert isinstance(config, dict)
+        own = replace(self.final_set, counts={
+            **self.final_set.counts, "object_seats": {}, "prior_moved": 0, "prior_unfactored": [1],
+        })
+        for selected, order in ((own, [1]), (emptied_by_scope(own), [])):
+            with self.subTest(order=order):
+                entry = retrieval_provenance(
+                    config=config, collection=TURN_COLLECTION, legs={}, fusion=FusionResult((), {}),
+                    objects=(), object_leg=ObjectLegResult({}, None, 3, 0, 0, {}, cap=0, past_cap=(), past_cap_legs=0),
+                    stated_scope=None, final_set=selected, plan_outcome=None, route=None, sub_queries=(),
+                    exemption=None, out_of_corpus_scope=not order, history_counts=HistoryCounts(0, 0), every_instance=False,
+                    carry=self.carry, attachments=self.attachments, prior_counts={"read": 3, "counted": 1, "shared": 1},
+                )
+                self.assertEqual(entry["citation_prior"], {
+                    "read": 3, "counted": 1, "shared": 1, "moved": 0, "unfactored": order,
+                })
+                detail = entry["final_set"]
+                assert isinstance(detail, dict)
+                self.assertNotIn("prior_unfactored", detail)
+                self.assertNotIn("prior_moved", detail)
+                self.assertEqual(selected.counts["prior_unfactored"], order)
 
     def test_reply_appends_amendment_entries_and_counts_only_own_hits_for_support(self) -> None:
         config = effective_config({"amendment_search": "on", "abstention.thin_below": 2}, reranker=True)
@@ -847,10 +899,12 @@ class TurnProvenance(unittest.TestCase):
             "dense": 2000, "controlling": 1000, "lexical": 2000, "objects": 1000, "later_copies": 0, "carry": 0,
             "attachments": 0, "fusion": 250,
             "rerank_passages": 500, "rerank_queue": 125, "rerank": 750, "passages": 250, "total": 12000,
-            "amendment_search": 0, "retrieval": 5250,  # [0, 4] and [5, 6] plus fusion
+            "amendment_search": 0, "citation_prior": 0, "retrieval": 5250,  # [0, 4] and [5, 6] plus fusion
         }
         self.assertEqual(stages.to_milliseconds(), expected)
         self.assertEqual(replace(stages, attachments=0.625).to_milliseconds(), {**expected, "attachments": 625})
+        scored = replace(stages, citation_prior=RequestSpan(8, 8.5))
+        self.assertEqual(scored.to_milliseconds(), {**expected, "citation_prior": 500})
         guarded = replace(stages, servable=(RequestSpan(3, 7), RequestSpan(6, 8)))
         self.assertEqual(guarded.to_milliseconds(), {**expected, "retrieval": 8250})  # [0, 8] plus fusion
         self.assertEqual(replace(stages, amendment_search=0.75).to_milliseconds(), {**expected, "amendment_search": 750})

@@ -918,7 +918,8 @@ class FullResearchTurn(unittest.TestCase):
             for part in closing_parts:
                 self.assertNotIn(part["text"], repr(value))
         self.assertEqual(reply.text_events, 2)
-        placed = research_door.PlacedCitation(span["citations"][0]["passage"], rendered)
+        number = span["citations"][0]["passage"]
+        placed = research_door.PlacedCitation(number, rendered, clause, run=(number,))
         self.assertEqual(reply.sentences, (
             research_door.SentenceSpan(0, len(clean), "source_claim", "sentence", (placed.passage,), (placed,), ()),
         ))
@@ -927,6 +928,95 @@ class FullResearchTurn(unittest.TestCase):
         self.assertEqual(decoded.passages, tuple(citation.passage for citation in decoded.citations))
         for value in (reply, reply.sentences, decoded, decoded.citations, *decoded.citations):
             self.assertNotIn(rendered, repr(value))
+            self.assertNotIn(clause, repr(value))
+
+    def test_leads_share_wordless_separators_and_stop_at_sentence_boundaries(self) -> None:
+        first = "Fictitious harbor lanterns"
+        second = ", then 42"
+        third = " The invented pier"
+        clean = f"{first}; {second}.;{third}."
+        boundary = clean.index(".") + 1
+
+        def cite(offset: int) -> dict[str, object]:
+            return {"offset": offset, "passage": 1, "before": " ", "text": "Fictitious Harbor [1]"}
+
+        spans = [
+            {
+                "start": 0, "end": boundary, "quotations": [],
+                "citations": [cite(len(first)), cite(len(first) + 2), cite(boundary - 1)],
+            },
+            {"start": boundary, "end": len(clean), "quotations": [], "citations": [cite(boundary + 1), cite(len(clean) - 1)]},
+        ]
+        terminal = events.encode("answer", {
+            "text": clean, "end": "complete", "timings_ms": self.timings, "sentences": spans,
+        })
+        reply = self.send(stream_envelope((*self.prefix, terminal), self.elapsed))
+        assert isinstance(reply, research_door.FullReply)
+        for span, expected in zip(reply.sentences, ((first, first, second), (None, third)), strict=True):
+            assert span.citations is not None
+            self.assertEqual(tuple(cite.lead for cite in span.citations), expected)
+            for value in (reply, reply.sentences, span, span.citations, *span.citations):
+                for lead in (first, second, third):
+                    self.assertNotIn(lead, repr(value))
+
+    def test_quotations_pair_with_the_next_tag_run_or_the_last_and_name_the_run(self) -> None:
+        lanterns, pier = "\u201cLanterns\u201d", "\u201cPier\u201d"
+        opening = f"{lanterns} lit"
+        clean = f"{opening} the pier; then {pier}."
+        first = len(opening)
+        second = clean.index(";") + len("; then")
+
+        def cite(offset: int, passage: int) -> dict[str, object]:
+            return {"offset": offset, "passage": passage, "before": " ", "text": f"Fictitious Harbor [{passage}]"}
+
+        def quoted(text: str) -> dict[str, object]:
+            start = clean.index(text)
+            return {"start": start, "end": start + len(text), "whole": True}
+
+        span: dict[str, object] = {
+            "start": 0, "end": len(clean), "quotations": [quoted(lanterns), quoted(pier)],
+            # Two adjacent tags form one run; the semicolon starts another.
+            "citations": [cite(first, 1), cite(first, 2), cite(second, 3)],
+        }
+        for quotations, expected in (
+            (span["quotations"], (((lanterns,), (1, 2)), ((lanterns,), (1, 2)), ((pier,), (3,)))),
+            # A span whose quotations cannot be read pairs nothing, so it gives no lead.
+            (None, (((), ()),) * 3),
+        ):
+            with self.subTest(readable=quotations is not None):
+                terminal = events.encode("answer", {
+                    "text": clean, "end": "complete", "timings_ms": self.timings,
+                    "sentences": [{**span, "quotations": quotations}],
+                })
+                reply = self.send(stream_envelope((*self.prefix, terminal), self.elapsed))
+                assert isinstance(reply, research_door.FullReply)
+                decoded, = reply.sentences
+                assert decoded.citations is not None
+                self.assertEqual(tuple((cite.paired, cite.run) for cite in decoded.citations), expected)
+                if quotations is None:
+                    self.assertEqual(tuple(cite.lead for cite in decoded.citations), (None,) * 3)
+                for placed in decoded.citations:
+                    self.assertNotIn("Lanterns", repr(placed))
+
+    def test_unreadable_citation_order_and_source_tags_leave_no_lead(self) -> None:
+        for clean, offsets in (
+            ("Fictitious lake and harbor.", (20, 5)),
+            ("Fictitious lake [SRC:1].", (23,)),
+        ):
+            with self.subTest(clean=clean):
+                citations = [
+                    {"offset": offset, "passage": 1, "before": " ", "text": "Fictitious Harbor [1]"}
+                    for offset in offsets
+                ]
+                terminal = events.encode("answer", {
+                    "text": clean, "end": "complete", "timings_ms": self.timings,
+                    "sentences": [{"start": 0, "end": len(clean), "citations": citations}],
+                })
+                reply = self.send(stream_envelope((*self.prefix, terminal), self.elapsed))
+                assert isinstance(reply, research_door.FullReply)
+                placed = reply.sentences[0].citations
+                assert placed is not None
+                self.assertEqual(tuple(item.lead for item in placed), (None,) * len(offsets))
 
     def test_terminal_quotation_offsets_are_read_in_clean_text_and_unreadable_fields_are_optional(self) -> None:
         first = "“(a) retain the ledger;\n\n(b) return the lantern.”"
@@ -1552,12 +1642,12 @@ class FrozenResearchTurn(unittest.TestCase):
                 self.assertNotIn(sentinel, repr(value))
 
     def test_frozen_send_body_and_chat_header(self) -> None:
-        overrides = {
-            key: research.RESEARCH_CONFIG[key] for key in (
-                research.THINKING_BUDGET, research.REPAIR_THINKING, research.ANALYSIS_REPAIR,
-                research.SAMPLING, research.RELEASE_UNIT,
-            )
-        }
+        overrides: dict[str, object] = {key: research.RESEARCH_CONFIG[key] for key in research.RESEARCH_OVERRIDE_KEYS}
+        overrides[research.PARAPHRASE_PINCITE] = "on"
+        self.assertEqual(overrides.keys(), {
+            research.THINKING_BUDGET, research.REPAIR_THINKING, research.ANALYSIS_REPAIR,
+            research.PARAPHRASE_PINCITE, research.SAMPLING, research.INSTRUCTION, research.RELEASE_UNIT,
+        })
         response = self.stream(self.retrieval, self.passages)
         for message_id, chat_id, options in product(
             (None, "fixture-message"), (None, "fixture-chat"), (None, {}, overrides),
@@ -1633,6 +1723,7 @@ class FrozenResearchTurn(unittest.TestCase):
                 citations = reply.sentences[0].citations
                 assert citations is not None
                 self.assertIn(citations[0].text, reply.displayed)
+                self.assertEqual(citations[0].lead, self.answer[:-1])
                 self.assertIn(reply.displayed, reply.answer)
                 for value in (reply, reply.retrieval, *reply.passages, *reply.sentences, *citations, *reply.parts):
                     self.assert_private(value)

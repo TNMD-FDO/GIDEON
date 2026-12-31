@@ -19,6 +19,9 @@ from gideon.api.upstream import UPSTREAM_LIMITS
 from gideon.guardrail.writer import bounded_id
 
 FRONTEND_URL: Final = "http://open-webui:8080"
+SESSION_COOKIE: Final = "token"
+SIGN_IN_PATH: Final = "/auth"
+RETURN_PARAMETER: Final = "redirect"
 # exempt: a starting bound, corrected by the M1 reading.
 REPLY_MAX_BYTES: Final = 64 * 1024
 TRANSPORT_LOGGERS: Final = (
@@ -67,6 +70,18 @@ def frontend_client(
         limits=UPSTREAM_LIMITS,
         cookies=CookieJar(policy=_RejectCookies()),
     )
+
+
+def sign_in_address(return_path: str) -> str:
+    """Keep the return navigation on this origin, where browsers also treat backslashes as slashes."""
+    if (
+        not return_path.startswith("/")
+        or return_path.startswith("//")
+        or "\\" in return_path
+        or re.search(r"[\x00-\x1f\x7f]", return_path)
+    ):
+        raise ValueError("Sign-in requires a local return path.")
+    return f"{SIGN_IN_PATH}?{RETURN_PARAMETER}={quote(return_path, safe='')}"
 
 
 def unavailable(reply: ReplyWord) -> bool:

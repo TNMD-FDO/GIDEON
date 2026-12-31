@@ -28,7 +28,8 @@ class Config(unittest.TestCase):
             "rrf.k", "collapse", "dense.rescore", "dense.oversampling",
             "boilerplate_weight", "query_plan", "query_plan.message_legs", "amendment_search", "case_name_search", "rerank.stage1", "rerank.stage2", "stage2_depth",
             "rerank.semaphore", "rerank.timeout_s", "final_k",
-            "hierarchy.mode", "hierarchy.weights", "final_reserved_controlling", "final_reserved_matter", "final_reserved_exact_object",
+            "hierarchy.mode", "hierarchy.weights", "citation_prior",
+            "final_reserved_controlling", "final_reserved_matter", "final_reserved_exact_object",
             "per_document_cap", "per_hit_chunks",
             "context_budget_tokens", "carry.last_answer", "abstention.floor", "abstention.out_of_corpus_scope", "abstention.thin_below",
         })
@@ -41,6 +42,22 @@ class Config(unittest.TestCase):
         self.assertIs(type(RETRIEVAL_CONFIG["abstention.thin_below"]), int)
         self.assertEqual(effective_config(reranker=True), RETRIEVAL_CONFIG)
         self.assertLessEqual(set(RETRIEVAL_CONFIG), set(get_args(RequestWord)))
+
+    def test_citation_prior_changes_the_hash_and_requires_stage2(self) -> None:
+        self.assertEqual(RETRIEVAL_CONFIG["citation_prior"], "off")
+        enabled = effective_config({"citation_prior": "on"}, reranker=True)
+        assert not isinstance(enabled, OverrideRefusal)
+        self.assertNotEqual(config_hash(enabled), config_hash(RETRIEVAL_CONFIG))
+        before_prior = {key: value for key, value in RETRIEVAL_CONFIG.items() if key != "citation_prior"}
+        self.assertNotEqual(config_hash(before_prior), config_hash(RETRIEVAL_CONFIG))
+        for reranker, overrides in ((True, {"rerank.stage2": "off"}), (False, {})):
+            with self.subTest(reranker=reranker):
+                implicit = effective_config(overrides, reranker=reranker)
+                assert not isinstance(implicit, OverrideRefusal)
+                self.assertEqual(implicit["citation_prior"], "off")
+                self.assertEqual(effective_config({**overrides, "citation_prior": "off"}, reranker=reranker), implicit)
+                self.assertEqual(effective_config({**overrides, "citation_prior": "on"}, reranker=reranker),
+                                 OverrideRefusal("citation_prior", "override_invalid"))
 
     def test_stage2_on_is_refused_without_a_reranker(self) -> None:
         self.assertEqual(
@@ -266,6 +283,7 @@ class Config(unittest.TestCase):
             ("exact_object_cap", *reservation_cases),
             ("rrf.k", (1, 1001), (0, -1, True, 1.0)),
             ("collapse", ("on", "off"), (True, "ON", "fixture-mode")),
+            ("citation_prior", ("on", "off"), (True, 1, "ON", "fixture-mode")),
             ("dense.rescore", ("on",), (True, "ON", "fixture-mode", None)),
             (
                 "dense.oversampling",

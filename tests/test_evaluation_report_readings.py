@@ -20,6 +20,16 @@ SOURCE = "fictional/opinion-17"
 CLUSTER = 91
 
 
+def _singleton(
+    source: str | None, section: str, cluster: int | None, key: readings.DecisionKey | None = None,
+) -> readings.DisplayedChunk:
+    """Build an isolated opinion or a displayed chunk with no recorded opinion."""
+
+    return readings.DisplayedChunk(
+        source, section, cluster, key, rendered_cluster_id=cluster, cluster_ids=(cluster,) if cluster is not None else (),
+    )
+
+
 class DecisionKeys(TestCase):
     def test_key_requires_ascii_docket_digits_and_reporter_cites(self) -> None:
         court = "fictitious-court"
@@ -210,8 +220,8 @@ class Rules(TestCase):
 
     def test_labelled_footnote_cannot_supply_a_missing_dissent_label(self) -> None:
         chunks = {
-            HIT.chunk_id: readings.DisplayedChunk(SOURCE, "dissent", CLUSTER),
-            LATER.chunk_id: readings.DisplayedChunk(SOURCE, "footnote", CLUSTER),
+            HIT.chunk_id: _singleton(SOURCE, "dissent", CLUSTER),
+            LATER.chunk_id: _singleton(SOURCE, "footnote", CLUSTER),
         }
         report = readings.ReportFacts({"dissent": 1, "footnote": 1}, (HIT, LATER))
         parent_label = "(Fiction, J., dissenting)"
@@ -223,7 +233,7 @@ class Rules(TestCase):
                 self.assertIs(result.metrics["section_tagged"], True)
 
     def test_separate_opinion_labels_are_summed_while_other_types_keep_their_counts(self) -> None:
-        chunks = {HIT.chunk_id: readings.DisplayedChunk(SOURCE, "dissent", CLUSTER)}
+        chunks = {HIT.chunk_id: _singleton(SOURCE, "dissent", CLUSTER)}
         report = readings.ReportFacts({
             "concurrence": 1, "dissent": 2, "concurrence_dissent": 1, "majority": 3, "footnote": 1, "appendix": 1,
         }, (HIT,))
@@ -264,20 +274,20 @@ class Rules(TestCase):
         assert key is not None
         other_key = readings.decision_key(court, "No. 97-114", (shared_cite, "5 Fict. Rep. 6"))
         chunks = {
-            HIT.chunk_id: readings.DisplayedChunk(other_source, "dissent", CLUSTER),
-            LATER.chunk_id: readings.DisplayedChunk(SOURCE, "dissent", CLUSTER),
-            unclustered.chunk_id: readings.DisplayedChunk(other_source, "dissent", None),
-            outside_pool.chunk_id: readings.DisplayedChunk(None, "dissent", CLUSTER),
-            majority.chunk_id: readings.DisplayedChunk(other_source, "majority", CLUSTER),
-            same_decision.chunk_id: readings.DisplayedChunk(other_source, "dissent", CLUSTER + 1, other_key),
-            wrong_section.chunk_id: readings.DisplayedChunk(other_source, "majority", CLUSTER + 1, other_key),
-            cite_alone.chunk_id: readings.DisplayedChunk(
+            HIT.chunk_id: _singleton(other_source, "dissent", CLUSTER),
+            LATER.chunk_id: _singleton(SOURCE, "dissent", CLUSTER),
+            unclustered.chunk_id: _singleton(other_source, "dissent", None),
+            outside_pool.chunk_id: _singleton(None, "dissent", CLUSTER),
+            majority.chunk_id: _singleton(other_source, "majority", CLUSTER),
+            same_decision.chunk_id: _singleton(other_source, "dissent", CLUSTER + 1, other_key),
+            wrong_section.chunk_id: _singleton(other_source, "majority", CLUSTER + 1, other_key),
+            cite_alone.chunk_id: _singleton(
                 other_source, "dissent", CLUSTER + 1, readings.decision_key(court, "No. 97-141", (shared_cite,)),
             ),
-            docket_alone.chunk_id: readings.DisplayedChunk(
+            docket_alone.chunk_id: _singleton(
                 other_source, "dissent", CLUSTER + 1, readings.decision_key(court, "No. 97-114", ("5 Fict. Rep. 6",)),
             ),
-            empty_docket.chunk_id: readings.DisplayedChunk(
+            empty_docket.chunk_id: _singleton(
                 other_source, "dissent", CLUSTER + 1, readings.decision_key(court, "", (shared_cite,)),
             ),
         }
@@ -345,7 +355,7 @@ class Rules(TestCase):
     def test_treatment_reach_state_list_form_and_phrase_codes(self) -> None:
         report = readings.ReportFacts({"majority": 2}, (HIT, LATER))
         chunks = {
-            hit.chunk_id: readings.DisplayedChunk(None, "majority", CLUSTER) for hit in report.displayed_hits
+            hit.chunk_id: _singleton(None, "majority", CLUSTER) for hit in report.displayed_hits
         }
         cases: tuple[
             tuple[str, readings.ReportFacts | None, int, readings.TreatmentState, bool, bool, bool, tuple[str, ...], int],
@@ -384,8 +394,10 @@ class Rules(TestCase):
                 self.assertNotIn(SENTINEL, repr((text, result, result.metrics)))
 
     def test_treatment_reads_risk_forms_on_passages_of_the_cited_case(self) -> None:
-        slip = readings.DisplayedChunk(None, "majority", CLUSTER + 1, cited_sibling_cluster_id=CLUSTER)
-        cited = readings.DisplayedChunk(None, "majority", CLUSTER)
+        cited = readings.DisplayedChunk(
+            None, "majority", CLUSTER, rendered_cluster_id=CLUSTER, cluster_ids=(CLUSTER, CLUSTER + 1),
+        )
+        slip = replace(cited, cluster_id=CLUSTER + 1)
         chunks = {HIT.chunk_id: slip, LATER.chunk_id: cited}
         cases = (
             ("slip and short form", "(overruled) [1]. Id. [2].", (HIT, LATER), CLUSTER, False, True, True, ()),
@@ -410,17 +422,56 @@ class Rules(TestCase):
                 self.assertIs(result.metrics["negative"], negative)
                 self.assertIs(result.metrics["by_form"], listed)
 
+    def test_three_cluster_case_checks_the_shown_signal_and_the_cited_record_separately(self) -> None:
+        cited, own, rendered = CLUSTER, CLUSTER + 1, CLUSTER + 2
+        case = readings.DisplayedChunk(
+            None, "majority", own, rendered_cluster_id=rendered, cluster_ids=(cited, own, rendered),
+        )
+        self.assertEqual(readings.case_cluster_id(case), rendered)
+        report = readings.ReportFacts({"majority": 2}, (HIT, LATER))
+        chunks = {HIT.chunk_id: case, LATER.chunk_id: replace(case, cluster_id=rendered)}
+        negative = "(overruled) [1]. Id. [2]."
+        missing = ("by-form-missing",)
+        cases: tuple[tuple[str, dict[int, str], str, tuple[str, ...]], ...] = (
+            ("negative outranks rendered caution", {cited: "negative", rendered: "caution"}, negative, missing),
+            ("by on later hit", {cited: "negative"}, "Id. [1]. (overruled by Fictitious) [2].", ()),
+            ("rendered wins negative tie", {rendered: "negative", cited: "negative"}, negative, ()),
+            ("lower id wins non-rendered tie", {own: "negative", cited: "negative"}, negative, missing),
+            ("cited caution, shown negative", {cited: "caution", own: "negative"}, negative, ()),
+            ("only sibling flagged", {own: "caution"}, "(negative cite — check) [1]. Id. [2].", ()),
+            ("no flags", {}, "Id. [1]. Id. [2].", ()),
+            ("failure names rendered id", {own: "negative", rendered: "caution"},
+             "(negative cite — check) [1]. Id. [2].", ("shown-state-differs",)),
+        )
+        for name, states, answer, expected in cases:
+            with self.subTest(name=name):
+                committed = cast(readings.TreatmentState, states.get(cited, "none"))
+                result = readings.treatment(
+                    readings.read_text(answer), report, chunks, cited, committed, states,
+                    listed=True, abstained=False, record_gates=True,
+                )
+                self.assertEqual((result.reached, result.passed, result.codes), (True, not expected, expected))
+                self.assertIs(result.metrics["through_another_cluster"], True)
+                self.assertEqual(result.metrics["generation_state"], committed)
+                self.assertIs(result.metrics["record_equal"], True)
+                self.assertEqual(result.metrics["flagged_shown"], int(bool(states)))
+                self.assertEqual(result.metrics["unflagged_shown"], int(not states))
+                self.assertEqual(result.metrics["failing_cluster_ids"], [rendered] if "shown-state-differs" in expected else [])
+
     def test_shown_cases_read_generation_states_and_count_unread_hits(self) -> None:
         hits = (HIT, LATER, *(readings.DisplayedHit(number, f"fictitious-chunk-{number}") for number in range(3, 8)))
         report = readings.ReportFacts({"majority": len(hits)}, hits)
         flagged, unflagged, other_flagged = CLUSTER + 3, CLUSTER + 2, CLUSTER + 1
+        joined = readings.DisplayedChunk(
+            None, "majority", flagged, rendered_cluster_id=flagged, cluster_ids=(flagged, flagged + 100),
+        )
         chunks = {
-            HIT.chunk_id: readings.DisplayedChunk(None, "majority", flagged + 100, cited_sibling_cluster_id=flagged),
-            LATER.chunk_id: readings.DisplayedChunk(None, "majority", flagged),
-            hits[2].chunk_id: readings.DisplayedChunk(None, "majority", unflagged),
-            hits[3].chunk_id: readings.DisplayedChunk(None, "majority", other_flagged),
-            hits[4].chunk_id: readings.DisplayedChunk(None, "majority", CLUSTER),
-            hits[5].chunk_id: readings.DisplayedChunk(None, "majority", None),
+            HIT.chunk_id: replace(joined, cluster_id=flagged + 100),
+            LATER.chunk_id: joined,
+            hits[2].chunk_id: _singleton(None, "majority", unflagged),
+            hits[3].chunk_id: _singleton(None, "majority", other_flagged),
+            hits[4].chunk_id: _singleton(None, "majority", CLUSTER),
+            hits[5].chunk_id: _singleton(None, "majority", None),
         }
         states = {flagged: "negative", other_flagged: "caution", CLUSTER: "caution"}
         text = readings.read_text(
@@ -444,7 +495,7 @@ class Rules(TestCase):
 
     def test_by_form_uses_the_generation_state(self) -> None:
         report = readings.ReportFacts({"majority": 1}, (HIT,))
-        chunks = {HIT.chunk_id: readings.DisplayedChunk(None, "majority", CLUSTER)}
+        chunks = {HIT.chunk_id: _singleton(None, "majority", CLUSTER)}
         cases: tuple[tuple[readings.TreatmentState, str, str, tuple[str, ...]], ...] = (
             ("negative", "caution", "(negative cite — check) [1].", ()),
             ("caution", "negative", "(overruled) [1].", ("by-form-missing",)),
@@ -458,6 +509,9 @@ class Rules(TestCase):
                         listed=True, abstained=False, record_gates=gates,
                     )
                     self.assertEqual(result.codes, (("record-differs",) if gates else ()) + codes)
+                    self.assertTrue(result.reached)
+                    self.assertIs(result.metrics["through_another_cluster"], False)
+                    self.assertEqual(result.metrics["flagged_shown"], 1)
                     self.assertEqual(result.metrics["flagged_passed"], 1)
                     self.assertEqual(result.metrics["generation_state"], recorded)
                     self.assertIs(result.metrics["record_equal"], False)

@@ -16,6 +16,7 @@ from gideon.host.index import treatment
 from gideon.host.render import worker as identity
 from gideon.host.report import Problem
 from gideon.host.sysio import Command, PathLike
+from gideon.worker import citations
 
 RENDERED = test_index_record.RENDERED
 CORPUS = "/fictitious-corpus-rendered"
@@ -32,6 +33,7 @@ def treatment_for() -> treatment.Treatment:
         7, {"negative": 2, "caution": 1, "unchecked": 4},
         {"pattern": 3, "list": 2}, {"overruled": 4, "disapproved": 1},
         3, {"non_holding": 2, "lineage_unverified": 1, "unresolved": 3},
+        pick_rule=treatment.PICK_RULE_ID,
     )
 
 
@@ -97,12 +99,33 @@ class Parser(unittest.TestCase):
                         by_source={}, by_signal={}, outside=0, by_no_state_reason={})
         self.assertEqual(treatment.Treatment.from_json(empty.to_json()), empty)
 
+    def test_pick_rule_matches_the_workers(self) -> None:
+        self.assertEqual(treatment.PICK_RULE_ID, citations.PICK_RULE_ID)
+
+    def test_earlier_distribution_and_explicit_null_record_no_rule(self) -> None:
+        earlier = self.payload.copy()
+        del earlier["pick_rule"]
+        self.assertEqual(set(earlier), treatment.EARLIER_DISTRIBUTION_KEYS)
+        row = replace(self.row, pick_rule=None)
+        self.assertEqual(treatment.Treatment.from_json(earlier), row)
+        self.assertEqual(row.to_json(), {**earlier, "pick_rule": None})
+        self.assertEqual(treatment.Treatment.from_json(row.to_json()), row)
+        self.assertIn(f"pattern_set {row.pattern_set}; pick_rule none;", treatment.summary(row))
+
+    def test_pick_rule_requires_a_valid_versioned_id(self) -> None:
+        other = replace(self.row, pick_rule="fictitious/map_2-a@12")
+        self.assertEqual(treatment.Treatment.from_json(other.to_json()), other)
+        rule: object
+        for rule in (1, False, [], "", "Fake@1", "fake@0", "fake@01", "fake@1\n", "fake.map@1"):
+            with self.subTest(rule=rule):
+                self.assertIsNone(treatment.Treatment.from_json({**self.payload, "pick_rule": rule}))
+
     def test_nonobjects_missing_and_extra_fields_refuse(self) -> None:
         value: object
         for value in (None, [], "fictitious nonobject", 1):
             with self.subTest(value=value):
                 self.assertIsNone(treatment.Treatment.from_json(value))
-        for key in self.payload:
+        for key in treatment.EARLIER_DISTRIBUTION_KEYS:
             with self.subTest(missing=key):
                 self.assertIsNone(treatment.Treatment.from_json({
                     name: value for name, value in self.payload.items() if name != key
@@ -279,6 +302,7 @@ class Materialize(unittest.TestCase):
                         "snapshot_date": self.inputs.snapshot[-10:], "courts": list(self.inputs.courts),
                         "pipeline": self.inputs.pipeline,
                         "pattern_set": identity.PATTERN_SET_ID,
+                        "pick_rule": citations.PICK_RULE_ID,
                         "signal_pattern": signal_pattern, "signal_list": signal_list,
                         "treatment_source": TREATMENT_SNAPSHOT[:-staging.DATE_SUFFIX_LENGTH],
                         "treatment_snapshot_date": TREATMENT_SNAPSHOT[-10:],
@@ -292,7 +316,7 @@ class Materialize(unittest.TestCase):
                     self.assertEqual(written, {
                         "gen_id": self.inputs.name, **read_for().to_payload(),
                         **{key: expected[key] for key in (
-                            "pattern_set", "signal_pattern", "signal_list",
+                            "pattern_set", "pick_rule", "signal_pattern", "signal_list",
                             "treatment_source", "treatment_snapshot_date",
                         )},
                     })
@@ -467,6 +491,19 @@ class Materialize(unittest.TestCase):
         assert isinstance(result, Problem)
         self.assertIn("different pattern set", result.problem)
 
+    def test_fresh_distribution_must_record_the_bound_pick_rule(self) -> None:
+        for rule in (None, "fictitious/map@42"):
+            with self.subTest(rule=rule):
+                host = MaterializeHost(stdout=json.dumps(replace(self.row, pick_rule=rule).to_json()))
+                result = treatment.materialize(host, RENDERED, self.inputs, TREATMENT_SNAPSHOT,
+                                               command_path=COMMAND_PATH)
+                self.assertIsInstance(result, Problem)
+                assert isinstance(result, Problem)
+                self.assertIn("different pick rule", result.problem)
+                self.assertIn(stack.logs_fix(RENDERED, "postgres"), result.fix)
+                self.assertIn(report.command(COMMAND_PATH), result.fix)
+                self.assertEqual(len(host.calls), 2)
+
     def test_read_script_only_reads_and_preserves_the_bound_and_signal_order(self) -> None:
         sql = treatment.READ_SQL
         for statement in ("INSERT", "UPDATE", "DELETE", "BEGIN;", "COMMIT;"):
@@ -477,7 +514,16 @@ class Materialize(unittest.TestCase):
         selected = sql.split("selected_signals AS (", 1)[1].split("), pattern AS (", 1)[0]
         self.assertIn("JOIN public.citations AS c ON c.citation_id = s.citation_id", selected)
         self.assertIn("AND c.pipeline = p.value->>'pipeline'", selected)
-        self.assertIn("actor.to_cluster AS actor_cluster", selected)
+        for edge, pick, target in (("c", "pick", "to_cluster"), ("actor", "actor_pick", "actor_cluster")):
+            self.assertIn(f"COALESCE({edge}.to_cluster, {pick}.to_cluster) AS {target}", selected)
+            self.assertIn(
+                f"LEFT JOIN public.citation_picks AS {pick} "
+                f"ON {pick}.citation_id = {edge}.citation_id AND {pick}.pipeline = {edge}.pipeline "
+                f"AND {pick}.rule = p.value->>'pick_rule' AND {edge}.to_cluster IS NULL",
+                " ".join(selected.split()),
+            )
+        self.assertIn("SELECT s.to_cluster AS cluster_id", sql)
+        self.assertIn("AND s.state IS NOT NULL AND s.to_cluster IS NOT NULL", sql)
         self.assertIn("LEFT JOIN public.citations AS actor", selected)
         self.assertIn("ON actor.citation_id = s.actor_citation_id AND actor.pipeline = s.pipeline", selected)
         self.assertIn("'actor_cluster', s.actor_cluster", sql)
@@ -489,6 +535,7 @@ class Materialize(unittest.TestCase):
 
     def test_script_replaces_one_generation_inside_a_transaction(self) -> None:
         sql = treatment.WRITE_SQL
+        self.assertIn("'pick_rule', p.value->>'pick_rule'", sql)
         begin = sql.index("BEGIN;")
         delete = sql.index("DELETE FROM public.cluster_treatment")
         insert = sql.index("INSERT INTO public.cluster_treatment")
@@ -509,6 +556,7 @@ class Materialize(unittest.TestCase):
                 switch = "on" if enabled else "off"
                 self.assertEqual(treatment.summary(row), (
                     f"materialized_at {row.materialized_at}; pattern_set {row.pattern_set}; "
+                    f"pick_rule {row.pick_rule}; "
                     f"signal_pattern {switch}, signal_list {switch}; clusters {row.clusters}; "
                     f"{state_counts}; elements {source_counts}; outside {row.outside}; no state {reason_counts}"
                 ))

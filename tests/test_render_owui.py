@@ -15,7 +15,7 @@ from regenerate_render_fixtures import FIXED_SECRETS
 from test_render import artifact_source_files, declared_source_files, render_templates
 from test_render_qdrant import assert_read_token
 
-from gideon.host import report, secrets
+from gideon.host import querytemplate, report, secrets
 from gideon.host.courts import load_court_map
 from gideon.host.egress import load_egress_allowlist
 from gideon.host.images import NO_PROXY_LOCAL, load_image_lock, parse_registry
@@ -207,6 +207,12 @@ def _frontend_environments(site_path: Path = EXAMPLE) -> dict[str, Mapping[str, 
 
 
 class Environment(unittest.TestCase):
+    def test_reply_editing_is_off_in_the_frontend_environment(self) -> None:
+        for site_path, no_gpu in ((EXAMPLE, False), (SECOND, False), (EXAMPLE, True)):
+            with self.subTest(site=site_path.name, no_gpu=no_gpu):
+                env = owui_environment(inputs(site_path, no_gpu=no_gpu))
+                self.assertEqual(env["USER_PERMISSIONS_CHAT_EDIT"], "false")
+
     def test_extraction_settings_route_uploads_to_the_hook_on_every_frontend(self) -> None:
         expected = {
             "CONTENT_EXTRACTION_ENGINE": CONTENT_EXTRACTION_ENGINE,
@@ -422,6 +428,7 @@ class Environment(unittest.TestCase):
                     "ENABLE_TITLE_GENERATION",
                     "ENABLE_TAGS_GENERATION",
                     "ENABLE_SEARCH_QUERY_GENERATION",
+                    "QUERY_GENERATION_PROMPT_TEMPLATE",
                     "ENABLE_RETRIEVAL_QUERY_GENERATION",
                     "ENABLE_FOLLOW_UP_GENERATION",
                     "ENABLE_AUTOCOMPLETE_GENERATION",
@@ -433,6 +440,7 @@ class Environment(unittest.TestCase):
                 "ENABLE_TITLE_GENERATION": "true",
                 "ENABLE_TAGS_GENERATION": "false",
                 "ENABLE_SEARCH_QUERY_GENERATION": "true",
+                "QUERY_GENERATION_PROMPT_TEMPLATE": querytemplate.TEMPLATE,
                 "ENABLE_RETRIEVAL_QUERY_GENERATION": "false",
                 "ENABLE_FOLLOW_UP_GENERATION": "false",
                 "ENABLE_AUTOCOMPLETE_GENERATION": "false",
@@ -449,6 +457,7 @@ class Environment(unittest.TestCase):
                 "ENABLE_TITLE_GENERATION",
                 "ENABLE_TAGS_GENERATION",
                 "ENABLE_SEARCH_QUERY_GENERATION",
+                "QUERY_GENERATION_PROMPT_TEMPLATE",
                 "ENABLE_RETRIEVAL_QUERY_GENERATION",
                 "ENABLE_FOLLOW_UP_GENERATION",
                 "ENABLE_AUTOCOMPLETE_GENERATION",
@@ -819,6 +828,14 @@ class SecretEnv(unittest.TestCase):
 
 
 class Manifest(unittest.TestCase):
+    def test_reply_editing_is_off_in_every_group(self) -> None:
+        for site_path, no_gpu in ((EXAMPLE, False), (SECOND, False), (EXAMPLE, True)):
+            document = yaml.safe_load(ApplyManifestArtifact().emit(inputs(site_path, no_gpu=no_gpu)))
+            self.assertTrue(document["groups"])
+            for group in document["groups"]:
+                with self.subTest(site=site_path.name, no_gpu=no_gpu, group=group["name"]):
+                    self.assertIs(group["permissions"]["chat"]["edit"], False)
+
     def test_groups_identities_and_models_in_registry_order(self) -> None:
         document = yaml.safe_load(ApplyManifestArtifact().emit(inputs(SECOND)))
         groups = {group["name"]: group for group in document["groups"]}

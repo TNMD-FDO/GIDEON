@@ -17,7 +17,7 @@ from gideon.turn.scope import STATE_NAMES
 from gideon.turn.tier import AuthorityTier
 
 # Bump when rendered citation text, the section forms, or the choice of full and short forms changes.
-CITATION_FORMAT: Final = 18
+CITATION_FORMAT: Final = 20
 
 SECTION_LABELS: Final[Mapping[str, str]] = MappingProxyType({
     "syllabus": "(syllabus — not the opinion of the Court)",
@@ -123,6 +123,8 @@ PARTY_READINGS: Final = (
     "first named, inverted", "first named, comma", "first named, and", "first named, docket numbers",
     "first named, lost commas", "first named, ampersand",
     "reduced, the reporter's capitals",
+    "first named, run together",
+    "first named, the reporter's capitals",
 )
 # exempt: the closed readings that keep a possibly personal party whole.
 _FAMILY_NAME_READINGS: Final = frozenset({"no given name", "entity word", "family name first", "second name", "long"})
@@ -177,7 +179,7 @@ CitationForm = Literal["full", "short"]
 PinciteWord = Literal["found", "unavailable", "none"]
 PinciteState = Literal["pinned", "ranged", "unpinciteable"]
 PinciteCause = Literal["no_reporter", "no_anchor", "unbound", "uncovered"]
-PinciteBasis = Literal["quotation", "passage"]
+PinciteBasis = Literal["quotation", "passage", "span"]
 type FamilyNames = tuple[str | None, str | None]
 
 
@@ -279,6 +281,7 @@ class CitationHit:
     section_form: str | None = field(default=None, repr=False)
     parent_section_form: str | None = field(default=None, repr=False)
     family_names: FamilyNames | None = field(default=None, repr=False)
+    own_cites: tuple[str, ...] = field(default=(), repr=False)
 
     @property
     def case(self) -> str:
@@ -311,11 +314,27 @@ def select_reporter_cite(reporter_cites: tuple[str, ...]) -> str | None:
         reporter_tokens = tokens[1:-1]
         if is_vendor_reporter(reporter_tokens):
             continue
-        reporter = "".join(reporter_tokens).replace(".", "").replace("’", "'").casefold()
-        by_reporter.setdefault(reporter, cite)
+        by_reporter.setdefault(_reporter_key(reporter_tokens), cite)
         if fallback is None:
             fallback = cite
     return next((by_reporter[reporter] for reporter in _REPORTER_PREFERENCE if reporter in by_reporter), fallback)
+
+
+def _reporter_key(reporter_tokens: Sequence[str]) -> str:
+    return "".join(reporter_tokens).replace(".", "").replace("’", "'").casefold()
+
+
+def reporter_rank(reporter_cites: tuple[str, ...]) -> int:
+    """Rank the shown reporter, with record-order fallbacks next and no cite last."""
+
+    cite = select_reporter_cite(reporter_cites)
+    if cite is None:
+        return len(_REPORTER_PREFERENCE) + 1
+    reporter = _reporter_key(cite.split()[1:-1])
+    try:
+        return _REPORTER_PREFERENCE.index(reporter)
+    except ValueError:
+        return len(_REPORTER_PREFERENCE)
 
 
 def _folded_side(side: str) -> str:
@@ -349,20 +368,40 @@ def read_party(party: str, united_states: bool, family_name: str | None = None) 
     """Return the party as shown in a source name and the reason for that reading."""
 
     shown, why = _read_party(party, united_states, stripped=False)
-    if why in _FAMILY_NAME_READINGS and family_name and not _government(party):
-        words = partynames.SUFFIX.sub("", party).split()
-        folds = [_fold(word) for word in words]
-        wanted = [_fold(word) for word in family_name.split()]
-        if wanted and all(wanted):
-            for start in range(len(words) - len(wanted) + 1):
-                end = start + len(wanted)
-                if folds[start:end] == wanted:
-                    # A name written family name first stays whole, and so does one behind a listed
-                    # particle, which the reporters' capitals sometimes leave out of the family name.
-                    if start == 0 or _particle(words[:start + 1]) > 1 or not _reads_person(words, start, end, why):
-                        break
-                    return " ".join(words[start:end]), "reduced, the reporter's capitals"
+    if not family_name or _government(party):
+        return shown, why
+    if why in _FAMILY_NAME_READINGS:
+        found = _reporter_name(party, family_name, why)
+        if found is not None:
+            return found, "reduced, the reporter's capitals"
+    elif why in {"comma", "first named, run together"}:
+        split = _first_named(party, False)
+        if split is not None and split[1] == "comma":
+            head = split[0]
+            guard, _ = _guard(head, united_states)
+            if guard in _FAMILY_NAME_READINGS:
+                found = _reporter_name(head, family_name, guard)
+                if found is not None:
+                    return found, "first named, the reporter's capitals"
     return shown, why
+
+
+def _reporter_name(text: str, family_name: str, why: str) -> str | None:
+    """Find the reporter's family name in the recorded words of a party or its first segment."""
+
+    words = partynames.SUFFIX.sub("", text).split()
+    folds = [_fold(word) for word in words]
+    wanted = [_fold(word) for word in family_name.split()]
+    if wanted and all(wanted):
+        for start in range(len(words) - len(wanted) + 1):
+            end = start + len(wanted)
+            if folds[start:end] == wanted:
+                # A name written family name first stays whole, and so does one behind a listed
+                # particle, which the reporters' capitals sometimes leave out of the family name.
+                if start == 0 or _particle(words[:start + 1]) > 1 or not _reads_person(words, start, end, why):
+                    return None
+                return " ".join(words[start:end])
+    return None
 
 
 def _reads_person(words: list[str], start: int, end: int, why: str) -> bool:
@@ -414,6 +453,10 @@ def _read_party(party: str, united_states: bool, *, stripped: bool) -> tuple[str
             person = _leading_person(head, after if kind == "comma" else None, united_states)
             if person is not None:
                 return _reduce(person, "reduced")[0], "first named, lost commas"
+            if kept == "comma" and kind == "comma" and not stripped:
+                person = _first_person(head, united_states)
+                if person is not None:
+                    return _reduce(person, "reduced")[0], "first named, run together"
     if kept in {"long", "second name"}:
         person = _leading_person(partynames.SUFFIX.sub("", party), None, united_states)
         if person is not None:
@@ -788,6 +831,32 @@ def _leading_person(head: str, tail: list[str] | None, united_states: bool) -> s
         return None
     person = " ".join(words[:end])
     return person if _guard(person, united_states)[0] is None else None
+
+
+def _first_person(head: str, united_states: bool) -> str | None:
+    """Read one person before the start of another in a run-together segment."""
+
+    words = head.split()
+    # exempt: one or two opening words, a family name, an opener and a following word.
+    for size in (1, 2):
+        if len(words) < size + 3:
+            break
+        opening = words[:size]
+        named = [_given(_fold(word)) or bool(_INITIAL.fullmatch(word)) for word in opening]
+        if not (all(named) or (_title(opening[0]) and all(named[1:]))):
+            continue
+        family, opener = words[size], words[size + 1]
+        fold = _fold(family)
+        if (
+            _INITIAL.fullmatch(family) or _title(family) or fold in _PARTICLE_WORDS
+            or _SUFFIX_WORD.fullmatch(family) or _given(fold)
+        ):
+            continue
+        if not _starts(opener):
+            continue
+        person = " ".join(words[:size + 1])
+        return person if _guard(person, united_states)[0] is None else None
+    return None
 
 
 def _particle(words: list[str]) -> int:

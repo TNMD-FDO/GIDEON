@@ -1,0 +1,47 @@
+{
+  "run_words": 6,
+  "cases": [
+    {
+      "name": "case, punctuation, and composed letters with original offsets",
+      "text": "CAFÉ lights guide 12 silver boats",
+      "span": {"start": 50, "text": "Cafe\u0301 lights guide 12 silver boats."},
+      "places": [[50, 84]]
+    },
+    {
+      "name": "markers cut on both sides, including inside a word",
+      "text": "Blue boats [2 [7]] crossed Lake Violet at",
+      "span": {"start": 70, "text": "[1]Blue bo[9]ats crossed Lake Violet at dawn."},
+      "places": [[73, 109]]
+    },
+    {
+      "name": "overlapping windows merge across punctuation",
+      "text": "one two_three, four five six seven",
+      "span": {"start": 10, "text": "One two three four five six seven"},
+      "places": [[10, 43]]
+    },
+    {
+      "name": "every occurrence of the same run",
+      "text": "Six blue boats crossed Lake Violet",
+      "span": {"start": 100, "text": "Six blue boats crossed Lake Violet. Again. Six blue boats crossed Lake Violet."},
+      "places": [[100, 134], [143, 177]]
+    },
+    {
+      "name": "two different runs in reverse order",
+      "text": "Nine ten eleven twelve thirteen fourteen and one two three four five six",
+      "span": {"start": 30, "text": "One two three four five six. Nine ten eleven twelve thirteen fourteen"},
+      "places": [[30, 57], [59, 99]]
+    },
+    {
+      "name": "five words cannot place a mention",
+      "text": "blue boats crossed Lake Violet",
+      "span": {"start": 20, "text": "Six blue boats crossed Lake Violet."},
+      "places": []
+    },
+    {
+      "name": "an intervening word breaks a run",
+      "text": "Six blue boats crossed Lake Violet",
+      "span": {"start": 20, "text": "Six blue boats slowly crossed Lake Violet."},
+      "places": []
+    }
+  ]
+}

@@ -12,10 +12,11 @@ import unittest
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 from unittest.mock import patch
 from uuid import UUID
 
+import test_owui
 from derivedstores_fake import LayoutStores, empty_store_secrets, matters_generation
 from forms_harness import assert_logs_fix, command_form
 from test_corpus_install import HOLDINGS, NOW, ROOT, SITE_PATH
@@ -40,6 +41,7 @@ from gideon.host import (
     stack,
     worker,
 )
+from gideon.host.corpus import coverage
 from gideon.host.index import (
     bindingcheck,
     build,
@@ -70,7 +72,15 @@ from gideon.host.sysio import Command, PathLike, RealHost
 
 CHECKOUT = Path("/fictitious-promote-checkout")
 OLD = generations.generation_name("caselaw", "corpus-2099-01-01", SPACE)
-STAGES = ("preconditions", "candidate", "aliases", "memory", "gates", "flip", "lexical", "dense", "next")
+STAGES = ("preconditions", "candidate", "aliases", "memory", "gates", "flip", "lexical", "dense", "coverage", "next")
+MANIFEST = str(Path(RENDERED) / "open-webui/manifest.yaml")
+
+
+@runtime_checkable
+class _NoProductHost(Protocol):
+    """A byte-reading host no fake implements."""
+
+    def fictitious_read_bytes(self) -> bytes: ...
 
 
 def built_row(name: str) -> record.GenerationRow:
@@ -107,6 +117,7 @@ class FakeHost(RealHost):
         self.room = {"reserved_chunks": 0, "release_count": 0, "holds": []}
         self.site_text = (ROOT / "config/site.example.yaml").read_text() + "\nhardware_profile: 1x1v-1d\n"
         self.model_text = models_text()
+        self.manifest_text = "models: []\n"
         self.stores: LayoutStores | None = None
         self.sibling_job: tuple[int, str] | None = None
         self.euid = 0
@@ -145,6 +156,8 @@ class FakeHost(RealHost):
         if key == str(CHECKOUT / "models.lock"):
             return self.model_text
         self.reads.append(key)
+        if key == MANIFEST:
+            return self.manifest_text
         if key not in self.files:
             raise FileNotFoundError(key)
         return self.files[key]
@@ -439,10 +452,11 @@ class SwitchCase(unittest.TestCase):
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = promote.run_index_promote(
                 argparse.Namespace(gen=self.host.name, stack=None, unattended=unattended), host=self.host, rendered_dir=RENDERED,
-                checkout=MATTERS_ROOT, site_path=MATTERS_SITE, run_gates=self.fail,
+                checkout=MATTERS_ROOT, site_path=MATTERS_SITE, run_gates=self.fail, client_factory=self.fail,
             )
         self.assertEqual((code, err.getvalue()), (expected, ""), out.getvalue())
         self.assertNotIn("gates:", out.getvalue())
+        self.assertNotIn("coverage:", out.getvalue())
         self.assertFalse(self.host.locks)
         return out.getvalue()
 
@@ -971,7 +985,8 @@ class Promote(unittest.TestCase):
             code = promote.run_index_promote(
                 argparse.Namespace(gen=self.host.name if name is None else name, stack=stack_name, unattended=unattended),
                 run_gates=self.run_gates,
-                host=self.host, rendered_dir=RENDERED, checkout=CHECKOUT, clock=lambda: NOW,
+                host=self.host, rendered_dir=RENDERED, checkout=CHECKOUT, site_path=SITE_PATH, clock=lambda: NOW,
+                sleep=self.fail, client_factory=self.fail,
             )
         # Every return, successful or refused, must leave only pre-existing holders.
         self.assertEqual(self.host.locks, before_locks)
@@ -1160,6 +1175,8 @@ class Promote(unittest.TestCase):
         self.assertEqual((code, err), (0, ""), out)
         self.assertIn("outside every backup set", out)
         self.assertIn("switch ask", self.host.events)
+        self.assertNotIn("coverage:", out)
+        self.assertNotIn(MANIFEST, self.host.reads)
         self.assertFalse(self.gates)
 
     def test_stack_mismatch_refuses_before_locks_and_prints_the_matching_corpus_form(self) -> None:
@@ -1615,7 +1632,8 @@ class Promote(unittest.TestCase):
         self.assertIn(self.host.build_report.written_at, candidate)
         self.assertIn(f"flip: ok — {NAME}: promoted at {NOW.isoformat()}; retired {OLD}", out)
         self.assertIn("kept seven days, dropped by index gc", out)
-        self.assertEqual(lines[-2:], [
+        self.assertEqual(lines[-3:], [
+            "coverage: ok — this host has no Legal record; nothing was written",
             f"next: ok — {NAME}: serving generation promoted; a full backup run snapshots both stores with the promoted generation",
             report.next_step("backup run --full"),
         ])
@@ -1648,6 +1666,7 @@ class Promote(unittest.TestCase):
         self.assertIn(f"retiring {self.host.old}", out)
         self.assertEqual(self.host.rows[self.host.old].state, "retired")
         self.assertEqual(out.splitlines()[-1], "next: ok — the sibling's stores are outside every backup set")
+        self.assertNotIn("coverage:", out)
         self.assertNotIn(report.NEXT_LABEL, out)
 
     def test_unfinished_reseed_refuses_promotion_under_the_corpus_lock_before_any_flip(self) -> None:
@@ -1693,6 +1712,8 @@ class Promote(unittest.TestCase):
         self.assertIn("memory: ok — already live; skipped memory check", out)
         self.assertIn("flip: ok — already live; skipped record promotion", out)
         self.assertIn("lexical: ok — unchanged", out)
+        self.assertLess(out.index("dense: ok"), out.index("coverage: ok"))
+        self.assertLess(out.index("coverage: ok"), out.index("next: ok"))
 
     def test_live_candidate_converges_unchanged_without_reading_report_or_gates(self) -> None:
         del self.host.rows[OLD]
@@ -1709,6 +1730,51 @@ class Promote(unittest.TestCase):
         self.assertNotIn("retiring", out)
         for store in ("lexical", "dense"):
             self.assertIn(f"{store}: ok — unchanged", out)
+        self.assertLess(out.index("dense: ok"), out.index("coverage: ok"))
+        self.assertLess(out.index("coverage: ok"), out.index("next: ok"))
+
+    def test_coverage_refusal_keeps_the_flip_aliases_and_backup_directions(self) -> None:
+        self.host.manifest_text = json.dumps(test_owui.manifest())
+        with patch.object(coverage, "read_coverage", return_value=coverage.CoverageOutcome("fictitious-line")):
+            code, out, err = self.run_promote()
+        self.assertEqual((code, err), (1, ""), out)
+        self.assertEqual(self.host.rows[NAME].state, "live")
+        self.assertEqual(self.host.rows[OLD].state, "retired")
+        self.assertEqual(self.host.targets, {"lexical": (NAME,), "dense": (NAME,)})
+        self.assertEqual(self.host.lock_paths, [backuplock.CORPUS_LOCK.path, backuplock.MODEL_RECORDS_LOCK.path])
+        failure, following, command = out.splitlines()[-3:]
+        self.assertIn("coverage: refuse", failure)
+        self.assertIn("gideon_admin_api_key", failure)
+        self.assertIn(report.command("apply"), failure)
+        self.assertNotIn("index promote", failure)
+        self.assertTrue(following.startswith("next: ok"), out)
+        self.assertEqual(command, report.next_step("backup run --full"))
+
+    def test_host_without_byte_reads_refuses_coverage_and_still_names_backup(self) -> None:
+        # A class-level patch would meet the protocol check's per-class cache, so swap the protocol.
+        with patch.object(promote, "ReadBytesHost", _NoProductHost):
+            code, out, err = self.run_promote()
+        self.assertEqual((code, err), (1, ""), out)
+        self.assertIn("coverage: refuse", out)
+        self.assertIn(report.command("apply"), out)
+        self.assertIn("next: ok", out)
+        self.assertTrue(out.endswith(report.next_step("backup run --full") + "\n"))
+
+    def test_coverage_interrupt_releases_both_locks_and_names_both_recovery_commands(self) -> None:
+        self.host.manifest_text = json.dumps(test_owui.manifest())
+        with patch.object(coverage, "read_coverage", side_effect=KeyboardInterrupt):
+            code, out, err = self.run_promote()
+        self.assertEqual((code, err), (1, ""), out)
+        self.assertEqual(self.host.rows[NAME].state, "live")
+        self.assertEqual(self.host.targets, {"lexical": (NAME,), "dense": (NAME,)})
+        self.assertEqual(self.host.releases, [backuplock.MODEL_RECORDS_LOCK.path, backuplock.CORPUS_LOCK.path])
+        self.assertIn(f"coverage: refuse — interrupted; {NAME} is live and both aliases point to it", out)
+        self.assertIn("Legal's description may not be written", out)
+        self.assertIn(report.command("apply"), out)
+        self.assertIn(report.command(f"index promote {NAME}"), out)
+        lines = out.splitlines()
+        self.assertTrue(lines[-2].startswith("next: ok"), out)
+        self.assertEqual(lines[-1], report.next_step("backup run --full"))
 
     def test_flip_failure_changes_no_alias_and_reports_concurrent_candidate_change(self) -> None:
         self.host.failures["flip"] = 3

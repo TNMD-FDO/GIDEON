@@ -32,24 +32,27 @@ when their courts are equal, they share a reporter cite, and either their
 docket digits are equal or they share a docket number. Decided dates and
 their approximate flags play no part, and a missing key matches nothing.
 
-Treatment groups every displayed hit by its cited sibling cluster when
-present, else its own cluster. Hits without a chunk or case cluster are
-counted as unread. The forms of all hits in a group are read together against
-the generation's state for that cluster. A flagged case has a state row,
-needs its state's form, and fails if the other form appears. An unflagged
-case has no state row and requires both forms to be absent. Each shown case
-counts once per answer. The report gives each kind its own passed count and
-bound, lists failures by eval id and cluster id, and lists unread hit counts
-by eval id. Every measured case also compares its committed state with the
-generation's state for its cited cluster, using ``none`` for an absent row.
-This comparison gates on production and is reported on a sample generation.
-A hit whose own or cited sibling cluster matches the cited cluster makes
-the cited case reached. A reached case whose generation state is negative
-and whose cluster is listed also needs the negative form with a by connector
-on any matching hit. The treatment word and qualifier are accepted as
-rendered forms without comparing them with the record's signal. A hit whose
-marker is absent has no tail and contributes no risk form. The row sets
-``through_another_cluster`` when any matching hit has a different own cluster.
+Treatment groups displayed hits by the case's rendered cluster. Hits without
+a chunk or case cluster count as unread. All forms in a group are checked
+together against the strongest generation state among the case's clusters.
+Negative outranks caution. Ties favor the rendered cluster, then the lowest
+cluster id. The winning cluster supplies the case's risk signal. A flagged
+case requires the winning state's form and fails if the other form appears.
+An unflagged case has no state row in any cluster and requires both forms
+to be absent. Each shown case counts once per answer. The report gives each
+kind its own passed count and bound, lists failures by eval id and rendered
+cluster id, and lists unread hit counts by eval id.
+
+Every measured case compares its committed state with the generation's
+state for the cited cluster itself, using ``none`` for an absent row. This
+comparison gates on production and is reported on a sample generation.
+A hit reaches the cited case when its case includes the cited cluster.
+The row sets ``through_another_cluster`` when any matching hit has a
+different own cluster. A listed, negative cited cluster requires a negative
+form with a by connector on a matching hit only when that cluster supplies
+the reached case's risk signal. The treatment word and qualifier are accepted
+as rendered forms without comparing them with the record's signal. A hit
+whose marker is absent has no tail and contributes no risk form.
 The report lists the reached eval ids and the sorted ids with that flag,
 including failures, or ``none``. After cited-case reach, it lists the eval
 ids whose final set seated the opinion asked about by source id, over all
@@ -234,13 +237,14 @@ class ReportFacts:
 
 @dataclass(frozen=True, slots=True)
 class DisplayedChunk:
-    """A displayed chunk's source, section, own and cited sibling clusters, and decision key."""
+    """A displayed chunk's source, section, own cluster, decision key and case membership."""
 
     source_id: str | None
     section_type: str
     cluster_id: int | None
     key: DecisionKey | None = None
-    cited_sibling_cluster_id: int | None = None
+    rendered_cluster_id: int | None = field(kw_only=True)
+    cluster_ids: tuple[int, ...] = field(kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -425,10 +429,20 @@ def section_attribution(
     return SectionAttribution(not codes, metrics, tuple(codes))
 
 
-def case_cluster_id(cluster_id: int | None, cited_sibling_cluster_id: int | None) -> int | None:
-    """Resolve a displayed chunk to the cluster of the case it shows."""
+def case_cluster_id(chunk: DisplayedChunk) -> int | None:
+    """Return the cluster that renders the displayed case."""
 
-    return cited_sibling_cluster_id if cited_sibling_cluster_id is not None else cluster_id
+    return chunk.rendered_cluster_id
+
+
+def _risk_cluster(rendered: int, members: set[int], states: Mapping[int, str]) -> int:
+    """Choose the strongest recorded signal, breaking ties by renderer and then id."""
+
+    return min(
+        (key for key in members if key in states),
+        key=lambda key: (states[key] != "negative", key != rendered, key),
+        default=rendered,
+    )
 
 
 def treatment(
@@ -444,7 +458,8 @@ def treatment(
 
     codes: list[TreatmentCode] = []
     forms: list[RiskForms] = []
-    shown: dict[int, list[RiskForms]] = {}
+    shown: dict[int, list[tuple[DisplayedChunk, RiskForms]]] = {}
+    cited_sets_risk = False
     shown_unread = 0
     through_another_cluster = False
     if report is None:
@@ -453,24 +468,23 @@ def treatment(
     else:
         for hit in report.displayed_hits:
             chunk = chunks.get(hit.chunk_id)
-            if chunk is None:
+            if chunk is None or (cluster := case_cluster_id(chunk)) is None:
                 shown_unread += 1
                 continue
-            cluster = case_cluster_id(chunk.cluster_id, chunk.cited_sibling_cluster_id)
             form = text.risk_forms.get(hit.number, _NO_RISK_FORMS)
-            if cluster is None:
-                shown_unread += 1
-            else:
-                shown.setdefault(cluster, []).append(form)
-            if cited_cluster_id in (chunk.cluster_id, chunk.cited_sibling_cluster_id):
+            shown.setdefault(cluster, []).append((chunk, form))
+            if cited_cluster_id in chunk.cluster_ids:
                 forms.append(form)
                 through_another_cluster = through_another_cluster or chunk.cluster_id != cited_cluster_id
 
     flagged_shown = flagged_passed = unflagged_shown = unflagged_passed = 0
     failing_cluster_ids: list[int] = []
     for cluster, hits in shown.items():
-        recorded = cluster_states.get(cluster)
-        matches = (any(form.negative for form in hits), any(form.caution for form in hits)) == (
+        members = {member for chunk, _ in hits for member in chunk.cluster_ids}
+        risk_cluster = _risk_cluster(cluster, members, cluster_states)
+        cited_sets_risk = cited_sets_risk or risk_cluster == cited_cluster_id
+        recorded = cluster_states.get(risk_cluster)
+        matches = (any(form.negative for _, form in hits), any(form.caution for _, form in hits)) == (
             recorded == "negative", recorded == "caution",
         )
         if recorded is None:
@@ -493,7 +507,7 @@ def treatment(
     negative = any(form.negative for form in forms)
     caution = any(form.caution for form in forms)
     by_form = any(form.by_form for form in forms)
-    if reached and generation_state == "negative" and listed and not by_form:
+    if reached and cited_sets_risk and generation_state == "negative" and listed and not by_form:
         codes.append("by-form-missing")
 
     unquoted = text.good_law_count

@@ -25,6 +25,7 @@ from gideon.turn.history import HistoryEntry
 from gideon.turn.research import (
     ANALYSIS_REPAIR,
     INSTRUCTION,
+    PARAPHRASE_PINCITE,
     RELEASE_UNIT,
     RELEASE_UNITS,
     REPAIR_THINKING,
@@ -363,6 +364,35 @@ class Admission(unittest.TestCase):
                     settle(request, reranker=True)
                 error = refused.exception.to_body()["error"]
                 self.assertEqual((error["code"], error["param"]), ("override_invalid", ANALYSIS_REPAIR))
+
+    def test_paraphrase_pincite_changes_only_the_eval_turns_research_config_and_hash(self) -> None:
+        overrides = {PARAPHRASE_PINCITE: "on"}
+        for body in (MESSAGE, {**MESSAGE, "evidence": frozen_evidence_fixture()}):
+            with self.subTest(frozen="evidence" in body):
+                baseline = settle(read_evidence(_request(body)), reranker=True)
+                request = _request({**body, "overrides": overrides})
+                self.assertEqual(claim(request, (IDENTITY,), IDENTITY), "eval")
+                settled = settle(read_evidence(request), reranker=True)
+                self.assertEqual(settled.thinking_arm, baseline.thinking_arm)
+                self.assertEqual(settled.retrieval_config, baseline.retrieval_config)
+                self.assertEqual(settled.research_config, {**baseline.research_config, **overrides})
+                self.assertNotEqual(
+                    turn_hash(settled.retrieval_config, settled.research_config),
+                    turn_hash(baseline.retrieval_config, baseline.research_config),
+                )
+        with self.assert_refused("eval_only_field", "overrides"):
+            claim(_request({**MESSAGE, "overrides": overrides}), ("reader@example.invalid",), IDENTITY)
+
+    def test_paraphrase_pincite_refuses_malformed_values_and_retrieve_under_its_key(self) -> None:
+        for value, stop in ((None, None), (True, None), (1, None), ("fixture-arm", None), ("on", "retrieve"), ("off", "retrieve")):
+            with self.subTest(value=value, stop=stop):
+                stage = {} if stop is None else {"stop_after": stop}
+                request = _request({**MESSAGE, **stage, "overrides": {PARAPHRASE_PINCITE: value}})
+                self.assertEqual(claim(request, (IDENTITY,), IDENTITY), "eval")
+                with self.assertRaises(TurnFailure) as refused:
+                    settle(request, reranker=True)
+                error = refused.exception.to_body()["error"]
+                self.assertEqual((error["code"], error["param"]), ("override_invalid", PARAPHRASE_PINCITE))
 
     def test_sampling_settles_separately_from_retrieval_with_live_or_frozen_evidence(self) -> None:
         overrides = {SAMPLING: "card-instruct@1"}

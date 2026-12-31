@@ -7,7 +7,7 @@ from collections.abc import Collection, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Literal, Protocol, cast
 
-from gideon.turn import lookedfor
+from gideon.turn import casenames, lookedfor
 from gideon.turn.fusion import FusionResult
 from gideon.turn.notice import LookedForFacts, OverflowCounts
 from gideon.turn.plan import PLAN_VERSION, QueryPlan
@@ -187,6 +187,7 @@ class TurnTimings:
     history: float = 0.0
     servable: Sequence[RequestSpan] = ()
     later_copies: RequestSpan | None = None
+    citation_prior: RequestSpan | None = None
     carry: float = 0.0
     attachments: float = 0.0
     amendment_search: float = 0.0
@@ -206,6 +207,7 @@ class TurnTimings:
             "lexical": span_union_seconds(self.lexical) * 1000,
             "objects": self.objects.seconds * 1000 if self.objects is not None else 0.0,
             "later_copies": self.later_copies.seconds * 1000 if self.later_copies is not None else 0.0,
+            "citation_prior": self.citation_prior.seconds * 1000 if self.citation_prior is not None else 0.0,
             "carry": self.carry * 1000,
             "attachments": self.attachments * 1000,
             "fusion": self.fusion * 1000,
@@ -371,15 +373,19 @@ def looked_for_facts(
 ) -> LookedForFacts:
     """Read the question's own references over the completed objects the object leg ran on.
 
-    A party name is left out before anything else is read, though it may have taken a leg
-    and pushed one of the question's own references past the cap.
+    A party name is left out of the lists, though it may have taken a leg and pushed one of
+    the question's own references past the cap. A case named by its parties and searched by
+    name still counts as recognized, since Legal did search for it; a query plan's caption
+    does not, so the text never depends on the model's plan.
     """
 
     own = [
         (obj.index, item) for obj in objects
         if (item := lookedfor.looked_for_item(obj.exact, obj.indexed_spelling)) is not None
     ]
-    recognized = bool(own)
+    recognized = bool(own) or any(
+        obj.exact.pattern_id == casenames.CASE_NAME_PATTERN_ID and obj.index in object_leg.owners for obj in objects
+    )
     unresolved = _out_of_corpus_objects(objects, object_leg, stated_scope)
     past_cap = set(object_leg.past_cap)
     references = []
@@ -546,6 +552,7 @@ def retrieval_provenance(
     attachments: dict[str, int],
     case_cite_outcomes: Mapping[int, CaseCiteOutcome] | None = None,
     later_copies: dict[str, object] | None = None,
+    prior_counts: Mapping[str, int] | None = None,
     amendment_run: AmendmentRun | None = None,
     matter_run: MatterRun | None = None,
     floor_collections: Collection[str] | None = None,
@@ -555,6 +562,11 @@ def retrieval_provenance(
     """Describe how the turn's search queries produced the pool and final set."""
 
     kb_ids = sorted(granted)
+    counts = dict(final_set.counts)
+    prior = {
+        "read": 0, "counted": 0, "shared": 0, **(prior_counts or {}),
+        "moved": counts.pop("prior_moved", 0), "unfactored": counts.pop("prior_unfactored", []),
+    }
     seats = Counter(entry.object for entry in fusion.entries if entry.pinned)
     object_seats = cast(Mapping[int, int], final_set.counts.get("object_seats", {}))
     unresolved = _out_of_corpus_objects(objects, object_leg, stated_scope)
@@ -627,6 +639,7 @@ def retrieval_provenance(
         },
         "tools": [],
         "later_copies": later_copies if later_copies is not None else {"read": 0, "substituted": 0, "substitutions": []},
+        "citation_prior": prior,
         "carry": carry,
         "attachments": attachments,
         "amendment_search": _amendment_provenance(amendment_run, final_set),
@@ -649,7 +662,7 @@ def retrieval_provenance(
             "reserved_exact_object": config["final_reserved_exact_object"],
             "per_document_cap": config["per_document_cap"],
             "budget_tokens": config["context_budget_tokens"],
-            **final_set.counts,
+            **counts,
         },
         "support": _support_provenance(
             final_set, config, every_instance=every_instance, exemption=exemption, out_of_corpus_scope=out_of_corpus_scope,
@@ -667,6 +680,7 @@ def reply_body(
     attachments: dict[str, int],
     case_cite_outcomes: Mapping[int, CaseCiteOutcome] | None = None,
     later_copies: dict[str, object] | None = None,
+    prior_counts: Mapping[str, int] | None = None,
     amendment_run: AmendmentRun | None = None,
     matter_run: MatterRun | None = None,
     floor_collections: Collection[str] | None = None,
@@ -692,7 +706,8 @@ def reply_body(
             plan_outcome=plan_outcome, route=route, sub_queries=sub_queries, exemption=exemption,
             out_of_corpus_scope=out_of_corpus_scope, history_counts=history_counts, every_instance=every_instance,
             case_cite_outcomes=case_cite_outcomes,
-            later_copies=later_copies, carry=carry, attachments=attachments, amendment_run=amendment_run,
+            later_copies=later_copies, prior_counts=prior_counts, carry=carry, attachments=attachments,
+            amendment_run=amendment_run,
             matter_run=matter_run, floor_collections=floor_collections, granted=granted,
             case_name_run=case_name_run,
         ),

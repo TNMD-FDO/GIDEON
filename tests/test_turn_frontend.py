@@ -14,6 +14,9 @@ from gideon.host.render.caddy import CaddyfileArtifact
 from gideon.turn.frontend import (
     FRONTEND_URL,
     REPLY_MAX_BYTES,
+    RETURN_PARAMETER,
+    SESSION_COOKIE,
+    SIGN_IN_PATH,
     TRANSPORT_LOGGERS,
     ReplyWord,
     frontend_client,
@@ -21,6 +24,7 @@ from gideon.turn.frontend import (
     read_knowledge,
     read_session,
     session_token_shaped,
+    sign_in_address,
     unavailable,
 )
 
@@ -30,6 +34,24 @@ SESSION_ROUTE = "/api/v1/auths/"
 KNOWLEDGE_ROUTE = "/api/v1/knowledge/"
 KB_ID = "fixture-kb"
 FILE_ID = "feedface-0000-4000-8000-000000000001"
+
+
+class SignIn(unittest.TestCase):
+    def test_session_cookie_and_return_address(self) -> None:
+        self.assertEqual(SESSION_COOKIE, "token")
+        self.assertEqual(SIGN_IN_PATH, "/auth")
+        self.assertEqual(RETURN_PARAMETER, "redirect")
+        self.assertEqual(sign_in_address("/"), "/auth?redirect=%2F")
+        self.assertEqual(
+            sign_in_address("/o/fixture?x=a b&y=#here"),
+            "/auth?redirect=%2Fo%2Ffixture%3Fx%3Da%20b%26y%3D%23here",
+        )
+
+    def test_refuses_nonlocal_or_ambiguous_paths(self) -> None:
+        for path in ("", "relative", "https://example.invalid", "//example.invalid",
+                     "///example.invalid", "/\\example.invalid", "/\n/example.invalid"):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                sign_in_address(path)
 
 
 class ReplyStream(httpx.AsyncByteStream):
@@ -335,6 +357,6 @@ class FrontendContract(unittest.TestCase):
 
     def test_address_matches_the_rendered_default_ingress_upstream(self) -> None:
         caddyfile = CaddyfileArtifact().emit(inputs())
-        upstreams = re.findall(r"(?m)^\thandle \{\n\s+reverse_proxy (\S+) \{", caddyfile)
+        upstreams = re.findall(r"(?m)^\t\thandle \{\n\s+reverse_proxy (\S+) \{", caddyfile)
         self.assertEqual(len(upstreams), 1)
         self.assertEqual(FRONTEND_URL, f"http://{upstreams[0]}")

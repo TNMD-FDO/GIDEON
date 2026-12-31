@@ -70,6 +70,30 @@ API_COURTS_PATH: Final[str] = "gideon-api/courts.json"
 API_COURTS_MOUNT: Final[str] = "/etc/gideon/courts.json"
 API_COURTS_FILE_ENV: Final[str] = "GIDEON_API_COURTS_FILE"
 
+# The host renders before the service dependencies are installed. The two sides
+# share the path grammar and the refusal policy through the render checks.
+OPINION_INGRESS_PREFIX: Final = "/o/"
+OPINION_PATH_PATTERN: Final = OPINION_INGRESS_PREFIX + "([0-9a-f]{64})(/text)?"
+OPINION_POLICY_HEADERS: Final = {
+    "Content-Security-Policy": "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "X-Content-Type-Options": "nosniff",
+    "Cache-Control": "no-store",
+}
+# The ingress answers alone while the API is unreachable, so it restates the service's own unavailable words.
+OPINION_UNAVAILABLE_TEXT: Final = "Opinion temporarily unavailable. Try opening the opinion again in a few minutes."
+
+
+def opinion_ingress_matcher() -> str:
+    """Match the original request target because decoding or cleaning can hide typed path text."""
+    return f"vars_regexp {{http.request.orig_uri}} ^{OPINION_PATH_PATTERN}([?].*)?$"
+
+
+def opinion_upstream_address() -> str:
+    """Return the opinion reader's Compose address for the HTTPS proxy."""
+    return f"{API_SERVICE_NAME}:{ENGINE_PORT}"
+
 
 def api_base_url() -> str:
     """Return the API's OpenAI-compatible base URL."""

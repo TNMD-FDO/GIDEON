@@ -45,7 +45,12 @@ from gideon.turn.heading import HEADING_RULE
 from gideon.turn.history import USER_ROLE, HistoryEntry
 from gideon.turn.objects import CitationReading
 from gideon.turn.prompt import LEGAL_INSTRUCTION_2, repair_messages
-from gideon.turn.research import ANALYSIS_REPAIR, RELEASE_UNIT, RESEARCH_CONFIG
+from gideon.turn.research import (
+    ANALYSIS_REPAIR,
+    PARAPHRASE_PINCITE,
+    RELEASE_UNIT,
+    RESEARCH_CONFIG,
+)
 
 PARAGRAPH_CONFIG = MappingProxyType({**RESEARCH_CONFIG, RELEASE_UNIT: "paragraph"})
 
@@ -2388,6 +2393,12 @@ class ParagraphHold(unittest.TestCase):
             release.text, "complete", release.report, sentences=release.sentences,
         ))
 
+    def test_paraphrase_pincite_requires_an_admitted_arm(self) -> None:
+        missing = {key: value for key, value in PARAGRAPH_CONFIG.items() if key != PARAPHRASE_PINCITE}
+        for config in (missing, {**PARAGRAPH_CONFIG, PARAPHRASE_PINCITE: "fixture-arm"}):
+            with self.subTest(config=config), self.assertRaisesRegex(ValueError, "unsupported paraphrase_pincite"):
+                hold.ParagraphHold(self.hits, config, **citation_inputs())
+
     def test_analysis_repair_requires_an_admitted_arm(self) -> None:
         """Refuse missing and unsupported values of E57's research setting."""
         missing = {key: value for key, value in PARAGRAPH_CONFIG.items() if key != ANALYSIS_REPAIR}
@@ -3819,6 +3830,42 @@ class QuotationHold(unittest.TestCase):
                         self.assertEqual(shown.text, CLEAN_DATE)
                     else:
                         self.assertIsNone(final)
+
+    def test_paraphrase_pincite_arm_follows_the_sentence_and_its_rewrite(self) -> None:
+        self.pier = "The fictitious pier opened. The lantern stayed lit until dawn."
+        first_page, second_page = self.set_pier_pages()
+        base = self.hits[0]
+        hit = replace(base, span=citation.CanonicalSpan(base.chunk_id, base.doc_id, 0, len(self.pier), self.pier))
+        claim = self.pier.split(". ")[1].removesuffix(".")
+        typed = f"{claim} [SRC:1]."
+        for arm, expected in (
+            ("off", citation.MentionPincite("ranged", None, "passage", f"{first_page}–{second_page[-2:]}")),
+            ("on", citation.MentionPincite("pinned", None, "span", second_page)),
+        ):
+            for rewrite in (False, True):
+                with self.subTest(arm=arm, rewrite=rewrite):
+                    config = {**PARAGRAPH_CONFIG, PARAPHRASE_PINCITE: arm}
+                    gate = hold.ParagraphHold[object]((hit,), config, **citation_inputs())
+                    reader = citation.TagReader((hit,))
+                    draft = f"{claim} [SRC:1][SRC:?]." if rewrite else typed
+                    releases = gate.feed(reader.feed(draft) + reader.finish()) + gate.finish()
+                    if rewrite:
+                        self.assertEqual(releases, ())
+                        (pending,) = gate.held_sentences
+                        pieces, passed = gate.check_rewrite(typed, held=pending)
+                        self.assertTrue(passed)
+                        final = gate.resolve({pending.sentence.position: pieces})
+                    else:
+                        (release,) = releases
+                        self.assertEqual(release.report.paraphrase_pincite, arm)
+                        self.assertEqual(release.report.citations.pincite_basis, {expected.basis: 1})
+                        final = gate.resolve()
+                    assert final is not None
+                    self.assertEqual(final.report.paraphrase_pincite, arm)
+                    self.assertEqual(final.report.citations.pincite_basis, {expected.basis: 1})
+                    self.assertEqual(final.sentences[0].citations, (
+                        expected_placement(len(claim), " ", hit, form="full", pincite=expected),
+                    ))
 
     def test_two_quotations_of_one_hit_keep_their_own_pages_and_count_once(self) -> None:
         """Each released quotation keeps its own page through final resolution."""

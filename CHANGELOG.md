@@ -9,6 +9,7 @@ A major release note carries a `## Breaking` section. When an upgrade crosses
 a major version, `gideon upgrade <tag>` prints that section before refusing
 to proceed without `--acknowledge-breaking`.
 
+- [v0.5.12](docs/release-notes/v0.5.12.md) — 2026-12-30 — Legal says it cannot tell whether a case still stands, citations read more cleanly, replies can no longer be edited
 - [v0.5.11](docs/release-notes/v0.5.11.md) — 2026-12-29 — Legal's found-nothing note says what it looked for, Grafana reads as its own role, a production folder imports
 - [v0.5.10](docs/release-notes/v0.5.10.md) — 2026-12-28 — Legal offers starter questions and finds a case by its parties, General leaves out a long chat's oldest messages
 - [v0.5.9](docs/release-notes/v0.5.9.md) — 2026-12-26 — the model server moves to vLLM v0.36.0, a web address in a passage shows as text, provision walls the data folders

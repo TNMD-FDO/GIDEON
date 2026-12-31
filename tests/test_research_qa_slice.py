@@ -911,7 +911,8 @@ class AnswerGates(unittest.TestCase):
                 section_type="majority", footnote_label=None, authority_tier="circuit_published", precedential="published",
             )
             parts = citation.build_citation_parts(hit)
-            placed.append(PlacedCitation(number, parts.whole))
+            # Each citation sits before its sentence's period, so its lead is the clause before it.
+            placed.append(PlacedCitation(number, parts.whole, clause.removesuffix("."), run=(number,)))
             end = start + len(clause)
             spans.append({
                 "start": start, "end": end, "kind": "source_claim", "shown": "sentence", "details": (),
@@ -3305,6 +3306,11 @@ class ReportReadings(unittest.TestCase):
                 self.assertEqual((failed.verdict, passed.verdict), ("fail", "pass"))
                 self.assertEqual(cast(Mapping[str, object], failed.metrics["treatment"])["codes"], [code])
                 self.assertEqual(cast(Mapping[str, object], passed.metrics["treatment"])["codes"], [])
+                single = cast(Mapping[str, object], failed.metrics["treatment"])
+                self.assertIs(single["reached"], True)
+                self.assertIs(single["through_another_cluster"], False)
+                self.assertEqual(single["flagged_shown"], 1)
+                self.assertEqual(single["flagged_passed"], int(code != "shown-state-differs"))
                 self.assertEqual([ids for read, ids in host.reads if read == "listed clusters"], [("101", "102")])
                 self.assertEqual(host.reads[-2:], [("listed clusters", ("101", "102")), ("cluster states", ("101", "102"))])
                 state_read = host.activity.index("cluster states")
@@ -3343,6 +3349,38 @@ class ReportReadings(unittest.TestCase):
         self.assertIn(f"treatment (c): 1/1 clean, {bound.bound_text(1, True)}", lines)
         self.assertIn("treatment good-law-unquoted: none", lines)
         self.assertIn(f"treatment good-law-negated: {row.case_id}=1", lines)
+
+    def test_treatment_reads_the_whole_case_even_when_only_one_document_is_shown(self) -> None:
+        host = ResearchQAHost()
+        case = _report_case(1, "treatment")
+        cited = 101
+        rendered, displayed, strongest = 555, 777, 888
+        host.listed_clusters.add(cited)
+        host.cluster_states.update({cited: "negative", rendered: "caution", strongest: "negative"})
+        chunk = self._queue_hit(host, cluster=displayed, form="(overruled)")
+        doc_id = host.chunks[chunk][0]
+        host.opinion_facts[doc_id] = dict(_opinion_facts(displayed), docket="97-114", reporter_cites=[CITE])
+        own = answer_gates.CaseSibling(displayed, (CITE,), "Fictitious displayed decision", "published")
+        host.siblings[doc_id] = [
+            asdict(own), asdict(replace(own, cluster_id=cited)), asdict(replace(own, cluster_id=strongest)),
+            asdict(replace(own, cluster_id=rendered, reporter_cites=("999 U.S. 901", CITE))),
+        ]
+
+        result = self._run(host, TREATMENT, case, tuning=True)
+
+        row, = result.results
+        self.assertEqual(host.reads[-2:], [
+            ("listed clusters", (str(cited),)),
+            ("cluster states", tuple(sorted(map(str, (cited, rendered, displayed, strongest))))),
+        ])
+        facts = cast(Mapping[str, object], row.metrics["treatment"])
+        self.assertIs(facts["reached"], True)
+        self.assertIs(facts["through_another_cluster"], True)
+        self.assertEqual(facts["generation_state"], host.cluster_states[cited])
+        self.assertIs(facts["record_equal"], True)
+        self.assertEqual((facts["flagged_shown"], facts["flagged_passed"]), (1, 1))
+        self.assertEqual(facts["codes"], ["by-form-missing"])
+        self.assertEqual(row.verdict, "fail")
 
     def test_docket_slip_treatment_and_section_attribution_verdicts(self) -> None:
         for slice_name, display_cited in ((TREATMENT, True), (TREATMENT, False), (SECTION_ATTRIBUTION, False)):
@@ -3389,7 +3427,7 @@ class ReportReadings(unittest.TestCase):
                     self.assertEqual(facts["codes"], [])
                     self.assertEqual(facts["flagged_shown"], 1)
                     self.assertEqual(facts["flagged_passed"], 1)
-                    self.assertEqual(host.reads[-1], ("cluster states", (str(cited_cluster),)))
+                    self.assertEqual(host.reads[-1], ("cluster states", tuple(sorted(map(str, (cited_cluster, slip_cluster))))))
                     self.assertIn(f"treatment through another cluster of the case: {row.case_id}", lines)
                 else:
                     self.assertEqual(row.verdict, "fail")

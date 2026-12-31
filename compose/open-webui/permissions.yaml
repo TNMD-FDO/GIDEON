@@ -58,7 +58,21 @@ chat:
   continue_response: true # upstream default
   regenerate_response: true # upstream default
   rate_response: true # product decision; upstream default: true
-  edit: true # upstream default
+  # The pinned frontend gates the reply's Edit button on this leaf alone.
+  # Only Edit opens the form with Save and Save As Copy. An edited reply keeps
+  # GIDEON's name, its sources and a Legal answer's checked citation pills with
+  # no edit mark. A rating would copy a text save's words into the kept turns
+  # as GIDEON's. A reply with stored output opens the block editor, whose Save
+  # leaves the copied answer text empty.
+  # Editing one's own message reads no permission and stays available.
+  # A chat import or a signed-in call to the chat update route can change the
+  # stored reply below the UI. A fenced code block in a reply also opens as an
+  # editor whose own Save rewrites the stored reply; no permission or setting
+  # gates it, so a reply carrying code stays editable on screen. These are the
+  # accepted class of gate. The frontend's
+  # admins bypass it by design in their own chats. Another user's chat opens
+  # read-only. exempt: policy toggles.
+  edit: false # product decision; upstream default: true
   share: false # plan rule: no chat share links
   export: true # product value
   import: true # upstream default

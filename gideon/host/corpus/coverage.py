@@ -1,4 +1,4 @@
-"""Build Legal's coverage line from the installed corpus and the court map."""
+"""Build Legal's coverage line from the live caselaw generation and the court map."""
 
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -6,8 +6,9 @@ from datetime import date
 from pathlib import Path
 from typing import Final
 
-from gideon.host import courts, report
-from gideon.host.corpus import lockfile, record
+from gideon.host import courts, report, stack
+from gideon.host.corpus import lockfile
+from gideon.host.index import generations, record, serving
 from gideon.host.sysio import PathLike, ReadBytesHost
 
 # exempt: the presentation threshold between court names and counts, not a measured figure.
@@ -34,6 +35,14 @@ class CoverageOutcome:
     label: str | None = None
     court_count: int | None = None
     snapshot_date: str | None = None
+
+
+def fixed_text_reason(line: str) -> str:
+    """Say why Legal keeps its fixed description, for both writers' rows."""
+    return (
+        "Legal's description is its fixed text because no live case-law generation "
+        f"names a lockfile on line {line!r} in this checkout"
+    )
 
 
 def build_coverage(source: lockfile.Lockfile, court_map: courts.CourtMap) -> str:
@@ -91,8 +100,8 @@ def _artifact_problem(
 def read_coverage(
     host: ReadBytesHost, rendered_dir: PathLike, checkout: Path, corpus_line: str | None, *, command_path: str,
 ) -> CoverageOutcome | report.Problem:
-    """Read the newest installed lockfile committed on the profile's line."""
-    rows = record.read_lockfiles(host, rendered_dir, command_path=command_path)
+    """Read the live caselaw generation's newest committed lockfile on the profile's line."""
+    rows = record.read_generations(host, rendered_dir, command_path=command_path)
     if isinstance(rows, report.Problem):
         return rows
 
@@ -114,10 +123,20 @@ def read_coverage(
     if directory.errors:
         return _artifact_problem(directory.errors, "corpus lockfiles", command_path)
 
-    installed = {row.label for row in rows if row.state == "installed"}
+    live = [row for row in rows if row.state == "live"]
+    current = serving.select_serving(live, generations.COLLECTIONS[0].name)
+    if isinstance(current, serving.AmbiguousGeneration):
+        return report.Problem(
+            f"collection {current.collection} has multiple live generations",
+            f"Run {stack.logs_fix(rendered_dir, 'postgres')}, "
+            f"then run {report.command(command_path)} again.",
+        )
+    if current is None:
+        return CoverageOutcome(line)
+    labels = next(row.lockfiles for row in live if row.gen_id == current.gen_id)
     source = next((
         item for item in reversed(directory.lockfiles)
-        if item.line == corpus_line and item.label in installed
+        if item.line == corpus_line and item.label in labels
     ), None)
     if source is None:
         return CoverageOutcome(line)

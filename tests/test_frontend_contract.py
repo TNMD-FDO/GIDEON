@@ -1,4 +1,4 @@
-"""Hold the frontend contract's displayed texts to the service replies."""
+"""Check the frontend contract against the readers and routes that depend on it."""
 
 import ast
 import inspect
@@ -7,7 +7,11 @@ import unittest
 from collections.abc import Mapping
 from pathlib import Path
 
-from gideon.api import contextwindow, process
+from test_turn_frontend import SESSION_ROUTE
+
+from gideon.api import contextwindow, opinion, process
+from gideon.host.render.api import OPINION_INGRESS_PREFIX
+from gideon.turn import frontend
 
 
 class FrontendContractDocument(unittest.TestCase):
@@ -73,3 +77,21 @@ class FrontendContractDocument(unittest.TestCase):
         self.assertTrue(row.startswith("| 39 | **General at the context window** |"))
         documented = re.findall(r"`([^`]+)`", row.split("|")[3])
         self.assertEqual(documented, [contextwindow.LEFT_OUT_SENTENCE, contextwindow.REFUSAL_TEXT])
+
+    def test_row_48_names_the_opinion_prefix_session_and_sign_in_return(self) -> None:
+        document = Path(__file__).resolve().parents[1] / "docs" / "frontend-contract.md"
+        row, = (line for line in document.read_text(encoding="utf-8").splitlines() if line.startswith("| 48 |"))
+        self.assertTrue(row.startswith("| 48 | **The opinion route** |"))
+        self.assertEqual(OPINION_INGRESS_PREFIX, opinion.OPINION_PREFIX)
+        for dependency in (
+            f"ingress reserves `{OPINION_INGRESS_PREFIX}`",
+            f"no page route named `{opinion.OPINION_PREFIX.strip('/')}`",
+            f"`{frontend.SESSION_COOKIE}` cookie",
+            "`HttpOnly`", "`Secure`", "`SameSite=Strict`",
+            f"`GET {SESSION_ROUTE}`",
+            "role `user` or `admin`",
+            f"to `{frontend.SIGN_IN_PATH}`",
+            f"`{frontend.RETURN_PARAMETER}` parameter",
+        ):
+            with self.subTest(dependency=dependency):
+                self.assertIn(dependency, row)

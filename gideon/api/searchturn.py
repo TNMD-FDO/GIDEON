@@ -6,11 +6,11 @@ from typing import Final
 
 from gideon import guardrail
 
-# The pinned frontend's v0.11.3 default in backend/open_webui/config.py:2322-2323.
-# GIDEON renders no query template, so this opening identifies its task call.
+# gideon/host/querytemplate.py owns the opening. SearchQueryTell in
+# tests/test_api_searchturn.py keeps this literal equal across the import boundary.
 SEARCH_QUERY_TELL: Final[str] = (
-    "### Task:\n"
-    "Analyze the chat history to determine the necessity of generating search queries"
+    "### GIDEON web search query step\n"
+    "Write web search queries from one message, in its own words."
 )
 SEARCH_TURNS_TABLE: Final[str] = "search_turns"
 SEARCH_TURNS_PARTITION_FUNCTION: Final[str] = "search_turns_ensure_partition"

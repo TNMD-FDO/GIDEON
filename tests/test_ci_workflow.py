@@ -182,6 +182,15 @@ def workflow_findings(workflow: dict[str | bool, Any]) -> list[str]:
         if _can_name_box(runner) and not guarded:
             findings.append(f"{name}: private push guard")
 
+    frontend = jobs.get("frontend-contract", {})
+    if frontend.get("timeout-minutes") != _PRIVATE_LIMIT:
+        findings.append("frontend-contract: timeout")
+    modules = [step for step in frontend.get("steps", []) if "run" in step]
+    if any("if" in step for step in modules[:3]):
+        findings.append("frontend-contract: condition on an earlier module")
+    if len(modules) < 4 or modules[3].get("if") != "${{ !cancelled() }}":
+        findings.append("frontend-contract: fourth module condition")
+
     runner = checks["runs-on"]
     if not isinstance(runner, str) or _HOSTED_FALLBACK.search(runner) is None:
         findings.append("checks: hosted fallback")
@@ -313,13 +322,33 @@ class CiWorkflowTests(unittest.TestCase):
         built = commands.index("python3 -m unittest tests/contract/built_images.py")
         self.assertEqual(commands[built + 1], "python3 -m unittest tests/contract/pdf_pages.py")
 
-    def test_frontend_contract_runs_the_three_modules_in_order(self) -> None:
+    def test_frontend_contract_runs_its_four_modules_in_order(self) -> None:
         steps = self.workflow["jobs"]["frontend-contract"]["steps"]
         self.assertEqual([step["run"] for step in steps if "run" in step], [
             "python3 -m unittest tests/contract/owui_apply_manifest.py",
             "python3 -m unittest tests/contract/owui_legal_pipe.py",
             "python3 -m unittest tests/contract/owui_reconcile_tables.py",
+            "python3 -m unittest tests/contract/owui_files_matters.py",
         ])
+
+    def test_seeded_frontend_contract_requires_fourth_module_condition(self) -> None:
+        for condition in (None, "always()", "success()"):
+            with self.subTest(condition=condition):
+                seed = copy.deepcopy(self.workflow)
+                modules = [step for step in seed["jobs"]["frontend-contract"]["steps"] if "run" in step]
+                if condition is None:
+                    del modules[3]["if"]
+                else:
+                    modules[3]["if"] = condition
+                self.assertIn("frontend-contract: fourth module condition", self.seeded_findings(seed))
+
+    def test_seeded_frontend_contract_keeps_first_three_modules_unconditional(self) -> None:
+        for index in range(3):
+            with self.subTest(index=index):
+                seed = copy.deepcopy(self.workflow)
+                modules = [step for step in seed["jobs"]["frontend-contract"]["steps"] if "run" in step]
+                modules[index]["if"] = "${{ !cancelled() }}"
+                self.assertIn("frontend-contract: condition on an earlier module", self.seeded_findings(seed))
 
     def test_seeded_context_jobs_require_the_provisioned_job_context(self) -> None:
         for name in sorted(_CONTEXT_JOBS):
@@ -476,6 +505,17 @@ class CiWorkflowTests(unittest.TestCase):
 
                 self.assertIn("checks: box labels", findings)
                 self.assertIn(f"{name}: routing", findings)
+
+    def test_seeded_frontend_contract_requires_private_timeout(self) -> None:
+        for value in (None, _PRIVATE_LIMIT + 1):
+            with self.subTest(timeout=value):
+                seed = copy.deepcopy(self.workflow)
+                frontend = seed["jobs"]["frontend-contract"]
+                if value is None:
+                    del frontend["timeout-minutes"]
+                else:
+                    frontend["timeout-minutes"] = value
+                self.assertIn("frontend-contract: timeout", self.seeded_findings(seed))
 
     def test_seeded_checks_requires_timeout(self) -> None:
         for case, value in (("dropped", None), ("plain number", 30)):
