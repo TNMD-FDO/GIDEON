@@ -376,6 +376,29 @@ class CarrySelection(unittest.TestCase):
         ])
         self.assertEqual((final.hits[-1].pool_rank, final.carried_count), (4, 1))
 
+    def test_cited_case_seats_are_kept_once_and_carried_tail_uses_the_remaining_budget(self) -> None:
+        earlier = candidate("cited-case")
+        new, bottom = candidate("new-carry"), candidate("bottom-carry")
+        rank = max(item.pool_rank for item in self.pool) + 1
+        case_entry = PoolEntry(earlier.passage.chunk_id, rank, 0.0, (), earlier.dupe_cluster, False, "persuasive",
+                               rank=rank, cited_case=True)
+        hit = FinalHit(2, case_entry.chunk_id, rank, rank, 0.2, "persuasive", "cited_case", None,
+                       earlier.passage.doc_id, earlier.passage.token_count)
+        own = replace(self.own, hits=(*self.own.hits, hit), cited_case_count=1, appended_entries=(case_entry,))
+        read = (earlier, new, bottom)
+        result = carry.select(
+            carry.Thread("cited", tuple(item.passage.chunk_id for item in read)), own,
+            (*self.pool, case_entry), {item.passage.chunk_id: item for item in read}, frozenset(), matter={}, courts=None,
+            tier_for=lambda court, precedential: authority_tier("caselaw", court, precedential, _JURISDICTION),
+            budget=sum(hit.tokens for hit in own.hits) + new.passage.token_count,
+        )
+        self.assertEqual(result.left_out, dict.fromkeys(carry.LEFT_OUT_REASONS, 0) | {"in_set": 1, "budget": 1})
+        self.assertEqual(result.final_set.hits[:2], own.hits)
+        self.assertEqual(result.final_set.cited_case_count, 1)
+        self.assertEqual(result.final_set.carried_count, 1)
+        self.assertEqual([(entry.chunk_id, entry.reserved, entry.pool_rank) for entry in result.final_set.appended_entries],
+                         [(case_entry.chunk_id, "cited_case", rank), (new.passage.chunk_id, "carried", rank + 1)])
+
     def test_budget_exact_one_over_and_own_over_budget(self) -> None:
         first, second, third = candidate("large", 9), candidate("middle", 4), candidate("tail", 2)
         read = (first, second, third)

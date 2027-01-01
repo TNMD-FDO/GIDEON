@@ -4,16 +4,19 @@ import ast
 import re
 import sys
 import unittest
+from dataclasses import replace
 from itertools import product
 from pathlib import Path
 from typing import Literal, cast, get_args
 
 from test_host_import_boundary import absolute_targets
 
-from gideon.turn import attachments, notice
+from gideon.parse.members import MEMBER_REASONS
+from gideon.turn import attachments, notice, readycount
 from gideon.turn.hold import CHECKS
 from gideon.turn.notice import LookedForFacts, LookedForItem, OverflowCounts
 from gideon.turn.scope import SearchedCorpus
+from gideon.worker import listing, upload
 
 PLAIN = "Asking the question in different words may find passages."
 KEPT = "A question about a source GIDEON does not hold cannot be answered here."
@@ -23,6 +26,10 @@ MISSING = (
 )
 MISSING_MANY = (
     "Legal found no match for some references in your question. "
+    "Check how each is typed, or ask about the point of law without them."
+)
+MISSING_ALL = (
+    "Legal found no match for any of the references it looked for. "
     "Check how each is typed, or ask about the point of law without them."
 )
 NAMED = (
@@ -47,6 +54,7 @@ REFERENCE_FORMS = (
 )
 REFERENCE_KINDS = (
     ("case_cite", "a case citation", "2 case citations"),
+    ("case_name", "a case named by its parties", "2 cases named by their parties"),
     ("docket", "a docket number", "2 docket numbers"),
     ("bare_section", "a section number with no title", "2 section numbers with no title"),
     ("bare_rule", "a rule number with no rule set", "2 rule numbers with no rule set"),
@@ -57,7 +65,7 @@ MIXED_REFERENCES = (
     LookedForItem("case_cite", "999 F.9th 9999"), LookedForItem("statute", "18 U.S.C. § 9901A"),
     LookedForItem("docket", count=2),
 )
-MIXED_FACTS = LookedForFacts(True, MIXED_REFERENCES, not_found=MIXED_REFERENCES)
+MIXED_FACTS = LookedForFacts(True, MIXED_REFERENCES, not_found=MIXED_REFERENCES, every_missed=True)
 
 SCOPE_NOTICE_OPENINGS = (
     "The court you named, Northern Court of Example, is outside GIDEON's corpus. "
@@ -454,11 +462,11 @@ class TurnNotice(unittest.TestCase):
         searched = "Looked for: 18 U.S.C. § 9901A."
         self.assert_search_text(LookedForFacts(True, items), searched)
         self.assert_search_text(
-            LookedForFacts(True, items, not_found=items), f"{searched} Not found in GIDEON's corpus: 18 U.S.C. § 9901A.",
+            LookedForFacts(True, items, not_found=items, every_missed=True), f"{searched} Not found in GIDEON's corpus: 18 U.S.C. § 9901A.",
         )
         self.assert_search_text(LookedForFacts(False), NONE_RECOGNIZED)
         self.assert_search_text(
-            LookedForFacts(True, items, not_found=items, not_searched=(LookedForItem("state_code"),), scoped=True),
+            LookedForFacts(True, items, not_found=items, every_missed=True, not_searched=(LookedForItem("state_code"),), scoped=True),
             f"{searched} Not found in the courts searched: 18 U.S.C. § 9901A. "
             "Recognized and not searched by name: a state code section.",
         )
@@ -471,7 +479,7 @@ class TurnNotice(unittest.TestCase):
             ((True, (), ""), (True, kinds, MISSING), (False, (), GIVE_CITE)), (False, True), (False, True),
         ):
             with self.subTest(recognized=recognized, misses=misses, scoped=scoped, skipped=skipped):
-                facts = LookedForFacts(recognized, kinds if recognized else (), not_found=misses, scoped=scoped)
+                facts = LookedForFacts(recognized, kinds if recognized else (), not_found=misses, every_missed=bool(misses), scoped=scoped)
                 overflow = OverflowCounts(searched=1, past_cap=1) if skipped else OverflowCounts()
                 suggestions = [MISSING] if misses else []
                 if scoped:
@@ -511,22 +519,20 @@ class TurnNotice(unittest.TestCase):
         one_docket, two_dockets = (LookedForItem("docket"),), (LookedForItem("docket", count=2),)
         for name, facts, advice in (
             ("one miss", LookedForFacts(True, statutes[:2], not_found=statutes[:1]), MISSING),
-            ("one counted miss", LookedForFacts(True, one_docket, not_found=one_docket), MISSING),
-            ("two shown misses", LookedForFacts(True, statutes[:2], not_found=statutes[:2]), MISSING_MANY),
-            ("a counted kind of two", LookedForFacts(True, two_dockets, not_found=two_dockets), MISSING_MANY),
+            ("one counted miss", LookedForFacts(True, one_docket, not_found=one_docket, every_missed=True), MISSING),
+            ("two shown misses", LookedForFacts(True, statutes[:2], not_found=statutes[:2], every_missed=True), MISSING_ALL),
+            ("a counted kind of two", LookedForFacts(True, two_dockets, not_found=two_dockets, every_missed=True), MISSING_ALL),
             (
                 "a list ending in others",
                 LookedForFacts(True, statutes, True, statutes, not_found_others=True),
                 MISSING_MANY,
             ),
-            ("mixed misses", MIXED_FACTS, MISSING_MANY),
+            ("all missed beyond the list", LookedForFacts(True, statutes, True, statutes, True, True), MISSING_ALL),
+            ("mixed misses", MIXED_FACTS, MISSING_ALL),
         ):
             for scoped, skipped in product((False, True), (False, True)):
                 with self.subTest(facts=name, scoped=scoped, skipped=skipped):
-                    facts = LookedForFacts(
-                        facts.recognized, facts.items, facts.others, facts.not_found, facts.not_found_others,
-                        scoped=scoped,
-                    )
+                    facts = replace(facts, scoped=scoped)
                     overflow = OverflowCounts(searched=1, past_cap=1) if skipped else OverflowCounts()
                     suggestions = [advice, *((NAMED,) if scoped else ()), *((PAST_CAP,) if skipped else ())]
                     close = notice.abstention_notice(corpus, (), facts=facts, overflow=overflow).split("\n\n")[-1]
@@ -577,7 +583,7 @@ class TurnNotice(unittest.TestCase):
                     LookedForItem(form, text, count=2)
                 item = LookedForItem(form, text)
                 self.assertNotIn(text, repr(item))
-                self.assertNotIn(text, repr(LookedForFacts(True, (item,), not_found=(item,))))
+                self.assertNotIn(text, repr(LookedForFacts(True, (item,), not_found=(item,), every_missed=True)))
 
     def test_search_facts_refuse_impossible_lists(self) -> None:
         docket = (LookedForItem("docket"),)
@@ -591,6 +597,13 @@ class TurnNotice(unittest.TestCase):
         ):
             with self.subTest(items=items, misses=misses, others=others, missing_others=missing_others), self.assertRaises(ValueError):
                 LookedForFacts(True, items, others, misses, missing_others)
+        for items, others, misses, missing_others, every_missed in (
+            ((), False, (), False, True), (docket, False, (), False, True),
+            (docket, False, shown, False, True), (full, True, full, False, True),
+            (full, False, full, True, True), (docket, False, docket, False, False),
+        ):
+            with self.subTest(items=items, misses=misses), self.assertRaisesRegex(ValueError, "invalid every-missed reading"):
+                LookedForFacts(True, items, others, misses, missing_others, every_missed)
         for unsearched in (shown, docket, state + state):
             with self.subTest(unsearched=unsearched), self.assertRaises(ValueError):
                 LookedForFacts(True, not_searched=unsearched)
@@ -704,15 +717,106 @@ class TurnNotice(unittest.TestCase):
                 self.assertEqual(notice.attachment_part(counts), notice.ClosingPart("attachments", text))
                 self._assert_notice_constraints(text)
 
+    def test_matter_document_sentences_and_counts(self) -> None:
+        self.assertIsNone(notice.matter_documents_part(None))
+        none = " No matter document was searched for this answer."
+        for ready, processing, expected in (
+            (0, 0, "No matter document is ready." + none),
+            (1, 0, "1 of 1 matter document ready."),
+            (12, 0, "12 of 12 matter documents ready."),
+            (0, 1, "0 of 1 matter document ready · 1 processing." + none),
+            (0, 12, "0 of 12 matter documents ready · 12 processing." + none),
+            (9, 1, "9 of 10 matter documents ready · 1 processing. The document still processing was not searched for this answer."),
+            (9, 3, "9 of 12 matter documents ready · 3 processing. The documents still processing were not searched for this answer."),
+        ):
+            group = readycount.Group(readycount.Counts(ready, processing, 0), (), {})
+            part = notice.matter_documents_part(group)
+            assert part is not None
+            with self.subTest(expected=expected):
+                self.assertEqual((part.kind, part.text), ("matter_documents", expected))
+                self.assertEqual(part.matter_documents, {
+                    "counts": {"ready": ready, "processing": processing, "failed": 0, "total": ready + processing},
+                    "failed": [], "failed_more": {},
+                })
+                self._assert_notice_constraints(part.text)
+
+    def test_failures_follow_the_search_notice_even_when_none_are_ready(self) -> None:
+        entries = (
+            readycount.FailedEntry("Inventory.pdf", False, {"encrypted": 1}),
+            readycount.FailedEntry("Production.zip", True, {"media": 1, "encrypted": 2}),
+            readycount.FailedEntry("Scan 14.pdf", False, {"damaged": 1}),
+        )
+        for ready, processing, opening in (
+            (0, 0, "0 of 5 matter documents ready. No matter document was searched for this answer."),
+            (2, 0, "2 of 7 matter documents ready."),
+            (1, 1, "1 of 7 matter documents ready · 1 processing. The document still processing was not searched for this answer."),
+        ):
+            part = notice.matter_documents_part(readycount.Group(readycount.Counts(ready, processing, 5), entries, {}))
+            assert part is not None and part.matter_documents is not None
+            self.assertEqual(part.text, opening + " 5 matter documents could not be read and were not searched: "
+                             "Inventory.pdf (encrypted); Production.zip: 3 files inside not read "
+                             "(2 encrypted, 1 an audio or video file); Scan 14.pdf (damaged).")
+            self.assertEqual(part.matter_documents["counts"]["failed"], 5)
+            self.assertNotIn("Inventory", repr(part))
+            self._assert_notice_constraints(part.text)
+        for name, archive, ending in (
+            ("Matter document", False, "Matter document (encrypted)."),
+            ("Fiction.zip", True, "Fiction.zip: 1 file inside not read (1 encrypted)."),
+        ):
+            failed = readycount.FailedEntry(name, archive, {"encrypted": 1})
+            part = notice.matter_documents_part(readycount.Group(readycount.Counts(0, 0, 1), (failed,), {}))
+            assert part is not None
+            self.assertEqual(part.text, "0 of 1 matter document ready. No matter document was searched for this answer. "
+                             "1 matter document could not be read and was not searched: " + ending)
+
+    def test_archive_uses_one_name_and_overflow_counts_documents_by_reason(self) -> None:
+        cap = notice.MATTER_FAILED_NAME_CAP
+        entries = (readycount.FailedEntry("Fable.zip", True, {"encrypted": 5}), *(
+            readycount.FailedEntry(f"Fiction {i}.txt", False, {"damaged": 1}) for i in range(cap)
+        ))
+        group = readycount.Group(readycount.Counts(2, 0, cap + 41), entries, {"encrypted": 25, "damaged": 11})
+        part = notice.matter_documents_part(group)
+        assert part is not None and part.matter_documents is not None
+        wire = part.matter_documents
+        self.assertEqual([item["name"] for item in wire["failed"]], [item.name for item in entries[:cap]])
+        self.assertEqual(wire["failed"][0], {"name": "Fable.zip", "container": True, "reasons": {"encrypted": 5}})
+        self.assertEqual(wire["failed_more"], {"encrypted": 25, "damaged": 12})
+        shown = sum(sum(item["reasons"].values()) for item in wire["failed"])
+        self.assertEqual(shown + sum(wire["failed_more"].values()), wire["counts"]["failed"])
+        self.assertIn("Fable.zip: 5 files inside not read (5 encrypted)", part.text)
+        self.assertNotIn(entries[-1].name, part.text)
+        self.assertTrue(part.text.endswith("; and 37 more (25 encrypted, 12 damaged)."))
+
+    def test_document_and_archive_reasons_have_reader_phrases(self) -> None:
+        words = notice.MATTER_FAILURE_PHRASES
+        self.assertEqual(set(words), upload.ROW_FAILURE_REASONS | MEMBER_REASONS | {"withdrawn", "archive-nesting"})
+        differences = {
+            "members": "more files than one archive may hold", "pages": "more pages than one file may hold",
+            "unlisted": "a type of file not read in this release", "unparseable": "could not be read",
+            "too-large": "larger than accepted", "unsupported": "stored in a way that is not read",
+        }
+        self.assertEqual(words["archive-nesting"], "an archive inside too many others to open")
+        self.assertEqual(words["nesting"], "too large or too complex to read")
+        for reason, phrase in listing.WORDS.items():
+            key = "archive-nesting" if reason == "nesting" else reason
+            with self.subTest(reason=reason):
+                self.assertEqual(words[key], differences.get(key, phrase))
+                self.assertEqual(words[key] != phrase, key in differences)
+        self.assertEqual({key: words[key] for key in words.keys() - listing.WORDS.keys() - {"archive-nesting"}}, {
+            "deadline": "not ready in time, send it again", "interrupted": "interrupted, send it again",
+            "room": "no room for more files right now", "withdrawn": "withdrawn",
+        })
+
     def test_cut_short_line_and_all_parts_in_order(self) -> None:
         corpus = SearchedCorpus(("Western Court of Example",), "2099-09-07")
         parts = notice.closing_parts(
             corpus, ("corpus-2099-09-30",), checked_text=True, cited_text=True, support_level="thin",
             refusal="Fictitious refusal.", truncated=True, removal_reasons=("source_not_found",),
             attachments=notice.attachment_part(attachments.Counts(named=1, failed=1)),
+            matter_documents=notice.matter_documents_part(readycount.Group(readycount.Counts(1, 0, 0), (), {})),
         )
         self.assertEqual(tuple(part.kind for part in parts), (
-            "refusal", "thin_support", "cut_short", "removals", "attachments", "reach", "footer",
+            "refusal", "thin_support", "cut_short", "removals", "attachments", "matter_documents", "reach", "footer",
         ))
         text = parts[2].text
         self.assertEqual(text, "This answer reached Legal's length limit and was cut short. A narrower question may get a complete answer.")

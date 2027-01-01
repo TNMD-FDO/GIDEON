@@ -1,6 +1,7 @@
 """Matter passage facts from fictitious document offsets and anchor attributes."""
 
 import ast
+import re
 import sys
 import unittest
 from dataclasses import FrozenInstanceError
@@ -8,7 +9,7 @@ from pathlib import Path
 
 from test_host_import_boundary import absolute_targets
 
-from gideon.parse import allowlist, pageclass, table
+from gideon.parse import allowlist, pageclass, propertywire, table
 from gideon.turn import matterfacts
 from gideon.turn.matterfacts import Anchor, MatterFacts, passage_facts
 
@@ -30,6 +31,40 @@ class TurnMatterFacts(unittest.TestCase):
         for file_type in (*allowlist.FILE_TYPES, None):
             with self.subTest(file_type=file_type):
                 self.assertEqual(passage_facts(file_type, 0, 3, ()), MatterFacts(file_type, ()))
+
+    def test_author_bound_agrees_with_the_wire_and_the_record(self) -> None:
+        migration = Path(__file__).resolve().parents[1] / "migrations/0108_document_properties.sql"
+        check = re.search(r"char_length\(author\) BETWEEN 1 AND (\d+)", migration.read_text(encoding="utf-8"))
+        assert check is not None
+        self.assertEqual(matterfacts.AUTHOR_LIMIT, int(check[1]))
+        self.assertEqual(matterfacts.AUTHOR_LIMIT, propertywire.AUTHOR_LIMIT)
+
+    def test_file_metadata_is_optional_and_private(self) -> None:
+        day = "2096-02-29"
+        author = "Ω" * matterfacts.AUTHOR_LIMIT
+        for created, name in ((day, author), (day, None), (None, "Q"), (None, None)):
+            with self.subTest(created=created, author=name):
+                facts = passage_facts("word", 0, 4, (), file_created=created, file_author=name)
+                self.assertEqual((facts.file_created, facts.file_author), (created, name))
+                for private in (day, author, "file_created", "file_author"):
+                    self.assertNotIn(private, repr(facts))
+                for field in ("file_created", "file_author"):
+                    with self.assertRaises(FrozenInstanceError):
+                        setattr(facts, field, None)
+
+    def test_creation_day_and_author_refuse_bad_forms_without_echoing_values(self) -> None:
+        bad_days: tuple[object, ...] = (
+            [], False, 20960229, "", "20960229", "2096-W04-4", "2099-02-29", "2096-02-29T01:23:45Z",
+        )
+        for value in bad_days:
+            with self.subTest(created=value), self.assertRaises(ValueError) as caught:
+                passage_facts("pdf", 0, 1, (), file_created=value)  # type: ignore[arg-type]
+            self.assertNotIn(repr(value), str(caught.exception))
+        bad_authors: tuple[object, ...] = ([], True, 23, "", "Z" * (matterfacts.AUTHOR_LIMIT + 1))
+        for author in bad_authors:
+            with self.subTest(author=author), self.assertRaises(ValueError) as caught:
+                passage_facts("excel", 0, 1, (), file_author=author)  # type: ignore[arg-type]
+            self.assertNotIn(repr(author), str(caught.exception))
 
     def test_each_sheet_state_and_row_flag_applies_to_the_whole_overlapping_row(self) -> None:
         for state in table.SHEET_STATES:

@@ -17,6 +17,7 @@ from contextlib import (
     suppress,
 )
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final
@@ -31,6 +32,7 @@ from gideon.parse import (
     layoutwire,
     limits,
     pagewire,
+    propertywire,
     table,
     textwire,
 )
@@ -52,6 +54,7 @@ from . import (
     settings,
     sheets,
     slidedecks,
+    transcripts,
     webpages,
     worddocs,
 )
@@ -66,8 +69,23 @@ LOCK_CLASS: Final = binding.WRITER_LOCK_CLASS
 LOCK_RETRY_SECONDS: Final = 1.0  # exempt: mechanics, a poll interval.
 # exempt: restates the five minutes E73 leaves for chunking, embedding and indexing.
 LAYOUT_RESERVE_SECONDS: Final = 300
-# exempt: the reader keys with a second pass over the same original.
+# exempt: the PDF text layer can leave scanned pages unread.
+OCR_READERS: Final = MappingProxyType({"pdf": "ocr"})
+# exempt: an OCR bound or reader crash leaves the file's own text usable.
+OCR_FALLBACK_REASONS: Final = frozenset({
+    "memory", "cpu", "wall", "written", "scratch", "processes", "reader",
+})
+# exempt: the reader keys with a layout pass over the same original.
 LAYOUT_READERS: Final = MappingProxyType({"pdf": "layout"})
+# exempt: file types whose creation metadata has a dedicated reader.
+PROPERTY_READERS: Final = MappingProxyType({
+    "word": propertywire.PACKAGE_KIND,
+    "excel": propertywire.PACKAGE_KIND,
+    "powerpoint": propertywire.PACKAGE_KIND,
+    "pdf": propertywire.PDF_KIND,
+})
+# exempt: file types without a creation metadata call.
+NO_PROPERTIES: Final = frozenset({"text", "delimited", "html"})
 # exempt: a layout bound or a reader crash leaves the verified text usable.
 LAYOUT_FALLBACK_REASONS: Final = frozenset({
     "memory", "cpu", "wall", "written", "scratch", "processes", "reader",
@@ -96,8 +114,13 @@ SECONDS_LEFT_SQL: Final = (
     "FROM public.documents WHERE doc_id = %s AND profile = 'matter' "
     "AND status = 'processing' AND job_id = %s"
 )
+BEGUN_AT_SQL: Final = (
+    "SELECT begun_at FROM public.documents WHERE doc_id = %s AND profile = 'matter' "
+    "AND status = 'processing' AND job_id = %s"
+)
 FINISH_READY_SQL: Final = "SELECT public.upload_finish_ready(%s, %s, %s, %s, %s, %s)"
 TEXT_ENCODING_SQL: Final = "SELECT public.upload_text_encoding(%s, %s, %s, %s, %s)"
+FILE_PROPERTIES_SQL: Final = "SELECT public.upload_file_properties(%s, %s, %s, %s)"
 RESERVE_SQL: Final = "SELECT public.upload_reserve(%s, %s, %s)"
 SETTLE_SQL: Final = "SELECT public.upload_settle(%s, %s)"
 FINISH_FAILED_SQL: Final = "SELECT public.upload_finish_failed(%s, %s, %s, %s)"
@@ -129,7 +152,9 @@ def _sheet_counts(counts: table.Closing) -> tuple[tuple[str, int], ...]:
 def _text_output(path: Path, layout: Path | None, pipeline: Pipeline, count: Counter) -> _Output:
     del layout, pipeline, count
     reading = textwire.read_text(path.read_bytes())
-    return _plain_output(reading.text, reading.facts)
+    text, sections, _, counts, protected, facts = _plain_output(reading.text, reading.facts)
+    anchors, time_counts = transcripts.build_text(text)
+    return text, sections, anchors, counts + time_counts, protected, facts
 
 
 def _plain_output(text: str, facts: textwire.EncodingFacts | None = None) -> _Output:
@@ -172,12 +197,14 @@ def _pdf_result(
     return *result, (), None
 
 
-def _pdf_output(path: Path, layout: Path | None, pipeline: Pipeline, count: Counter) -> _Output:
+def _pdf_output(
+    path: Path, layout: Path | None, pipeline: Pipeline, count: Counter, *, ocr_fallback: str | None = None,
+) -> _Output:
     with (
         path.open("rb") as source,
         layout.open("rb") if layout is not None else nullcontext() as layout_source,
     ):
-        return _pdf_result(pdfpages.build(source, pipeline, count, layout_source))
+        return _pdf_result(pdfpages.build(source, pipeline, count, layout_source, ocr_fallback=ocr_fallback))
 
 
 OUTPUT_BUILDERS: Final[Mapping[str, Callable[[Path, Path | None, Pipeline, Counter], _Output]]] = MappingProxyType({
@@ -255,6 +282,19 @@ class PsycopgUploadRecord(room.PsycopgRoomRecord):
         if type(seconds) not in (int, float) or not math.isfinite(seconds):
             raise documents.DocumentFailure("database")
         return float(seconds)
+
+    def begun_at(self, doc_id: str, job_id: int) -> datetime | None:
+        """Read the upload's start while this job still owns the processing row."""
+
+        rows = self._run(((BEGUN_AT_SQL, (doc_id, job_id)),), read=True)
+        if not rows:
+            return None
+        if len(rows) != 1 or len(rows[0]) != 1:
+            raise documents.DocumentFailure("database")
+        start = rows[0][0]
+        if not isinstance(start, datetime) or start.utcoffset() is None:
+            raise documents.DocumentFailure("database")
+        return start
 
     def reserve(self, doc_id: str, job_id: int, chunks: int) -> str:
         """Reserve the attempt's chunk count and read its guarded answer."""
@@ -359,12 +399,53 @@ def _counter(pipeline: Pipeline, counter_loader: Callable[[TokenizerPin, Path], 
         raise documents.DocumentFailure("local") from None
 
 
+def _properties(
+    parsed: Callable[[str, float], AbstractContextManager[Path]], file_type: str | None,
+    deadline: float, monotonic: Callable[[], float], record: PsycopgUploadRecord, doc_id: str, job_id: int,
+) -> propertywire.Properties | None:
+    """Read optional metadata within the parse budget and compare it to the upload start."""
+
+    if file_type is None or file_type not in PROPERTY_READERS:
+        return None
+    reader = PROPERTY_READERS[file_type]
+    until = deadline - LAYOUT_RESERVE_SECONDS
+    if monotonic() >= until:
+        fallback = "deadline"
+    else:
+        try:
+            # One byte past the ceiling is enough for the wire's reader to refuse an oversized reply.
+            with parsed(reader, until) as destination, destination.open("rb") as source:
+                value = propertywire.read_wire(source.read(propertywire.MAX_WIRE_BYTES + 1), reader)
+        except ParseFailure as exc:
+            if exc.reason in {"cancelled", "busy"} and monotonic() >= deadline:
+                raise
+            fallback = exc.reason
+        except propertywire.PropertyWireError:
+            fallback = "wire"
+        except OSError:
+            # The text is already built, so a fault reading the optional reply fails no upload.
+            fallback = "local"
+        else:
+            kept: propertywire.Properties | None = value
+            if value.day is not None:
+                start = record.begun_at(doc_id, job_id)
+                kept = propertywire.at_upload(value, start) if start is not None else None
+            _LOGGER.info("upload job_id=%d doc_id=%s properties=%s day=%d author=%d",
+                         job_id, doc_id, reader, kept is not None and kept.day is not None,
+                         kept is not None and kept.author is not None)
+            return kept
+    _LOGGER.info("upload job_id=%d doc_id=%s properties=%s properties_fallback=%s",
+                 job_id, doc_id, reader, fallback)
+    return None
+
+
 def _finish_ready(
     host: RealHost, store_root: Path, record: PsycopgContainerRecord, doc_id: str, job_id: int,
     sha256: str, pipeline: Pipeline, text: str, rows: _Rows, clock: Callable[[], datetime],
     closing: tuple[tuple[str, tuple[object, ...]], ...] = (),
     *, file_type: str | None, asserted: tuple[assertions.AssertedCitation, ...] | None = None,
     facts: textwire.EncodingFacts | None = None,
+    properties: propertywire.Properties | None = None,
 ) -> None:
     """Store the canonical text and commit the reserved rows under the attempt's guarded update."""
 
@@ -374,6 +455,8 @@ def _finish_ready(
     extra = assertions.statements(doc_id, asserted, at) if asserted is not None else ()
     if facts is not None:
         extra += ((TEXT_ENCODING_SQL, (doc_id, job_id, facts.word, facts.assumed, facts.replaced)),)
+    if properties is not None and (properties.day is not None or properties.author is not None):
+        extra += ((FILE_PROPERTIES_SQL, (doc_id, job_id, properties.day, properties.author)),)
     record.finish_document_ready(
         doc_id, pipeline.version, sha256, canonical, at, section_rows, anchor_rows, chunk_rows,
         update=(FINISH_READY_SQL, (doc_id, job_id, sha256, canonical, at, file_type)),
@@ -526,27 +609,61 @@ def _ingest(
             build = None if accepted.container else OUTPUT_BUILDERS[accepted.reader_key]
         except (KeyError, ValueError):
             raise documents.DocumentFailure("local") from None
-        with parsed(accepted.reader_key, deadline) as destination, ExitStack() as extra:
-            if build is None:
-                members.first_pass(host, store_root, destination, doc_id, sha256, job_id, depth, record, started)
-                return
+        if build is None:
+            with parsed(accepted.reader_key, deadline) as listing:
+                members.first_pass(host, store_root, listing, doc_id, sha256, job_id, depth, record, started)
+            return
+
+        with ExitStack() as extra:
+            pass_deadline = deadline - LAYOUT_RESERVE_SECONDS
+
+            def optional_pass(reader: str, reasons: frozenset[str]) -> tuple[Path | None, str | None]:
+                """Draw each pass from the same budget, preserving the row's reserve."""
+                if monotonic() >= pass_deadline:
+                    return None, "deadline"
+                try:
+                    return extra.enter_context(parsed(reader, pass_deadline)), None
+                except ParseFailure as exc:
+                    if exc.reason in {"cancelled", "busy"}:
+                        if monotonic() >= deadline:
+                            raise
+                    elif exc.reason not in reasons:
+                        raise
+                    return None, exc.reason
+
+            ocr_reader = OCR_READERS.get(accepted.reader_key)
+            destination: Path | None
+            try:
+                destination = extra.enter_context(parsed(accepted.reader_key, deadline))
+            except ParseFailure as exc:
+                if ocr_reader is None or exc.reason not in {"empty", "damaged"}:
+                    raise
+                destination = None
+
+            ocr_fallback = None
+            if ocr_reader is not None and destination is not None:
+                with destination.open("rb") as source:
+                    if not pdfpages.ocr_owed(source):
+                        ocr_reader = None
+            if ocr_reader is not None:
+                recognised, ocr_fallback = optional_pass(ocr_reader, OCR_FALLBACK_REASONS)
+                if recognised is not None:
+                    destination = recognised
+                else:
+                    assert ocr_fallback is not None
+                    if ocr_fallback in {"cancelled", "busy"}:
+                        ocr_fallback = "deadline"
+                    _LOGGER.info("upload job_id=%d doc_id=%s ocr_fallback=%s", job_id, doc_id, ocr_fallback)
+                    if destination is None:
+                        # A parse slot wait maps to the row's deadline through busy.
+                        raise ParseFailure("busy" if ocr_fallback == "deadline" else ocr_fallback)
+                    build = partial(_pdf_output, ocr_fallback=ocr_fallback)
+
+            assert destination is not None
             layout = None
             fallback = None
             if layout_reader := LAYOUT_READERS.get(accepted.reader_key):
-                layout_deadline = deadline - LAYOUT_RESERVE_SECONDS
-                if monotonic() >= layout_deadline:
-                    fallback = "deadline"
-                else:
-                    try:
-                        layout = extra.enter_context(parsed(layout_reader, layout_deadline))
-                    except ParseFailure as exc:
-                        # A wait can exhaust the layout budget while the row still has time.
-                        if exc.reason in {"cancelled", "busy"}:
-                            if monotonic() >= deadline:
-                                raise
-                        elif exc.reason not in LAYOUT_FALLBACK_REASONS:
-                            raise
-                        fallback = exc.reason
+                layout, fallback = optional_pass(layout_reader, LAYOUT_FALLBACK_REASONS)
             pipeline = PIPELINES[PIPELINE_VERSION]
             count = _counter(pipeline, counter_loader)
             try:
@@ -555,9 +672,12 @@ def _ingest(
                 # Only the layout was refused. Recheck the page wire independently.
                 fallback = "wire"
                 with destination.open("rb") as source:
-                    output = _pdf_result(pdfpages.build(source, pipeline, count, layout_refused=True))
+                    output = _pdf_result(pdfpages.build(
+                        source, pipeline, count, layout_refused=True, ocr_fallback=ocr_fallback,
+                    ))
             if fallback is not None:
                 _LOGGER.info("upload job_id=%d doc_id=%s layout_fallback=%s", job_id, doc_id, fallback)
+        properties = _properties(parsed, file_type, deadline, monotonic, record, doc_id, job_id)
         rows = _rows(doc_id, pipeline, count, output)
         text, _, _, counts, _, facts = output
         chunk_count = len(rows[2])
@@ -587,7 +707,7 @@ def _ingest(
             written = stack.enter_context(_home(record, home, doc_id, job_id, rows, output[0], deadline, monotonic))
             _finish_ready(
                 host, store_root, record, doc_id, job_id, sha256, pipeline, text, rows, clock,
-                file_type=file_type, asserted=asserted, facts=facts,
+                file_type=file_type, asserted=asserted, facts=facts, properties=properties,
             )
             encoding = ""
             if facts is not None:

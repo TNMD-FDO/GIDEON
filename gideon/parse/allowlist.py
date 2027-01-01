@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Final
 
-ALLOWLIST_VERSION: Final = 8
+ALLOWLIST_VERSION: Final = 9
 
 
 @dataclass(frozen=True)
@@ -26,6 +26,7 @@ ACCEPTED_TYPES: Final[Mapping[str, AcceptedType]] = MappingProxyType(
         "word": AcceptedType("word", "word", "Word (.docx) documents"),
         "presentation": AcceptedType("presentation", "presentation", "PowerPoint (.pptx) presentations"),
         "html": AcceptedType("html", "html", "web pages (.html)"),
+        "captions": AcceptedType("captions", "text", "caption files (.srt)"),
         "zip": AcceptedType("zip", "zip", "zip archives", container=True),
     }
 )
@@ -46,6 +47,7 @@ FORMAT_VERDICTS: Final[Mapping[str, Verdict]] = MappingProxyType(
         "ooxml-word": ACCEPTED_TYPES["word"],
         "ooxml-presentation": ACCEPTED_TYPES["presentation"],
         "html": ACCEPTED_TYPES["html"],
+        "subrip": ACCEPTED_TYPES["captions"],
         "empty": "empty",
         "zeros": "zeros",
         "avi": "media",
@@ -160,6 +162,7 @@ FORMAT_FILE_TYPES: Final[Mapping[str, str]] = MappingProxyType({
     "ooxml-word": "word",
     "ooxml-presentation": "powerpoint",
     "html": "html",
+    "subrip": "text",
 })
 FILE_TYPES: Final = frozenset(FORMAT_FILE_TYPES.values())
 

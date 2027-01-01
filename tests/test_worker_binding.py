@@ -23,6 +23,7 @@ from gideon.worker.pipeline import PIPELINE_VERSION
 
 ROOT = Path(__file__).resolve().parents[1]
 DOC_ID = hashlib.sha256(b"fictitious document").hexdigest()
+DROP_ID = str(uuid.uuid5(uuid.NAMESPACE_DNS, "fictitious-drop.invalid"))
 TENANT = "fictitious-tenant"
 OTHER = "session:fictitious-chat"
 SPACE = "fictitious-embedding-space"
@@ -135,6 +136,8 @@ class FakeRecord:
         self.document_row: binding.Document | None = binding.Document("ready", DIGEST)
         self.chunk_rows = chunks_for()
         self.generation_rows = [binding.Generation(NAME, SPACE, "live")]
+        self.writer: str | None = None
+        self.owed: dict[tuple[str, str], tuple[str, ...]] = {}
         self.settled: list[str] = []
         self.homes = {NAME: (matterslayout.COLLECTION_NAME, SPACE)}
         self.ledger: dict[tuple[str, str, str], dense.LedgerRow] = {}
@@ -191,6 +194,25 @@ class FakeRecord:
     def wait_for_writer(self, doc_id: str) -> None:
         self.events.append("wait writer")
 
+    def lock_writer(self, doc_id: str) -> None:
+        self.events.append("lock writer")
+        self.writer = doc_id
+
+    def read_drop(self, doc_id: str, drop_id: str) -> tuple[str, ...] | None:
+        assert self.writer == doc_id
+        self.events.append("read drop")
+        return self.owed.get((doc_id, drop_id))
+
+    def delete_homes(self, homes: binding.ListedHomes) -> None:
+        assert self.writer is not None
+        self.settle_homes(homes, self.generation_rows[0], {})
+        self.events.append("ledger delete commit")
+
+    def settle_drop(self, doc_id: str, drop_id: str) -> None:
+        assert self.writer == doc_id
+        self.events.append("settle drop")
+        self.owed.pop((doc_id, drop_id), None)
+
     def mark_indexed(self, kb_id: str, doc_id: str) -> bool:
         self.events.append("mark")
         key = (kb_id, doc_id)
@@ -236,7 +258,9 @@ class FakeRecord:
         return True
 
     def close(self) -> None:
-        pass
+        if self.writer is not None:
+            self.events.append("release writer")
+            self.writer = None
 
 
 class FakeEmbedder:
@@ -1184,6 +1208,163 @@ class BindJob(unittest.TestCase):
         self.assertCountEqual(self.record.settled, [SPACE, other_space])
 
 
+    def owe_drop(self, drop_id: str = DROP_ID) -> None:
+        self.record.document_row = None
+        self.record.owed[DOC_ID, drop_id] = tuple(binding.home_point_ids(DOC_ID, self.record.chunk_rows))
+        self.record.chunk_rows = ()
+        self.events.clear()
+
+    def run_drop(self, drop_id: str = DROP_ID) -> None:
+        try:
+            binding.drop_homes(DOC_ID, drop_id, JOB_ID, self.record, self.vectors)
+        finally:
+            self.record.close()
+
+    def test_drop_homes_deletes_both_generations_and_unlisted_hashes_before_settlement(self) -> None:
+        other_space = "fictitious-older-space"
+        self.record.generation_rows.append(replace(PREVIOUS, embedding_space=other_space, state="retired"))
+        self.plant_upload()
+        self.plant_upload(PREVIOUS.gen_id, other_space)
+        # An interrupted write can leave a keyless point whose hash never reached the chunks.
+        extra = hashlib.sha256(b"fictitious interrupted text").hexdigest()
+        identifier = binding.home_point_id(DOC_ID, extra)
+        self.vectors.rows[NAME, identifier] = dense.Point(identifier, (0.1, 0.2, 0.3), {"doc_id": DOC_ID, "dupe_cluster": extra})
+        self.record.ledger[SPACE, extra, header.BARE_HEADER_HASH] = dense.LedgerRow(
+            extra, header.BARE_HEADER_HASH, NAME, identifier,
+        )
+        count = len(self.vectors.rows)
+        tenant = self.plant_home(self.record.chunk_rows[0], NAME, matterslayout.COLLECTION_NAME)
+        self.owe_drop()
+        with self.assertLogs(binding.logger.name, "INFO") as output:
+            self.run_drop()
+        self.assertEqual(self.events, [
+            "generations", "lock writer", "read drop", "document", "list homes", "list homes",
+            "settle homes", "ledger delete commit", "delete homes", "delete homes", "list homes", "list homes",
+            "settle drop", "release writer",
+        ])
+        self.assertEqual(list(self.vectors.rows), [(NAME, tenant.point_id)])
+        self.assertEqual(list(self.record.ledger.values()), [tenant])
+        self.assertFalse(self.record.owed)
+        self.assertEqual(len(output.output), 1)
+        self.assertIn(f"job_id={JOB_ID} doc_id={DOC_ID} generations={len(self.record.generation_rows)} points={count}", output.output[0])
+        self.assertIn("seconds=", output.output[0])
+        for secret in (DROP_ID, SPACE, extra, identifier, SLICES[0], TENANT):
+            self.assertNotIn(secret, output.output[0])
+
+    def test_drop_homes_stale_and_standing_jobs_leave_the_store_and_ledger_alone(self) -> None:
+        self.plant_upload()
+        original, rows = self.vectors.rows.copy(), self.record.ledger.copy()
+        self.owe_drop()
+        self.record.document_row = binding.Document("processing", None)
+        with self.assertLogs(binding.logger.name, "INFO") as output:
+            self.run_drop(str(uuid.uuid4()))
+        self.assertIn("state=stale", output.output[0])
+        self.assertEqual(self.events, ["generations", "lock writer", "read drop", "release writer"])
+        self.assertIn((DOC_ID, DROP_ID), self.record.owed)
+        # A processing upload waits on the lock and has written nothing, so the row stays owed.
+        self.events.clear()
+        with self.assertLogs(binding.logger.name, "INFO") as output:
+            self.run_drop()
+        self.assertIn("state=waiting", output.output[0])
+        self.assertEqual(self.events, ["generations", "lock writer", "read drop", "document", "release writer"])
+        self.assertIn((DOC_ID, DROP_ID), self.record.owed)
+        self.assertEqual((self.vectors.rows, self.record.ledger), (original, rows))
+        # A ready upload of the same bytes owns these point ids, so the drop settles alone.
+        self.record.document_row = binding.Document("ready", DIGEST)
+        self.events.clear()
+        with self.assertLogs(binding.logger.name, "INFO") as output:
+            self.run_drop()
+        self.assertIn("state=standing", output.output[0])
+        self.assertEqual(self.events, ["generations", "lock writer", "read drop", "document", "settle drop", "release writer"])
+        self.assertFalse(self.record.owed)
+        self.assertEqual((self.vectors.rows, self.record.ledger), (original, rows))
+
+    def test_drop_homes_deletes_the_points_a_failed_reupload_left_standing(self) -> None:
+        self.plant_upload()
+        self.owe_drop()
+        self.record.document_row = binding.Document("failed", None)
+        with self.assertLogs(binding.logger.name, "INFO") as output:
+            self.run_drop()
+        self.assertIn("state=settled", output.output[0])
+        self.assertIn("ledger delete commit", self.events)
+        self.assertLess(self.events.index("ledger delete commit"), self.events.index("settle drop"))
+        self.assertFalse(self.record.owed)
+        self.assertFalse(self.record.ledger)
+
+    def test_drop_homes_reasked_after_reupload_and_second_removal_recovers_the_first_hashes(self) -> None:
+        self.plant_upload()
+        self.owe_drop()
+        earlier = self.record.owed.pop((DOC_ID, DROP_ID))
+        # The second upload failed before its first chunk, so only the first hashes survive in the new drop.
+        later = str(uuid.uuid4())
+        self.record.owed[DOC_ID, later] = earlier
+        self.vectors.rows.clear()
+        self.run_drop()
+        self.assertEqual(self.events, ["generations", "lock writer", "read drop", "release writer"])
+        self.assertTrue(self.record.ledger)
+        with (
+            patch.object(self.record, "delete_homes", side_effect=binding.BindingFailure("database")),
+            self.assertRaisesRegex(binding.BindingFailure, "database"),
+        ):
+            self.run_drop(later)
+        self.assertEqual(self.record.owed, {(DOC_ID, later): earlier})
+        self.assertTrue(self.record.ledger)
+        with self.assertLogs(binding.logger.name, "INFO") as output:
+            self.run_drop(later)
+        self.assertIn(f"points={len(self.vectors.rows)}", output.output[0])
+        self.assertFalse(self.record.ledger)
+        self.assertFalse(self.record.owed)
+
+    def test_drop_homes_retries_after_the_first_generation_was_deleted(self) -> None:
+        self.start_build()
+        self.plant_upload(PREVIOUS.gen_id)
+        self.plant_upload(NAME, ledger=False)
+        self.owe_drop()
+        delete = self.vectors.delete_ids
+
+        def fail_second(name: str, ids: Sequence[str], *, absent: bool = False) -> None:
+            self.assertEqual(self.record.writer, DOC_ID)
+            self.assertFalse(self.record.ledger)
+            if name == NAME:
+                raise dense.DenseFailure("store", error=SLICES[0])
+            delete(name, ids, absent=absent)
+
+        with (
+            patch.object(self.vectors, "delete_ids", side_effect=fail_second),
+            self.assertLogs(binding.logger.name, "INFO") as output,
+            self.assertRaisesRegex(binding.BindingFailure, "store") as raised,
+        ):
+            self.run_drop()
+        self.assertEqual({name for name, _ in self.vectors.rows}, {NAME})
+        self.assertIsNone(self.record.writer)
+        self.assertIn((DOC_ID, DROP_ID), self.record.owed)
+        self.assertNotIn("settle drop", self.events)
+        for secret in (DROP_ID, SPACE, SLICES[0]):
+            self.assertNotIn(secret, repr(raised.exception) + repr(output.output))
+        self.run_drop()
+        self.assertFalse(self.vectors.rows)
+        self.assertFalse(self.record.ledger)
+        self.assertFalse(self.record.owed)
+
+    def test_drop_homes_count_mismatch_leaves_the_drop_for_the_next_pass(self) -> None:
+        self.plant_upload()
+        self.owe_drop()
+        with patch.object(self.vectors, "delete_ids"), self.assertRaisesRegex(binding.BindingFailure, "count-mismatch"):
+            self.run_drop()
+        self.assertFalse(self.record.ledger)
+        self.assertTrue(self.vectors.rows)
+        self.assertIn((DOC_ID, DROP_ID), self.record.owed)
+        self.assertNotIn("settle drop", self.events)
+        self.run_drop()
+        self.assertFalse(self.record.owed)
+
+    def test_drop_homes_refuses_an_unserved_collection_before_the_lock(self) -> None:
+        self.record.generation_rows = [CANDIDATE]
+        with self.assertRaisesRegex(binding.BindingFailure, "not-live"):
+            self.run_drop()
+        self.assertEqual(self.events, ["generations"])
+
+
 class RecordAdapter(unittest.TestCase):
     def setUp(self) -> None:
         temporary = tempfile.TemporaryDirectory()
@@ -1200,6 +1381,43 @@ class RecordAdapter(unittest.TestCase):
 
         self.record = binding.PsycopgBindingRecord(connect=connect, worker_settings=self.configuration)
         self.addCleanup(self.record.close)
+
+    def test_drop_session_lock_survives_the_ledger_commit_until_close(self) -> None:
+        self.record.lock_writer(DOC_ID)
+        self.assertEqual(binding.WRITER_LOCK_SQL, upload.LOCK_SQL.replace("pg_try_advisory_lock", "pg_advisory_lock"))
+        self.connection.rows = [(DIGEST,)]
+        self.assertEqual(self.record.read_drop(DOC_ID, DROP_ID), (DIGEST,))
+        identifier = binding.home_point_id(DOC_ID, DIGEST)
+        self.record.delete_homes({NAME: {identifier: DIGEST}})
+        self.assertFalse(self.connection.closed)
+        self.connection.rows = [("settled",)]
+        self.record.settle_drop(DOC_ID, DROP_ID)
+        self.assertEqual(self.connection.statements, [
+            (binding.WRITER_LOCK_SQL, (upload.LOCK_CLASS, DOC_ID)),
+            (binding.DROP_READ_SQL, (DOC_ID, DROP_ID)),
+            (binding.HOME_DELETE_SQL, ([NAME], [identifier], [DIGEST], header.BARE_HEADER_HASH)),
+            (binding.DROP_SETTLE_SQL, (DOC_ID, DROP_ID)),
+        ])
+        self.assertEqual(self.connection.commits, len(self.connection.statements))
+        self.record.close()
+        self.assertTrue(self.connection.closed)
+
+    def test_drop_record_distinguishes_stale_from_malformed_answers(self) -> None:
+        self.assertIsNone(self.record.read_drop(DOC_ID, DROP_ID))
+        self.connection.rows = [(None,)]
+        self.assertEqual(self.record.read_drop(DOC_ID, DROP_ID), ())
+        self.connection.rows = [("absent",)]
+        self.record.settle_drop(DOC_ID, DROP_ID)
+        for invalid in ((TEXT,), (DIGEST, TEXT)):
+            self.connection.rows = [invalid]
+            with self.assertRaisesRegex(binding.BindingFailure, "database"):
+                self.record.read_drop(DOC_ID, DROP_ID)
+        self.connection.rows = [(None,), (DIGEST,)]
+        with self.assertRaisesRegex(binding.BindingFailure, "database"):
+            self.record.read_drop(DOC_ID, DROP_ID)
+        self.connection.rows = [(TEXT,)]
+        with self.assertRaisesRegex(binding.BindingFailure, "database"):
+            self.record.settle_drop(DOC_ID, DROP_ID)
 
     def test_writer_wait_takes_the_uploads_document_lock_for_one_transaction(self) -> None:
         before = self.connection.commits

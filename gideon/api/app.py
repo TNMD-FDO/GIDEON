@@ -19,6 +19,8 @@ from gideon.turn import frontend, measures, objects
 from gideon.turn.config import RETRIEVAL_CONFIG
 from gideon.turn.endpoint import TurnClients, TurnEndpoint
 from gideon.turn.generation import Connect
+from gideon.turn.matterstatus import STATUS_PATH, MatterStatusEndpoint
+from gideon.turn.recordpool import RecordPools
 from gideon.turn.rerank import Gate
 
 from .auth import BearerAuthMiddleware
@@ -159,6 +161,12 @@ def create_app(
 ) -> Starlette:
     """Build the service application and manage its upstream clients."""
 
+    # Built here and connecting only at a turn's first read, so startup opens no connection.
+    pools = RecordPools() if record_connect is None or audit_connect is None else None
+    if pools is not None:
+        record_connect = record_connect or pools.connect
+        audit_connect = audit_connect or pools.connect
+
     @asynccontextmanager
     async def lifespan(application: Starlette) -> AsyncIterator[None]:
         extractor = case_extractor
@@ -179,6 +187,8 @@ def create_app(
             _STARTUP_LOG.warning("Could not load gideon.casecite.adapter")
 
         async with AsyncExitStack() as resources:
+            if pools is not None:
+                resources.push_async_callback(pools.close)
             engine = EngineClient(settings, transport=transport)
             resources.push_async_callback(engine.aclose)
             application.state.engine = engine
@@ -226,6 +236,11 @@ def create_app(
         Route(
             _TURN_PATH,
             TurnEndpoint(settings, connect=record_connect, audit_connect=audit_connect, clock=turn_clock),
+            methods=["POST"],
+        ),
+        Route(
+            STATUS_PATH,
+            MatterStatusEndpoint(settings, connect=record_connect, audit_connect=audit_connect),
             methods=["POST"],
         ),
         Route(PROCESS_PATH, ProcessEndpoint(settings, connect=upload_connect, sleep=upload_sleep), methods=["PUT"]),

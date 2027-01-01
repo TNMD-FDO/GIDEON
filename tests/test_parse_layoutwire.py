@@ -8,6 +8,7 @@ from typing import Any
 from unittest import TestCase
 
 from gideon.parse.layoutwire import (
+    CELL_RULE,
     LAYOUT_RULE,
     LAYOUT_WIRE_VERSION,
     Closing,
@@ -31,6 +32,8 @@ _PAGE = Page(1, "read", 4, sha256(_TEXT.encode()).hexdigest(), (
     Region("heading", (1,)), _TABLE, Region("body", (3,)),
 ))
 _END = Closing(1, 1, 3, 1, 2)
+_CELLS = Header(1, cells=CELL_RULE)
+_GRID = (((Part(0, 0, 4), Part(2, 0, 4)), (Part(0, 5, 9),)),)
 
 
 def _write(*records: Record) -> bytes:
@@ -55,7 +58,8 @@ class LayoutRecords(TestCase):
         self.assertEqual(assemble(BytesIO(wire)), Layout(header, pages, counts))
         self.assertNotIn(b"Plum", wire)
         self.assertEqual([json.loads(line) for line in wire.splitlines()], [
-            {"kind": "header", "pages": 4, "version": LAYOUT_WIRE_VERSION, "rule": LAYOUT_RULE},
+            {"kind": "header", "pages": 4, "version": LAYOUT_WIRE_VERSION,
+             "rule": LAYOUT_RULE, "cells": 0},
             {"kind": "page", "number": 1, "state": "read", "lines": 4, "digest": _PAGE.digest,
              "regions": [
                  {"type": "heading", "lines": [1]},
@@ -69,6 +73,36 @@ class LayoutRecords(TestCase):
                "lines": page.lines, "digest": page.digest} for page in pages[1:]),
             {"kind": "closing", **asdict(counts)},
         ])
+
+    def test_cells_and_kept_tables_share_a_page(self) -> None:
+        for cause in ("empty", "unplaced", "unsplit"):
+            with self.subTest(cause=cause):
+                page = replace(_PAGE, regions=(
+                    replace(_TABLE, grid=_GRID), Region("table", rows=((1, 3),), kept=cause),
+                ))
+                counts = Closing(1, 1, 2, 2, 3, grids=1, kept=1)
+                wire = _write(_CELLS, page, counts)
+                self.assertEqual(assemble(BytesIO(wire)), Layout(_CELLS, (page,), counts))
+                header, body, closing = map(json.loads, wire.splitlines())
+                self.assertEqual(header["cells"], CELL_RULE)
+                first, second = body["regions"]
+                self.assertEqual(first["grid"], [[[
+                    {"line": 0, "start": 0, "end": 4}, {"line": 2, "start": 0, "end": 4},
+                ], [{"line": 0, "start": 5, "end": 9}]]])
+                self.assertNotIn("kept", first)
+                self.assertEqual(second, {"type": "table", "rows": [[1, 3]], "kept": cause})
+                self.assertEqual(closing, {"kind": "closing", **asdict(counts)})
+
+    def test_grid_coverage_is_the_workers_check(self) -> None:
+        part = Part(0, 0, 4)
+        for grid in ((((part,),),), (((part,), (part,)), ((Part(2, 0, 4),), ()))):
+            with self.subTest(grid=grid):
+                page = replace(_PAGE, regions=(
+                    Region("body", (1, 3)), replace(_TABLE, grid=grid),
+                ))
+                counts = replace(_END, regions=2, grids=1)
+                wire = _write(_CELLS, page, counts)
+                self.assertEqual(assemble(BytesIO(wire)), Layout(_CELLS, (page,), counts))
 
     def test_regions_can_reorder_lines_and_tables_can_share_a_page(self) -> None:
         page = replace(_PAGE, regions=(
@@ -101,8 +135,13 @@ class Refusals(TestCase):
         if isinstance(bad, Header):
             suffix = _write(_HEADER, _PAGE, _END).split(b"\n", 1)[1]
         elif isinstance(bad, Page):
-            suffix = _write(_HEADER, _PAGE, _END).splitlines(keepends=True)[-1]
+            counts = replace(_END, grids=sum(r.grid is not None for r in bad.regions),
+                             kept=sum(r.kept is not None for r in bad.regions))
+            suffix = json.dumps({"kind": "closing", **asdict(counts)}).encode() + b"\n"
             for region in data["regions"]:
+                for key in ("grid", "kept"):
+                    if region[key] is None:
+                        del region[key]
                 if not region["lines"] or not region["rows"]:
                     del region["lines" if region["type"] == "table" else "rows"]
         line = json.dumps({"kind": bad.kind, **data}).encode() + b"\n"
@@ -122,7 +161,10 @@ class Refusals(TestCase):
 
     def test_fields_and_shapes(self) -> None:
         wire = _write(_HEADER, _PAGE, _END)
-        for index, key in ((0, "version"), (0, "rule"), (1, "regions"), (2, "tables")):
+        for index, key in (
+            (0, "version"), (0, "rule"), (0, "cells"), (1, "regions"),
+            (2, "tables"), (2, "grids"), (2, "kept"),
+        ):
             for extra in (False, True):
                 with self.subTest(index=index, extra=extra):
                     records = [json.loads(line) for line in wire.splitlines()]
@@ -144,11 +186,54 @@ class Refusals(TestCase):
         fallback = _write(_HEADER, replace(_PAGE, state="model", regions=()), Closing(1, 0, 0, 0, 0))
         self.refused(fallback.replace(b'"state":', b'"regions":[],"state":'))
 
+    def test_grid_and_cause_fields(self) -> None:
+        gridded = replace(_TABLE, grid=_GRID)
+        for header, heading, table in (
+            (_HEADER, _PAGE.regions[0], gridded),
+            (_HEADER, _PAGE.regions[0], replace(_TABLE, kept="empty")),
+            (_CELLS, Region("heading", (1,), grid=_GRID), gridded),
+            (_CELLS, Region("heading", (1,), kept="empty"), gridded),
+            (_CELLS, _PAGE.regions[0], _TABLE),
+            (_CELLS, _PAGE.regions[0], replace(gridded, kept="empty")),
+            (_CELLS, _PAGE.regions[0], replace(_TABLE, kept="mismatch")),
+        ):
+            with self.subTest(header=header, heading=heading, table=table):
+                self.reject(header, replace(_PAGE, regions=(heading, table, _PAGE.regions[2])))
+        page = replace(_PAGE, regions=(_PAGE.regions[0], gridded, _PAGE.regions[2]))
+        wire = _write(_CELLS, page, replace(_END, grids=1))
+        changes: tuple[dict[str, object], ...] = (
+            {"extra": 0}, {"kept": None}, {"grid": None}, {"grid": [{}]},
+            {"grid": [[{}]]}, {"grid": [[[{"line": 0, "start": 0, "end": 1, "text": "x"}]]]},
+        )
+        for change in changes:
+            with self.subTest(change=change):
+                records = [json.loads(line) for line in wire.splitlines()]
+                records[1]["regions"][1].update(change)
+                self.refused(b"".join(json.dumps(row).encode() + b"\n" for row in records))
+
+    def test_grid_shape(self) -> None:
+        part = Part(0, 0, 4)
+        grid: Any
+        for grid in (
+            (), ((),), (((), ()),), (((), (part,)), ((part,),)), ((0,),), (((0,),),),
+            *((((bad,),),) for bad in (
+                Part(-1, 0, 1), Part(_PAGE.lines, 0, 1), Part(False, 0, 1),
+                Part(0, -1, 1), Part(0, False, 1), Part(0, 0, True),
+                Part(0, 1, 1), Part(0, 2, 1),
+            )),
+        ):
+            with self.subTest(grid=grid):
+                table = replace(_TABLE, grid=grid)
+                self.reject(_CELLS, replace(_PAGE, regions=(
+                    _PAGE.regions[0], table, _PAGE.regions[2],
+                )))
+
     def test_order_versions_and_counts(self) -> None:
         for records in (
             (_PAGE,), (_HEADER, _HEADER), (_HEADER, _END), (_HEADER, _PAGE, _PAGE),
             (Header(2), _PAGE, _END), (_HEADER, _PAGE, _END, _END),
             (Header(0),), (Header(True),), (Header(1, version=True),), (Header(1, rule=True),),
+            (Header(1, version=1),), (Header(1, cells=True),), (Header(1, cells=CELL_RULE + 1),),
             (Header(1, version=LAYOUT_WIRE_VERSION + 1),), (Header(1, rule=LAYOUT_RULE + 1),),
         ):
             with self.subTest(records=records):

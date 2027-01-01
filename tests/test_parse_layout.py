@@ -55,6 +55,28 @@ def _item(label: str, box: Rectangle, *numbers: int) -> SimpleNamespace:
     )
 
 
+class PredictedCell:
+    model_text = "Invented prediction absent from the PDF"
+
+    def __init__(self, row: int, column: int, box: Rectangle, origin: str = "BOTTOMLEFT") -> None:
+        self.start_row_offset_idx = row
+        self.start_col_offset_idx = column
+        left, bottom, right, top = box
+        self.bbox: SimpleNamespace | None = SimpleNamespace(
+            l=left, b=bottom, r=right, t=top, coord_origin=origin,
+        )
+
+    @property
+    def text(self) -> str:
+        raise AssertionError(self.model_text)
+
+
+def _table(box: Rectangle, rows: int, columns: int, *cells: PredictedCell) -> SimpleNamespace:
+    item = _item("table", box, 1)
+    item.data = SimpleNamespace(num_rows=rows, num_cols=columns, table_cells=cells)
+    return item
+
+
 class LayoutReader(TestCase):
     def setUp(self) -> None:
         self.root = Path(self.enterContext(TemporaryDirectory()))
@@ -105,15 +127,112 @@ class LayoutReader(TestCase):
         self.document.number_of_pages.return_value = len(pages)
         self.document.get_page.side_effect = pages
         self.result.pages = [SimpleNamespace(page_no=n) for n in range(1, len(pages) + 1)]
+        self.result.document.pages = {
+            n: SimpleNamespace(size=page.dimension)
+            for n, page in enumerate(pages, 1) if isinstance(page, SimpleNamespace)
+        }
 
-    def read(self) -> Layout:
-        reader = readers.load_reader(readers.READERS["layout"])
+    def read(self, key: str = "layout") -> Layout:
+        reader = readers.load_reader(readers.READERS[key])
         reader(self.source, self.output, Limits())
         wire = self.output.read_bytes()
-        for value in (self.message, self.line[0], "Fictitious model text"):
+        for value in (self.message, self.line[0], "Fictitious model text", PredictedCell.model_text):
             self.assertNotIn(value.encode(), wire)
         with self.output.open("rb") as source:
             return layoutwire.assemble(source)
+
+    def test_cells_bind_wrapped_words_and_spans_in_both_coordinate_frames(self) -> None:
+        page = _page(
+            ("Stock", (0, 90, 80, 100)), ("Red plum 7", (0, 60, 80, 70)),
+            ("large", (0, 40, 30, 50)), ("8", (70, 20, 80, 30)),
+        )
+        page.word_cells = [
+            _cell("Stock", (0, 90, 80, 100)), _cell("Red", (0, 60, 12, 70)),
+            _cell("plum", (14, 60, 32, 70)), _cell("7", (70, 60, 80, 70)),
+            _cell("large", (0, 40, 30, 50)), _cell("8", (70, 20, 80, 30)),
+        ]
+        height = page.dimension.height
+        table = _table(
+            (0, 0, 80, 100), 4, 2,
+            PredictedCell(0, 0, (0, height - 85, 80, height - 105), "TOPLEFT"),
+            PredictedCell(1, 0, (0, height - 15, 40, height - 75), "TOPLEFT"),
+            PredictedCell(1, 1, (60, 55, 80, 75)), PredictedCell(2, 1, (60, 15, 80, 35)),
+        )
+        self.items = [table]
+        self.prepare(page)
+        plain = self.read()
+        self.assertEqual(plain.header.cells, 0)
+        self.assertEqual(plain.counts, Closing(1, 1, 1, 1, 4))
+        rows = ((0,), (Part(1, 0, 8), Part(1, 9, 10)), (2,), (3,))
+        self.assertEqual(plain.pages[0].regions, (Region("table", rows=rows),))
+
+        self.prepare(page)
+        self.document.unload_pages.side_effect = lambda _: page.word_cells.clear()
+        result = self.read("layout-cells")
+        options = self.factory.call_args.kwargs["format_options"]["pdf"].pipeline_options
+        self.assertIs(options.do_table_structure, True)
+        self.assertEqual(options.document_timeout, LAYOUT_SECONDS)
+        self.assertEqual(result.header.cells, layoutwire.CELL_RULE)
+        self.assertEqual(result.counts, Closing(1, 1, 1, 1, len(rows), grids=1))
+        self.assertEqual(result.pages[0].regions, (Region("table", rows=rows, grid=(
+            ((Part(0, 0, 5),), ()),
+            ((Part(1, 0, 8), Part(2, 0, 5)), (Part(1, 9, 10),)),
+            ((), (Part(3, 0, 1),)),
+        )),))
+        self.assertNotIn(b"plum", self.output.read_bytes())
+
+    def test_overlap_tie_uses_row_order_and_ranges_use_their_own_left_edges(self) -> None:
+        box = (0, 10, 100, 20)
+        page = _page(("Right", (70, 10, 100, 20)), ("A Left", (0, 10, 60, 20)))
+        page.word_cells = [
+            _cell("Right", (70, 10, 100, 20)), _cell("A", (0, 10, 10, 20)),
+            _cell("Left", (40, 10, 60, 20)),
+        ]
+        self.prepare(page)
+        self.items = [_table(
+            box, 1, 2, PredictedCell(0, 1, box), PredictedCell(0, 0, (40, 10, 100, 20)),
+        )]
+        region, = self.read("layout-cells").pages[0].regions
+        self.assertEqual(region.grid, (((Part(1, 2, 6), Part(0, 0, 5)), (Part(1, 0, 1),)),))
+
+    def test_missing_or_discarded_structure_keeps_the_table(self) -> None:
+        box = self.line[1]
+        first = PredictedCell(0, 0, box)
+        missing = PredictedCell(0, 1, box)
+        missing.bbox = None
+        for table in (
+            _item("document_index", box, 1), _item("table", box, 1),
+            _table(box, 1, 2), _table(box, 1, 1, first),
+            _table(box, 1, 2, first, missing),
+            _table(box, 1, 2, first, PredictedCell(1, 0, box)),
+            _table(box, 1, 2, first, PredictedCell(0, -1, box)),
+            _table(box, 1, 2, first, PredictedCell(0, 0, box)),
+            _table(box, 1, 2, first, PredictedCell(0, 1, box, "OTHER")),
+        ):
+            with self.subTest(table=table):
+                self.items = [table]
+                self.prepare(_page(self.line))
+                result = self.read("layout-cells")
+                self.assertEqual(result.pages[0].regions, (Region("table", rows=((0,),), kept="empty"),))
+                self.assertEqual(result.counts, Closing(1, 1, 1, 1, 1, kept=1))
+
+    def test_unplaced_and_unsplit_keep_all_code_rows(self) -> None:
+        box = (0, 0, 100, 40)
+        self.items = [_table(
+            box, 1, 2, PredictedCell(0, 0, (0, 0, 30, 40)), PredictedCell(0, 1, (80, 0, 100, 40)),
+        )]
+        for line, cause in (("Pear 9", "unplaced"), ("Pear  9", "unsplit")):
+            with self.subTest(line=line):
+                page = _page(("Top", (0, 20, 20, 30)), (line, (0, 0, 60, 10)))
+                page.word_cells = [
+                    _cell("Top", (0, 20, 20, 30)), _cell("Pear", (0, 0, 25, 10)),
+                    _cell("9", (50, 0, 60, 10)),
+                ]
+                self.prepare(page)
+                result = self.read("layout-cells")
+                last = (Part(1, 0, 4), Part(1, 5, 6)) if cause == "unplaced" else (1,)
+                self.assertEqual(result.pages[0].regions, (Region("table", rows=((0,), last), kept=cause),))
+                self.assertEqual(result.counts, Closing(1, 1, 1, 1, 2, kept=1))
 
     def test_thread_defaults_precede_imports_and_an_existing_choice_stands(self) -> None:
         original = builtins.__import__

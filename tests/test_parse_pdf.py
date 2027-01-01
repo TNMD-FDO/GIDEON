@@ -102,6 +102,102 @@ class PdfPages(TestCase):
         self.assertIsNone(raised.exception.__context__)
         self.assertIsNone(raised.exception.__cause__)
 
+    def test_shared_open_yields_checked_handles_until_the_caller_exits(self) -> None:
+        """Keep both documents and the editor live through the caller's work."""
+        self.raw.FPDF_GetSecurityHandlerRevision.return_value = 0
+        self.load.side_effect = self.logged_load
+        with (
+            self.assertRaisesRegex(RuntimeError, "invented stop"),
+            pdf._native_log() as log,
+            pdf.open_pdf(self.source, Limits(pages=2), log) as opened,
+        ):
+            probe, document, editor, header = opened
+            self.assertIs(probe, self.pdf)
+            self.assertIs(document, self.document)
+            self.assertIs(editor, self.editor.return_value)
+            self.assertEqual(header, pagewire.Header(2, encrypted=True, repaired=True))
+            self.strict.return_value.close.assert_called_once_with()
+            probe.get_page.assert_not_called()
+            document.get_page.assert_not_called()
+            probe.close.assert_not_called()
+            document.unload.assert_not_called()
+            editor.close.assert_not_called()
+            raise RuntimeError("invented stop")
+        self.editor.return_value.close.assert_called_once_with()
+        self.document.unload.assert_called_once_with()
+        self.pdf.close.assert_called_once_with()
+
+    def test_shared_open_refuses_before_yielding_or_loading_a_page(self) -> None:
+        """Apply the same open refusals and page limit to either reader."""
+        for pdf_error, load_error, count, parsed, reason in (
+            (PdfiumError(self.message, self.raw.FPDF_ERR_PASSWORD), None, 2, 2, "encrypted"),
+            (PdfiumError(self.message, self.raw.FPDF_ERR_FORMAT), None, 2, 2, "damaged"),
+            (None, PdfPasswordError("password", self.message), 2, 2, "encrypted"),
+            (None, PdfLoadError("damaged", self.message), 2, 2, "damaged"),
+            (None, None, 2, 1, "damaged"),
+            (None, None, 0, 0, "empty"),
+            (None, None, 3, 3, "pages"),
+        ):
+            with self.subTest(reason=reason, count=count, parsed=parsed):
+                self.pdf.close.reset_mock()
+                self.document.unload.reset_mock()
+                self.pdfium.PdfDocument.side_effect = pdf_error
+                self.load.side_effect = load_error
+                self.pdf.__len__.return_value = count
+                self.document.number_of_pages.return_value = parsed
+                error = LimitExceeded if reason == "pages" else ReaderRefusal
+                with (
+                    self.assertRaises(error) as raised,
+                    pdf._native_log() as log,
+                    pdf.open_pdf(self.source, Limits(pages=2), log),
+                ):
+                    self.fail("unexpected open")
+                assert isinstance(raised.exception, (ReaderRefusal, LimitExceeded))
+                self.assertEqual(raised.exception.reason, reason)
+                self.editor.assert_not_called()
+                self.pdf.get_page.assert_not_called()
+                self.document.get_page.assert_not_called()
+                self.assertEqual(self.pdf.close.called, pdf_error is None)
+                self.assertEqual(self.document.unload.called, pdf_error is None and load_error is None)
+
+    def test_decode_returns_the_kept_lines_and_matching_rectangles(self) -> None:
+        """Keep normalised text and native boxes paired across a skipped cell."""
+        self.pages[0].textline_cells[-1] = _item("end", 20, 30, 40, 50)
+        with pdf._native_log() as log, pdf.open_pdf(self.source, Limits(), log) as opened:
+            probe, document, editor, header = opened
+            record, lines, boxes = pdf.decode_page(1, probe, document, editor, header.repaired, log)
+            self.assertEqual(lines, ["Café A", "end"])
+            self.assertEqual(boxes, [(0, 0, 10, 10), (20, 30, 40, 50)])
+            signals = pagewire.Signals(8, 0, 50, 0, 0, 0, 0)
+            self.assertEqual(record, pagewire.Page(1, signals, warned=False, text="Café A\nend"))
+            document.unload_pages.assert_not_called()
+            document.unload_pages((1, 2))
+
+    def test_failed_decodes_leave_no_partial_lines_or_boxes(self) -> None:
+        """Discard even materialised lines when the invisible glyph read fails."""
+        self.pdf.get_page.side_effect = [PdfiumError(self.message), Mock()]
+        self.invisible.side_effect = RuntimeError(self.message)
+        empty = pagewire.Signals(0, 0, 0, 0, 0, 0, 0)
+        with pdf._native_log() as log, pdf.open_pdf(self.source, Limits(), log) as opened:
+            probe, document, editor, header = opened
+            for number, cause in enumerate(("load", "decode"), start=1):
+                result = pdf.decode_page(number, probe, document, editor, header.repaired, log)
+                self.assertEqual(result, (pagewire.Page(number, empty, warned=False, cause=cause), [], []))
+                document.unload_pages((number, number + 1))
+
+    def test_pdf_key_keeps_the_original_wire_bytes(self) -> None:
+        """Compare the invented document with the text reader's original output."""
+        self.read()
+        expected = (
+            '{"kind":"header","pages":2,"encrypted":false,"repaired":false,"version":1}\n'
+            '{"kind":"page","number":1,"signals":{"painted":8,"hidden":0,"text_share":10,'
+            '"hidden_share":0,"image_share":0,"images":0,"shapes":0},"warned":false,"text":"Café A\\nend"}\n'
+            '{"kind":"page","number":2,"signals":{"painted":8,"hidden":0,"text_share":10,'
+            '"hidden_share":0,"image_share":0,"images":0,"shapes":0},"warned":false,"text":"Last page"}\n'
+            '{"kind":"closing","pages":2,"unread":0,"characters":21}\n'
+        ).encode()
+        self.assertEqual(self.output.read_bytes(), expected)
+
     def test_pdfium_refuses_only_password_and_format_by_code(self) -> None:
         for code, reason in ((4, "encrypted"), (3, "damaged"), (2, None), (None, None)):
             with self.subTest(code=code):

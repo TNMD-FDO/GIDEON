@@ -171,6 +171,7 @@ class PdfPipeline(unittest.TestCase):
         self.assertIs(pipeline.accelerator_options.device, self.cpu)
         self.assertEqual(pipeline.accelerator_options.num_threads, LAYOUT_THREADS)
         self.assertEqual(pipeline.layout_batch_size, 1)
+        self.assertEqual(pipeline.table_batch_size, 1)
         self.instance.initialize_pipeline.assert_called_once_with(self.pdf)
 
     def test_table_model_and_budget_are_independent(self) -> None:
@@ -183,6 +184,7 @@ class PdfPipeline(unittest.TestCase):
                 self.assertIs(options.accelerator_options.device, self.cpu)
                 self.assertEqual(options.accelerator_options.num_threads, LAYOUT_THREADS)
                 self.assertEqual(options.layout_batch_size, 1)
+                self.assertEqual(options.table_batch_size, 1)
                 self.assertIs(options.do_ocr, False)
 
     def test_loaded_ocr_model_must_be_disabled_and_have_no_engine(self) -> None:

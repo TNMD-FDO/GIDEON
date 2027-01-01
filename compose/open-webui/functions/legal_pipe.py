@@ -13,6 +13,7 @@ from collections.abc import (
     AsyncIterable,
     Awaitable,
     Callable,
+    Iterable,
     Iterator,
     Mapping,
 )
@@ -37,6 +38,8 @@ _UNDERLINE_CLOSE = "</u>"
 
 _CARD_OPEN = ':::source{subject="%s"}'
 _CARD_CLOSE = ":::"
+_LEAN_SUBJECT = " "
+_WRITING_LABEL_MARK = "*"
 _CARD_NAME_SEPARATOR = "; "
 _TABLE_HEADER = ("Source", "Citation", "Notes")
 _TABLE_DIVIDER = "| --- | --- | --- |"
@@ -49,24 +52,49 @@ _PUBLISHED = "Published"
 _UNPUBLISHED = "Unpublished"
 _UNKNOWN_PUBLICATION = "Publication status unknown"
 _MATTER_DOCUMENT = "Matter document"
+_FILE_TYPE_WORDS = {
+    "pdf": "PDF", "word": "DOCX", "text": "TXT", "powerpoint": "PPTX",
+    "html": "HTML", "excel": "XLSX", "delimited": "CSV",
+}
+_NO_PART_TYPES = frozenset({"excel", "delimited"})
+_BODY_WORD = "text"
+_SOURCE_FACT_WORDS = {
+    "hidden_row": "hidden row",
+    "hidden_column": "hidden column",
+    "hidden_sheet": "hidden sheet",
+    "hidden_text": "hidden text",
+    "scanned_text": "scanned text",
+}
 _MATTER_PARTS = {"table": "table", "heading": "heading", "caption": "caption", "footnote": "footnote"}
 _UPLOAD_SECTION_TYPES = frozenset({"body", "unknown", *_MATTER_PARTS})
 _PERSUASIVE_NOTE = ", persuasive"
 _NO_PINCITE_NOTE = ", no pincite"
 _SINGLE_REMOVAL_MARK = "[1 sentence removed]"
 _MULTIPLE_REMOVALS_MARK = "[%d sentences removed]"
+_PIECE_SEPARATOR = " · "
+_SINGLE_REMOVAL_STATUS = "1 sentence removed"
+_MULTIPLE_REMOVALS_STATUS = "%d sentences removed"
 _TREATMENT_SIGNAL = "%s: treatment signal %s."
 _CITATION_LABEL = "**Citation**"
+_OPINION_PREFIX = "/o/"
+_OPINION_LINK = "[Open the full opinion](%s)"
 _PASSAGE_LABEL = "**Passage**"
 _SOURCE_TREATMENT_NOTE = "%s. Treatment signal %s."
 # No-break spaces and hyphens keep the source pill's number from wrapping out of view.
 _SOURCE_NAME_NO_BREAK = str.maketrans({" ": "\u00a0", "-": "\u2011"})
 
+_PASSAGE_ID = re.compile(r"[0-9a-f]{64}", re.ASCII)
 _LINE_BREAK = re.compile(r"\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]")
 _PARAGRAPH_BREAK = re.compile(r"\n[^\S\n]*\n")
 _CARD_SUBJECT = re.compile(re.escape(_CARD_OPEN) % r'([^"\r\n]*)')
 _ALERT_MARKERS = frozenset(_ALERT_OPEN % kind for kind in (_CAUTION, _WARNING, _NOTE, _IMPORTANT))
 _SOURCE_ROW = re.compile(r"\| \[[1-9][0-9]*\] \| (?:\\\||[^|])* \| [^|]* \|")
+_PILL_PATTERN = r"\[[1-9][0-9]*\]"
+_LEAN_PILL_GROUP = re.compile(
+    rf"(?:{re.escape(_WRITING_LABEL_MARK)}(?P<label>(?:\\.|[^{re.escape(_WRITING_LABEL_MARK)}\\\r\n])+)"
+    rf"{re.escape(_WRITING_LABEL_MARK)} )?"
+    rf"(?P<pills>(?P<first>{_PILL_PATTERN})(?:{_PILL_PATTERN})*)"
+)
 _REMOVAL_MARK = re.compile("|".join((
     re.escape(_SINGLE_REMOVAL_MARK),
     re.escape(_MULTIPLE_REMOVALS_MARK).replace("%d", r"(?:[2-9]|[1-9][0-9]+)"),
@@ -110,6 +138,8 @@ class _Passage(NamedTuple):
     bare_citation: str
     writing_label: str | None
     matter_section: str | None = None
+    file_type: str | None = None
+    source_facts: tuple[str, ...] = ()
 
 
 class _CheckedCitation(NamedTuple):
@@ -218,18 +248,53 @@ def _card_end(lines: list[str], start: int) -> int | None:
     return None
 
 
-def _history_card(subject: str, lines: list[str]) -> str:
-    pieces = [subject + "."]
+def _history_sources(lines: list[str], table_header: str) -> dict[str, str]:
+    sources: dict[str, str] = {}
+    index = 0
+    while index < len(lines):
+        if _CARD_SUBJECT.fullmatch(lines[index]) and (closer := _card_end(lines, index + 1)) is not None:
+            index = closer + 1
+        elif lines[index] == table_header and index + 1 < len(lines) and lines[index + 1] == _TABLE_DIVIDER:
+            index += 2
+            while index < len(lines) and _SOURCE_ROW.fullmatch(lines[index]):
+                # The table escapes each citation's addresses, which the restored name must not keep.
+                pill, citation, _ = _undo_link_escapes(lines[index])[2:-2].split(" | ", 2)
+                sources[pill] = citation.replace(r"\|", "|")
+                index += 1
+        else:
+            index += 1
+    return sources
+
+
+def _history_lean_prose(prose: str, sources: Mapping[str, str]) -> str:
+    def restore(match: re.Match[str]) -> str:
+        if match["first"] in sources:
+            space = " " if match.start() and not prose[match.start() - 1].isspace() else ""
+            return space + sources[match["first"]]
+        # A drawing at Stop has no table. Keep its writing's words and the
+        # original pills, which the service strips in its own name-only form.
+        if match["label"] is not None:
+            label = re.sub(rf"\\([\\{re.escape(_WRITING_LABEL_MARK)}])", r"\1", match["label"])
+            return label + " " + match["pills"]
+        return match[0]
+
+    return _LEAN_PILL_GROUP.sub(restore, prose)
+
+
+def _history_card(subject: str, lines: list[str], sources: Mapping[str, str]) -> str:
+    lean = not subject.strip()
+    pieces = [] if lean else [subject + "."]
     index = 0
     while index < len(lines):
         end = _quote_end(lines, index)
         if end > index:
             words = " ".join(word for line in lines[index:end] if (word := line[1:].strip()))
-            pieces.append(f"“{words}”")
+            # A claim the model wrote as a blockquote carries its pills on the quoted line.
+            pieces.append(f"“{_history_lean_prose(words, sources) if lean else words}”")
             index = end
         else:
             if prose := lines[index].strip():
-                pieces.append(prose)
+                pieces.append(_history_lean_prose(prose, sources) if lean else prose)
             index += 1
     return " ".join(pieces)
 
@@ -240,6 +305,7 @@ def _strip_history(text: str) -> str:
     original = text.splitlines(keepends=True)
     lines = [line.rstrip("\r\n") for line in original]
     table_header = _table_row(*_TABLE_HEADER)
+    sources = _history_sources(lines, table_header)
     kept: list[str] = []
     in_quote = False
     index = 0
@@ -251,7 +317,7 @@ def _strip_history(text: str) -> str:
                 ending = original[closer][len(_CARD_CLOSE):]
                 # The card subject is stored verbatim. Only its body was escaped.
                 body = [_undo_link_escapes(part) for part in lines[index + 1:closer]]
-                kept.append(_history_card(opener[1], body) + ending)
+                kept.append(_history_card(opener[1], body, sources) + ending)
                 in_quote = False
                 index = closer + 1
                 continue
@@ -496,7 +562,7 @@ def _read_citation(
 def _read_spans(
     payload: dict[str, Any], *, passages: Mapping[int, _Passage] | None = None,
 ) -> tuple[str, list[_CheckedSpan]]:
-    """Read the clean text and its spans, with passage references checked for cards."""
+    """Read the clean text and its spans, checking references against any supplied passages."""
 
     text = _text_field(payload, "text")
     sentences = payload.get("sentences", [])
@@ -617,7 +683,7 @@ def _compose_reply(payload: dict[str, Any]) -> str:
     inline = _insert_marks(text, spans)
     shown = bool(text.strip()) or any(span.citations for span in spans)
     reply = [inline]
-    for kind, paragraph in _closing_parts(payload):
+    for kind, paragraph, _ in _closing_parts(payload):
         if kind == "refusal":
             reply.append("\n\n" + paragraph if shown else paragraph)
         elif kind == "attachments":
@@ -627,7 +693,7 @@ def _compose_reply(payload: dict[str, Any]) -> str:
     return "".join(reply)
 
 
-def _closing_parts(payload: dict[str, Any]) -> Iterator[tuple[str, str]]:
+def _closing_parts(payload: dict[str, Any]) -> Iterator[tuple[str, str, int | None]]:
     parts = payload.get("parts", [])
     if not isinstance(parts, list):
         raise _PipeError(_STREAM_ERROR)
@@ -635,6 +701,7 @@ def _closing_parts(payload: dict[str, Any]) -> Iterator[tuple[str, str]]:
         if not isinstance(part, dict):
             raise _PipeError(_STREAM_ERROR)
         kind, paragraph = _text_field(part, "kind"), _text_field(part, "text")
+        count = None
         if kind == "removals":
             reasons = part.get("reasons")
             if not isinstance(reasons, list) or any(
@@ -643,7 +710,8 @@ def _closing_parts(payload: dict[str, Any]) -> Iterator[tuple[str, str]]:
                 for entry in reasons
             ):
                 raise _PipeError(_STREAM_ERROR)
-        yield kind, paragraph
+            count = sum(entry["count"] for entry in reasons)
+        yield kind, paragraph, count
 
 
 def _source_key(passage: _Passage) -> _SourceKey:
@@ -723,12 +791,45 @@ def _card_prose(text: str) -> str:
     return text.strip() if any(char.isalpha() or char.isdigit() for char in text) else ""
 
 
+def _lean_pills(numbers: Iterable[int], passages: Mapping[int, _Passage]) -> str:
+    groups: dict[_SourceKey, list[int]] = {}
+    for number in numbers:
+        groups.setdefault(_source_key(passages[number]), []).append(number)
+    rendered = []
+    for group in groups.values():
+        pills = "".join(_pill(number) for number in group)
+        label = _LINE_BREAK.sub(" ", passages[group[0]].writing_label or "").strip()
+        if label:
+            label = label.replace("\\", "\\\\")
+            label = label.replace(_WRITING_LABEL_MARK, "\\" + _WRITING_LABEL_MARK)
+            pills = f"{_WRITING_LABEL_MARK}{label}{_WRITING_LABEL_MARK} " + pills
+        rendered.append(pills)
+    return " ".join(rendered)
+
+
 def _card_sentence(text: str, span: _CheckedSpan) -> tuple[str, bool]:
     numbers = dict.fromkeys(citation.passage for citation in span.citations)
-    pills = " ".join(_pill(number) for number in numbers)
+    return _sentence_with_pills(text, span, " ".join(_pill(number) for number in numbers), separator="")
+
+
+def _lean_sentence(text: str, span: _CheckedSpan, passages: Mapping[int, _Passage]) -> tuple[str, bool]:
+    numbers = dict.fromkeys(citation.passage for citation in span.citations)
+    pills = _lean_pills(numbers, passages)
+    # A pill sits against its sentence as in a card; a label needs a space so its words stand apart.
+    return _sentence_with_pills(text, span, pills, separator=" " if pills.startswith(_WRITING_LABEL_MARK) else "")
+
+
+def _sentence_with_pills(
+    text: str, span: _CheckedSpan, pills: str, *, separator: str,
+) -> tuple[str, bool]:
+    def attach(prose: str) -> str:
+        if separator and pills:
+            prose = prose.rstrip()
+        return prose + (separator if prose and pills else "") + pills
+
     whole = [quotation for quotation in span.quotations if quotation.whole]
     if not whole:
-        return text[span.start:span.end] + pills, False
+        return attach(text[span.start:span.end]), False
 
     paragraphs: list[str] = []
     cursor = span.start
@@ -737,14 +838,14 @@ def _card_sentence(text: str, span: _CheckedSpan) -> tuple[str, bool]:
         prose = _card_prose(text[cursor:quotation.start])
         if prose:
             if not paragraphs:
-                prose += pills
+                prose = attach(prose)
                 pills_in_lead_in = True
             paragraphs.append(prose)
         paragraphs.append(_quote_lines(text[quotation.start + 1:quotation.end - 1]))
         cursor = quotation.end
     tail = _card_prose(text[cursor:span.end])
     if tail or not pills_in_lead_in:
-        paragraphs.append(tail if pills_in_lead_in else tail + pills)
+        paragraphs.append(tail if pills_in_lead_in else attach(tail))
     return "\n\n".join(paragraphs), True
 
 
@@ -765,8 +866,81 @@ def _same_paragraph(gap: str) -> bool:
     return (not gap or gap.isspace()) and not _PARAGRAPH_BREAK.search(_LINE_BREAK.sub("\n", gap))
 
 
+def _removal_gap(gaps: list[str]) -> str:
+    # Select a single gap, retaining a paragraph boundary even when it stood
+    # inside the removed run. Two single line breaks do not make a paragraph.
+    normalized = [_LINE_BREAK.sub("\n", gap) for gap in gaps]
+    if any(_PARAGRAPH_BREAK.search(gap) for gap in normalized):
+        return "\n\n"
+    if any("\n" in gap for gap in normalized):
+        return "\n"
+    return " " if any(gaps) else ""
+
+
+def _without_removed(text: str, spans: list[_CheckedSpan]) -> tuple[str, list[_CheckedSpan]]:
+    if not any(span.shown == "removed" for span in spans):
+        return text, spans
+
+    pieces: list[str] = []
+    kept: list[_CheckedSpan] = []
+    cursor = index = length = 0
+    while index < len(spans):
+        span = spans[index]
+        index += 1
+        if span.shown != "removed":
+            piece = text[cursor:span.end]
+            kept.extend(_offset_spans([span], length - cursor))
+            pieces.append(piece)
+            length += len(piece)
+            cursor = span.end
+            continue
+
+        before = text[cursor:span.start]
+        prefix = before.rstrip()
+        pieces.append(prefix)
+        length += len(prefix)
+        gaps = [before[len(prefix):]]
+        cursor = span.end
+        while index < len(spans) and spans[index].shown == "removed":
+            following = spans[index]
+            gap = text[cursor:following.start]
+            if gap and not gap.isspace():
+                break
+            gaps.append(gap)
+            cursor = following.end
+            index += 1
+
+        next_start = spans[index].start if index < len(spans) else len(text)
+        after = text[cursor:next_start]
+        whitespace = len(after) - len(after.lstrip())
+        gaps.append(after[:whitespace])
+        cursor += whitespace
+        # A citation-only span is also displayed content, even at zero length.
+        if (length or kept) and (index < len(spans) or cursor < len(text)):
+            gap = _removal_gap(gaps)
+            pieces.append(gap)
+            length += len(gap)
+
+    pieces.append(text[cursor:])
+    return "".join(pieces), kept
+
+
 def _cards_body(
     text: str, spans: list[_CheckedSpan], passages: Mapping[int, _Passage], names: Mapping[_SourceKey, str],
+) -> str:
+    return _source_body(text, spans, passages, names, lean=False)
+
+
+def _lean_body(
+    text: str, spans: list[_CheckedSpan], passages: Mapping[int, _Passage], names: Mapping[_SourceKey, str],
+) -> str:
+    text, spans = _without_removed(text, spans)
+    return _source_body(text, spans, passages, names, lean=True)
+
+
+def _source_body(
+    text: str, spans: list[_CheckedSpan], passages: Mapping[int, _Passage], names: Mapping[_SourceKey, str],
+    *, lean: bool,
 ) -> str:
     blocks: list[str] = []
     prose: list[str] = []
@@ -810,22 +984,30 @@ def _cards_body(
             leading = outside.strip(" \t")
         prose.clear()
 
-        rendered, whole = _card_sentence(text, span)
+        rendered, whole = _lean_sentence(text, span, passages) if lean else _card_sentence(text, span)
         run = [rendered]
-        run_sources = set(sources)
+        run_sources = dict.fromkeys(sources)
         while index < len(spans):
             following = spans[index]
             gap = text[cursor:following.start]
-            if not _same_paragraph(gap) or set(_card_sources(following, passages)) != run_sources:
+            if not _same_paragraph(gap):
                 break
-            rendered, following_whole = _card_sentence(text, following)
+            following_sources = _card_sources(following, passages)
+            if not following_sources or (not lean and set(following_sources) != run_sources.keys()):
+                break
+            rendered, following_whole = (
+                _lean_sentence(text, following, passages) if lean else _card_sentence(text, following)
+            )
             run.extend(("\n\n" if whole or following_whole else gap, rendered))
+            run_sources.update(dict.fromkeys(following_sources))
             whole = following_whole
             cursor = following.end
             index += 1
-        subject = _CARD_NAME_SEPARATOR.join(_labelled_name(names[key], first[key].writing_label) for key in sources)
+        subject = _LEAN_SUBJECT if lean else _CARD_NAME_SEPARATOR.join(
+            _labelled_name(names[key], first[key].writing_label) for key in sources
+        )
         blocks.append(_source_card(subject, _escape_links("".join(run))))
-        new_risks = {key: risks.pop(key) for key in sources if key in risks}
+        new_risks = {key: risks.pop(key) for key in run_sources if key in risks}
         for state, alert in (("negative", _CAUTION), ("caution", _WARNING)):
             paragraphs = [paragraph for risk, paragraph in new_risks.values() if risk == state]
             if paragraphs:
@@ -843,17 +1025,28 @@ def _cards_body(
 
 def _draw_cards_body(
     text: str, spans: list[_CheckedSpan], passages: Mapping[int, _Passage], names: Mapping[_SourceKey, str],
+    *, lean: bool = False,
 ) -> str:
     # The answer so far and the finished answer share this layout, so the last drawing equals the finished body.
-    return _cards_body(text, spans, passages, names).strip("\r\n")
+    body = _lean_body if lean else _cards_body
+    return body(text, spans, passages, names).strip("\r\n")
 
 
 def _source_notes(
-    badges: tuple[str, ...], matter_section: str | None, *, no_pincite: bool, risk_parenthetical: str | None = None,
+    badges: tuple[str, ...], matter_section: str | None, file_type: str | None, source_facts: tuple[str, ...],
+    *, no_pincite: bool, risk_parenthetical: str | None = None,
 ) -> str:
     if matter_section is not None:
-        part = _MATTER_PARTS.get(matter_section)
-        return f"{_MATTER_DOCUMENT}, {part}" if part else _MATTER_DOCUMENT
+        # An unknown type word takes the fallback, which shows only the labelled parts.
+        type_word = _FILE_TYPE_WORDS.get(file_type or "")
+        words = [type_word or _MATTER_DOCUMENT]
+        if file_type not in _NO_PART_TYPES:
+            if matter_section == "body" and type_word:
+                words.append(_BODY_WORD)
+            elif matter_section in _MATTER_PARTS:
+                words.append(_MATTER_PARTS[matter_section])
+        words.extend(word for key, word in _SOURCE_FACT_WORDS.items() if key in source_facts)
+        return ", ".join(words)
     if "unpublished" in badges:
         notes = _UNPUBLISHED
     elif "unknown" in badges:
@@ -891,7 +1084,9 @@ def _sources_table(
         passage = passages[number]
         citation = entry.full_bare_text or passage.bare_citation or names[_source_key(passage)]
         no_pincite = entry.pincite != "found" and number in unavailable
-        notes = _source_notes(passage.badges, passage.matter_section, no_pincite=no_pincite)
+        notes = _source_notes(
+            passage.badges, passage.matter_section, passage.file_type, passage.source_facts, no_pincite=no_pincite,
+        )
         rows.append(_table_row(_pill(number), _escape_links(citation), notes))
     return "\n".join(rows)
 
@@ -900,14 +1095,35 @@ def _cards_answer(
     payload: dict[str, Any], passages: Mapping[int, _Passage], names: Mapping[_SourceKey, str],
     *, saw_generate: bool,
 ) -> str:
+    answer, _ = _source_answer(payload, passages, names, saw_generate=saw_generate, lean=False)
+    return answer
+
+
+def _lean_answer(
+    payload: dict[str, Any], passages: Mapping[int, _Passage], names: Mapping[_SourceKey, str],
+    *, saw_generate: bool,
+) -> tuple[str, tuple[str, int] | None]:
+    return _source_answer(payload, passages, names, saw_generate=saw_generate, lean=True)
+
+
+def _source_answer(
+    payload: dict[str, Any], passages: Mapping[int, _Passage], names: Mapping[_SourceKey, str],
+    *, saw_generate: bool, lean: bool,
+) -> tuple[str, tuple[str, int] | None]:
     text, spans = _read_spans(payload, passages=passages)
-    parts = dict(_closing_parts(payload))
+    parts: dict[str, str] = {}
+    removals = None
+    for kind, paragraph, count in _closing_parts(payload):
+        parts[kind] = paragraph
+        if lean and count is not None:
+            removals = (paragraph, count)
     end = _text_field(payload, "end")
     if end in ("abstained", "unverified") or (end == "complete" and not saw_generate):
-        return _alert(_NOTE, text.strip(), parts.get("attachments", ""), parts.get("reach", ""))
+        note = _alert(_NOTE, text.strip(), parts.get("attachments", ""), parts.get("reach", ""))
+        return note, None if end == "unverified" else removals
 
     names = _shown_names(spans, passages, names)
-    body = _draw_cards_body(text, spans, passages, names)
+    body = _draw_cards_body(text, spans, passages, names, lean=lean)
     closing = (
         _alert(_CAUTION, parts["refusal"]) if "refusal" in parts else _alert(_WARNING, parts.get("cut_short", ""))
     )
@@ -918,10 +1134,10 @@ def _cards_answer(
         closing,
         _alert(_WARNING, parts.get("statutes", "")),
         _sources_table(spans, passages, names),
-        _alert(_NOTE, parts.get("removals", ""), parts.get("reach", "")),
+        _alert(_NOTE, "" if lean else parts.get("removals", ""), parts.get("reach", "")),
         _alert(_IMPORTANT, parts.get("footer", "")),
     )
-    return "\n\n".join(block.strip("\r\n") for block in blocks if block.strip())
+    return "\n\n".join(block.strip("\r\n") for block in blocks if block.strip()), removals
 
 
 def _read_passage(payload: dict[str, Any], *, keep: bool) -> tuple[dict[str, Any], _Passage | None]:
@@ -944,13 +1160,35 @@ def _read_passage(payload: dict[str, Any], *, keep: bool) -> tuple[dict[str, Any
         raise _PipeError(_STREAM_ERROR)
     document = _text_field(payload, "document")
     chunk_id = _text_field(payload, "chunk_id")
+    opinion_path = payload.get("opinion_path")
+    if opinion_path is not None and (
+        not isinstance(opinion_path, str)
+        or metadata.get("authority_tier") == "matter"
+        or _PASSAGE_ID.fullmatch(chunk_id) is None
+        or opinion_path != _OPINION_PREFIX + chunk_id
+    ):
+        raise _PipeError(_STREAM_ERROR)
     badge_keys = tuple(badge for badge in badges if badge in ("persuasive", "unpublished", "unknown"))
     matter_section = None
+    file_type = None
+    source_facts: tuple[str, ...] = ()
     if metadata.get("authority_tier") == "matter":
         matter_section = _text_field(metadata, "section_type")
         if matter_section not in _UPLOAD_SECTION_TYPES:
             raise _PipeError(_STREAM_ERROR)
-    notes = _source_notes(badge_keys, matter_section, no_pincite=False, risk_parenthetical=risk_parenthetical)
+        file_type = metadata.get("file_type")
+        facts = metadata.get("source_facts")
+        if (
+            "file_type" not in metadata or (file_type is not None and not isinstance(file_type, str))
+            or not isinstance(facts, list)
+            or any(not isinstance(key, str) or key not in _SOURCE_FACT_WORDS for key in facts)
+            or len(set(facts)) != len(facts)
+        ):
+            raise _PipeError(_STREAM_ERROR)
+        source_facts = tuple(facts)
+    notes = _source_notes(
+        badge_keys, matter_section, file_type, source_facts, no_pincite=False, risk_parenthetical=risk_parenthetical,
+    )
     # Each paragraph stays one line, as a table cell does, so a triple-click copies it whole.
     documents = [
         "\n\n".join((_CITATION_LABEL, _LINE_BREAK.sub(" ", citation_paragraph), f"*{_LINE_BREAK.sub(' ', notes)}*")),
@@ -971,6 +1209,9 @@ def _read_passage(payload: dict[str, Any], *, keep: bool) -> tuple[dict[str, Any
         entries.append({"source": chunk_id})
     # The pop-up renders each block as Markdown, so an address the layout completes is escaped too.
     documents = [_escape_links(block) for block in documents]
+    # Append after escaping so only the validated opinion link stays clickable.
+    if opinion_path is not None:
+        documents[0] += "\n\n" + _OPINION_LINK % opinion_path
     source = {
         "source": {"name": name.translate(_SOURCE_NAME_NO_BREAK)},
         "document": documents,
@@ -991,7 +1232,7 @@ def _read_passage(payload: dict[str, Any], *, keep: bool) -> tuple[dict[str, Any
         raise _PipeError(_STREAM_ERROR)
     return source, _Passage(
         number, case, writing, name, citation, risk_state, risk_parenthetical, badge_keys, bare_citation,
-        writing_label, matter_section,
+        writing_label, matter_section, file_type, source_facts,
     )
 
 
@@ -1001,12 +1242,13 @@ def _status(line: str, *, done: bool) -> dict[str, Any]:
 
 async def _turn(
     url: str, content: bytes, headers: dict[str, str], emit: _Emitter | None, *, streamed: bool,
-    look: Literal["cards", "inline"],
+    look: Literal["lean", "cards", "inline"],
 ) -> str | _Error:
     import httpx
 
     retrieve_line = None
-    passages: dict[int, _Passage] | None = {} if look == "cards" else None
+    removals = None
+    passages: dict[int, _Passage] | None = {} if look in ("lean", "cards") else None
     names: dict[_SourceKey, str] | None = None
     answer_text = ""
     answer_spans: list[_CheckedSpan] = []
@@ -1054,13 +1296,18 @@ async def _turn(
                         if streamed and emit is not None:
                             if passages is not None and names is not None:
                                 shown_names = _shown_names(answer_spans, passages, names)
-                                drawing = _draw_cards_body(answer_text, answer_spans, passages, shown_names)
+                                drawing = _draw_cards_body(
+                                    answer_text, answer_spans, passages, shown_names, lean=look == "lean",
+                                )
                             else:
                                 drawing = _insert_marks(answer_text, answer_spans)
                             await emit({"type": "replace", "data": {"content": drawing}})
                     case "answer":
                         if passages is not None and names is not None:
-                            result = _cards_answer(data, passages, names, saw_generate=saw_generate)
+                            if look == "lean":
+                                result, removals = _lean_answer(data, passages, names, saw_generate=saw_generate)
+                            else:
+                                result = _cards_answer(data, passages, names, saw_generate=saw_generate)
                         else:
                             result = _compose_reply(data)
                     case "failure":
@@ -1070,8 +1317,14 @@ async def _turn(
     except (httpx.HTTPError, httpx.InvalidURL, UnicodeError):
         result = _error(_CONNECTION_ERROR)
 
-    if retrieve_line is not None and emit is not None:
-        await emit(_status(retrieve_line, done=True))
+    if emit is not None:
+        if removals is not None and isinstance(result, str):
+            sentence, count = removals
+            await emit(_status(sentence, done=True))
+            piece = _SINGLE_REMOVAL_STATUS if count == 1 else _MULTIPLE_REMOVALS_STATUS % count
+            retrieve_line = _PIECE_SEPARATOR.join((retrieve_line, piece)) if retrieve_line else piece
+        if retrieve_line is not None:
+            await emit(_status(retrieve_line, done=True))
     return result
 
 
@@ -1079,8 +1332,9 @@ class Pipe:
     """Carry the user's question and the service's answer between the two processes."""
 
     class Valves(BaseModel):
-        look: Literal["cards", "inline"] = Field(
-            default="cards", description="Choose source cards or inline citations for Legal answers.",
+        look: Literal["lean", "cards", "inline"] = Field(
+            default="lean",
+            description="Choose lean source boxes, source cards, or inline citations for Legal answers.",
         )
 
     def __init__(self) -> None:

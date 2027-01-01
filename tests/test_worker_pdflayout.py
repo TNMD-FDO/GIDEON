@@ -31,10 +31,10 @@ def _record(number: int, text: str, *regions: Region, state: str = "read") -> la
     )
 
 
-def _layout(*pages: layoutwire.Page) -> layoutwire.Layout:
+def _layout(*pages: layoutwire.Page, cells: int = 0) -> layoutwire.Layout:
     source = BytesIO()
     writer = layoutwire.LayoutWriter(source)
-    writer.write(layoutwire.Header(len(pages)))
+    writer.write(layoutwire.Header(len(pages), cells=cells))
     for page in pages:
         writer.write(page)
     regions = [region for page in pages for region in page.regions]
@@ -42,6 +42,8 @@ def _layout(*pages: layoutwire.Page) -> layoutwire.Layout:
     writer.write(layoutwire.Closing(
         len(pages), sum(page.state == "read" for page in pages), len(regions), len(tables),
         sum(len(table.rows) for table in tables),
+        sum(table.grid is not None for table in tables),
+        sum(table.kept is not None for table in tables),
     ))
     source.seek(0)
     return layoutwire.assemble(source)
@@ -169,7 +171,150 @@ class LayoutSections(TestCase):
                     self.assertIn(row, text[chunk.char_start:chunk.char_end])
 
 
+class TableCells(TestCase):
+    def test_reader_causes_and_worker_mismatch_in_count_order(self) -> None:
+        self.assertCountEqual(pdflayout.KEEP_CAUSES[:-1], layoutwire.KEEP_CAUSES)
+        self.assertEqual(pdflayout.KEEP_CAUSES[-1], "mismatch")
+        plain = "Plum 7\nPear 8\nApple 9"
+        tables = tuple(
+            Region("table", rows=((line,),), kept=cause)
+            for line, cause in enumerate(("empty", "unplaced", "unsplit"))
+        )
+        layout = _layout(_record(1, plain, *tables), cells=layoutwire.CELL_RULE)
+        text, pages, _, counts = pdflayout.build(_pages(plain), layout)
+        self.assertEqual(text, "Plum 7\n\nPear 8\n\nApple 9\n\n")
+        self.assertEqual(pages[0].state, "read")
+        self.assertEqual(counts[-7:], (
+            ("tables", len(tables)), ("rows", len(tables)), ("tables_cells", 0),
+            ("tables_kept_empty", 1), ("tables_kept_unplaced", 1),
+            ("tables_kept_unsplit", 1), ("tables_kept_mismatch", 0),
+        ))
+
+    def test_grid_coverage_is_local_to_each_table(self) -> None:
+        plain = "Plum 7\nBox\nPear 8"
+        plum = Part(0, 0, 4)
+        seven = Part(0, 5, 6)
+        box = Part(1, 0, 3)
+        pear = Part(2, 0, 4)
+        eight = Part(2, 5, 6)
+        good = Region("table", rows=((2,),), grid=(((pear,), (eight,)),))
+        for parts in (
+            (plum, plum, seven, box), (plum, seven), (plum, seven, pear),
+            (plum, seven, box, pear), (Part(0, 1, 4), seven, box),
+            (Part(0, 0, 5), seven, box), (Part(0, 0, 3), seven, box),
+            (plum, Part(0, 5, 7), box), (plum, box),
+        ):
+            with self.subTest(parts=parts):
+                bad = Region("table", rows=((0, 1),), grid=((parts,),))
+                layout = _layout(_record(1, plain, bad, good), cells=layoutwire.CELL_RULE)
+                text, pages, _, counts = pdflayout.build(_pages(plain), layout)
+                self.assertEqual(text, "Plum 7\tBox\n\nPear\t8\n\n")
+                self.assertEqual(pages[0].state, "read")
+                self.assertEqual(counts[-7:], (
+                    ("tables", 2), ("rows", 2), ("tables_cells", 1),
+                    ("tables_kept_empty", 0), ("tables_kept_unplaced", 0),
+                    ("tables_kept_unsplit", 0), ("tables_kept_mismatch", 1),
+                ))
+
+    def test_grid_cannot_skip_punctuation(self) -> None:
+        plain = "Plum-7"
+        table = Region("table", rows=((0,),), grid=(((Part(0, 0, 4),), (Part(0, 5, 6),)),))
+        layout = _layout(_record(1, plain, table), cells=layoutwire.CELL_RULE)
+        text, pages, _, counts = pdflayout.build(_pages(plain), layout)
+        self.assertEqual(text, plain + "\n\n")
+        self.assertEqual(pages[0].state, "read")
+        self.assertEqual(dict(counts)["tables_kept_mismatch"], 1)
+
+    def test_grid_rows_bound_real_chunks(self) -> None:
+        plain = "Red 7\nPlüm\nGreen 4\nKiwi\nBlue 11\nFig"
+        grid = (
+            ((Part(0, 0, 3), Part(1, 0, 4)), (Part(0, 4, 5),)),
+            ((Part(2, 0, 5), Part(3, 0, 4)), (Part(2, 6, 7),)),
+            ((Part(4, 0, 4), Part(5, 0, 3)), (Part(4, 5, 7),)),
+        )
+        table = Region("table", rows=tuple((line,) for line in range(6)), grid=grid)
+        text, _, spans, counts = pdflayout.build(
+            _pages(plain), _layout(_record(1, plain, table), cells=layoutwire.CELL_RULE),
+        )
+        rows = ("Red Plüm\t7", "Green Kiwi\t4", "Blue Fig\t11")
+        self.assertEqual(text, "\n\n".join(rows) + "\n\n")
+        self.assertEqual(dict(counts)["tables_cells"], 1)
+        pipeline = replace(PIPELINES[PIPELINE_VERSION], chunk_target=14, chunk_maximum=26, chunk_minimum=1)
+        stored = documents.section_rows("fictitious-dye-ledger", pipeline.version, spans)
+        chunks = documents.chunk_rows("fictitious-dye-ledger", pipeline, text, stored, (), len)
+        self.assertGreater(len(chunks), 1)
+        self.assertEqual("".join(text[item.char_start:item.char_end] for item in chunks), text)
+        for row in rows:
+            start = text.index(row)
+            self.assertEqual(
+                len([item for item in chunks if item.char_start <= start and start + len(row) <= item.char_end]), 1,
+            )
+
+    def test_wrapped_cells_empty_positions_and_chunk_break_before_a_leading_tab(self) -> None:
+        plain = "Red 7\nPlüm\nEight boxes\n12 kg"
+        grid = (
+            ((Part(0, 0, 3), Part(1, 0, 4)), (Part(0, 4, 5),)),
+            ((), (Part(2, 0, 11),)),
+            ((Part(3, 3, 5),), (Part(3, 0, 2),)),
+        )
+        table = Region("table", rows=((0,), (1,), (2,), (3,)), grid=grid)
+        layout = _layout(_record(1, plain, table), cells=layoutwire.CELL_RULE)
+        text, pages, spans, counts = pdflayout.build(_pages(plain), layout)
+        self.assertEqual(text, "Red Plüm\t7\n\n\tEight boxes\n\nkg\t12\n\n")
+        self.assertEqual(pages[0].span.char_end, len(text))
+        self.assertEqual(dict(counts)["rows"], len(grid))
+        self.assertEqual(dict(counts)["tables_cells"], 1)
+        pipeline = replace(PIPELINES[PIPELINE_VERSION], chunk_target=12, chunk_maximum=15, chunk_minimum=1)
+        doc_id = "fictitious-fruit-manifest"
+        stored = documents.section_rows(doc_id, pipeline.version, spans)
+        chunks = documents.chunk_rows(doc_id, pipeline, text, stored, (), len)
+        self.assertEqual([text[item.char_start:item.char_end] for item in chunks], [
+            "Red Plüm\t7\n\n\t", "Eight boxes\n\n", "kg\t12\n\n",
+        ])
+
+
 class PageChecks(TestCase):
+    def test_only_recognised_text_skips_a_matching_layout(self) -> None:
+        """Keep the recognised lines in order between two verified native pages."""
+        first, scan, last = "Fig. A", "Blue\nRed", "Invented note"
+        source = _pages(first, scan, last)
+        native = pagewire.OCRLine((10, 10, 90, 30), None)
+        scored = pagewire.OCRLine((10, 60, 90, 90), 700)
+        facts = (
+            pagewire.OCR("no-text", None, None, 0, (native,)),
+            pagewire.OCR("read", None, scored.score, 0, (native, scored)),
+            pagewire.OCR("unread", "budget", None, 0, (native,)),
+        )
+        pages = replace(
+            source, header=replace(source.header, version=pagewire.OCR_WIRE_VERSION),
+            pages=tuple(replace(span, ocr=ocr) for span, ocr in zip(source.pages, facts, strict=True)),
+            counts=replace(source.counts, ocr_read=1, ocr_no_text=1, ocr_unread=1),
+        )
+        layout = _layout(
+            _record(1, first, Region("caption", (0,))),
+            _record(2, scan, Region("body", (1, 0))),
+            _record(3, last, Region("body", (0,))),
+        )
+        text, laid, spans, counts = pdflayout.build(pages, layout)
+        self.assertEqual(text, "Fig. A\n\nBlue\nRed\nInvented note\n\n")
+        self.assertEqual([page.state for page in laid], ["read", "empty", "read"])
+        self.assertEqual(dict(counts)["layout_empty"], 1)
+        self.assertEqual(dict(counts)["layout_read"], 2)
+        self.assertEqual(dict(counts)["layout_mismatch"], 0)
+        middle = text.index(scan)
+        end = text.index(last)
+        self.assertEqual(spans, (
+            sections.Section("caption", "layout", 0, middle, None, None, None),
+            sections.Section("unknown", "none", middle, end, None, None, None),
+            sections.Section("body", "layout", end, len(text), None, None, None),
+        ))
+        self.assertEqual(laid[1].span, replace(pages.pages[1], char_start=middle, char_end=end))
+        for refused in (True, False):
+            with self.subTest(refused=refused):
+                plain, fallback, _, _ = pdflayout.build(pages, None, layout_refused=refused)
+                self.assertEqual(plain, pages.text)
+                self.assertEqual(fallback[1].state, "empty")
+
     def test_plain_pages_agree_before_state_and_never_join_layout_unknown(self) -> None:
         texts = ("Top", "Model\npage", "Later", "Bottom")
         records = _layout(

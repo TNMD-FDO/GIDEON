@@ -106,6 +106,15 @@ class SearchFacts(unittest.TestCase):
             "Recognized and not searched by name: 2 state code sections."
         ))
 
+    def test_every_missed_compares_search_owners_before_either_list_is_capped(self) -> None:
+        forms = tuple(LookedForItem("statute", f"18 U.S.C. § {9900 + i}") for i in range(notice.LOOKED_FOR_CAP + 2))
+        for size in (2, len(forms)):
+            for last_missed in (True, False):
+                with self.subTest(size=size, last_missed=last_missed):
+                    references = [(item, i, i < size - 1 or last_missed) for i, item in enumerate(forms[:size])]
+                    facts = lookedfor.looked_for_facts(references, recognized=True, scoped=False)
+                    self.assertIs(facts.every_missed, last_missed)
+
     def test_search_and_misses_are_bounded_independently_after_counting(self) -> None:
         cap = notice.LOOKED_FOR_CAP
         forms = tuple(LookedForItem("statute", f"18 U.S.C. § {9900 + i}") for i in range(cap + 2))

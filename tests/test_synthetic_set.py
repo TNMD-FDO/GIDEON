@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Final, cast
 from unittest import TestCase
 
-from gideon.evaluation import retirements, synthetic
+from gideon.evaluation import research_qa_slice, retirements, synthetic
 from gideon.evaluation.evalset import (
     HELD_OUT_SUFFIX,
     REWRITE_ORIGIN,
@@ -334,6 +334,7 @@ class SyntheticSetContract(TestCase):
             court_file = scope.read_court_file(path)
         state_cases = [case for case in self.cases["unanswerable"] if case["template"] == "unanswerable@2"]
         self.assertTrue(state_cases)
+        unnamed: set[str] = set()
         for case in state_cases:
             with self.subTest(case_id=case["id"]):
                 jurisdiction = cast(list[str], case["jurisdiction"])
@@ -346,7 +347,19 @@ class SyntheticSetContract(TestCase):
                 question = cast(str, case["question"])
                 self.assertTrue(synthetic.state_named(question, court.state))
                 self.assertEqual(grammar.extract(question), ())
-                self.assertEqual(court_file.read_names(question, ()), ((), False))
+                named, supreme = court_file.read_names(question, ())
+                self.assertFalse(supreme)
+                if not named:
+                    unnamed.add(cast(str, case["id"]))
+                    continue
+                expected = sorted(
+                    candidate.id for candidate in court_map.courts.values()
+                    if candidate.state == court.state and candidate.level == synthetic.STATE_COURT_LEVEL
+                )
+                ids = [match.court for match in named]
+                self.assertEqual(ids, expected)
+                self.assertIn(court.id, ids)
+        self.assertEqual(unnamed, research_qa_slice.REPORTED_CASES)
 
     def test_held_out_sidecars_resolve_in_their_file_and_reconcile_with_batch_rows(self) -> None:
         rows = self._batch_rows()

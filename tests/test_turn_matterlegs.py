@@ -5,15 +5,17 @@ import inspect
 import json
 import tempfile
 import unittest
+from collections.abc import Iterator
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from typing import Any, cast
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import httpx
 from test_turn_generation import record_with_rows
 from test_turn_legs import LIMIT, MESSAGE, VECTOR, turn_fixture
+from test_turn_readycount import ReadyRecord
 
 from gideon.api.settings import RecordCoordinates
 from gideon.parse import encoding, textwire
@@ -70,6 +72,7 @@ class MatterLegs(unittest.IsolatedAsyncioTestCase):
         self.secret.write_text("fixture-private-password", encoding="utf-8")
         self.record = RecordCoordinates("record.example.invalid", 5432, "fixture-db", USER, self.secret)
         self.connection, self.cursor = record_with_rows([(INDEX, MATTERS_COLLECTION, SPACE.space_id, [], None)])
+        self.ready = ReadyRecord()
         self.connect = AsyncMock(return_value=self.connection)
         self.requests: list[httpx.Request] = []
         self.replies: dict[str, Any] = {
@@ -141,6 +144,7 @@ class MatterLegs(unittest.IsolatedAsyncioTestCase):
             await self.search(tenants=BOTH, collapse=True, reservation=1)
         self.assertEqual((raised.exception.state, raised.exception.word), (State.STORE_REPLY_INVALID, "matter_copies"))
         self.assertEqual(len(self.requests), 4)
+        self.ready.connections[-1].close.assert_awaited_once()
         self.requests.clear()
         self.assertTrue((await self.search(tenants=BOTH, collapse=False, reservation=1)).seats)
 
@@ -148,6 +152,11 @@ class MatterLegs(unittest.IsolatedAsyncioTestCase):
         self, *, tenants: Tenants = SINGLE, collapse: bool = False, reservation: int = 9,
         rescore: bool = False, embedded: EmbeddedQuery = QUERY, timeout: float = 2, rrf_k: int = 11,
     ) -> matterlegs.MatterSearch:
+        def records() -> Iterator[MagicMock]:
+            yield self.connection
+            yield self.ready.snapshot()[0]
+
+        self.connect.side_effect = records()
         return await matterlegs.search(
             self.client, self.client, self.record, dense_key_file=self.secret, lexical_user=USER,
             lexical_password_file=self.secret, tenants=tenants, message=MESSAGE, embedded=embedded, space=SPACE,
@@ -188,6 +197,89 @@ class MatterLegs(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((lexical.method, lexical.url.path), ("POST", f"/{INDEX}/_search"))
                 self.assertTrue(lexical.headers["authorization"].startswith("Basic "))
                 self.assertEqual(json.loads(lexical.content), matterquery.lexical_body(MESSAGE, LIMIT, tenants=tenant))
+
+    async def test_one_binding_is_processing_and_the_other_wins_the_first_seat(self) -> None:
+        self.ready.processing.add((A, "doc-shared"))
+        self.ready.counts = [(A, 3, 1, 0), (B, 3, 0, 0), (None, 5, 1, 0)]
+        result = await self.search(tenants=BOTH, reservation=2)
+        self.assertEqual([(seat.chunk_id, seat.kb_ids) for seat in result.seats], [("alpha", (A,)), ("shared", (B,))])
+        self.assertEqual(result.counts[A], {"dense": 2, "lexical": 1})
+        self.assertEqual(result.counts[B], {"dense": 3, "lexical": 0})
+        self.assertEqual(result.provenance(2).documents, {
+            A: {"ready": 3, "processing": 1, "failed": 0, "total": 4},
+            B: {"ready": 3, "processing": 0, "failed": 0, "total": 3},
+        })
+        self.assertEqual(result.provenance(2).seats["shared"], (B,))
+        self.assertEqual(self.ready.asked, [{(A, "doc-alpha"), (A, "doc-shared"), (A, "doc-last"),
+                                             (A, "doc-beta"), (B, "doc-shared"), (B, "doc-copy"), (B, "doc-delta")}])
+        self.ready.connections[-1].close.assert_awaited_once()
+
+    async def test_last_chunk_bound_after_the_snapshot_waits_for_the_next_search(self) -> None:
+        self.ready.processing.add((A, "doc-last"))
+        self.ready.counts = [(key, 0, 1, 0) for key in (A, None)]
+        self.replies["matter_dense"]["result"]["points"] = self.replies["matter_dense"]["result"]["points"][-1:]
+        self.replies["matter_lexical"]["hits"]["hits"] = []
+
+        async def finish(request: httpx.Request) -> httpx.Response:
+            self.assertEqual(self.ready.grants, [A])
+            self.ready.connections[-1].close.assert_not_awaited()
+            self.ready.processing.clear()
+            return await self.respond(request)
+
+        async with httpx.AsyncClient(base_url="https://store.example.invalid", transport=httpx.MockTransport(finish)) as client:
+            self.client = client
+            result = await self.search()
+            self.assertEqual(result.seats, ())
+            self.assertEqual(result.counts[A], {"dense": 0, "lexical": 0})
+            self.assertEqual(self.ready.asked, [{(A, "doc-last")}])
+            self.assertEqual(result.provenance(1).documents[A], {"ready": 0, "processing": 1, "failed": 0, "total": 1})
+            self.assertIsNotNone(result.facts)
+            self.ready.connections[-1].close.assert_awaited_once()
+            self.ready.counts = None
+            later = await self.search()
+            self.assertEqual([seat.doc_id for seat in later.seats], ["doc-last"])
+            self.assertEqual(later.provenance(1).documents[A]["ready"], 1)
+
+    async def test_processing_copy_does_not_inflate_the_seats_group(self) -> None:
+        self.ready.processing.add((B, "doc-copy"))
+        self.replies["matter_copies"] = turn_fixture("matter-copies.json")
+        self.rename_shared_in_a("invented-singleton")
+        result = await self.search(tenants=BOTH, collapse=True, reservation=1)
+        seat, = result.seats
+        self.assertEqual(seat.copies[B], MatterCopies(0, (), 0))
+        self.assertEqual(seat.copies[A], MatterCopies(0, (), 0))
+        self.assertEqual(self.ready.asked[-1], {(B, "doc-copy")})
+        self.assertEqual(result.provenance(1).copies, {seat.chunk_id: seat.copies})
+        self.ready.connections[-1].close.assert_awaited_once()
+
+    async def test_a_chat_alone_searches_its_grant_without_document_figures(self) -> None:
+        item = "ad" * 32
+        self.replies["second_dense"] = {"status": "ok", "result": {"points": []}}
+        reply = turn_fixture("matter-lexical.json")
+        hits = reply["hits"]["hits"]
+        hits[:] = hits[:1]
+        hits[0]["_source"].update(kb_id=CHAT, doc_id=item)
+        self.replies["second_lexical"] = reply
+        result = await self.search(tenants=Tenants.of([CHAT], restriction=(CHAT, (item,))))
+        self.assertEqual([seat.doc_id for seat in result.seats], [item])
+        self.assertEqual(result.counts, {CHAT: {"dense": 0, "lexical": 1}})
+        self.assertIsNone(result.facts)
+        self.assertEqual(result.provenance(1).documents, {})
+        self.assertEqual(self.ready.grants, [])
+        self.assertEqual(self.ready.connections, [])
+        self.assertEqual(self.ready.asked, [])
+        self.assertEqual(len(self.requests), 2)
+        self.assertEqual(self.connect.await_count, 1)
+
+    async def test_record_failure_closes_the_read_before_any_leg(self) -> None:
+        self.ready.error = OSError(MESSAGE)
+        with self.assertRaises(TurnFailure) as raised:
+            await self.search(tenants=BOTH)
+        self.assertEqual((raised.exception.state, raised.exception.word), (State.RECORD_UNAVAILABLE, "ready_count"))
+        self.assertEqual(self.requests, [])
+        self.assertEqual(len(self.ready.connections), 1)
+        self.ready.connections[0].close.assert_awaited_once()
+        self.assertNotIn(MESSAGE, repr(raised.exception.to_body()))
 
     async def test_per_tenant_rrf_shared_chunk_collapse_and_round_robin(self) -> None:
         for collapse, order in (
@@ -262,6 +354,9 @@ class MatterLegs(unittest.IsolatedAsyncioTestCase):
         self.replies["scroll"]["result"]["points"] = [{"payload": payload}]
 
         seat, = (await self.search(tenants=tenants, collapse=True)).seats
+        self.assertEqual(self.ready.grants, [A])
+        self.assertTrue(self.ready.asked)
+        self.assertTrue(all(kb == A for batch in self.ready.asked for kb, _ in batch))
         self.assertEqual(seat.copies, {A: MatterCopies(0, ()), CHAT: MatterCopies(1, (("copy", copy),))})
         for label, row, value in (
             ("unconfirmed member", members[0]["_source"], outside),
@@ -436,7 +531,15 @@ class MatterLegs(unittest.IsolatedAsyncioTestCase):
         result = await self.search(tenants=BOTH, collapse=True, reservation=1)
         copies = result.seats[0].copies[B]
         self.assertEqual(copies.count, total - 1)
+        self.assertEqual(copies.unchecked, total - 1 - len(copies.members))
         self.assertEqual(copies.members, tuple((f"invented-{i}", f"doc-{i}") for i in range(matterquery.COPY_LIMIT)))
+        self.ready.processing.add((B, copies.members[0][1]))
+        filtered = await self.search(tenants=BOTH, collapse=True, reservation=1)
+        actual = filtered.seats[0].copies[B]
+        self.assertEqual(actual.members, copies.members[1:])
+        self.assertEqual(actual.count, copies.count - 1)
+        self.assertEqual(actual.unchecked, copies.unchecked)
+        self.assertEqual(actual.count, len(actual.members) + actual.unchecked)
         cluster["seats"]["buckets"].clear()
         await self.invalid_copies()
 

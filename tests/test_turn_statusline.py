@@ -35,6 +35,7 @@ class StatusLines(unittest.TestCase):
             ("unseated_count", -1, "negative status line count"),
             ("passage_count", -1, "negative status line count"),
             ("carried_count", -1, "negative status line count"),
+            ("cited_case_count", -1, "negative status line count"),
         ):
             with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, f"^{message}$"):
                 statusline.retrieve(**(defaults | {field: value}))
@@ -42,6 +43,10 @@ class StatusLines(unittest.TestCase):
     def test_carried_count_requires_own_passages(self) -> None:
         with self.assertRaisesRegex(ValueError, "^carried passages require a positive passage count$"):
             statusline.retrieve(**(self.fixture["retrieve_defaults"] | {"passage_count": 0, "carried_count": 1}))
+
+    def test_cited_case_count_requires_own_passages(self) -> None:
+        with self.assertRaisesRegex(ValueError, "^cited-case passages require a positive passage count$"):
+            statusline.retrieve(**(self.fixture["retrieve_defaults"] | {"passage_count": 0, "cited_case_count": 1}))
 
     def test_generate_and_repair_refuse_negative_counts(self) -> None:
         for builder in (statusline.generate, statusline.repair):

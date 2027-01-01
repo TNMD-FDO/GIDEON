@@ -686,6 +686,42 @@ def passage_frame(
 
 
 class FullResearchTurn(unittest.TestCase):
+    def test_cited_case_score_below_floor_does_not_count_as_a_pool_floor_drop(self) -> None:
+        fixture = turn_pool_reply()
+        floor = fixture["provenance"]["support"]["floor"]
+        first, second = sorted(fixture["pool"], key=lambda item: item["pool_rank"])[:2]
+        rank = max(first["pool_rank"], second["pool_rank"]) + 1
+        new_id = "f" * 64
+        self.assertNotIn(new_id, {first["chunk_id"], second["chunk_id"]})
+        appended = {
+            **first, "chunk_id": new_id, "pool_rank": rank, "rank": rank, "score": 0.0,
+            "stage2_score": None, "leg_ranks": {}, "pinned": False, "object": None,
+            "reserved": "cited_case", "controlling_rank": None,
+        }
+        fixture["pool"] = [{**first, "stage2_score": floor}, {**second, "stage2_score": floor / 2}, appended]
+        fixture["final_set"] = [
+            {"number": 1, "chunk_id": first["chunk_id"], "pool_rank": first["pool_rank"]},
+            {"number": 2, "chunk_id": new_id, "pool_rank": rank, "rank": rank,
+             "stage2_score": floor / 2, "seat": "cited_case"},
+        ]
+        fixture["support_level"] = "thin"
+        fixture["provenance"]["support"]["dropped"] = 1
+        with patch.object(self.host, "run", return_value=envelope(fixture, HTTPStatus.OK)):
+            retrieval = research_door.send(self.host, RENDERED, MESSAGE)
+        assert isinstance(retrieval, research_door.Reply)
+        self.assertEqual(retrieval.floor_dropped_chunk_ids, frozenset({second["chunk_id"]}))
+        self.assertEqual(retrieval.final_set_chunk_ids, (first["chunk_id"], new_id))
+        frames = (
+            *(passage_frame(hit["number"], hit["chunk_id"], hit["pool_rank"], "Fictitious passage.")
+              for hit in fixture["final_set"]),
+            events.phase("retrieve", fixture, line=self.retrieve_line),
+            events.phase("generate", 1, line=self.generate_line),
+            events.answer(self.answer, "complete", self.timings),
+        )
+        reply = self.send(stream_envelope(frames, self.elapsed))
+        assert isinstance(reply, research_door.FullReply)
+        self.assertEqual(reply.retrieval, retrieval)
+
     def setUp(self) -> None:
         self.host = FakeHost()
         self.retrieval = turn_pool_reply()

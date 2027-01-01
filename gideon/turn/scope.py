@@ -1,10 +1,14 @@
-"""Read the release's court file and resolve jurisdiction named in a turn."""
+"""Read the release's court file and resolve jurisdiction named in a turn.
+
+A state's or territory's courts named collectively identify every high court
+the file holds for that jurisdiction.
+"""
 
 import json
 import re
 from bisect import bisect_right
 from collections import defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
@@ -80,6 +84,23 @@ _STATE_ABBREVIATIONS: Final = {
     "wisconsin": "Wis.",
     "wyoming": "Wyo.",
 }
+# exempt: the court map's state and territory vocabulary.
+_STATE_CODES: Final = {
+    "alabama": "AL", "alaska": "AK", "american samoa": "AS", "arizona": "AZ",
+    "arkansas": "AR", "california": "CA", "colorado": "CO", "connecticut": "CT",
+    "delaware": "DE", "district of columbia": "DC", "florida": "FL", "georgia": "GA",
+    "guam": "GU", "hawaii": "HI", "idaho": "ID", "illinois": "IL", "indiana": "IN",
+    "iowa": "IA", "kansas": "KS", "kentucky": "KY", "louisiana": "LA", "maine": "ME",
+    "maryland": "MD", "massachusetts": "MA", "michigan": "MI", "minnesota": "MN",
+    "mississippi": "MS", "missouri": "MO", "montana": "MT", "nebraska": "NE",
+    "nevada": "NV", "new hampshire": "NH", "new jersey": "NJ", "new mexico": "NM",
+    "new york": "NY", "north carolina": "NC", "north dakota": "ND",
+    "northern mariana islands": "MP", "ohio": "OH", "oklahoma": "OK", "oregon": "OR",
+    "pennsylvania": "PA", "puerto rico": "PR", "rhode island": "RI", "south carolina": "SC",
+    "south dakota": "SD", "tennessee": "TN", "texas": "TX", "utah": "UT", "vermont": "VT",
+    "virgin islands": "VI", "virginia": "VA", "washington": "WA", "west virginia": "WV",
+    "wisconsin": "WI", "wyoming": "WY",
+}
 # The full names, casefolded, that a caption's government party may be.
 STATE_NAMES: Final = frozenset(_STATE_ABBREVIATIONS)
 _BARE_SUPREME_COURT: Final = "supreme court"
@@ -87,6 +108,13 @@ _STATE_NAMES_PATTERN = "|".join(map(re.escape, sorted(STATE_NAMES)))
 _STATE_QUALIFIER_BEFORE = re.compile(rf"\b(?:{_STATE_NAMES_PATTERN}|state)(?:['’]s|(?<=s)['’])? \Z")
 _STATE_QUALIFIER_AFTER = re.compile(rf" of (?:{_STATE_NAMES_PATTERN}|the state of)\b")
 _STATE_QUALIFIER_WIDTH = max(map(len, STATE_NAMES)) + len("'s ")
+# Federal courts named generally or by their tier, beside a state's courts, ask for both.
+_FEDERAL_COURTS = r"federal(?: (?:district|trial|appeals|appellate|bankruptcy))?"
+_FEDERAL_BEFORE = re.compile(rf"\b{_FEDERAL_COURTS}(?: courts)? (?:and|or) (?:the )?\Z")
+_FEDERAL_AFTER = re.compile(rf" (?:and|or) (?:the )?{_FEDERAL_COURTS} courts\b")
+_FEDERAL_WIDTH = len("federal bankruptcy courts and the ")
+# A city, county, or parish named after a state, or the capital's "Washington, D.C.", is no state.
+_PLACE_AFTER_STATE = r"(?! (?:city|county|parish)(?!\w))(?!(?<=washington),? d\.? ?c\.?(?!\w))"
 _DISTRICT_NAMES: Final = {
     "c.d.": "central district", "d.": "district", "e.d.": "eastern district",
     "m.d.": "middle district", "n.d.": "northern district", "s.d.": "southern district",
@@ -170,8 +198,11 @@ class _Lockfile:
 @dataclass(frozen=True, slots=True)
 class _Form:
     pattern: re.Pattern[str]
-    court: str | None = None
+    courts: tuple[str, ...] = ()
     supreme: Literal["explicit", "bare"] | None = None
+    state_form: bool = False
+    # A form naming one of several states reads its courts by the name its `state` group matched.
+    by_state: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -240,35 +271,44 @@ class CourtFile:
         return supreme_court_named
 
     def read_names(self, message: str, objects: Sequence[_ExactSpan]) -> tuple[tuple[NamedCourt, ...], bool]:
-        """Read the named courts and whether the Supreme Court was named, in one pass over the message."""
+        """Read the named courts and whether the Supreme Court was named.
+
+        A state's courts named collectively give each of its high courts the same span.
+        """
 
         source, offsets = _normalize_message(message)
         spans = [(obj.start, obj.end) for obj in objects]
         parentheticals = _citation_parentheticals(message, objects)
-        candidates: list[tuple[int, int, _Form]] = []
-        for start, end, form in _matching_forms(source, self._forms):
+        map_forms: list[tuple[int, int, _Form, tuple[str, ...]]] = []
+        state_forms: list[tuple[int, int, _Form, tuple[str, ...]]] = []
+        for start, end, form, courts in _matching_forms(source, self._forms):
             original_start, original_end = offsets[start], offsets[end - 1] + 1
             parenthesis = bisect_right(parentheticals, original_start, key=lambda span: span[0])
             if (
                 not _overlaps(spans, original_start, original_end)
                 and (parenthesis == 0 or parentheticals[parenthesis - 1][1] < original_end)
             ):
-                candidates.append((start, end, form))
+                candidates = state_forms if form.state_form else map_forms
+                candidates.append((start, end, form, courts))
 
+        # A court the map names keeps its span before any state's courts named collectively are read.
         occupied = bytearray(len(source))
         selected: list[NamedCourt] = []
         supreme_court_named = False
-        for start, end, form in sorted(candidates, key=lambda item: (item[0] - item[1], item[0])):
-            if any(occupied[start:end]):
-                continue
-            occupied[start:end] = b"\1" * (end - start)
-            if form.court is not None:
-                selected.append(NamedCourt(form.court, offsets[start], offsets[end - 1] + 1))
-            elif form.supreme == "explicit" or (form.supreme == "bare" and not _state_qualified(source, start, end)):
-                supreme_court_named = True
+        for candidates in (map_forms, state_forms):
+            for start, end, form, courts in sorted(candidates, key=lambda item: (item[0] - item[1], item[0])):
+                if any(occupied[start:end]):
+                    continue
+                occupied[start:end] = b"\1" * (end - start)
+                if form.state_form and _joined_to_federal(source, start, end):
+                    continue
+                for court_id in courts:
+                    selected.append(NamedCourt(court_id, offsets[start], offsets[end - 1] + 1))
+                if form.supreme == "explicit" or (form.supreme == "bare" and not _state_qualified(source, start, end)):
+                    supreme_court_named = True
 
         first: dict[str, NamedCourt] = {}
-        for named in sorted(selected, key=lambda item: item.start):
+        for named in sorted(selected, key=lambda item: (item.start, item.court)):
             first.setdefault(named.court, named)
         return tuple(first.values()), supreme_court_named
 
@@ -517,17 +557,39 @@ def _build_forms(courts: dict[str, _Court]) -> dict[str, tuple[_Form, ...]]:
                 other_id != court_id and (pattern.fullmatch(other) or other_pattern.fullmatch(form))
                 for other, other_pattern, other_id in group
             ):
-                kept.setdefault(form, _Form(pattern, court_id))
+                kept.setdefault(form, _Form(pattern, (court_id,)))
 
     indexed: dict[str, list[_Form]] = defaultdict(list)
     for form, entry in kept.items():
         start = _FORM_STARTS.match(form)
         assert start is not None
         indexed[start[0]].append(entry)
+
+    high_courts: dict[str, list[str]] = defaultdict(list)
+    for court_id, court in courts.items():
+        if court.level == "state_supreme" and court.state is not None:
+            high_courts[court.state].append(court_id)
+    by_state = {
+        state: tuple(sorted(high_courts[code])) for state, code in _STATE_CODES.items() if code in high_courts
+    }
+    # One pattern per state for the forms that open with its name, and one for every "the courts of" form,
+    # so a common opening token tries a handful of patterns.
+    for state, ids in by_state.items():
+        start = _FORM_STARTS.match(state)
+        assert start is not None
+        possessive = r"['’]s?" if state.endswith("s") else r"['’]s"
+        pattern = re.compile(rf"{re.escape(state)}(?:{possessive})? (?:state )?courts(?!\w)")
+        indexed[start[0]].append(_Form(pattern, ids, state_form=True))
+    if by_state:
+        names = "|".join(map(re.escape, sorted(by_state, key=len, reverse=True)))
+        pattern = re.compile(rf"the (?:state )?courts of (?:the (?:state of )?)?(?P<state>{names})(?!\w){_PLACE_AFTER_STATE}")
+        indexed["the"].append(_Form(pattern, state_form=True, by_state=by_state))
     return {prefix: tuple(entries) for prefix, entries in indexed.items()}
 
 
-def _matching_forms(source: str, forms: dict[str, tuple[_Form, ...]]) -> Iterable[tuple[int, int, _Form]]:
+def _matching_forms(
+    source: str, forms: dict[str, tuple[_Form, ...]],
+) -> Iterable[tuple[int, int, _Form, tuple[str, ...]]]:
     for token in _FORM_STARTS.finditer(source):
         start = token.start()
         prefix = token[0]
@@ -535,11 +597,17 @@ def _matching_forms(source: str, forms: dict[str, tuple[_Form, ...]]) -> Iterabl
         for length in range(1, len(prefix) + 1):
             for form in forms.get(prefix[:length], ()):
                 if (match := form.pattern.match(source, start)) is not None:
-                    yield start, match.end(), form
+                    courts = form.by_state[match["state"]] if form.by_state else form.courts
+                    yield start, match.end(), form, courts
 
 
 def _overlaps(spans: Sequence[tuple[int, int]], start: int, end: int) -> bool:
     return any(span_start < end and start < span_end for span_start, span_end in spans)
+
+
+def _joined_to_federal(source: str, start: int, end: int) -> bool:
+    before = max(0, start - _FEDERAL_WIDTH)
+    return bool(_FEDERAL_BEFORE.search(source, before, start) or _FEDERAL_AFTER.match(source, end))
 
 
 def _state_qualified(source: str, start: int, end: int) -> bool:

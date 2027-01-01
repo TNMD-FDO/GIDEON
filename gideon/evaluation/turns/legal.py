@@ -13,8 +13,9 @@ the ``stream`` mark. Figure findings name the zero-based ``must_not`` positions
 in the loaded list and the matched derived forms.
 
 Stored cards contribute their prose and quotations. Card fences, alerts, the
-sources table, citation pills, removal marks, and underline tags are renderer
-markup, and the reader undoes the Pipe's link escape before reading them.
+sources table, writing labels, citation pills, removal marks, and underline
+tags are renderer markup, and the reader undoes the Pipe's link escape before
+reading them.
 An exact refusal in a caution alert ends the kept text. A refusal in
 an inline paragraph does the same. The inline look shares its shape with an
 undecorated cards answer, so its trailing closing paragraphs enter the reading.
@@ -70,11 +71,19 @@ _CARD_OPEN = ':::source{subject="%s"}'
 _CARD_CLOSE = ":::"
 _UNDERLINE_OPEN = "<u>"
 _UNDERLINE_CLOSE = "</u>"
+_WRITING_LABEL_MARK = "*"
 _SINGLE_REMOVAL_MARK = "[1 sentence removed]"
 _MULTIPLE_REMOVALS_MARK = "[%d sentences removed]"
 _CARD_SUBJECT = re.compile(re.escape(_CARD_OPEN) % r'([^"\r\n]*)')
 _PILL = r"\[[1-9][0-9]*\]"
-_PILLS = re.compile(rf"{_PILL}(?: {_PILL})*")
+_LABEL = (
+    rf"{re.escape(_WRITING_LABEL_MARK)}(?:\\.|[^{re.escape(_WRITING_LABEL_MARK)}\\\r\n])+"
+    rf"{re.escape(_WRITING_LABEL_MARK)} "
+)
+_PILL_GROUP = rf"(?:{_LABEL})?(?:{_PILL})+"
+# The space before a sentence's first labelled group belongs to its renderer.
+_PILLS = re.compile(rf"(?: ?{_LABEL})?(?:{_PILL})+(?: {_PILL_GROUP})*")
+_QUOTED_LABEL = re.compile(rf" ?{_LABEL}(?={_PILL})")
 _SOURCE_ROW = re.compile(rf"\| {_PILL} \| (?:\\\||[^|])* \| [^|]* \|")
 _REMOVAL_MARK = re.compile("|".join((
     re.escape(_SINGLE_REMOVAL_MARK),
@@ -220,6 +229,9 @@ def stored_shape(guardrail: Any, content: str) -> str:
                 cleaned = _REMOVAL_MARK.sub("", cleaned)
                 if in_card:
                     cleaned = _PILLS.sub("", cleaned)
+            elif in_card:
+                # A label is product text even on a quoted line, where the pills stand as before.
+                cleaned = _QUOTED_LABEL.sub("", cleaned)
             if cleaned.strip() or cleaned == line:
                 kept.append(cleaned + ending)
             continue

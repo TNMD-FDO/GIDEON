@@ -51,6 +51,7 @@ UPLOAD_QUEUE: Final[str] = "upload"
 ROOM_CHUNKS_PER_PAGE: Final[int] = 1
 BIND_TASK: Final[str] = "gideon.worker.tasks.bind"
 UNBIND_TASK: Final[str] = "gideon.worker.tasks.unbind"
+DROP_HOMES_TASK: Final[str] = "gideon.worker.tasks.drop_homes"
 FILL_TASK: Final[str] = "gideon.worker.tasks.fill"
 BINDING_QUEUE: Final[str] = "binding"
 # exempt: bindings share the upload's priority, ahead of corpus jobs.
@@ -172,7 +173,7 @@ SECTION_TYPES: Final = (
 SECTION_TYPED_BY: Final = ("row", "flag", "element", "line", "markup", "none")
 ANCHOR_KINDS: Final = (
     "reporter_page", "pdf_page", "bates", "tr_page", "tr_line",
-    "uslm_id", "guideline_id", "sheet_row", "paragraph", "slide",
+    "uslm_id", "guideline_id", "sheet_row", "paragraph", "slide", "tr_time",
 )
 CITE_TYPES: Final = (
     "statute", "guideline", "court_rule", "bare_section", "bare_rule",

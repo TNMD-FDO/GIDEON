@@ -46,6 +46,8 @@ def _bounds(item: Any) -> Rectangle:
 
 
 def kept_lines(page: Any) -> tuple[list[str], list[Rectangle]]:
+    """Keep each nonblank normalised line with its crop-relative rectangle."""
+
     lines: list[str] = []
     rectangles: list[Rectangle] = []
     for cell in page.textline_cells:
@@ -56,7 +58,9 @@ def kept_lines(page: Any) -> tuple[list[str], list[Rectangle]]:
     return lines, rectangles
 
 
-def _page(number: int, page: Any, glyphs: Any, warned: bool, repaired: bool) -> Page:
+def _page(
+    number: int, page: Any, glyphs: Any, warned: bool, repaired: bool,
+) -> tuple[Page, list[str], list[Rectangle]]:
     lines, rectangles = kept_lines(page)
     text = "\n".join(lines)
     total = sum(not char.isspace() for char in text)
@@ -74,19 +78,23 @@ def _page(number: int, page: Any, glyphs: Any, warned: bool, repaired: bool) -> 
         shapes=len(page.shapes),
     )
     if not text and (warned or (repaired and not signals.images and not signals.shapes)):
-        return Page(number, signals, warned=warned, cause="doubt")
-    return Page(number, signals, warned=warned, text=text)
+        record = Page(number, signals, warned=warned, cause="doubt")
+    else:
+        record = Page(number, signals, warned=warned, text=text)
+    return record, lines, rectangles
 
 
-def _decode(
+def decode_page(
     number: int, pdf: Any, document: Any, editor: Any, repaired: bool, log: int,
-) -> Page:
+) -> tuple[Page, list[str], list[Rectangle]]:
+    """Return the record and native lines with their boxes. The caller unloads the page."""
+
     # PDFium indexes from zero. A load failure keeps its own place in the file.
     try:
         probe = pdf.get_page(number - 1)
     except Exception:  # noqa: BLE001 - only PDFium's load failed.
         _logged(log)
-        return Page(number, _NO_SIGNALS, warned=False, cause="load")
+        return Page(number, _NO_SIGNALS, warned=False, cause="load"), [], []
     probe.close()
     # Exclude any lines from the strict open, editor open or preceding unload.
     _logged(log)
@@ -94,7 +102,7 @@ def _decode(
         page = document.get_page(number)
         glyphs = editor.get_invisible_text_cells(page_no=number, unit="char")
     except Exception:  # noqa: BLE001 - either of the two native page decodes can raise.
-        return Page(number, _NO_SIGNALS, warned=_logged(log), cause="decode")
+        return Page(number, _NO_SIGNALS, warned=_logged(log), cause="decode"), [], []
     return _page(number, page, glyphs, _logged(log), repaired)
 
 
@@ -108,7 +116,7 @@ def _write_pages(
         writer.write(header)
         for number in range(1, header.pages + 1):
             try:
-                record = _decode(number, pdf, document, editor, header.repaired, log)
+                record, _, _ = decode_page(number, pdf, document, editor, header.repaired, log)
                 writer.write(record)
                 characters += len(record.text or "") + 1
                 unread += int(record.cause is not None)
@@ -151,7 +159,10 @@ def _load(input_path: Path, log: int, *, word_cells: bool = False) -> Any:
         raise
 
 
-def _read(input_path: Path, output_path: Path, limits: Limits, log: int) -> None:
+@contextmanager
+def open_pdf(input_path: Path, limits: Limits, log: int) -> Iterator[tuple[Any, Any, Any, Header]]:
+    """Yield the PDFium document, Docling document, editor and checked header."""
+
     import pypdfium2  # type: ignore[import-not-found]
     import pypdfium2.raw  # type: ignore[import-not-found]
     from docling_parse.pdf_editor import PdfEditor  # type: ignore[import-not-found]
@@ -186,7 +197,7 @@ def _read(input_path: Path, output_path: Path, limits: Limits, log: int) -> None
             if count > limits.pages:
                 raise LimitExceeded("pages")
             with closing(PdfEditor(source=input_path)) as editor:
-                _write_pages(output_path, pdf, document, editor, Header(count, encrypted, repaired), log)
+                yield pdf, document, editor, Header(count, encrypted, repaired)
         finally:
             document.unload()
 
@@ -197,8 +208,8 @@ def read_path(input_path: Path, output_path: Path, limits: Limits) -> None:
     for variable in ("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "OMP_NUM_THREADS"):
         os.environ.setdefault(variable, "1")
     try:
-        with _native_log() as log:
-            _read(input_path, output_path, limits, log)
+        with _native_log() as log, open_pdf(input_path, limits, log) as (pdf, document, editor, header):
+            _write_pages(output_path, pdf, document, editor, header, log)
     except ReaderRefusal as exc:
         # Leave the library exception's context behind as well as its message.
         failure: Exception = ReaderRefusal(exc.reason)

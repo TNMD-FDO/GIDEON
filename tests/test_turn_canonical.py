@@ -25,7 +25,7 @@ from gideon.host.sysio import PathLike, ReadBytesHost, RealHost
 from gideon.turn import canonical
 from gideon.turn.canonical import read_bound_documents, read_canonical
 from gideon.turn.citation import CanonicalSpan, PageFacts, PageRow, render_citation
-from gideon.turn.matterfacts import FILE_TYPES, MatterFacts
+from gideon.turn.matterfacts import AUTHOR_LIMIT, FILE_TYPES, MatterFacts
 from gideon.turn.states import State, TurnFailure
 
 _FIRST_TEXT = "Fictitious café excerpt"
@@ -58,6 +58,7 @@ DOCUMENT_PAGES_QUERY = (
 
 # The matter reader returns only agreed names for the granted bases and requested documents.
 NAMES_QUERY = "SELECT doc_id, name FROM public.matter_document_names(%s, %s)"
+PROPERTIES_QUERY = "SELECT doc_id, created, author FROM public.matter_document_properties(%s, %s)"
 FILE_TYPES_QUERY = "SELECT doc_id, file_type FROM public.documents WHERE profile = 'matter' AND doc_id = ANY(%s)"
 
 type CanonicalRow = tuple[str, str, int, int, str, str, str]
@@ -177,6 +178,8 @@ class TurnCanonical(unittest.IsolatedAsyncioTestCase):
         self.rows[CHUNKS_QUERY] = [other, second, self.row]
         self.rows[NAMES_QUERY] = [(self.hit.doc_id, _DIAGNOSTIC), ("fixture-unnamed", None)]
         self.rows[FILE_TYPES_QUERY] = [(other[1], None), (self.hit.doc_id, "word")]
+        created, author = "2096-02-29", "Fictitious Aster Quill"
+        self.rows[PROPERTIES_QUERY] = [(self.hit.doc_id, created, author)]
         left, right = self.row[2:4]
         self.rows[canonical._MATTER_ANCHORS_SQL] = [
             (second[0], "paragraph", second[2], second[3], {}),
@@ -190,19 +193,20 @@ class TurnCanonical(unittest.IsolatedAsyncioTestCase):
             call(CHUNKS_QUERY, ([chunk for chunk, _ in requested],)),
             call(NAMES_QUERY, (list(grants), sorted({doc for _, doc in requested}))),
             call(FILE_TYPES_QUERY, (sorted({doc for _, doc in requested}),)),
+            call(PROPERTIES_QUERY, (list(grants), sorted({doc for _, doc in requested}))),
             call(canonical._MATTER_ANCHORS_SQL, ([chunk for chunk, _ in requested],)),
         ])
         self.connection.close.assert_awaited_once()
         self.assertEqual(result.names, {self.hit.doc_id: _DIAGNOSTIC})
         self.assertEqual(result.page_facts, {chunk: PageFacts((), 0, None) for chunk, _ in requested})
         self.assertEqual(result.matter_facts, {
-            self.hit.chunk_id: MatterFacts("word", ("hidden_text",)),
-            second[0]: MatterFacts("word", ()),
+            self.hit.chunk_id: MatterFacts("word", ("hidden_text",), created, author),
+            second[0]: MatterFacts("word", (), created, author),
             other[0]: MatterFacts(None, ()),
         })
         self.assertNotIn("matter_facts", repr(result))
         self.assertEqual(result.spans[second[0]].text, _SECOND_TEXT)
-        for private in (_DIAGNOSTIC, _FIRST_TEXT, _SECOND_TEXT, _OTHER_TEXT):
+        for private in (_DIAGNOSTIC, _FIRST_TEXT, _SECOND_TEXT, _OTHER_TEXT, created, author):
             self.assertNotIn(private, repr(result))
 
     async def test_bound_documents_include_unnamed_rows_and_allow_missing_bindings(self) -> None:
@@ -266,6 +270,7 @@ class TurnCanonical(unittest.IsolatedAsyncioTestCase):
     async def test_matter_types_with_no_anchors_and_facts_with_no_type(self) -> None:
         chunk, doc, start, end = self.row[:4]
         self.rows[NAMES_QUERY] = [(doc, None)]
+        self.rows[PROPERTIES_QUERY] = []
         for word in (*FILE_TYPES, None):
             with self.subTest(word=word):
                 self.rows[FILE_TYPES_QUERY] = [(doc, word)]
@@ -277,10 +282,31 @@ class TurnCanonical(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(result.matter_facts, {chunk: MatterFacts(word, () if word else ("scanned_text",))})
 
+    async def test_each_file_value_can_stand_alone_without_a_name(self) -> None:
+        chunk, doc = self.request[0]
+        self.rows[NAMES_QUERY] = [(doc, None)]
+        self.rows[FILE_TYPES_QUERY] = [(doc, "pdf")]
+        self.rows[canonical._MATTER_ANCHORS_SQL] = []
+        for created, author in (("2096-02-29", None), (None, _DIAGNOSTIC)):
+            with self.subTest(created=created, author=author):
+                self.rows[PROPERTIES_QUERY] = [(doc, created, author)]
+                result = await read_canonical(
+                    self.record, self.request, self.cas_root, kb_ids=("fixture-west",), connect=self.connect,
+                )
+                self.assertEqual(result.matter_facts[chunk], MatterFacts("pdf", (), created, author))
+
     async def test_bad_matter_rows_refuse_before_reading_any_document(self) -> None:
         chunk, doc, start, end = self.row[:4]
         self.rows[NAMES_QUERY] = [(doc, None)]
         valid = (doc, None)
+        self.rows[canonical._MATTER_ANCHORS_SQL] = []
+        bad_properties: tuple[Sequence[tuple[object, ...]], ...] = (
+            ((doc, None),), ((doc, None, _DIAGNOSTIC, None),), ((None, None, _DIAGNOSTIC),),
+            (([], None, _DIAGNOSTIC),), (("fixture-extra", None, _DIAGNOSTIC),), ((doc, None, None),),
+            ((doc, None, _DIAGNOSTIC), (doc, "2096-02-29", None)), ((doc, 1, _DIAGNOSTIC),),
+            ((doc, "2096-02-29", []),), ((doc, "20960229", None),), ((doc, "2099-02-29", _DIAGNOSTIC),),
+            ((doc, None, ""),), ((doc, None, "A" * (AUTHOR_LIMIT + 1)),),
+        )
         bad_types: tuple[Sequence[tuple[object, ...]], ...] = (
             (), ((doc,),), ((doc, None, None),), ((None, None),), (("fixture-extra", None),),
             ((doc, 1),), ((doc, []),), ((doc, _DIAGNOSTIC),), (valid, valid), (valid, (doc, "word")),
@@ -298,12 +324,14 @@ class TurnCanonical(unittest.IsolatedAsyncioTestCase):
         )
         for query, replies in (
             (FILE_TYPES_QUERY, bad_types),
+            (PROPERTIES_QUERY, bad_properties),
             (canonical._MATTER_ANCHORS_SQL, [(row,) for row in bad_anchors]),
         ):
             for rows in replies:
                 with self.subTest(query=query, rows=rows):
                     self.rows[query] = rows
                     read_object = Mock()
+                    self.cursor.execute.reset_mock()
                     self.connection.close.reset_mock()
                     with self.assertRaises(TurnFailure) as caught:
                         await read_canonical(
@@ -311,9 +339,11 @@ class TurnCanonical(unittest.IsolatedAsyncioTestCase):
                             connect=self.connect, read_object=read_object,
                         )
                     self.assert_refusal(caught.exception, State.RECORD_REPLY_INVALID)
+                    self.assertEqual(self.cursor.execute.await_args_list[-1].args[0], query)
                     self.connection.close.assert_awaited_once()
                     read_object.assert_not_called()
             self.rows[FILE_TYPES_QUERY] = [valid]
+            self.rows[PROPERTIES_QUERY] = []
 
     async def test_matter_names_refuse_malformed_duplicate_and_unrequested_rows(self) -> None:
         doc = self.hit.doc_id

@@ -41,7 +41,7 @@ from gideon.host.render.owui import (
     OWUI_DATA_DIR,
 )
 from gideon.host.render.stackroots import PRODUCTION_STACK
-from gideon.host.render.worker import METRICS_ROLE
+from gideon.host.render.worker import METRICS_ROLE, WORKER_SERVICE_NAME
 from gideon.host.stack import exec_argv
 from gideon.host.sysio import Command, PathLike
 
@@ -147,6 +147,9 @@ class FakeHost:
         self.session_replies: dict[str, deque[str | None]] = {}
         self.session_calls: list[tuple[str, dict[str, str]]] = []
         self.session_stderr = MESSAGE
+        self.document_replies: dict[str, deque[str | None]] = {}
+        self.document_calls: list[tuple[str, dict[str, str]]] = []
+        self.document_stderr = MESSAGE
         self.partition_drop_replies: deque[str] = deque()
         self.archives_dir = Path(OWUI_DATA_DIR)
         self.archive_files: dict[str, os.stat_result] = {}
@@ -296,6 +299,17 @@ class FakeHost:
             return subprocess.CompletedProcess(list(command), self.metrics_rc, stdout, "fictitious audit read diagnostic")
         if command == RETENTION_PSQL:
             sql = input or ""
+            if "public.document_" in sql:
+                match = re.search(r"public\.document_(drops_ask|candidates|remove)\(", sql)
+                if match is None:
+                    raise AssertionError("Unexpected document function")
+                action = match[1]
+                values = dict(set_argument(line) for line in sql.splitlines() if line.startswith("\\set "))
+                self.document_calls.append((action, values))
+                self.events.append((action, sql))
+                replies = self.document_replies.get(action)
+                reply = replies.popleft() if replies else {"drops_ask": "0|0\n", "candidates": "", "remove": "removed\n"}[action]
+                return subprocess.CompletedProcess(list(command), 1 if reply is None else 0, reply or "", self.document_stderr)
             if "public.session_" in sql:
                 reply = self.session_answer(sql)
                 return subprocess.CompletedProcess(list(command), 1 if reply is None else 0, reply or "", self.session_stderr)
@@ -503,6 +517,10 @@ class Frontend:
             keys = ("id", "user_id", "created_at", "updated_at")
             rows = sorted(self.feedback.values(), key=lambda row: row.get("updated_at") or 0, reverse=True)
             return Response(200, [{key: row.get(key) for key in keys} for row in rows])
+        if method == "GET" and route.startswith("/api/v1/files/") and route.endswith("/process/status"):
+            # The status route names presence alone, never the file's text.
+            status_id = route.split("/")[4]
+            return Response(200, {"status": "completed"}) if status_id in self.uploads else Response(404, None)
         identifier = route.rsplit("/", 1)[1]
         if route.startswith("/api/v1/chats/"):
             records = self.chats
@@ -630,7 +648,8 @@ class SweepCase(unittest.TestCase):
         self.assertEqual((code, err), (0, ""), out)
         self.assertTrue(all(stage.ok for stage in self.stages), out)
         self.assertEqual([stage.name for stage in self.stages], [
-            "capture", "partitions", "archives", "signin", "exits", "chats", "files", "feedback", "sessions", "audit",
+            "capture", "partitions", "archives", "signin", "exits", "chats", "files", "feedback", "sessions",
+            "documents", "audit",
         ])
         self.assertEqual(self.stage("signin").detail, "signed in as the break-glass administrator")
         self.assertEqual(self.front.signins, previous_signins + 1)
@@ -993,6 +1012,41 @@ class Sessions(SweepCase):
                     self.assertEqual(detail, [{"id": UPLOAD, "outcome": "failed"}])
                     self.assertIn("logs postgres", self.stage("files").fix)
                     self.assertNotIn(MESSAGE, out)
+
+    def test_documents_require_the_signed_in_actor_for_the_intent(self) -> None:
+        self.front.users = [user for user in self.front.users if user["id"] != ADMIN]
+        code, out, err = self.sweep()
+        self.assertEqual((code, err), (1, ""), out)
+        self.assertFalse(self.stage("audit").ok)
+        self.assertEqual(self.host.document_calls, [])
+
+    def test_documents_show_waiting_and_reasked_drops_and_only_a_reask_fails_the_row(self) -> None:
+        for waiting, asked in ((3, 0), (2, 1)):
+            with self.subTest(waiting=waiting, asked=asked):
+                self.reset_case()
+                self.host.document_replies["drops_ask"] = deque([f"{waiting}|{asked}\n"])
+                code, out, err = self.sweep()
+                self.assertEqual((code, err), (int(asked > 0), ""), out)
+                self.assertEqual(self.host.document_calls, [("drops_ask", {}), ("candidates", {})])
+                self.assertEqual(self.counts("documents")["drops-waiting"], waiting)
+                self.assertEqual(self.counts("documents")["drops-asked"], asked)
+                self.assertEqual(self.stage("documents").ok, asked == 0)
+                if asked:
+                    self.assertIn("A document's home points remain after an earlier run.", out)
+                    self.assertEqual(
+                        self.stage("documents").fix,
+                        f"Run {report.command(f'logs {WORKER_SERVICE_NAME}')}, then retry.",
+                    )
+
+    def test_documents_failure_after_sessions_sets_the_exit_code(self) -> None:
+        self.host.document_replies["candidates"] = deque([None])
+        code, out, err = self.sweep()
+        self.assertEqual((code, err), (1, ""), out)
+        self.assertEqual([stage.name for stage in self.stages if not stage.ok], ["documents"])
+        self.assertIn("logs postgres", self.stage("documents").fix)
+        self.assertLess(out.index("sessions:"), out.index("documents:"))
+        self.assertLess(out.index("documents:"), out.index("audit:"))
+        self.assertNotIn(MESSAGE, out)
 
     def test_sessions_report_read_failure_after_feedback_before_audit(self) -> None:
         self.front.add_feedback("fixture-old-rating", self.boundary - 1)
@@ -1357,6 +1411,8 @@ class DeletedChatFeedback(SweepCase):
         self.assertIn("Open WebUI chat listing was incomplete.", self.stage("sessions").detail)
         self.assertIn("logs open-webui", self.stage("sessions").fix)
         self.assertEqual(self.host.session_calls, [])
+        self.assertEqual(self.host.document_calls, [("drops_ask", {}), ("candidates", {})])
+        self.assertTrue(self.stage("documents").ok)
         for chat_id in (expired_chat, deleted_chat):
             self.assertNotIn(("GET", f"/api/v1/chats/{chat_id}"), self.front.requests)
         self.assertFalse(any(method == "DELETE" for method, _ in self.front.requests))
@@ -2589,7 +2645,8 @@ class Archives(SweepCase):
 
         self.assertEqual((code, err), (0, ""), out)
         self.assertEqual([stage.name for stage in self.stages], [
-            "capture", "partitions", "archives", "signin", "exits", "chats", "files", "feedback", "sessions", "audit",
+            "capture", "partitions", "archives", "signin", "exits", "chats", "files", "feedback", "sessions",
+            "documents", "audit",
         ])
         self.assertLess(out.index("capture:"), out.index("partitions:"))
         self.assertLess(out.index("partitions:"), out.index("archives:"))

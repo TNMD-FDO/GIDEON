@@ -32,7 +32,7 @@ from gideon import guardrail
 from gideon.guardrail.families import FAMILIES
 from gideon.host.corpus.coverage import build_coverage
 from gideon.host.render.owui import legal_preset_record
-from gideon.turn import chip, citation, notice, panel, prompt, statusline
+from gideon.turn import chip, citation, notice, panel, prompt, readycount, statusline
 from gideon.turn.answer import AnswerMechanics, stream_state
 from gideon.turn.history import prior_turn_messages
 from gideon.turn.scope import SearchedCorpus, read_court_file
@@ -181,6 +181,21 @@ class RenderedTurnText(unittest.TestCase):
             with self.subTest(form=form):
                 rendered = panel.build_panel(panel_inputs(case, opinions), fixture["case_law_date"])
                 assert_no_green_state(self, "\n\n".join((rendered.heading, *rendered.paragraphs)))
+
+    def test_matter_documents_with_and_without_search_and_with_archive_failures(self) -> None:
+        for ready, processing in ((0, 0), (1, 0), (0, 1), (1, 1), (2, 3)):
+            for word in notice.MATTER_FAILURE_PHRASES:
+                entry = readycount.FailedEntry("Invented Hill.zip", True, {word: 2})
+                for group in (
+                    readycount.Group(readycount.Counts(ready, processing, 0), (), {}),
+                    readycount.Group(readycount.Counts(ready, processing, 3), (entry,), {"empty": 1}),
+                    readycount.Group(readycount.Counts(ready, processing, 1),
+                                     (readycount.FailedEntry("Fable.txt", False, {word: 1}),), {}),
+                ):
+                    with self.subTest(group=group):
+                        part = notice.matter_documents_part(group)
+                        assert part is not None
+                        assert_no_green_state(self, part.text)
 
     def test_closing_and_notice_forms_over_the_pinned_corpus(self) -> None:
         path = FIXTURES / "courts.json"

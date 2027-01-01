@@ -234,6 +234,33 @@ def unbind(context: procrastinate.JobContext, kb_id: str, doc_id: str) -> None:
         reconcile.report_removal(kb_id, doc_id)
 
 
+def drop_homes(context: procrastinate.JobContext, doc_id: str, drop_id: str) -> None:
+    """Close the writer session even on a failed drop so another upload can proceed."""
+
+    job_id = context.job.id
+    started = time.monotonic()
+    clients: list[binding.BindingRecord | binding.VectorStore] = []
+    try:
+        try:
+            binding.validate_drop(doc_id, drop_id, job_id)
+            configuration = settings.load_settings()
+            record = binding.PsycopgBindingRecord(worker_settings=configuration)
+            clients.append(record)
+            vector_store = gideon.worker.dense.HttpxVectorStore(configuration)
+            clients.append(vector_store)
+        except (binding.BindingFailure, settings.WorkerSettingsError, gideon.worker.dense.DenseFailure) as exc:
+            failure = (exc if isinstance(exc, binding.BindingFailure)
+                       else binding.BindingFailure("local") if isinstance(exc, settings.WorkerSettingsError)
+                       else binding.store_failure(exc))
+            binding.log_drop(job_id, doc_id, failure, time.monotonic() - started)
+            raise failure from None
+        binding.drop_homes(doc_id, drop_id, job_id, record, vector_store)
+    finally:
+        for client in reversed(clients):
+            with suppress(Exception):
+                client.close()
+
+
 def regroup(context: procrastinate.JobContext, kb_id: str) -> None:
     """Recompute one tenant's groups outside the worker's event loop."""
 
@@ -521,6 +548,13 @@ def register_tasks(app: procrastinate.App, *, reader_configured: bool = False) -
         pass_context=True,
         retry=False,
     )(unbind)
+    app.task(
+        name=binding.DROP_HOMES_TASK,
+        queue=binding.BINDING_QUEUE,
+        priority=binding.BINDING_PRIORITY,
+        pass_context=True,
+        retry=False,
+    )(drop_homes)
     # The defer supplies the execution lock for this tenant.
     app.task(
         name=gideon.worker.regroup.REGROUP_TASK,

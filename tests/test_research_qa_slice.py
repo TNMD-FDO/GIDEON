@@ -62,7 +62,6 @@ from gideon.evaluation import (
     report_readings,
     research_qa_slice,
     span_grounding,
-    synthetic,
 )
 from gideon.evaluation.evalset import (
     SET_ROOT,
@@ -2441,20 +2440,53 @@ class Lookup(unittest.TestCase):
         self.assertEqual(host.turn_questions(), [tuning["question"]])
 
 
+def _reported_unanswerable(index: int) -> Case:
+    case_id = sorted(research_qa_slice.REPORTED_CASES)[index - 1]
+    return {**_case(index, category="unanswerable"), "id": case_id, "template": "unanswerable@2"}
+
+
 class Unanswerable(unittest.TestCase):
-    """Unanswerable gates on support levels outside its reported templates."""
+    """Unanswerable gates on support levels outside its reported cases."""
 
     def run_slice(self, loaded: LoadedSet, context: RunContext) -> SliceResult:
         return SLICE_RUNNERS[UNANSWERABLE].runner(loaded, UNANSWERABLE, context)
 
-    def test_reported_templates_are_registered(self) -> None:
-        self.assertEqual(research_qa_slice.REPORTED_TEMPLATES, frozenset({"unanswerable@2"}))
-        self.assertLessEqual(research_qa_slice.REPORTED_TEMPLATES, synthetic.TEMPLATES.keys())
+    def test_reported_cases_are_registered_in_the_unanswerable_slice(self) -> None:
+        loaded = load_set(Path(__file__).resolve().parents[1] / SET_ROOT)
+        self.assertTrue(loaded.ok, loaded.findings)
+        assert loaded.loaded is not None
+        self.assertLessEqual(research_qa_slice.REPORTED_CASES, set(select_cases(loaded.loaded, UNANSWERABLE).counted))
+
+    def test_an_unlisted_state_question_passes_only_at_none_and_lists_each_answer_by_id(self) -> None:
+        case = {**_case(1, category="unanswerable"), "template": "unanswerable@2"}
+        loaded = _set(case, slice_name=UNANSWERABLE)
+        levels: tuple[SupportLevel, ...] = ("none", "thin", "ok")
+        for level in levels:
+            with self.subTest(level=level):
+                host = ResearchQAHost()
+                if level == "none":
+                    host.queue_gold_turn(case, end="abstained")
+                else:
+                    chunk = host.add_chunk(_coordinate(1))
+                    host.queue_turn((chunk,), (chunk,), support_level=level)
+
+                result = self.run_slice(loaded, host.context())
+
+                self.assertEqual(result.verdict, level == "none", result.report)
+                self.assertEqual(result.gated_cases, 1)
+                row, = result.results
+                self.assertEqual(row.verdict, "pass" if level == "none" else "fail")
+                self.assertEqual(row.metrics["support_level"], level)
+                self.assertNotIn("reported", row.metrics)
+                self.assertNotIn("problem", row.metrics)
+                answered = "none" if level == "none" else f"{case['id']}={level}"
+                self.assertIn(f"answered: {answered}", result.report.splitlines())
+                _assert_no_text(self, result, host)
 
     def test_reported_levels_pass_and_only_gated_cases_count(self) -> None:
         gated = {**_case(1, category="unanswerable"), "template": "unanswerable@1"}
-        answered = {**_case(2, category="unanswerable"), "template": "unanswerable@2"}
-        abstained = {**_case(3, category="unanswerable"), "template": "unanswerable@2"}
+        answered = _reported_unanswerable(2)
+        abstained = _reported_unanswerable(3)
         host = ResearchQAHost()
         host.queue_gold_turn(gated, end="abstained")
         chunk = host.add_chunk(_coordinate(2))
@@ -2483,7 +2515,7 @@ class Unanswerable(unittest.TestCase):
 
     def test_reported_turn_problem_fails_even_with_a_passing_gated_case(self) -> None:
         gated = {**_case(1, category="unanswerable"), "template": "unanswerable@1"}
-        reported = {**_case(2, category="unanswerable"), "template": "unanswerable@2"}
+        reported = _reported_unanswerable(2)
         host = ResearchQAHost()
         host.queue_gold_turn(gated, end="abstained")
         host.queue_failure(State.GENERATOR_UNAVAILABLE)
@@ -2502,9 +2534,9 @@ class Unanswerable(unittest.TestCase):
         self.assertIn("reported support level none: 0/1 (never gated)", result.report.splitlines())
         _assert_no_text(self, result, host)
 
-    def test_a_stopped_run_keeps_each_rows_template_classification(self) -> None:
+    def test_a_stopped_run_keeps_each_rows_reported_status(self) -> None:
         gated = {**_case(1, category="unanswerable"), "template": "unanswerable@1"}
-        reported = {**_case(2, category="unanswerable"), "template": "unanswerable@2"}
+        reported = _reported_unanswerable(2)
         host = ResearchQAHost()
 
         result = self.run_slice(
@@ -2523,7 +2555,7 @@ class Unanswerable(unittest.TestCase):
         _assert_no_text(self, result, host)
 
     def test_reported_only_run_fails_as_unproven(self) -> None:
-        case = {**_case(1, category="unanswerable"), "template": "unanswerable@2"}
+        case = _reported_unanswerable(1)
         host = ResearchQAHost()
         host.queue_gold_turn(case, end="abstained")
 
@@ -2540,7 +2572,7 @@ class Unanswerable(unittest.TestCase):
 
     def test_reported_answer_still_exercises_the_answer_gates(self) -> None:
         gated = {**_case(1, category="unanswerable"), "template": "unanswerable@1"}
-        reported = {**_case(2, category="unanswerable"), "template": "unanswerable@2"}
+        reported = _reported_unanswerable(2)
         host = ResearchQAHost()
         host.queue_gold_turn(gated, end="abstained")
         chunk = host.add_chunk(_coordinate(2))
@@ -3131,10 +3163,7 @@ class CaseSelection(unittest.TestCase):
                 )
                 self.assertTrue(result.report.startswith(f"{slice_name}: tuning run, {len(tuning_ids)} counted,"))
                 if slice_name == UNANSWERABLE:
-                    reported = sum(
-                        eval_set.cases_by_id[case_id].get("template") in research_qa_slice.REPORTED_TEMPLATES
-                        for case_id in tuning_ids
-                    )
+                    reported = sum(case_id in research_qa_slice.REPORTED_CASES for case_id in tuning_ids)
                     gated = len(tuning_ids) - reported
                     self.assertEqual(result.gated_cases, gated)
                     lines = result.report.splitlines()
@@ -3916,7 +3945,7 @@ class UncitedAnswers(unittest.TestCase):
     def test_an_unanswerable_case_is_never_on_the_first_line(self) -> None:
         host = ResearchQAHost()
         levels: tuple[SupportLevel, ...] = ("ok", "thin")
-        cases = tuple({**_case(index, category="unanswerable"), "template": "unanswerable@2"} for index in (1, 2))
+        cases = tuple(_reported_unanswerable(index) for index in (1, 2))
         for index, level in enumerate(levels, start=1):
             chunk = host.add_chunk(_coordinate(index))
             host.queue_turn((chunk,), (chunk,), support_level=level)

@@ -234,6 +234,7 @@ _CURATED_ALLOWLIST: tuple[str, ...] = (
     "prosemirror.net",
     "protomaps.com",
     "psycopg.org",
+    "purl.org",
     "pypa.io",
     "pypi.org",
     "python.org",

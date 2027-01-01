@@ -2,7 +2,8 @@
 
 A keyed reference shows only the fields its section-level key holds, and a case
 citation only its corrected reporter cite. Every other reference shows by kind,
-and no typed text is read.
+and no typed text is read. Whether every search missed is read before the display
+lists are capped.
 """
 
 import re
@@ -102,6 +103,7 @@ def looked_for_facts(
         others=len(items) > notice.LOOKED_FOR_CAP,
         not_found=misses[:notice.LOOKED_FOR_CAP],
         not_found_others=len(misses) > notice.LOOKED_FOR_CAP,
+        every_missed=bool(missing) and missing == searched.keys(),
         not_searched=_count_kinds(unsearched),
         scoped=scoped,
     )

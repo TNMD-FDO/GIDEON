@@ -29,6 +29,7 @@ from gideon.host import (
     audit,
     auditarchives,
     backuplock,
+    documentends,
     keepingrecord,
     keptexits,
     keptturns,
@@ -100,6 +101,7 @@ class SweepReport:
     feedback_gone: int = 0
     feedback_failed: int = 0
     sessions: sessionends.SessionResult = field(default_factory=sessionends.SessionResult)
+    documents: documentends.DocumentResult = field(default_factory=documentends.DocumentResult)
     audit_written: int = 0
     chats_problem: Problem | None = None
     files_problem: Problem | None = None
@@ -693,6 +695,19 @@ class _Sweep:
             audit_problem=self.summary.audit_problem or result.audit_problem,
         )
 
+    def documents(self) -> None:
+        """The record rechecks holders under lock, so an incomplete chat list is safe here."""
+
+        if self.actor_user_id is None:
+            return
+        result = documentends.run(
+            self.io, self.rendered_dir, self.client, run_id=self.run_id, actor_user_id=self.actor_user_id,
+        )
+        self.summary = replace(
+            self.summary, documents=result, audit_written=self.summary.audit_written + result.audit_written,
+            audit_problem=self.summary.audit_problem or result.audit_problem,
+        )
+
     def sweep_file(self, owner_id: str, identifier: str, protected: set[str], ending_chat_ids: Set[str]) -> str:
         outcome = _act_file(
             self.client, owner_id, identifier, lambda: protected, self.knowledge_files,
@@ -877,6 +892,7 @@ def _print_report(summary: SweepReport) -> int:
             f"gone={summary.feedback_gone}, failed={summary.feedback_failed}"
         )),
         ("sessions", summary.sessions.problem, sessionends.counts_text(summary.sessions)),
+        ("documents", summary.documents.problem, documentends.counts_text(summary.documents)),
         ("audit", summary.audit_problem, f"written={summary.audit_written}"),
     )
     for name, problem, counts in rows:
@@ -1008,6 +1024,7 @@ def run_retention_sweep(
         exits = sweep.exits(kept_interval, kept_boundary)
         sweep.apply(config.retention.chats)
         sweep.sessions(sleep=sleep, clock=clock)
+        sweep.documents()
         sweep_status = _print_report(sweep.summary)
         return int(
             sweep_status != 0 or capture.problem is not None or partitions.problem is not None

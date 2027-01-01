@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from test_turn_frozen import frozen_evidence_fixture
 
-from gideon.turn import notice, research
+from gideon.turn import admission, notice, research
 from gideon.turn.admission import (
     _FILE_IDS_LIMIT,
     _GENERATION_NAME_LIMIT,
@@ -57,6 +57,19 @@ class Admission(unittest.TestCase):
             with self.subTest(body=body), self.assert_refused("invalid_request"):
                 parse(body)
 
+    def test_shared_body_reader_preserves_route_fields_and_refuses_non_objects(self) -> None:
+        fields = {"kb_ids": ["fixture-b", "fixture-a", "fixture-b"], "session_token": "fixture.token.invented"}
+        body = json.dumps(fields).encode()
+        self.assertEqual(admission.request_fields(body), fields)
+        self.assertEqual(admission.request_fields(bytearray(body)), fields)
+        self.assertEqual(admission.kb_ids(admission.request_fields(body)), _request({**MESSAGE, **fields}).kb_ids)
+        self.assertIsNone(admission.kb_ids({}))
+        self.assertIsNone(_request(MESSAGE).kb_ids)
+        self.assertEqual(admission.kb_ids({"kb_ids": []}), ())
+        for invalid in (b"{", b"null", b"[]", b"false", b'{"fixture":NaN}', b"\xff"):
+            with self.subTest(body=invalid), self.assert_refused("invalid_request"):
+                admission.request_fields(invalid)
+
     def test_each_invalid_field_shape_is_refused_during_parse_even_with_an_eval_field(self) -> None:
         invalid_fields: dict[str, tuple[object, ...]] = {
             "message": (None, [], "  "),
@@ -100,6 +113,10 @@ class Admission(unittest.TestCase):
         repeated = [ids[0], ids[1], ids[0], *ids[2:], ids[1]]
         request = _request({**MESSAGE, "kb_ids": repeated})
         self.assertEqual(request.kb_ids, tuple(ids))
+        self.assertEqual(admission.kb_ids({"kb_ids": repeated}), tuple(ids))
+        for bad in (None, False, "invented", ["bad/id"], [" "], ["x" * 129], [*repeated, "fixture-extra_kb"]):
+            with self.subTest(value=bad), self.assert_refused("invalid_request", "kb_ids"):
+                admission.kb_ids({"kb_ids": bad})
         with self.assert_refused("invalid_request", "kb_ids"):
             _request({**MESSAGE, "kb_ids": [*repeated, "fixture-extra_kb"]})
 

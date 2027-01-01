@@ -1,4 +1,12 @@
-"""The upload job over a fake record and a temporary content-addressed store."""
+"""The upload job over a fake record and a temporary content-addressed store.
+
+The cases hold the identity to the migration's, each start word, every parse reason's row reason, the
+deadline, overlapping runs, each writer refusal, and the guarded finishes. Then the builders' totality,
+the calls, a real parse server's text, sheets, bound, and type refusals, a refused table or layout wire,
+a formatted sheet's count, the layout's deadline, the layout and OCR passes' fallbacks, the OCR call's
+held ends, and no logged content. With a finder: the asserted rows in the finish, a planted overruling
+kept off the graph, and a defect before the reserve. Each stored type, and `detect`'s fallback.
+"""
 
 import codecs
 import hashlib
@@ -15,7 +23,7 @@ from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, astuple, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
 from threading import Event
@@ -46,13 +54,18 @@ from gideon.parse import (
     layoutwire,
     limits,
     pagewire,
+    propertywire,
+    server,
     table,
     textwire,
+    transcript,
     word,
 )
 from gideon.parse.client import ParseFailure
 from gideon.parse.limits import BOUND_REASONS, READER_REFUSAL_REASONS, REASON_CODES
 from gideon.parse.protocol import Usage
+from gideon.parse.readers import READERS
+from gideon.parse.watch import Watch
 from gideon.worker import (
     assertions,
     chunker,
@@ -85,6 +98,21 @@ def _text_wire(text: str) -> bytes:
     return textwire.write_text(encoding.settle(text.encode()))
 
 
+def _ocr_wire(*pages: pagewire.Page) -> bytes:
+    stream = io.BytesIO()
+    writer = pagewire.PageWriter(stream, limits.PDF_OUTPUT_BYTES)
+    writer.write(pagewire.Header(len(pages), False, False, version=pagewire.OCR_WIRE_VERSION))
+    for page in pages:
+        writer.write(page)
+    states = [page.ocr.state for page in pages if page.ocr is not None]
+    writer.write(pagewire.Closing(
+        len(pages), sum(page.cause is not None for page in pages),
+        sum(len(page.text or "") + 1 for page in pages),
+        states.count("read"), states.count("no-text"), states.count("unread"),
+    ))
+    return stream.getvalue()
+
+
 def find_nothing(text: str) -> tuple[()]:
     return ()
 
@@ -97,6 +125,7 @@ class FakeRecord(upload.PsycopgContainerRecord):
         self.start_state = start
         self.failed_result = failed
         self.seconds_result: list[tuple[Any, ...]] = [(30.0,)]
+        self.begun_result: list[tuple[Any, ...]] = [(NOW,)]
         self.time_reads: list[tuple[object, ...]] = []
         self.locks: list[bool] = []
         self.expire_result: list[tuple[Any, ...]] = []
@@ -123,6 +152,8 @@ class FakeRecord(upload.PsycopgContainerRecord):
             return [(self.start_state,)]
         if first == upload.SECONDS_LEFT_SQL:
             return self.seconds_result
+        if first == upload.BEGUN_AT_SQL:
+            return self.begun_result
         if first == upload.RESERVE_SQL:
             return self.reserve_replies.pop(0) if self.reserve_replies else [("reserved",)]
         if first == upload.FINISH_FAILED_SQL:
@@ -149,6 +180,14 @@ def _archive(files: dict[str, bytes], *, encrypted: str | None = None) -> bytes:
         # The fixed directory header puts the flag byte at offset 8 and the name at 46.
         wire[name - 46 + 8] |= 1
     return bytes(wire)
+
+
+def _word_table(*rows: tuple[str, str]) -> str:
+    parts = []
+    for row in rows:
+        cells = "".join(f"<w:tc>{_paragraph(cell)}</w:tc>" for cell in row)
+        parts.append(f"<w:tr>{cells}</w:tr>")
+    return "<w:tbl>" + "".join(parts) + "</w:tbl>"
 
 
 class ContainerRecord(FakeRecord):
@@ -279,6 +318,19 @@ class UploadIdentity(unittest.TestCase):
         self.assertEqual(upload.HASH_PATTERN.pattern, grammar[1].removeprefix("^").removesuffix("$"))
         digest = hashlib.sha256(ORIGINAL).hexdigest()
         self.assertEqual(upload.document_id(digest), hashlib.sha256(expected_prefix + digest.encode()).hexdigest())
+
+    def test_each_file_type_chooses_a_properties_reader_or_opts_out(self) -> None:
+        self.assertTrue(upload.NO_PROPERTIES.isdisjoint(upload.PROPERTY_READERS))
+        self.assertEqual(upload.NO_PROPERTIES | upload.PROPERTY_READERS.keys(), allowlist.FILE_TYPES)
+        self.assertEqual(set(upload.PROPERTY_READERS.values()), {propertywire.PACKAGE_KIND, propertywire.PDF_KIND})
+
+    def test_properties_statements_match_the_migration_and_processing_guard(self) -> None:
+        sql = (ROOT / "migrations/0108_document_properties.sql").read_text()
+        function = re.search(r"CREATE OR REPLACE FUNCTION public\.(\w+)\(([^)]+)\)", sql)
+        assert function is not None
+        placeholders = ", ".join("%s" for _ in function[2].split(","))
+        self.assertEqual(upload.FILE_PROPERTIES_SQL, f"SELECT public.{function[1]}({placeholders})")
+        self.assertEqual(upload.BEGUN_AT_SQL, "SELECT begun_at FROM " + upload.SECONDS_LEFT_SQL.rpartition("FROM ")[2])
 
     def test_encoding_call_matches_the_migration(self) -> None:
         sql = (ROOT / "migrations/0099_text_encodings.sql").read_text()
@@ -756,7 +808,8 @@ class UploadJob(unittest.TestCase):
         self.assertEqual(record.transactions[-1][-1][0], members.MEMBER_CLOSE_FINISH_SQL)
         for transaction in record.transactions:
             for sql, _ in transaction:
-                self.assertNotIn(sql, (assertions.INSERT_SQL, assertions.MARK_CITED_SQL, upload.TEXT_ENCODING_SQL))
+                self.assertNotIn(sql, (assertions.INSERT_SQL, assertions.MARK_CITED_SQL, upload.TEXT_ENCODING_SQL,
+                                       upload.FILE_PROPERTIES_SQL))
 
     def test_a_citation_across_a_chunk_boundary_keeps_the_same_chunks(self) -> None:
         maximum = pipeline.PIPELINES[pipeline.PIPELINE_VERSION].chunk_maximum
@@ -949,6 +1002,223 @@ class UploadJob(unittest.TestCase):
         self.assertFalse(first.args[4].exists())
         self.assertFalse(second.args[4].exists())
 
+    def test_properties_call_follows_each_eligible_type_and_precedes_chunks(self) -> None:
+        for format_key in allowlist.FORMAT_FILE_TYPES:
+            with self.subTest(format_key=format_key), self.assertLogs(upload.__name__, "INFO") as logged:
+                self.parse_call.reset_mock()
+                entry, file_type = allowlist.read_typed_wire(allowlist.typed_wire(format_key))
+                self.parse_outputs = {"detect": allowlist.typed_wire(format_key), entry.reader_key: _text_wire(CANONICAL)}
+                expected = ["detect", entry.reader_key]
+                if format_key == "pdf":
+                    self.parse_outputs["layout"] = b"layout"
+                    expected.append("layout")
+                if format_key in {"ooxml-word", "ooxml-sheet", "ooxml-presentation", "pdf"}:
+                    key = propertywire.PDF_KIND if format_key == "pdf" else propertywire.PACKAGE_KIND
+                    expected.append(key)
+                    self.parse_outputs[key] = propertywire.write_wire(key, propertywire.Properties(None, None, MARKER))
+                record = FakeRecord()
+                record.seconds_result = [(limits.WALL_SECONDS,)]
+                record.refusals[upload.BEGUN_AT_SQL] = documents.DocumentFailure("database")
+                # Supply encoding facts alongside properties to exercise the finish order. The PDF's
+                # stand-in text wire is no page wire, so the OCR routing is told no page owes a read.
+                with (
+                    patch.object(upload, "OUTPUT_BUILDERS", {entry.reader_key: upload.OUTPUT_BUILDERS["text"]}),
+                    patch.object(upload.pdfpages, "ocr_owed", return_value=False),
+                ):
+                    self.run_job(record)
+                self.assertEqual([call.args[2] for call in self.parse_call.call_args_list], expected)
+                finished = record.transactions[-1]
+                self.assertEqual(finished[0][0], upload.FINISH_READY_SQL)
+                self.assertEqual(finished[0][1][-1], file_type)
+                sql = [query for query, _ in finished]
+                if file_type in upload.NO_PROPERTIES:
+                    self.assertNotIn(upload.FILE_PROPERTIES_SQL, sql)
+                    self.assertNotIn("properties=", str(logged.output))
+                else:
+                    index = sql.index(upload.TEXT_ENCODING_SQL) + 1
+                    self.assertEqual(finished[index], (upload.FILE_PROPERTIES_SQL, (self.doc_id, JOB_ID, None, MARKER)))
+                    self.assertEqual(sql[index + 1], documents.CHUNK_SQL)
+                    self.assertIn(f"properties={expected[-1]} day=0 author=1", logged.output[0])
+                self.assertNotIn(MARKER, repr(logged.output))
+
+    def test_properties_use_the_upload_start_and_keep_the_author_across_the_cutoff(self) -> None:
+        self.word_wire()
+        key = propertywire.PACKAGE_KIND
+        start = NOW - timedelta(days=6)
+        for day, instant, keep in (
+            (start.date(), start, True),
+            (start.date(), start + timedelta(seconds=1), False),
+            (start.date() + timedelta(days=1), None, True),
+            (start.date() + timedelta(days=2), None, False),
+        ):
+            with self.subTest(day=day, instant=instant), self.assertLogs(upload.__name__, "INFO") as logged:
+                self.parse_outputs[key] = propertywire.write_wire(key, propertywire.Properties(day, instant, MARKER))
+                record = FakeRecord()
+                record.seconds_result = [(limits.WALL_SECONDS,)]
+                record.begun_result = [(start,)]
+                self.run_job(record)
+                self.assertEqual(record.transactions[1], ((upload.BEGUN_AT_SQL, (self.doc_id, JOB_ID)),))
+                self.assertEqual(record.transactions[2][0][0], upload.LOCK_SQL)
+                finished = record.transactions[-1]
+                self.assertEqual(finished[0][0], upload.FINISH_READY_SQL)
+                self.assertEqual([args for sql, args in finished if sql == upload.FILE_PROPERTIES_SQL],
+                                 [(self.doc_id, JOB_ID, day if keep else None, MARKER)])
+                self.assertIn(f"properties={key} day={int(keep)} author=1", logged.output[0])
+                self.assertNotIn(MARKER, repr(logged.output))
+
+    def test_missing_start_drops_both_and_a_bad_start_interrupts_before_reservation(self) -> None:
+        self.word_wire()
+        key = propertywire.PACKAGE_KIND
+        self.parse_outputs[key] = propertywire.write_wire(key, propertywire.Properties(NOW.date(), None, MARKER))
+        for rows in ([], [()], [(NOW, NOW)], [(NOW,), (NOW,)], [(None,)], [(MARKER,)], [(NOW.replace(tzinfo=None),)], None):
+            with self.subTest(rows=rows), self.assertLogs(upload.__name__, "INFO") as logged:
+                record = FakeRecord()
+                record.seconds_result = [(limits.WALL_SECONDS,)]
+                if rows is None:
+                    record.refusals[upload.BEGUN_AT_SQL] = documents.DocumentFailure("database")
+                else:
+                    record.begun_result = rows
+                self.run_job(record)
+                self.assertNotIn(MARKER, repr(logged.output))
+                if rows == []:
+                    self.assertIn(f"properties={key} day=0 author=0", logged.output[0])
+                    self.assertEqual(record.transactions[-1][0][0], upload.FINISH_READY_SQL)
+                    self.assertNotIn(upload.FILE_PROPERTIES_SQL, [sql for sql, _ in record.transactions[-1]])
+                else:
+                    self.assert_failed(record, self.doc_id, self.sha256, "interrupted")
+                    self.assertNotIn(upload.RESERVE_SQL, [group[0][0] for group in record.transactions])
+                    self.assertIn("reason=database", logged.output[0])
+
+    def test_property_fallbacks_keep_the_file_without_a_properties_statement(self) -> None:
+        self.word_wire()
+        key = propertywire.PACKAGE_KIND
+        self.parse_outputs[key] = MARKER.encode()
+        for reason in (*sorted(REASON_CODES), "wire", "deadline"):
+            with self.subTest(reason=reason), self.assertLogs(upload.__name__, "INFO") as logged:
+                self.parse_call.reset_mock()
+                self.parse_failures = {key: ParseFailure(reason)} if reason in REASON_CODES else {}
+                record = FakeRecord()
+                seconds = upload.LAYOUT_RESERVE_SECONDS if reason == "deadline" else limits.WALL_SECONDS
+                record.seconds_result = [(seconds,)]
+                self.run_job(record)
+                self.assertEqual(record.transactions[-1][0][0], upload.FINISH_READY_SQL)
+                self.assertNotIn(upload.FILE_PROPERTIES_SQL, [sql for sql, _ in record.transactions[-1]])
+                self.assertNotIn(upload.BEGUN_AT_SQL, [group[0][0] for group in record.transactions])
+                self.assertEqual(self.parse_call.call_count, 2 if reason == "deadline" else 3)
+                self.assertEqual([line.getMessage() for line in logged.records if "properties=" in line.getMessage()], [
+                    f"upload job_id={JOB_ID} doc_id={self.doc_id} properties={key} properties_fallback={reason}",
+                ])
+                self.assertNotIn(MARKER, repr(logged.output))
+
+    def test_properties_reply_fault_and_oversize_fall_back_from_a_bounded_read(self) -> None:
+        self.word_wire()
+        key = propertywire.PACKAGE_KIND
+        opened = Path.open
+        sizes: list[int] = []
+        fault = False
+
+        class Reply:
+            def __init__(self, handle: BinaryIO) -> None:
+                self.handle = handle
+
+            def __enter__(self) -> "Reply":
+                return self
+
+            def __exit__(self, *exc: object) -> None:
+                self.handle.close()
+
+            def read(self, size: int = -1) -> bytes:
+                sizes.append(size)
+                return self.handle.read(size)
+
+        def open_reply(path: Path, *args: Any, **kwargs: Any) -> Any:
+            mode = args[0] if args else kwargs.get("mode", "r")
+            if mode != "rb" or path.parent != self.staging or self.parse_call.call_args.args[2] != key:
+                return opened(path, *args, **kwargs)
+            if fault:
+                raise OSError(MARKER)
+            return Reply(opened(path, "rb"))
+
+        wire = propertywire.write_wire(key, propertywire.Properties(None, None, MARKER))
+        for fault, output, reason in ((True, wire, "local"), (False, wire * 1000, "wire")):
+            with self.subTest(reason=reason), self.assertLogs(upload.__name__, "INFO") as logged, \
+                    patch.object(Path, "open", open_reply):
+                sizes.clear()
+                self.parse_outputs[key] = output
+                record = FakeRecord()
+                record.seconds_result = [(limits.WALL_SECONDS,)]
+                self.run_job(record)
+                self.assertEqual(record.transactions[-1][0][0], upload.FINISH_READY_SQL)
+                self.assertNotIn(upload.FILE_PROPERTIES_SQL, [sql for sql, _ in record.transactions[-1]])
+                self.assertEqual([line.getMessage() for line in logged.records if "properties=" in line.getMessage()], [
+                    f"upload job_id={JOB_ID} doc_id={self.doc_id} properties={key} properties_fallback={reason}",
+                ])
+                self.assertEqual(sizes, [] if fault else [propertywire.MAX_WIRE_BYTES + 1])
+                self.assertNotIn(MARKER, repr(logged.output))
+
+    def test_properties_wait_uses_the_row_deadline_for_busy_and_cancelled(self) -> None:
+        self.word_wire()
+        start = self.monotonic.return_value
+        deadline = start + limits.WALL_SECONDS
+        key = propertywire.PACKAGE_KIND
+        self.parse_outputs[key] = b""
+        for reason in ("busy", "cancelled"):
+            for now in (deadline - 1, deadline, deadline + 1):
+                with self.subTest(reason=reason, now=now), self.assertLogs(upload.__name__, "INFO") as logged:
+                    record = FakeRecord()
+                    record.seconds_result = [(limits.WALL_SECONDS,)]
+                    self.monotonic.side_effect = [start, start, start, now, now]
+                    self.parse_failures = {key: ParseFailure(reason)}
+                    self.run_job(record)
+                    self.assertEqual(self.parse_call.call_args.kwargs["deadline"], deadline - upload.LAYOUT_RESERVE_SECONDS)
+                    if now < deadline:
+                        self.assertIn(f"properties_fallback={reason}", logged.output[0])
+                        self.assertEqual(record.transactions[-1][0][0], upload.FINISH_READY_SQL)
+                    else:
+                        self.assert_failed(record, self.doc_id, self.sha256, "deadline")
+                        self.assertNotIn("properties_fallback", repr(logged.output))
+
+    def test_old_server_and_failed_properties_reader_both_leave_the_upload_ready(self) -> None:
+        parts = _parts(_paragraph("Fictitious exhibit"))
+        parts["_rels/.rels"] = parts["_rels/.rels"].replace(
+            "</Relationships>",
+            '<Relationship Id="facts" Type="http://schemas.openxmlformats.org/package/2006/'
+            'relationships/metadata/core-properties" Target="missing.xml"/></Relationships>',
+        )
+        original = zip_bytes(parts)
+        digest, doc_id = self.store(original)
+        old = {key: target for key, target in READERS.items() if key not in upload.PROPERTY_READERS.values()}
+        for registry, reason in ((old, "invalid"), (READERS, "reader")):
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory(dir="/tmp") as directory:
+                root = Path(directory)
+                for name in ("spool", "scratch", "private"):
+                    (root / name).mkdir()
+                path = root / "spool" / "parse.sock"
+                service = server.ParseServer(
+                    root / "scratch", readers=registry, limits=TEST_LIMITS,
+                    watch_factory=partial(Watch, TEST_LIMITS),
+                )
+                record = FakeRecord()
+                record.seconds_result = [(limits.WALL_SECONDS,)]
+                self.parse_exceptions.clear()
+                stop = Event()
+                with server.bind_listener(path, 0o660) as listener, ThreadPoolExecutor(max_workers=1) as pool:
+                    serving = pool.submit(service.serve, listener, stop)
+                    try:
+                        with self.assertLogs(upload.__name__, "INFO") as logged:
+                            upload.ingest(
+                                self.root, (path,), root / "private", doc_id, digest, JOB_ID, record,
+                                parse_call=self.observe_parse, counter_loader=self.counter, clock=lambda: NOW,
+                                finder=find_nothing, home=self.home,
+                            )
+                    finally:
+                        stop.set()
+                        serving.result(timeout=OVERLAP_LIMIT_SECONDS)
+                self.assertEqual([exc.reason for exc in self.parse_exceptions], [reason])
+                self.assertEqual(record.transactions[-1][0][0], upload.FINISH_READY_SQL)
+                self.assertNotIn(upload.FILE_PROPERTIES_SQL, [sql for sql, _ in record.transactions[-1]])
+                self.assertIn(f"properties={propertywire.PACKAGE_KIND} properties_fallback={reason}", repr(logged.output))
+
     def test_reader_key_and_ready_type_come_from_the_accepted_entry(self) -> None:
         accepted = allowlist.AcceptedType("fictitious-type", "fictitious-reader", "fictitious files")
         self.parse_outputs = {
@@ -966,6 +1236,7 @@ class UploadJob(unittest.TestCase):
         read.assert_called_once_with(self.parse_outputs["detect"])
         self.assertEqual(record.transactions[-1][0][1][-1], "moon")
         self.assertEqual([call.args[2] for call in self.parse_call.call_args_list], ["detect", accepted.reader_key])
+        self.assertNotIn("properties=", repr(output.output))
         build.assert_called_once_with(
             self.parse_call.call_args.args[4], None, pipeline.PIPELINES[pipeline.PIPELINE_VERSION], len,
         )
@@ -976,7 +1247,9 @@ class UploadJob(unittest.TestCase):
         self.parse_failures = {"detect": ParseFailure("invalid")}
         self.parse_outputs["filetype"] = accepted.key.encode("ascii")
         record = FakeRecord()
-        self.run_job(record)
+        with self.assertLogs(upload.__name__, "INFO") as logged:
+            self.run_job(record)
+        self.assertNotIn("properties=", repr(logged.output))
         calls = self.parse_call.call_args_list
         self.assertEqual([call.args[2] for call in calls], ["detect", "filetype", accepted.reader_key])
         self.assertEqual(calls[0].kwargs["deadline"], calls[1].kwargs["deadline"])
@@ -1487,6 +1760,7 @@ class UploadJob(unittest.TestCase):
             run(container, digest, JOB_ID + len(files) + 2, attempt=JOB_ID)
         self.assertEqual(record.ready, [child for child, _, _ in expected] + [container])
         self.assertNotIn(upload.TEXT_ENCODING_SQL, [sql for sql, _ in record.transactions[-1]])
+        self.assertNotIn(upload.FILE_PROPERTIES_SQL, [sql for sql, _ in record.transactions[-1]])
         self.assertEqual(record.statuses[container], "ready")
         self.assertNotIn(container, record.manifests)
         text = cas.get(RealHost(), record.canonical[container], root=self.root)
@@ -1499,6 +1773,71 @@ class UploadJob(unittest.TestCase):
             start, end = record.offsets[container, position]
             self.assertEqual(listing[start:end], path)
         self.assertEqual(list(self.staging.iterdir()), [])
+
+    def test_real_server_word_transcript_keeps_paragraphs_and_adds_times(self) -> None:
+        facts = (("Recording", "Kite"), ("SHA-256", "Invented digest"))
+        notice = ("Draft for review", "Legend for corrections")
+        appearances = ("Speaker", "Jo")
+        note = "[00:00:02] Check wind"
+        first = "[00:00:07]* Jo: Café\nupstairs"
+        under = "Original words"
+        second = "[00:00:07]  Land"
+        camera = ("What the camera showed", "[00:00:09]  Sky")
+        record_label = "Processing record"
+        record_row = ("Engine", "Wind")
+        body = (
+            _paragraph("Invented flight") + _word_table(*facts) + "".join(map(_paragraph, notice))
+            + _paragraph("Appearances") + _word_table(appearances) + _paragraph(note)
+            + _paragraph(first.replace("\n", "</w:t><w:br/><w:t>"))
+            + _paragraph(under) + _paragraph(second) + "".join(map(_paragraph, camera))
+            + _paragraph(record_label) + _word_table(record_row)
+        )
+        blocks = (
+            "Invented flight", *("\t".join(row) for row in facts), *notice, "Appearances",
+            "\t".join(appearances), note, first, under, second, *camera, record_label, "\t".join(record_row),
+        )
+        text = "\n\n".join(blocks)
+        canonical = hashlib.sha256(text.encode()).hexdigest()
+        digest, doc_id = self.store(zip_bytes(_parts(body)))
+        record = ContainerRecord()
+        with running_server() as spool, self.assertLogs(upload.__name__, level="INFO") as logged:
+            self.server_job(spool, record, doc_id, digest, JOB_ID)
+        self.assertEqual(record.ready, [doc_id])
+        self.assertEqual(record.canonical[doc_id], canonical)
+        self.assertEqual(cas.get(RealHost(), canonical, root=self.root), text.encode())
+        finished = record.transactions[-1]
+        self.assertEqual(finished[0], (
+            upload.FINISH_READY_SQL,
+            (doc_id, JOB_ID, digest, canonical, NOW, allowlist.FORMAT_FILE_TYPES["ooxml-word"]),
+        ))
+        rows = [args for sql, args in finished if sql == documents.ANCHOR_SQL]
+        for number, (row, block) in enumerate(zip(rows[:len(blocks)], blocks, strict=True), 1):
+            start = text.index(block)
+            self.assertEqual(row[3:7], ("paragraph", str(number), start, start + len(block)))
+        for row, part, label, start_ms, words in zip(
+            rows[len(blocks):], (note, first + "\n\n" + under, second),
+            ("00:00:02", "00:00:07", "00:00:07"), (2000, 7000, 7000),
+            ("Check wind", "Jo: Café\nupstairs", "Land"), strict=True,
+        ):
+            left = text.index(part)
+            self.assertEqual(row[3:7], ("tr_time", label, left, left + len(part)))
+            payload = row[7]
+            assert isinstance(payload, str)
+            spoken = text.index(words, left)
+            attrs: dict[str, object] = {
+                "scheme": "word", "rule": transcript.TRANSCRIPT_RULE, "start_ms": start_ms,
+                "text": [spoken, spoken + len(words)],
+                "notice": [text.index(notice[0]), text.index(notice[-1]) + len(notice[-1])],
+            }
+            if part == note:
+                attrs["note"] = True
+            elif under in part:
+                attrs["under"] = [[text.index(under), text.index(under) + len(under)]]
+            self.assertEqual(json.loads(payload), attrs)
+        ready, = [line for line in logged.output if "state=ready" in line]
+        self.assertIn(f"type={allowlist.ACCEPTED_TYPES['word'].key} ", ready)
+        self.assertIn(f"anchors={len(blocks) + 3} ", ready)
+        self.assertIn(" tr_times=3 ", ready)
 
     def test_real_parse_server_word_named_as_text_finishes_with_paragraph_anchors(self) -> None:
         title = "Invented harbor"
@@ -1541,6 +1880,7 @@ class UploadJob(unittest.TestCase):
         for name in worddocs.COUNT_NAMES:
             self.assertIn(f" {name}={getattr(counts, name)} ", ready)
         self.assertNotIn(" slides=", ready)
+        self.assertNotIn(" tr_times=", ready)
         self.assertNotIn(upload.TEXT_ENCODING_SQL, [sql for sql, _ in finished])
         self.assertNotIn(title, ready)
         self.assertNotIn(body, ready)
@@ -1568,6 +1908,83 @@ class UploadJob(unittest.TestCase):
         self.assertEqual(list(self.staging.iterdir()), [])
         self.assertTrue(record.closed)
 
+    def test_real_server_text_exports_point_to_the_supplied_notice(self) -> None:
+        head = "Kite\nKite, uploaded Tuesday. Processed Wednesday\nSpeakers: Jo\n"
+        note = "[00:00:02] Check wind"
+        segment = "[00:01:03] Jo: Fly\nhigher\n    Original"
+        with running_server() as spool:
+            for notice in ("Draft", "Replacement\nRead with care", ""):
+                with self.subTest(notice=notice), self.assertLogs(upload.__name__, level="INFO") as logged:
+                    text = head + (notice + "\n" if notice else "") + f"\n    {note}\n{segment}\n"
+                    digest, doc_id = self.store(text.replace("\n", "\r\n").encode())
+                    record = ContainerRecord()
+                    self.server_job(spool, record, doc_id, digest, JOB_ID)
+                    self.assertEqual(record.ready, [doc_id])
+                    self.assertEqual(cas.get(RealHost(), record.canonical[doc_id], root=self.root), text.encode())
+                    rows = [args for sql, args in record.transactions[-1] if sql == documents.ANCHOR_SQL]
+                    common = {"scheme": "text", "rule": transcript.TRANSCRIPT_RULE}
+                    if notice:
+                        common["notice"] = [len(head), len(head) + len(notice)]
+                    else:
+                        common["no_notice"] = True
+                    for row, block, label, start_ms, words in zip(
+                        rows, (note, segment), ("00:00:02", "00:01:03"), (2000, 63000),
+                        ("Check wind", "Jo: Fly\nhigher"), strict=True,
+                    ):
+                        start = text.index(block)
+                        self.assertEqual(row[3:7], ("tr_time", label, start, start + len(block)))
+                        payload = row[7]
+                        assert isinstance(payload, str)
+                        left = text.index(words)
+                        attrs = {**common, "start_ms": start_ms, "text": [left, left + len(words)]}
+                        if block == note:
+                            attrs["note"] = True
+                        else:
+                            attrs["under"] = [[text.index("    Original"), start + len(block)]]
+                        self.assertEqual(json.loads(payload), attrs)
+                    ready, = [line for line in logged.output if "state=ready" in line]
+                    self.assertIn("anchors=2 ", ready)
+                    self.assertIn("tr_times=2 tr_notes=1", ready)
+
+    def test_real_server_captions_share_canonical_text_and_cue_ranges_across_encodings(self) -> None:
+        first = "1\n00:00:03,456 --> 00:00:04,500\nCafé\nupstairs"
+        second = "2\n00:00:07,111 --> 00:00:08,222\nNorth"
+        text = first + "\n\nInvalid block\n\n" + second + "\n"
+        canonical = hashlib.sha256(text.encode()).hexdigest()
+        with running_server() as spool:
+            for codec in ("utf-8", "windows-1252"):
+                with self.subTest(codec=codec), self.assertLogs(upload.__name__, level="INFO") as logged:
+                    digest, doc_id = self.store(text.replace("\n", "\r\n").encode(codec))
+                    record = ContainerRecord()
+                    self.server_job(spool, record, doc_id, digest, JOB_ID)
+                    self.assertEqual(record.ready, [doc_id])
+                    self.assertEqual(record.canonical[doc_id], canonical)
+                    self.assertEqual(cas.get(RealHost(), canonical, root=self.root), text.encode())
+                    finished = record.transactions[-1]
+                    self.assertEqual(finished[0], (
+                        upload.FINISH_READY_SQL,
+                        (doc_id, JOB_ID, digest, canonical, NOW, allowlist.FORMAT_FILE_TYPES["text"]),
+                    ))
+                    rows = [args for sql, args in finished if sql == documents.ANCHOR_SQL]
+                    for row, block, words, label, start_ms, end_ms in zip(
+                        rows, (first, second), ("Café\nupstairs", "North"),
+                        ("00:00:03", "00:00:07"), (3456, 7111), (4500, 8222), strict=True,
+                    ):
+                        start = text.index(block)
+                        self.assertEqual(row[3:7], ("tr_time", label, start, start + len(block)))
+                        payload = row[7]
+                        assert isinstance(payload, str)
+                        left = text.index(words)
+                        self.assertEqual(json.loads(payload), {
+                            "scheme": "captions", "rule": transcript.TRANSCRIPT_RULE,
+                            "start_ms": start_ms, "end_ms": end_ms,
+                            "text": [left, left + len(words)], "no_notice": True,
+                        })
+                    ready, = [line for line in logged.output if "state=ready" in line]
+                    self.assertIn(f"type={allowlist.ACCEPTED_TYPES['captions'].key} ", ready)
+                    self.assertIn("anchors=2 ", ready)
+                    self.assertIn("tr_times=2 tr_notes=0 tr_skipped=1", ready)
+
     def test_real_server_finishes_the_same_note_in_five_encodings(self) -> None:
         note = "Invented café — “North” § 7.\r\n"
         canonical = hashlib.sha256(note.replace("\r\n", "\n").encode()).hexdigest()
@@ -1585,6 +2002,7 @@ class UploadJob(unittest.TestCase):
                     self.server_job(spool, record, doc_id, digest, JOB_ID)
                     self.assertEqual(record.ready, [doc_id])
                     finished = record.transactions[-1]
+                    self.assertFalse(any(sql == documents.ANCHOR_SQL for sql, _ in finished))
                     self.assertEqual(finished[0], (
                         upload.FINISH_READY_SQL,
                         (doc_id, JOB_ID, digest, canonical, NOW, allowlist.FORMAT_FILE_TYPES["text"]),
@@ -1703,7 +2121,12 @@ class UploadJob(unittest.TestCase):
                         self.assertEqual(cas.get(RealHost(), canonical, root=self.root), expected_text.encode())
                         section_rows = [params for statement, params in finished if statement == documents.SECTION_SQL]
                         anchor_rows = [params for statement, params in finished if statement == documents.ANCHOR_SQL]
-                        self.assertEqual(len(anchor_rows), len(expected_rows))
+                        expected_anchors = 1 if case.format_key == "subrip" else len(expected_rows)
+                        self.assertEqual(len(anchor_rows), expected_anchors)
+                        if case.format_key == "subrip":
+                            self.assertEqual(anchor_rows[0][3:7], (
+                                "tr_time", "00:00:01", 0, len(expected_text.rstrip()),
+                            ))
                         if expected_rows:
                             self.assert_delimited_anchors(expected_text, anchor_rows, expected_rows)
                         else:
@@ -1719,7 +2142,7 @@ class UploadJob(unittest.TestCase):
                                 self.assertIn(f" {name}={value} ", log)
                         else:
                             self.assertIn(
-                                f"anchors={len(expected_rows)} sheets={int(bool(expected_rows))} rows={len(expected_rows)} "
+                                f"anchors={expected_anchors} sheets={int(bool(expected_rows))} rows={len(expected_rows)} "
                                 "formulas_without_cache=0 sheets_not_read=0 drawings_not_read=0 formats_not_rendered=0", log,
                             )
                         self.assertNotIn("FICTITIOUS_SHEET_CELL_SENTINEL", log)
@@ -1852,6 +2275,89 @@ class UploadJob(unittest.TestCase):
         ):
             self.assertNotIn(path_marker, surface)
             self.assertNotIn(MARKER, surface)
+
+    def test_real_server_transcript_content_stays_in_canonical_text_on_success_and_out_of_refusals(self) -> None:
+        speaker = "FICTITIOUS_SPEAKER_SENTINEL"
+        words = "FICTITIOUS_SEGMENT_SENTINEL"
+        note = "FICTITIOUS_NOTE_SENTINEL"
+        notice = "FICTITIOUS_NOTICE_SENTINEL"
+        markers = (speaker, words, note, notice)
+        moment = f"[00:00:02] Note: {note}"
+        spoken = f"{speaker}: {words}"
+        text = (
+            f"Kite\nKite, uploaded Tuesday. Processed Wednesday\nSpeakers: {speaker}\n"
+            f"{notice}\n\n    {moment}\n[00:00:07] {spoken}\n"
+        )
+        body = (
+            _word_table(("Recording", "Kite"), ("SHA-256", "Invented digest"))
+            + _paragraph(notice) + _paragraph("Appearances") + _word_table(("Speaker", speaker))
+            + _paragraph(moment) + _paragraph(f"[00:00:07]  {spoken}")
+            + _paragraph("Processing record") + _word_table(("Engine", "Wind"))
+        )
+        # Captions have no notice field. Put the marked notice in the cue's words.
+        captions = (
+            f"1\n00:00:02,000 --> 00:00:03,000\n{notice}\nNote: {note}\n\n"
+            f"2\n00:00:07,000 --> 00:00:08,000\n{spoken}\n"
+        )
+        files = (
+            ("text", text.encode()), ("word", zip_bytes(_parts(body))), ("captions", captions.encode()),
+        )
+        # Leave the final paragraph open after the marked body to exercise a reader failure.
+        digest, damaged_id = self.store(zip_bytes(_parts(body + "<w:p>")))
+        damaged = ContainerRecord()
+        raw_output = io.StringIO()
+        worker_output = io.StringIO()
+        server_logs: list[str] = []
+        root_logger = logging.getLogger()
+        handlers, level = root_logger.handlers[:], root_logger.level
+        surfaces: list[str] = []
+        try:
+            logs.install_handler(worker_output)
+            root_logger.handlers.insert(0, logging.StreamHandler(raw_output))
+            root_logger.setLevel(logging.DEBUG)
+            with running_server(logs=server_logs) as spool:
+                for scheme, data in files:
+                    with self.subTest(scheme=scheme):
+                        sha256, doc_id = self.store(data)
+                        record = ContainerRecord()
+                        self.server_job(spool, record, doc_id, sha256, JOB_ID)
+                        self.assertEqual(record.ready, [doc_id])
+                        stored = cas.get(RealHost(), record.canonical[doc_id], root=self.root)
+                        assert isinstance(stored, bytes)
+                        for marker in markers:
+                            self.assertIn(marker.encode(), stored)
+                        rows = [args for sql, args in record.transactions[-1] if sql == documents.ANCHOR_SQL]
+                        times = []
+                        for row in rows:
+                            payload = row[7]
+                            assert isinstance(payload, str)
+                            attrs = json.loads(payload)
+                            surfaces.append(json.dumps(attrs, ensure_ascii=False))
+                            if row[3] == "tr_time":
+                                times.append(attrs["scheme"])
+                        self.assertEqual(times, [scheme, scheme])
+                        self.assertIn(f"doc_id={doc_id} state=ready", worker_output.getvalue())
+                        surfaces.append(repr(vars(record)))
+                self.server_job(spool, damaged, damaged_id, digest, JOB_ID)
+        finally:
+            root_logger.handlers[:] = handlers
+            root_logger.setLevel(level)
+
+        self.assert_failed(damaged, damaged_id, digest, "unparseable")
+        self.assertEqual([failure.reason for failure in self.parse_exceptions], ["reader"])
+        worker_log = worker_output.getvalue()
+        server_log = "\n".join(server_logs)
+        self.assertIn(f"doc_id={damaged_id} state=failed requested_reason=unparseable", worker_log)
+        for scheme, _ in files:
+            reader = allowlist.ACCEPTED_TYPES[scheme].reader_key
+            self.assertIn(f"reader={reader} reason=success", server_log)
+        self.assertIn(f"reader={allowlist.ACCEPTED_TYPES['word'].reader_key} reason=reader", server_log)
+        for surface in (
+            raw_output.getvalue(), worker_log, server_log, *surfaces, repr(vars(damaged)),
+            *(value for failure in self.parse_exceptions for value in (failure.reason, str(failure), repr(failure))),
+        ):
+            for marker in markers:
+                self.assertNotIn(marker, surface)
 
     def test_content_is_absent_from_both_services_on_success_and_refusal(self) -> None:
         """The job receives no file name by construction."""
@@ -2054,12 +2560,15 @@ class UploadJob(unittest.TestCase):
         self.assertNotIn(upload.TEXT_ENCODING_SQL, [sql for sql, _ in record.transactions[-1]])
 
     def test_workbook_content_is_absent_from_both_services_on_success_and_refusal(self) -> None:
+        author = "FICTITIOUS_WORKBOOK_AUTHOR_SENTINEL"
         sheet_marker = "FICTITIOUS_SHEET_NAME_SENTINEL"
         cell_marker = "FICTITIOUS_CELL_VALUE_SENTINEL"
         formula_marker = "FICTITIOUS_FORMULA_SENTINEL"
         stored_marker = "837461.234567"
         literal_marker = "FICTITIOUS_FORMAT_SENTINEL"
         workbook = openpyxl.Workbook()
+        workbook.properties.creator = author
+        workbook.properties.created = NOW.replace(tzinfo=None)
         workbook.active.title = sheet_marker
         workbook.active.append([cell_marker, f'="{formula_marker}"'])
         workbook.active["C1"] = float(stored_marker)
@@ -2084,6 +2593,7 @@ class UploadJob(unittest.TestCase):
         sha256, doc_id = self.store(original.getvalue())
         refused_sha256, refused_doc_id = self.store(corrupt.getvalue())
         ready, refused = FakeRecord(), FakeRecord()
+        ready.seconds_result = [(limits.WALL_SECONDS,)]
         worker_output = io.StringIO()
         server_logs: list[str] = []
         root_logger = logging.getLogger()
@@ -2114,6 +2624,7 @@ class UploadJob(unittest.TestCase):
             (doc_id, JOB_ID, sha256, canonical, NOW, allowlist.FORMAT_FILE_TYPES["ooxml-sheet"]),
         ))
         self.assertEqual(cas.get(RealHost(), canonical, root=self.root), canonical_text.encode())
+        self.assertIn((upload.FILE_PROPERTIES_SQL, (doc_id, JOB_ID, NOW.date(), author)), ready.transactions[-1])
         anchor_rows = [params for statement, params in ready.transactions[-1] if statement == documents.ANCHOR_SQL]
         self.assertEqual(len(anchor_rows), 2)
         self.assertEqual([row[3] for row in anchor_rows], ["sheet_row", "sheet_row"])
@@ -2140,6 +2651,11 @@ class UploadJob(unittest.TestCase):
         self.assertEqual(server_log.count("reader=detect reason=success"), 2)
         self.assertIn(f"reader={accepted.reader_key} reason=success", server_log)
         self.assertIn(f"reader={accepted.reader_key} reason=reader", server_log)
+        self.assertNotIn(author, worker_log)
+        self.assertNotIn(author, server_log)
+        for failure in self.parse_exceptions:
+            self.assertNotIn(author, repr(failure))
+            self.assertNotIn(author, str(failure))
         for surface in (
             worker_log, server_log,
             *(surface for failure in self.parse_exceptions for surface in (failure.reason, str(failure), repr(failure))),
@@ -2254,7 +2770,8 @@ class UploadJob(unittest.TestCase):
                     pipeline.PIPELINES[pipeline.PIPELINE_VERSION].tokenizer, upload.MODELS_ROOT,
                 )
 
-    def pdf_wire(self) -> bytes:
+    def pdf_wire(self, *, candidate: bool = False) -> bytes:
+        """Pair an invented typed page with a blank page or a failed decode."""
         accepted = allowlist.ACCEPTED_TYPES["pdf"]
         plain = f"{MARKER}\nPlum\n7\nInventory"
         wire = io.BytesIO()
@@ -2262,8 +2779,9 @@ class UploadJob(unittest.TestCase):
         for item in (
             pagewire.Header(2, encrypted=True, repaired=False),
             pagewire.Page(1, pagewire.Signals(len(plain), 0, 0, 0, 0, 0, 0), False, text=plain),
-            pagewire.Page(2, pagewire.Signals(0, 0, 0, 0, 0, 0, 0), True, cause="decode"),
-            pagewire.Closing(2, 1, len(plain) + 2),
+            pagewire.Page(2, pagewire.Signals(0, 0, 0, 0, 0, 0, 0), True,
+                          text=None if candidate else "", cause="decode" if candidate else None),
+            pagewire.Closing(2, int(candidate), len(plain) + 2),
         ):
             writer.write(item)
         layout = io.BytesIO()
@@ -2278,9 +2796,230 @@ class UploadJob(unittest.TestCase):
         layout_writer.write(layoutwire.Closing(2, 1, len(regions), 1, 1))
         self.parse_outputs = {
             "detect": allowlist.typed_wire("pdf"), accepted.reader_key: wire.getvalue(),
-            "layout": layout.getvalue(),
+            "layout": layout.getvalue(), "ocr": b"",
+            propertywire.PDF_KIND: propertywire.write_wire(propertywire.PDF_KIND, propertywire.Properties(None, None, None)),
         }
         return wire.getvalue()
+
+    def run_pdf(self, *, seconds: float = limits.WALL_SECONDS) -> tuple[FakeRecord, str]:
+        """Run an invented PDF job and check that diagnostics stay content-free."""
+        self.parse_call.reset_mock()
+        record = FakeRecord()
+        record.seconds_result = [(seconds,)]
+        with self.assertLogs(upload.__name__, level="INFO") as logged:
+            self.run_job(record)
+        log = "\n".join(logged.output)
+        self.assertNotIn(MARKER, log)
+        self.assertNotIn(str(self.staging), log)
+        self.assertNotIn("ocr_confidence", log)
+        self.assertTrue(all(line.exc_info is None for line in logged.records))
+        return record, log
+
+    def pdf_readers(self) -> list[str]:
+        """List the reads in order and check that each path was released."""
+        calls = self.parse_call.call_args_list
+        destinations = [call.args[4] for call in calls]
+        self.assertEqual(len(set(destinations)), len(calls))
+        for path in destinations:
+            self.assertFalse(path.exists())
+        return [call.args[2] for call in calls]
+
+    def pdf_attrs(self, record: FakeRecord) -> list[dict[str, Any]]:
+        """Read the page facts from the guarded ready transaction."""
+        finished = record.transactions[-1]
+        self.assertEqual(finished[0][0], upload.FINISH_READY_SQL)
+        attrs = []
+        for sql, row in finished:
+            if sql == documents.ANCHOR_SQL:
+                payload = row[7]
+                assert isinstance(payload, str)
+                attrs.append(json.loads(payload))
+        return attrs
+
+    def test_scan_recovers_text_and_keeps_the_broken_pages_cause(self) -> None:
+        """Use the replacement wire for the document, offsets, facts and counts."""
+        self.pdf_wire(candidate=True)
+        scan = pagewire.Signals(0, 0, 0, 0, 1000, 1, 0)
+        score = 731
+        line = pagewire.OCRLine((101, 202, 303, 404), score)
+        read = pagewire.OCR("read", None, score, 0, (line,))
+        native = "Invented native page"
+        recognised = f"{MARKER} invented scan"
+        self.parse_outputs["ocr"] = _ocr_wire(
+            pagewire.Page(1, pagewire.Signals(len(native), 0, 0, 0, 0, 0, 0), False, text=native),
+            pagewire.Page(2, scan, False, text=recognised, ocr=read),
+            pagewire.Page(3, scan, True, cause="load"),
+        )
+        started = self.monotonic.return_value
+        deadline = started + limits.WALL_SECONDS
+        until = deadline - upload.LAYOUT_RESERVE_SECONDS
+        record, log = self.run_pdf()
+        self.assertEqual(self.pdf_readers(), ["detect", "pdf", "ocr", "layout", "pdf-properties"])
+        self.assertEqual([call.kwargs["deadline"] for call in self.parse_call.call_args_list],
+                         [deadline, deadline, until, until, until])
+        text = f"{native}\n{recognised}\n\n"
+        digest = hashlib.sha256(text.encode()).hexdigest()
+        self.assertEqual(cas.get(RealHost(), digest, root=self.root), text.encode())
+        first, second, last = self.pdf_attrs(record)
+        self.assertNotIn("ocr", first)
+        self.assertEqual(second["ocr"], "read")
+        self.assertEqual(second["ocr_confidence"], read.confidence)
+        self.assertEqual(second["layout"], "empty")
+        self.assertEqual(last["cause"], "load")
+        self.assertNotIn("ocr", last)
+        self.assertIn("pages=3 unread=1 ", log)
+        self.assertIn("ocr_read=1 ocr_no_text=0 ocr_unread=0 ", log)
+        self.assertNotIn("ocr_fallback=", log)
+        self.assertNotIn(str(score), log)
+
+    def test_held_textless_outcomes_use_the_ocr_wire(self) -> None:
+        """A failed first read leaves no wire to assemble or substitute on retry."""
+        self.pdf_wire()
+        box = pagewire.OCRLine((10, 20, 30, 40), 800)
+        self.parse_outputs["ocr"] = _ocr_wire(pagewire.Page(
+            1, pagewire.Signals(0, 0, 0, 0, 1000, 1, 0), False, text=MARKER,
+            ocr=pagewire.OCR("read", None, box.score, 0, (box,)),
+        ))
+        for reason in ("empty", "damaged"):
+            with self.subTest(reason=reason):
+                self.parse_failures = {"pdf": ParseFailure(reason)}
+                record, log = self.run_pdf()
+                self.assertEqual(self.pdf_readers(), ["detect", "pdf", "ocr", "layout", "pdf-properties"])
+                anchor, = self.pdf_attrs(record)
+                self.assertEqual(anchor["ocr"], "read")
+                self.assertIn("ocr_read=1 ocr_no_text=0 ocr_unread=0 ", log)
+
+    def test_page_refusals_other_than_empty_and_damaged_stop_before_ocr(self) -> None:
+        """Refuse a closed or bounded document before the optional passes."""
+        self.pdf_wire()
+        for reason in ("encrypted", "pages", "memory", "reader", "invalid"):
+            with self.subTest(reason=reason):
+                self.parse_failures = {"pdf": ParseFailure(reason)}
+                record, _ = self.run_pdf()
+                self.assertEqual(self.pdf_readers(), ["detect", "pdf"])
+                self.assert_failed(record, self.doc_id, self.sha256, upload.PARSE_ROW_REASONS[reason])
+                self.assert_before_reservation(record)
+
+    def test_unopenable_files_and_ocr_infrastructure_failures_raise_their_own_reason(self) -> None:
+        """Model or protocol failures keep the attempt reopenable even with typed text."""
+        self.pdf_wire(candidate=True)
+        for first in (None, "damaged"):
+            for reason in ("models", "local", "invalid", "damaged", "empty", "pages"):
+                with self.subTest(first=first, reason=reason):
+                    self.parse_failures = {"ocr": ParseFailure(reason)}
+                    if first is not None:
+                        self.parse_failures["pdf"] = ParseFailure(first)
+                    record, log = self.run_pdf()
+                    self.assertEqual(self.pdf_readers(), ["detect", "pdf", "ocr"])
+                    expected = "interrupted" if reason in {"models", "local", "invalid"} else reason
+                    self.assert_failed(record, self.doc_id, self.sha256, expected)
+                    self.assert_before_reservation(record)
+                    self.assertIn(f"requested_reason={expected} parse_reason={reason}", log)
+                    self.assertNotIn("ocr_fallback=", log)
+        self.counter.assert_not_called()
+
+    def test_ocr_bounds_and_reader_failure_with_and_without_native_text(self) -> None:
+        """Use the first wire when present and the OCR failure when absent."""
+        self.pdf_wire(candidate=True)
+        self.assertEqual(upload.OCR_FALLBACK_REASONS, upload.LAYOUT_FALLBACK_REASONS)
+        for reason in sorted(upload.OCR_FALLBACK_REASONS):
+            for held in (False, True):
+                with self.subTest(reason=reason, held=held):
+                    self.parse_failures = {"ocr": ParseFailure(reason, Usage(wall_ms=17), admitted=True)}
+                    if held:
+                        self.parse_failures["pdf"] = ParseFailure("empty")
+                    record, log = self.run_pdf()
+                    self.assertEqual([line.split("upload ", 1)[1] for line in log.splitlines()
+                                      if "ocr_fallback=" in line], [
+                        f"job_id={JOB_ID} doc_id={self.doc_id} ocr_fallback={reason}",
+                    ])
+                    if held:
+                        self.assertEqual(self.pdf_readers(), ["detect", "pdf", "ocr"])
+                        self.assert_failed(record, self.doc_id, self.sha256, upload.PARSE_ROW_REASONS[reason])
+                        self.assert_before_reservation(record)
+                        continue
+                    self.assertEqual(self.pdf_readers(), ["detect", "pdf", "ocr", "layout", "pdf-properties"])
+                    typed, broken = self.pdf_attrs(record)
+                    self.assertNotIn("ocr", typed)
+                    self.assertEqual(typed["layout"], "read")
+                    self.assertEqual(broken["cause"], "decode")
+                    self.assertEqual((broken["ocr"], broken["ocr_cause"]), ("unread", reason))
+                    self.assertIn("ocr_read=0 ocr_no_text=0 ocr_unread=1 ", log)
+
+    def test_ocr_fallback_survives_layout_wire_retry(self) -> None:
+        """Rebuild plain text with the same OCR cause after refusing layout."""
+        self.pdf_wire(candidate=True)
+        self.parse_failures = {"ocr": ParseFailure("reader")}
+        self.parse_outputs["layout"] += MARKER.encode()
+        record, log = self.run_pdf()
+        first, second = self.pdf_attrs(record)
+        self.assertEqual(first["layout"], "mismatch")
+        self.assertEqual(second["ocr_cause"], "reader")
+        self.assertIn("layout_fallback=wire", log)
+        self.assertEqual(log.count("ocr_fallback=reader"), 1)
+        self.assertEqual(self.pdf_readers(), ["detect", "pdf", "ocr", "layout", "pdf-properties"])
+
+    def test_reserved_time_skips_ocr_and_layout_with_or_without_a_wire(self) -> None:
+        """Do no more reads once only the row reserve remains."""
+        self.pdf_wire(candidate=True)
+        for held in (False, True):
+            with self.subTest(held=held):
+                self.parse_failures = {"pdf": ParseFailure("damaged")} if held else {}
+                record, log = self.run_pdf(seconds=upload.LAYOUT_RESERVE_SECONDS)
+                self.assertEqual(self.pdf_readers(), ["detect", "pdf"])
+                self.assertIn("ocr_fallback=deadline", log)
+                if held:
+                    self.assert_failed(record, self.doc_id, self.sha256, "deadline")
+                else:
+                    _, second = self.pdf_attrs(record)
+                    self.assertEqual(second["ocr_cause"], "deadline")
+                    self.assertIn("layout_fallback=deadline", log)
+
+    def test_ocr_wait_distinguishes_pass_and_row_deadlines(self) -> None:
+        """A wait can spend the recognition budget before it spends the row."""
+        self.pdf_wire(candidate=True)
+        started = self.monotonic.return_value
+        deadline = started + limits.WALL_SECONDS
+        until = deadline - upload.LAYOUT_RESERVE_SECONDS
+        for reason in ("cancelled", "busy"):
+            for held in (True, False):
+                for now in (until, deadline):
+                    with self.subTest(reason=reason, held=held, now=now):
+                        self.parse_failures = {"ocr": ParseFailure(reason)}
+                        if held:
+                            self.parse_failures["pdf"] = ParseFailure("empty")
+                        self.monotonic.side_effect = [started, started, started, now, now, now]
+                        record, log = self.run_pdf()
+                        self.assertEqual(self.pdf_readers(), ["detect", "pdf", "ocr"])
+                        self.assertEqual(self.parse_call.call_args.kwargs["deadline"], until)
+                        if now >= deadline:
+                            self.assertNotIn("ocr_fallback=", log)
+                            self.assertIn(f"parse_reason={reason}", log)
+                        else:
+                            self.assertIn("ocr_fallback=deadline", log)
+                        if held or now >= deadline:
+                            self.assert_failed(record, self.doc_id, self.sha256, "deadline")
+                        else:
+                            _, second = self.pdf_attrs(record)
+                            self.assertEqual(second["ocr_cause"], "deadline")
+                            self.assertIn("layout_fallback=deadline", log)
+
+    def test_textless_ocr_output_closes_by_the_readers_page_outcomes(self) -> None:
+        """The page builder distinguishes a blank scan from failed recognition."""
+        self.pdf_wire()
+        self.parse_failures = {"pdf": ParseFailure("empty")}
+        blank = pagewire.Signals(0, 0, 0, 0, 1000, 1, 0)
+        for facts, reason in (
+            (pagewire.OCR("no-text", None, None, 0, ()), "empty"),
+            (pagewire.OCR("unread", "render", None, 0, ()), "damaged"),
+        ):
+            with self.subTest(reason=reason):
+                self.parse_outputs["ocr"] = _ocr_wire(pagewire.Page(1, blank, False, text="", ocr=facts))
+                record, log = self.run_pdf()
+                self.assert_failed(record, self.doc_id, self.sha256, reason)
+                self.assert_before_reservation(record)
+                self.assertIn(f"requested_reason={reason} parse_reason={reason}", log)
+                self.assertNotIn("ocr_fallback=", log)
 
     def test_pdf_third_parse_uses_the_original_and_leaves_the_row_reserve(self) -> None:
         self.pdf_wire()
@@ -2288,16 +3027,16 @@ class UploadJob(unittest.TestCase):
         seconds = limits.WALL_SECONDS - 12.5
         record.seconds_result = [(seconds,)]
         started = self.monotonic.return_value
-        self.monotonic.side_effect = [started, started + 3.0, started + 8.0]
+        self.monotonic.side_effect = [started, started + 3.0, started + 8.0, started + 10.0]
         reader = allowlist.ACCEPTED_TYPES["pdf"].reader_key
         build = Mock(wraps=upload.OUTPUT_BUILDERS[reader])
         with patch.object(upload, "OUTPUT_BUILDERS", {reader: build}):
             self.run_job(record)
         calls = self.parse_call.call_args_list
-        self.assertEqual([call.args[2] for call in calls], ["detect", reader, "layout"])
+        self.assertEqual([call.args[2] for call in calls], ["detect", reader, "layout", propertywire.PDF_KIND])
         deadline = started + seconds
         self.assertEqual([call.kwargs["deadline"] for call in calls],
-                         [deadline, deadline, deadline - upload.LAYOUT_RESERVE_SECONDS])
+                         [deadline, deadline, deadline - upload.LAYOUT_RESERVE_SECONDS, deadline - upload.LAYOUT_RESERVE_SECONDS])
         destinations = [call.args[4] for call in calls]
         self.assertEqual(len(set(destinations)), len(calls))
         for path in destinations:
@@ -2323,12 +3062,17 @@ class UploadJob(unittest.TestCase):
             payload = row[7]
             assert isinstance(payload, str)
             self.assertEqual(json.loads(payload)["layout"], state)
-        fallback, _, ready = logged.records
+        fallback, properties, _, ready = logged.records
+        self.assertIn(f"properties={propertywire.PDF_KIND} ", properties.getMessage())
         self.assertEqual(fallback.getMessage(), f"upload job_id={JOB_ID} doc_id={self.doc_id} layout_fallback={reason}")
         self.assertIsNone(fallback.exc_info)
         self.assertIn("state=ready", ready.getMessage())
         self.assertIn(f"layout_{state}={len(anchors)} ", ready.getMessage())
-        self.assertIn("tables=0 rows=0 embedded=0 home_seconds=0.000 seconds=", ready.getMessage())
+        self.assertIn(
+            "tables=0 rows=0 tables_cells=0 tables_kept_empty=0 tables_kept_unplaced=0 "
+            "tables_kept_unsplit=0 tables_kept_mismatch=0 embedded=0 home_seconds=0.000 seconds=",
+            ready.getMessage(),
+        )
         self.assertNotIn(MARKER, repr(logged.output))
         self.assertNotIn(str(self.staging), repr(logged.output))
         self.assertNotIn(MARKER, repr(finished))
@@ -2353,7 +3097,8 @@ class UploadJob(unittest.TestCase):
                 record.seconds_result = [(limits.WALL_SECONDS,)]
                 self.parse_failures = {"layout": ParseFailure(reason, Usage(wall_ms=17), admitted=True)}
                 self.assert_plain_pdf(record, reason)
-                self.assertEqual(self.parse_call.call_args.args[2], "layout")
+                self.assertEqual(self.parse_call.call_args_list[-2].args[2], "layout")
+                self.assertEqual(self.parse_call.call_args.args[2], propertywire.PDF_KIND)
                 self.assertFalse(self.parse_call.call_args.args[4].exists())
 
     def test_busy_and_cancelled_use_the_row_deadline_after_the_layout_wait(self) -> None:
@@ -2364,7 +3109,7 @@ class UploadJob(unittest.TestCase):
         for reason in ("busy", "cancelled"):
             for now in (until, deadline - 0.5, deadline, deadline + 0.5):
                 with self.subTest(reason=reason, now=now):
-                    self.monotonic.side_effect = [started, started, started, now, now]
+                    self.monotonic.side_effect = [started, started, started, now, now, now]
                     record = FakeRecord()
                     record.seconds_result = [(limits.WALL_SECONDS,)]
                     self.parse_failures = {"layout": ParseFailure(reason)}
@@ -2409,8 +3154,8 @@ class UploadJob(unittest.TestCase):
         first, retry = build.call_args_list
         self.assertIsNotNone(first.args[3])
         self.assertEqual(len(retry.args), 3)
-        self.assertEqual(retry.kwargs, {"layout_refused": True})
-        self.assertEqual(self.parse_call.call_count, 3)
+        self.assertEqual(retry.kwargs, {"layout_refused": True, "ocr_fallback": None})
+        self.assertEqual(self.parse_call.call_count, 4)
 
     def test_pdf_ready_stores_laid_out_sections_and_file_page_anchors(self) -> None:
         self.pdf_wire()
@@ -2451,11 +3196,12 @@ class UploadJob(unittest.TestCase):
         log = "\n".join(logged.output)
         self.assertIn(f"state=ready type={allowlist.ACCEPTED_TYPES['pdf'].key}", log)
         self.assertIn(
-            "anchors=2 pages=2 unread=1 class_typed=1 class_typed-picture=0 "
+            "anchors=2 pages=2 unread=0 class_typed=1 class_typed-picture=0 "
             "class_scan-text-layer=0 class_scan-no-text-layer=0 class_stamp-only=0 "
-            "class_blank=0 class_unread=1 encrypted=1 repaired=0 "
+            "class_blank=1 class_unread=0 ocr_read=0 ocr_no_text=0 ocr_unread=0 encrypted=1 repaired=0 "
             "layout_read=1 layout_empty=1 layout_model=0 layout_timeout=0 layout_mismatch=0 layout_file=0 "
-            "tables=1 rows=1 embedded=0 home_seconds=0.000 seconds=", log,
+            "tables=1 rows=1 tables_cells=0 tables_kept_empty=0 tables_kept_unplaced=0 "
+            "tables_kept_unsplit=0 tables_kept_mismatch=0 embedded=0 home_seconds=0.000 seconds=", log,
         )
         self.assertNotIn(MARKER, log)
         self.assertNotIn(MARKER, repr(finished))

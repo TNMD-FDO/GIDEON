@@ -23,7 +23,7 @@ from test_turn_legs import turn_fixture
 from gideon import guardrail
 from gideon.api.progress import REASONING_KEYS
 from gideon.api.sse import DONE_EVENT, EventReassembler, SSEEventTooLargeError
-from gideon.turn import events, notice
+from gideon.turn import events, notice, readycount
 from gideon.turn.answer import (
     LEGAL_BRANCH,
     AnswerMechanics,
@@ -42,7 +42,7 @@ from gideon.turn.citation import (
 from gideon.turn.events import EndWord, SentenceKind, SentenceShown
 from gideon.turn.hold import LineReadDisagreement, ParagraphHold, SentenceSpan
 from gideon.turn.prompt import (
-    LEGAL_INSTRUCTION_2,
+    LEGAL_INSTRUCTION_3,
     EvidenceHit,
     PromptProvenance,
     legal_messages,
@@ -67,7 +67,7 @@ def mechanics_for(state: guardrail.StreamState, config: Mapping[str, object] = R
 def prompt_user_message(question: str, passage: str) -> str:
     hit = EvidenceHit(1, None, None, None, "persuasive", "majority", passage)
     provenance = PromptProvenance(("corpus-2099-01-01",), "off")
-    return legal_messages(question, (hit,), provenance, version=LEGAL_INSTRUCTION_2, support_level="ok")[-1]["content"]
+    return legal_messages(question, (hit,), provenance, version=LEGAL_INSTRUCTION_3, support_level="ok")[-1]["content"]
 
 
 def payload(delta: dict[str, object], *, finish_reason: str | None = None) -> str:
@@ -261,6 +261,26 @@ class TurnAnswer(unittest.TestCase):
         answer = event_data(extended, "answer")
         self.assertEqual(answer, {**event_data(original, "answer"), "parts": [{"kind": "reach", "text": closing}]})
         self.assertEqual(events.compose_reply(answer["text"], answer["sentences"], answer["parts"]), f"{text}\n\n{closing}")
+
+        for kind in ("refusal", "thin_support", "cut_short", "attachments", "reach", "statutes", "footer"):
+            with self.subTest(kind=kind):
+                self.assertEqual(step.answer_event(timings, parts=(notice.ClosingPart(kind, closing),)), events.answer(
+                    text, "truncated", timings, sentences=answer["sentences"], parts=({"kind": kind, "text": closing},),
+                ))
+        removed = notice.ClosingPart("removals", closing, (("source_not_found", 2),))
+        self.assertEqual(step.answer_event(timings, parts=(removed,)), events.answer(
+            text, "truncated", timings, sentences=answer["sentences"], parts=(
+                {"kind": "removals", "text": closing, "reasons": [{"reason": "source_not_found", "count": 2}]},
+            ),
+        ))
+        documents = notice.matter_documents_part(readycount.Group(readycount.Counts(2, 1, 0), (), {}))
+        assert documents is not None
+        self.assertEqual(step.answer_event(timings, parts=(documents,)), events.answer(
+            text, "truncated", timings, sentences=answer["sentences"], parts=({
+                "kind": "matter_documents", "text": documents.text,
+                "counts": {"ready": 2, "processing": 1, "failed": 0, "total": 3}, "failed": [], "failed_more": {},
+            },),
+        ))
 
     def test_citation_only_release_can_be_the_first_paragraph(self) -> None:
         rendered = render_citation(CITATION_HIT)

@@ -125,6 +125,13 @@ class Fusion(unittest.TestCase):
             **NO_CONTROLLING_COUNTS, "matter_kept": 0, "matter_cut": 0, "matter_collapsed": 0, "matter_apart": 1,
         })
 
+    def test_cited_case_reservation_is_a_word_without_a_new_wire_key(self) -> None:
+        entry = PoolEntry("fixture-chunk", 1, 0.0, (), "fixture-cluster", False, "persuasive", rank=1)
+        self.assertFalse(entry.cited_case)
+        self.assertIsNone(entry.reserved)
+        cited = replace(entry, cited_case=True)
+        self.assertEqual(cited.to_wire(), entry.to_wire() | {"reserved": "cited_case"})
+
     def test_carried_reservation_is_a_word_without_a_new_wire_key(self) -> None:
         entry = PoolEntry("fixture-chunk", 1, 0.0, (), "fixture-cluster", False, "persuasive", rank=1)
         self.assertFalse(entry.carried)

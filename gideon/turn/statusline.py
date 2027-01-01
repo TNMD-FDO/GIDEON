@@ -17,6 +17,7 @@ _REFERENCES_LEFT_OUT: Final = "{count} references left out for length"
 _FALLBACK: Final = "search plan failed, searched as written"
 _PASSAGE: Final = "{count} passage"
 _PASSAGES: Final = "{count} passages"
+_CITED_CASE: Final = "{count} from cases cited earlier"
 _CARRIED: Final = "{count} from the last answer"
 _NO_PASSAGE: Final = "no passage met the bar"
 _SCOPE_EMPTIED: Final = "not answered from other courts"
@@ -34,8 +35,8 @@ def _counted(count: int, singular: str, plural: str) -> str:
 
 def retrieve(
     *, lockfiles: Sequence[str], named_courts: Sequence[str], out_of_corpus_courts: Sequence[str],
-    out_of_corpus_object_count: int, fallback: bool, passage_count: int, carried_count: int, budget_emptied: bool,
-    scope_emptied: bool, not_searched_count: int, unseated_count: int,
+    out_of_corpus_object_count: int, fallback: bool, passage_count: int, cited_case_count: int, carried_count: int,
+    budget_emptied: bool, scope_emptied: bool, not_searched_count: int, unseated_count: int,
 ) -> str:
     """Render the searched snapshots, filters, misses, and selected passage count."""
 
@@ -43,8 +44,10 @@ def retrieve(
         raise ValueError("at least one lockfile label is required")
     if any(not name.strip() for name in (*lockfiles, *named_courts, *out_of_corpus_courts)):
         raise ValueError("empty status line name")
-    if unseated_count < 0 or carried_count < 0:
+    if unseated_count < 0 or carried_count < 0 or cited_case_count < 0:
         raise ValueError("negative status line count")
+    if cited_case_count and not passage_count:
+        raise ValueError("cited-case passages require a positive passage count")
     if carried_count and not passage_count:
         raise ValueError("carried passages require a positive passage count")
     if scope_emptied and passage_count:
@@ -66,6 +69,8 @@ def retrieve(
         pieces.append(_FALLBACK)
     if passage_count:
         pieces.append(_counted(passage_count, _PASSAGE, _PASSAGES))
+        if cited_case_count:
+            pieces.append(_CITED_CASE.format(count=cited_case_count))
         if carried_count:
             pieces.append(_CARRIED.format(count=carried_count))
     elif scope_emptied:

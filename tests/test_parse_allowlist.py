@@ -9,7 +9,7 @@ from dataclasses import asdict
 from pathlib import Path
 from unittest.mock import patch
 
-from gideon.parse import allowlist
+from gideon.parse import allowlist, propertywire
 from gideon.parse.child import CHILD_STATUS
 from gideon.parse.limits import READER_REFUSAL_REASONS, REASON_CODES
 from gideon.parse.readers import READERS
@@ -24,6 +24,7 @@ VERSION_DIGESTS = {
     6: "48a0ac877bfddb3a3edf57e8301bf52a1454f57c7ababe84ae9d7b25fc67f6c7",
     7: "101248640365924da3f94a2bcfa885c743e226526f9ac77f7ba4e55d5c2f3ce6",
     8: "b95c68e41b13718f0ccf4fc99c1b8dd2690d5c6fd50d5aac8b46a000c4ffdb9f",
+    9: "32939895ef8fb73f896914f4074888500c0ba0209ba99e2fe99d7c78ee6b8b49",
 }
 
 
@@ -45,7 +46,10 @@ class Allowlist(unittest.TestCase):
         entries = allowlist.ACCEPTED_TYPES
         self.assertTrue(entries)
         self.assertEqual(
-            {entry.reader_key for entry in entries.values()}, READERS.keys() - {"filetype", "detect", "layout"}
+            {entry.reader_key for entry in entries.values()},
+            READERS.keys() - {
+                "filetype", "detect", "layout", "layout-cells", "ocr", propertywire.PACKAGE_KIND, propertywire.PDF_KIND,
+            },
         )
         for key, entry in entries.items():
             with self.subTest(key=key):
@@ -80,6 +84,10 @@ class Allowlist(unittest.TestCase):
         self.assertIs(allowlist.verdict_for("ooxml-presentation"), entries["presentation"])
         self.assertEqual(entries["html"], allowlist.AcceptedType("html", "html", "web pages (.html)"))
         self.assertIs(allowlist.verdict_for("html"), entries["html"])
+        self.assertEqual(entries["captions"], allowlist.AcceptedType("captions", "text", "caption files (.srt)"))
+        self.assertIs(allowlist.verdict_for("subrip"), entries["captions"])
+        self.assertEqual(allowlist.typed_wire("subrip"), b"captions text")
+        self.assertEqual(allowlist.read_typed_wire(b"captions text"), (entries["captions"], "text"))
         self.assertEqual(entries["zip"], allowlist.AcceptedType("zip", "zip", "zip archives", container=True))
         self.assertIs(allowlist.verdict_for("zip"), entries["zip"])
         self.assertEqual({key for key, entry in entries.items() if entry.container}, {"zip"})
@@ -137,7 +145,8 @@ class Allowlist(unittest.TestCase):
         self.assertEqual(
             allowlist.accepted_sentence(),
             "GIDEON reads plain text files, Excel (.xlsx) and CSV spreadsheets, PDF files, "
-            "Word (.docx) documents, PowerPoint (.pptx) presentations, web pages (.html), and zip archives.",
+            "Word (.docx) documents, PowerPoint (.pptx) presentations, web pages (.html), "
+            "caption files (.srt), and zip archives.",
         )
         fictitious = {
             key: allowlist.AcceptedType(key, key, wording)

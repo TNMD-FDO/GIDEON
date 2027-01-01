@@ -1,8 +1,11 @@
 """The research turn's event vocabulary, payloads, and SSE encoding."""
 
 import json
+import re
 from collections.abc import Iterable, Mapping, Sequence
-from typing import Literal, NotRequired, Protocol, TypedDict, overload
+from typing import Final, Literal, NotRequired, Protocol, TypedDict, overload
+
+from gideon.turn.notice import ClosingPart, FailedDocument
 
 EventKind = Literal["passage", "phase", "text", "answer", "failure"]
 EndWord = Literal["complete", "truncated", "tripped", "abstained", "unverified"]
@@ -16,7 +19,9 @@ CitationForm = Literal["full", "short"]
 PinciteWord = Literal["found", "unavailable", "none"]
 
 # exempt: the wire vocabulary for closing parts.
-ClosingPartKind = Literal["refusal", "thin_support", "cut_short", "removals", "attachments", "reach", "statutes", "footer"]
+ClosingPartKind = Literal[
+    "refusal", "thin_support", "cut_short", "removals", "attachments", "matter_documents", "reach", "statutes", "footer",
+]
 
 
 class CitationPayload(TypedDict):
@@ -58,6 +63,21 @@ class ClosingPartPayload(TypedDict):
     kind: ClosingPartKind
     text: str
     reasons: NotRequired[list[RemovalReasonPayload]]
+    counts: NotRequired[dict[str, int]]
+    failed: NotRequired[list[FailedDocument]]
+    failed_more: NotRequired[dict[str, int]]
+
+
+def closing_part_payload(part: ClosingPart) -> ClosingPartPayload:
+    """Build the terminal answer's wire fields for one closing paragraph."""
+    payload: ClosingPartPayload = {"kind": part.kind, "text": part.text}
+    if part.kind == "removals":
+        payload["reasons"] = [{"reason": reason, "count": count} for reason, count in part.counts]
+    elif part.kind == "matter_documents":
+        if part.matter_documents is None:
+            raise ValueError("missing matter document figures")
+        payload.update(part.matter_documents)
+    return payload
 
 
 class TreatmentPanelPayload(TypedDict):
@@ -146,6 +166,17 @@ def encode(kind: EventKind, payload: Mapping[str, object]) -> bytes:
     return f"event: {kind}\ndata: {data}\n\n".encode()
 
 
+OPINION_PREFIX: Final = "/o/"
+PASSAGE_ID: Final = re.compile(r"[0-9a-f]{64}", re.ASCII)
+
+
+def opinion_path(chunk_id: str, payload: Mapping[str, object]) -> str | None:
+    """Return the opinion page path for a case-law passage with a route-shaped id."""
+    if payload.get("authority_tier") == "matter" or PASSAGE_ID.fullmatch(chunk_id) is None:
+        return None
+    return OPINION_PREFIX + chunk_id
+
+
 def passage(
     number: int, chunk_id: str, pool_rank: int, *,
     name: str, citation: str, document: str, payload: Mapping[str, object],
@@ -161,6 +192,7 @@ def passage(
         "risk_state": risk_state, "risk_parenthetical": risk_parenthetical,
         "badges": list(badges), "bare_citation": bare_citation, "writing_label": writing_label,
         "treatment_panel": treatment_panel,
+        "opinion_path": opinion_path(chunk_id, payload),
         "payload": dict(payload),
     })
 

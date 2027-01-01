@@ -3,6 +3,7 @@
 import json
 import re
 import unittest
+from dataclasses import fields
 from pathlib import Path
 from types import MappingProxyType
 from typing import get_args
@@ -28,8 +29,39 @@ class TurnEvents(unittest.TestCase):
     def test_closing_part_vocabulary(self) -> None:
         self.assertEqual(
             get_args(events.ClosingPartKind),
-            ("refusal", "thin_support", "cut_short", "removals", "attachments", "reach", "statutes", "footer"),
+            ("refusal", "thin_support", "cut_short", "removals", "attachments", "matter_documents", "reach", "statutes", "footer"),
         )
+
+    def test_closing_payloads_keep_the_fields_of_each_kind(self) -> None:
+        for kind in get_args(events.ClosingPartKind):
+            with self.subTest(kind=kind):
+                part = notice.ClosingPart(kind, "Invented closing.")
+                expected: dict[str, object] = {"kind": kind, "text": part.text}
+                if kind == "removals":
+                    part = notice.ClosingPart(kind, part.text, (("source_not_found", 2),))
+                    expected["reasons"] = [{"reason": "source_not_found", "count": 2}]
+                if kind == "matter_documents":
+                    part = notice.ClosingPart(kind, part.text, matter_documents={
+                        "counts": {"ready": 1, "processing": 0, "failed": 3, "total": 4},
+                        "failed": [{"name": "Fiction.zip", "container": True, "reasons": {"empty": 2}}],
+                        "failed_more": {"encrypted": 1},
+                    })
+                    assert part.matter_documents is not None
+                    expected.update(part.matter_documents)
+                self.assertEqual(events.closing_part_payload(part), expected)
+                self.assertEqual(list(events.closing_part_payload(part)), list(expected))
+        with self.assertRaises(ValueError):
+            events.closing_part_payload(notice.ClosingPart("matter_documents", "Invented missing fields."))
+
+    def test_opinion_path_depends_on_the_passage_id_and_tier(self) -> None:
+        chunk_id = "0123456789abcdef" * 4
+        path = events.OPINION_PREFIX + chunk_id
+        self.assertEqual(events.opinion_path(chunk_id, {"authority_tier": "controlling"}), path)
+        self.assertEqual(events.opinion_path(chunk_id, {}), path)
+        self.assertIsNone(events.opinion_path(chunk_id, {"authority_tier": "matter"}))
+        for invalid in ("fixture-chunk", chunk_id[:-1], chunk_id + "0", chunk_id.upper(), chunk_id[:-1] + "g"):
+            with self.subTest(chunk_id=invalid):
+                self.assertIsNone(events.opinion_path(invalid, {}))
 
     def test_passage_carries_its_number_id_rank_and_source_chip(self) -> None:
         self.assertEqual(
@@ -56,7 +88,7 @@ class TurnEvents(unittest.TestCase):
             b'"badges":["persuasive","unpublished"],"bare_citation":"Fictitious case (dissenting opinion)",'
             b'"writing_label":"(dissenting opinion)",'
             b'"treatment_panel":{"heading":"Fictitious signals","paragraphs":["Fictitious first.","Fictitious second."]},'
-            b'"payload":{"doc_id":"fixture-doc","section_type":"dissent","case":"99001","writing":"dissent:document:fixture-doc"}}\n\n',
+            b'"opinion_path":null,"payload":{"doc_id":"fixture-doc","section_type":"dissent","case":"99001","writing":"dissent:document:fixture-doc"}}\n\n',
         )
 
     def test_passage_encodes_missing_risk_citation_parts_and_panel(self) -> None:
@@ -66,7 +98,7 @@ class TurnEvents(unittest.TestCase):
             b'event: passage\ndata: {"number":1,"chunk_id":"fixture-chunk","pool_rank":1,'
             b'"name":"Fictitious party","citation":"Fictitious opinion","document":"Fictitious text.",'
             b'"attribution":"","risk_state":null,"risk_parenthetical":null,"badges":[],"bare_citation":"",'
-            b'"writing_label":null,"treatment_panel":null,"payload":{}}\n\n',
+            b'"writing_label":null,"treatment_panel":null,"opinion_path":null,"payload":{}}\n\n',
         )
 
     def test_retrieve_phase_carries_the_retrieval_reply_and_line(self) -> None:
@@ -220,6 +252,7 @@ class TurnEvents(unittest.TestCase):
             {"kind": "cut_short", "text": "Fictitious truncation."},
             {"kind": "removals", "text": "Fictitious removal.", "reasons": [{"reason": "fictitious", "count": 1}]},
             {"kind": "attachments", "text": "Fictitious attachment notice."},
+            {"kind": "matter_documents", "text": "Invented private document name."},
             {"kind": "reach", "text": "Fictitious reach."},
             {"kind": "fictitious_new_part", "text": "Fictitious extra."},
             {"kind": "statutes", "text": "Fictitious statute notice."},
@@ -310,13 +343,15 @@ class TurnEventsDocument(unittest.TestCase):
             {"kind": "cut_short", "text": "Fictitious length notice."},
             {"kind": "removals", "text": "Fictitious removal notice.", "reasons": [{"reason": reason, "count": 1}]},
             {"kind": "attachments", "text": "Fictitious attachment notice."},
+            {"kind": "matter_documents", "text": "Fictitious document figures.",
+             "counts": {"ready": 1, "processing": 0, "failed": 0, "total": 1}, "failed": [], "failed_more": {}},
             {"kind": "reach", "text": "Fictitious search limits."},
             {"kind": "statutes", "text": "Fictitious statute notice."},
             {"kind": "footer", "text": "Fictitious footer."},
         )
         variants = {
             ("`passage`",): events.passage(
-                1, "fixture-chunk", 1, name="Fictitious Quay [1]", citation=f"{bare_citation} {parenthetical} {badge_text} [1]",
+                1, "abcdef01" * 8, 1, name="Fictitious Quay [1]", citation=f"{bare_citation} {parenthetical} {badge_text} [1]",
                 risk_state="caution", risk_parenthetical=parenthetical,
                 badges=badge_keys, bare_citation=bare_citation,
                 treatment_panel={"heading": "Fictitious signals", "paragraphs": ["Fictitious treatment."]},
@@ -346,6 +381,10 @@ class TurnEventsDocument(unittest.TestCase):
                 body = json.loads(data.removeprefix(b"data: "))
                 self.assertEqual(self.table_keys(*heading), body.keys())
                 if kind == "passage":
+                    _, field_type, meaning = next(row for row in self.tables[heading] if row[0] == "`opinion_path`")
+                    self.assertEqual(field_type, "String or `null`")
+                    self.assertIn("`chunk_id`", meaning)
+                    self.assertEqual(body["opinion_path"], events.OPINION_PREFIX + body["chunk_id"])
                     _, field_type, meaning = next(row for row in self.tables[heading] if row[0] == "`treatment_panel`")
                     self.assertEqual(field_type, "Object or `null`")
                     self.assertEqual(set(re.findall(r"`([^`]+)`", meaning)), body["treatment_panel"].keys())
@@ -373,15 +412,19 @@ class TurnEventsDocument(unittest.TestCase):
                     self.assertEqual(self.table_keys("Closing parts", "Closing part kinds"), {part["kind"] for part in body["parts"]})
                     for part in body["parts"]:
                         if part["kind"] == "removals":
-                            self.assertEqual(part_keys, part.keys())
+                            self.assertEqual(part_keys - {"counts", "failed", "failed_more"}, part.keys())
                             (entry,) = part["reasons"]
                             self.assertEqual(self.table_keys("Closing parts", "Removal reason entries"), entry.keys())
-                        else:
+                        elif part["kind"] == "matter_documents":
                             self.assertEqual(part_keys - {"reasons"}, part.keys())
+                        else:
+                            self.assertEqual(part_keys - {"reasons", "counts", "failed", "failed_more"}, part.keys())
 
     def test_document_word_tables_match_the_wire_vocabularies(self) -> None:
         self.assertEqual(self.table_keys("Matter passages", "File types"), matterfacts.FILE_TYPES)
         self.assertEqual(self.table_keys("Matter passages", "Source facts"), set(matterfacts.SOURCE_FACTS))
+        metadata = {field.name for field in fields(matterfacts.MatterFacts)} - {"file_type", "source_facts"}
+        self.assertEqual(self.table_keys("Matter passages", "File metadata"), metadata)
         _, _, *facts = self.tables[("Matter passages", "Source facts")]
         self.assertEqual([key for key, _ in facts], [f"`{key}`" for key in matterfacts.SOURCE_FACTS])
         _, _, *types = self.tables[("Matter passages", "File types")]
@@ -394,6 +437,9 @@ class TurnEventsDocument(unittest.TestCase):
         self.assertEqual(get_args(events.CitationForm), get_args(citation.CitationForm))
         self.assertEqual(self.table_keys("Citation entries", "Pincite words"), set(get_args(events.PinciteWord)))
         self.assertEqual(get_args(events.PinciteWord), get_args(citation.PinciteWord))
+        _, _, *phrases = self.tables[("Matter documents", "Matter failure reasons")]
+        self.assertEqual({word.strip("`"): phrase for word, phrase in phrases}, notice.MATTER_FAILURE_PHRASES)
+        self.assertEqual(len(phrases), len(notice.MATTER_FAILURE_PHRASES))
         self.assertEqual(self.table_keys("Answer end words"), set(get_args(events.EndWord)))
         self.assertEqual(self.table_keys("Sentence spans", "Sentence kinds"), set(get_args(events.SentenceKind)))
         self.assertEqual(self.table_keys("Sentence spans", "Shown words"), set(get_args(events.SentenceShown)))

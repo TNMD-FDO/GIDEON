@@ -5,6 +5,7 @@ import math
 import time
 from collections import defaultdict
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from http import HTTPStatus
 from pathlib import Path
@@ -15,7 +16,15 @@ import httpx
 import psycopg
 
 from gideon.api.settings import RecordCoordinates
-from gideon.turn import dense, embedder, lexical, matterquery, passages
+from gideon.turn import (
+    dense,
+    embedder,
+    lexical,
+    matterquery,
+    notice,
+    passages,
+    readycount,
+)
 from gideon.turn.fusion import PoolEntry
 from gideon.turn.generation import Connect, MattersGeneration, read_matters_generation
 from gideon.turn.matterquery import Tenants, TenantsRefused
@@ -71,6 +80,7 @@ class MatterSearch:
     legs: Mapping[str, TenantLegs]
     seats: tuple[MatterSeat, ...]
     spans: tuple[RequestSpan, ...] = field(repr=False)
+    facts: readycount.Facts | None = field(default=None, repr=False)
 
     @property
     def counts(self) -> dict[str, dict[str, int]]:
@@ -82,6 +92,22 @@ class MatterSearch:
         return MatterRun(
             self.generation.gen_id, reservation, self.counts, {seat.chunk_id: seat.kb_ids for seat in self.seats},
             {seat.chunk_id: seat.copies for seat in self.seats if seat.copies},
+            documents=self.facts.provenance() if self.facts is not None else {},
+        )
+
+
+async def _whole_legs(legs: dict[str, TenantLegs], reader: readycount.Opened) -> None:
+    pairs = {
+        (kb, hit.doc_id)
+        for kb, pair in legs.items() if kb in reader.facts.by_kb
+        for hit in (*pair.dense, *pair.lexical)
+    }
+    whole = await reader.whole(pairs)
+    for kb in reader.facts.by_kb:
+        pair = legs[kb]
+        legs[kb] = TenantLegs(
+            tuple(hit for hit in pair.dense if (kb, hit.doc_id) in whole),
+            tuple(hit for hit in pair.lexical if (kb, hit.doc_id) in whole),
         )
 
 
@@ -297,6 +323,26 @@ def _copies(
     return tuple(replace(seat, copies=MappingProxyType(copies[seat.chunk_id])) for seat in seats)
 
 
+async def _whole_copies(seats: tuple[MatterSeat, ...], reader: readycount.Opened) -> tuple[MatterSeat, ...]:
+    pairs = {
+        (kb, doc)
+        for seat in seats for kb, group in seat.copies.items() if kb in reader.facts.by_kb
+        for _, doc in group.members
+    }
+    whole = await reader.whole(pairs)
+    filtered: list[MatterSeat] = []
+    for seat in seats:
+        copies = dict(seat.copies)
+        for kb, group in seat.copies.items():
+            if kb not in reader.facts.by_kb:
+                continue
+            unchecked = group.count - len(group.members)
+            members = tuple(member for member in group.members if (kb, member[1]) in whole)
+            copies[kb] = MatterCopies(len(members) + unchecked, members, unchecked)
+        filtered.append(replace(seat, copies=MappingProxyType(copies)))
+    return tuple(filtered)
+
+
 async def _post(
     client: httpx.AsyncClient, path: str, body: dict[str, object], secret_file: Path, *,
     user: str | None, word: _Word, clock: Callable[[], float], timeout: float,
@@ -371,65 +417,76 @@ async def search(
             )
         return _hits(reply, leg, single), span
 
-    singles = tenants.singles()
-    tasks = [
-        asyncio.create_task(request(single, leg))
-        for single in singles for leg in ("matter_dense", "matter_lexical")
-    ]
-    await _together(*tasks)
-    replies = [task.result() for task in tasks]
+    kb_ids = tuple(kb for kb in tenants.ids if not kb.startswith("session:"))
+    snapshot = readycount.opened(
+        record, kb_ids, notice.MATTER_FAILED_NAME_CAP, connect=connect,
+    ) if kb_ids else nullcontext()
+    async with snapshot as reader:
+        singles = tenants.singles()
+        tasks = [
+            asyncio.create_task(request(single, leg))
+            for single in singles for leg in ("matter_dense", "matter_lexical")
+        ]
+        await _together(*tasks)
+        replies = [task.result() for task in tasks]
 
-    legs = {
-        kb: TenantLegs(dense_reply[0], lexical_reply[0])
-        for kb, dense_reply, lexical_reply in zip(tenants.ids, replies[::2], replies[1::2], strict=True)
-    }
-    seats = _deal(legs, rrf_k, reservation, collapse)
-    spans = tuple(span for _, span in replies)
-    if collapse and seats:
-        # A regroup writes one store and then the other, so a chunk both legs returned under two names is mid-write.
-        for seat in seats:
-            for kb in seat.kb_ids:
-                pair = legs[kb]
-                if len({hit.dupe_cluster for hit in (*pair.dense, *pair.lexical) if hit.chunk_id == seat.chunk_id}) > 1:
-                    raise TurnFailure(State.STORE_REPLY_INVALID, "matter_copies")
-        requested: dict[str, dict[str, str]] = defaultdict(dict)
-        for seat in seats:
-            for kb, cluster in seat.clusters_by_kb.items():
-                requested[kb][cluster] = seat.chunk_id
-        expected: dict[str, dict[str, str]] = defaultdict(dict)
-        for kb, groups in requested.items():
-            dense_ids = {hit.chunk_id for hit in legs[kb].dense}
-            for cluster, chunk in groups.items():
-                if chunk not in dense_ids:
-                    expected[kb][chunk] = cluster
+        legs = {
+            kb: TenantLegs(dense_reply[0], lexical_reply[0])
+            for kb, dense_reply, lexical_reply in zip(tenants.ids, replies[::2], replies[1::2], strict=True)
+        }
+        if reader is not None:
+            await _whole_legs(legs, reader)
+        seats = _deal(legs, rrf_k, reservation, collapse)
+        spans = tuple(span for _, span in replies)
+        if collapse and seats:
+            # A regroup writes one store and then the other, so a chunk both legs returned under two names is mid-write.
+            for seat in seats:
+                for kb in seat.kb_ids:
+                    pair = legs[kb]
+                    if len({hit.dupe_cluster for hit in (*pair.dense, *pair.lexical) if hit.chunk_id == seat.chunk_id}) > 1:
+                        raise TurnFailure(State.STORE_REPLY_INVALID, "matter_copies")
+            requested: dict[str, dict[str, str]] = defaultdict(dict)
+            for seat in seats:
+                for kb, cluster in seat.clusters_by_kb.items():
+                    requested[kb][cluster] = seat.chunk_id
+            expected: dict[str, dict[str, str]] = defaultdict(dict)
+            for kb, groups in requested.items():
+                dense_ids = {hit.chunk_id for hit in legs[kb].dense}
+                for cluster, chunk in groups.items():
+                    if chunk not in dense_ids:
+                        expected[kb][chunk] = cluster
 
-        async def read_copies() -> tuple[tuple[MatterSeat, ...], RequestSpan]:
-            reply, span = await _post(
-                lexical_client, f"/{generation.stores.lexical_index}/_search",
-                matterquery.copies_body(requested, tenants=tenants), lexical_password_file,
-                user=lexical_user, word="matter_copies", clock=clock, timeout=lexical_timeout,
-            )
-            return _copies(reply, seats, requested, tenants), span
+            async def read_copies() -> tuple[tuple[MatterSeat, ...], RequestSpan]:
+                reply, span = await _post(
+                    lexical_client, f"/{generation.stores.lexical_index}/_search",
+                    matterquery.copies_body(requested, tenants=tenants), lexical_password_file,
+                    user=lexical_user, word="matter_copies", clock=clock, timeout=lexical_timeout,
+                )
+                return _copies(reply, seats, requested, tenants), span
 
-        async def check_names() -> RequestSpan:
-            reply, span = await _post(
-                dense_client, f"/collections/{generation.stores.dense_collection}/points/scroll",
-                matterquery.seat_names_body(expected, tenants=tenants), dense_key_file,
-                user=None, word="matter_copies", clock=clock, timeout=dense_timeout,
-            )
-            _check_seat_names(reply, expected, tenants)
-            return span
+            async def check_names() -> RequestSpan:
+                reply, span = await _post(
+                    dense_client, f"/collections/{generation.stores.dense_collection}/points/scroll",
+                    matterquery.seat_names_body(expected, tenants=tenants), dense_key_file,
+                    user=None, word="matter_copies", clock=clock, timeout=dense_timeout,
+                )
+                _check_seat_names(reply, expected, tenants)
+                return span
 
-        if expected:
-            copies_task = asyncio.create_task(read_copies())
-            names_task = asyncio.create_task(check_names())
-            await _together(copies_task, names_task)
-            seats, span = copies_task.result()
-            spans = (*spans, span, names_task.result())
-        else:
-            seats, span = await read_copies()
-            spans = (*spans, span)
-    return MatterSearch(generation, MappingProxyType(legs), seats, spans)
+            if expected:
+                copies_task = asyncio.create_task(read_copies())
+                names_task = asyncio.create_task(check_names())
+                await _together(copies_task, names_task)
+                seats, span = copies_task.result()
+                spans = (*spans, span, names_task.result())
+            else:
+                seats, span = await read_copies()
+                spans = (*spans, span)
+            if reader is not None:
+                seats = await _whole_copies(seats, reader)
+        return MatterSearch(
+            generation, MappingProxyType(legs), seats, spans, facts=reader.facts if reader is not None else None,
+        )
 
 
 async def fetch(

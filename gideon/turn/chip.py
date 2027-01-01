@@ -127,6 +127,8 @@ def build_chips(
             facts = matter_facts[hit.chunk_id]
             metadata["file_type"] = facts.file_type
             metadata["source_facts"] = list(facts.source_facts)
+            metadata["file_created"] = facts.file_created
+            metadata["file_author"] = facts.file_author
         payload = MappingProxyType(metadata)
         risk = citation_hit.risk
         chips.append(Chip(

@@ -738,7 +738,7 @@ class Invariance(unittest.TestCase):
                     )
                 elif slice_name == UNANSWERABLE:
                     expected_count = sum(
-                        first_loaded.cases_by_id[case_id].get("template") not in research_qa_slice.REPORTED_TEMPLATES
+                        case_id not in research_qa_slice.REPORTED_CASES
                         for case_id in expected_ids
                     )
                 elif slice_name == TREATMENT:

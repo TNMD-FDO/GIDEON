@@ -14,6 +14,10 @@ def _page(
 
 
 class PageClasses(TestCase):
+    def test_ocr_routes_only_known_classes(self) -> None:
+        """Keep OCR routing inside the page classifier's vocabulary."""
+        self.assertLessEqual(pageclass.OCR_CLASSES, set(pageclass.PAGE_CLASSES))
+
     def test_cause_precedes_even_a_full_scan_with_a_layer(self) -> None:
         for cause in ("load", "decode", "doubt"):
             with self.subTest(cause=cause):

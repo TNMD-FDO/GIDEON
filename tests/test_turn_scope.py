@@ -4,6 +4,7 @@ import json
 import re
 import tempfile
 import unittest
+from collections.abc import Iterator
 from pathlib import Path
 
 from regenerate_render_fixtures import fixture_lockfile_inputs
@@ -71,6 +72,17 @@ _COURTS = """{
     "corpus-2099-01-02": {"courts": ["ca9", "tnmd"], "case_law_date": "2099-01-01"}
   }
 }"""
+
+
+def _state_forms(state: str) -> Iterator[str]:
+    for noun in ("courts", "state courts"):
+        yield f"{state} {noun}"
+        for apostrophe in ("'", "’"):
+            yield f"{state}{apostrophe}s {noun}"
+            if state.endswith("s"):
+                yield f"{state}{apostrophe} {noun}"
+        for article in ("", "the ", "the state of "):
+            yield f"the {noun} of {article}{state}"
 
 
 class TurnScopeTests(unittest.TestCase):
@@ -192,6 +204,78 @@ class TurnScopeTests(unittest.TestCase):
                     self.assertEqual(self.file.match(message, ()), (
                         NamedCourt(court, len(prefix), len(prefix) + len(spelling)),
                     ))
+
+    def test_state_forms_name_both_high_courts_at_the_original_offsets(self) -> None:
+        prefix = "Straße — "
+        for spelling in (
+            *_state_forms("Tennessee"), "TeNNeSSee’s\n STATE\tCourts", "THE courts\nof the State of Tennessee",
+        ):
+            with self.subTest(spelling=spelling):
+                message = f"{prefix}{spelling} held what?"
+                start = len(prefix)
+                end = start + len(spelling)
+                self.assertEqual(self.file.read_names(message, ()), ((
+                    NamedCourt("tenn", start, end), NamedCourt("tennx", start, end),
+                ), False))
+
+    def test_state_forms_require_a_high_court_in_the_file(self) -> None:
+        for spelling in _state_forms("Oregon"):
+            with self.subTest(spelling=spelling):
+                self.assertEqual(self.file.read_names(spelling, ()), ((), False))
+
+    def test_places_parties_and_federal_courts_in_a_state_do_not_name_state_courts(self) -> None:
+        for message in (
+            "Tennessee", "Tennessee law", "Tennessee authorities", "Tennessee v. Example",
+            "federal courts in Tennessee", "Tennessee federal courts", "Tennessee's federal district courts",
+            "the federal courts of Tennessee",
+        ):
+            with self.subTest(message=message):
+                self.assertEqual(self.file.read_names(message, ()), ((), False))
+
+    def test_state_forms_inside_exact_objects_and_citation_parentheticals_are_ignored(self) -> None:
+        caption = "Tennessee Courts Company v. Example"
+        cite = "123 F.4th 456"
+        for message, objects in (
+            (caption, (ExactObject("caption", 0, len(caption), caption),)),
+            (f"{cite} (Tennessee courts)", (ExactObject("case_cite", 0, len(cite), cite),)),
+            ("A decision (the state courts of Tennessee 2025)", ()),
+        ):
+            with self.subTest(message=message):
+                self.assertEqual(self.file.read_names(message, objects), ((), False))
+
+    def test_state_courts_joined_to_federal_courts_on_either_side_leave_scope_open(self) -> None:
+        for conjunction in ("and", "or"):
+            for message in (
+                f"federal {conjunction} Tennessee courts",
+                f"federal courts {conjunction} Tennessee courts",
+                f"federal courts {conjunction} the Tennessee state courts",
+                f"federal {conjunction} the courts of Tennessee",
+                f"Tennessee state courts {conjunction} federal courts",
+                f"Tennessee’s courts {conjunction} the federal courts",
+            ):
+                with self.subTest(message=message):
+                    self.assertEqual(self.file.read_names(message, ()), ((), False))
+
+    def test_state_scope_widens_to_appeals_and_checks_each_named_high_court_for_installation(self) -> None:
+        message = "Tennessee courts"
+        named = self.file.match(message, ())
+        widened = ("tenn", "tennapp", "tennx", "top")
+        self.assertEqual(self.file.resolve(named, (_FIRST_LOCKFILE,)), StatedScope(
+            named, widened, ("tenn", "tennx"), False,
+        ))
+
+        document = json.loads(_COURTS)
+        lockfile = document["lockfiles"][_SECOND_LOCKFILE]
+        lockfile["courts"] = sorted([*lockfile["courts"], "tennx"])
+        partial = self.read(json.dumps(document))
+        self.assertEqual(partial.resolve(named, (_SECOND_LOCKFILE,)), StatedScope(
+            named, widened, ("tenn",), True,
+        ))
+
+        beside = self.file.match(f"{message} and the Sixth Circuit", ())
+        self.assertEqual(self.file.resolve(beside, (_FIRST_LOCKFILE,)), StatedScope(
+            beside, ("ca6", "tenn", "tennapp", "tennx", "tnmd", "tnwd", "top"), ("tenn", "tennx"), True,
+        ))
 
     def test_shared_forms_boundaries_and_no_scope_names(self) -> None:
         for message in (
@@ -456,6 +540,105 @@ class CommittedCourtForms(unittest.TestCase):
         rendered.write_text(api_courts_text(cls.court_map, cls.lockfile_courts, case_law_dates), encoding="utf-8")
         cls.file = read_court_file(rendered)
 
+    def test_every_state_form_names_exactly_the_states_high_courts_in_id_order(self) -> None:
+        high_courts: dict[str, list[str]] = {}
+        for court_id in self.court_map.ids_at_level("state_supreme"):
+            code = self.court_map.courts[court_id].state
+            assert code is not None
+            high_courts.setdefault(code, []).append(court_id)
+        self.assertEqual(set(high_courts), set(STATE_CODES))
+        for state, code in scope._STATE_CODES.items():
+            ids = high_courts[code]
+            self.assertEqual(len(ids), 2 if code in ("TX", "OK", "KY", "NY") else 1, code)
+            for spelling in _state_forms(state):
+                with self.subTest(spelling=spelling):
+                    expected = tuple(NamedCourt(court, 0, len(spelling)) for court in ids)
+                    self.assertEqual(self.file.read_names(spelling, ()), (expected, False))
+
+    def test_longer_state_names_keep_their_whole_span_even_when_joined_to_federal_courts(self) -> None:
+        for state, code in (("West Virginia", "WV"), ("Arkansas", "AR")):
+            court, = (
+                court.id for court in self.court_map.courts.values()
+                if court.level == "state_supreme" and court.state == code
+            )
+            message = f"{state} courts"
+            self.assertEqual(self.file.match(message, ()), (NamedCourt(court, 0, len(message)),))
+            self.assertEqual(self.file.match(f"federal and {message}", ()), ())
+            self.assertEqual(self.file.match(f"{message} or the federal courts", ()), ())
+
+    def test_a_city_county_or_the_capital_after_a_state_name_names_no_state(self) -> None:
+        for message in (
+            "the courts of Kansas City, Missouri",
+            "the courts of New York City",
+            "the courts of Washington County",
+            "the courts of Washington, D.C.",
+            "the courts of Washington DC",
+            "the state courts of Orleans Parish",
+        ):
+            with self.subTest(message=message):
+                self.assertEqual(self.file.match(message, ()), ())
+        california, = (
+            court.id for court in self.court_map.courts.values()
+            if court.level == "state_supreme" and court.state == "CA"
+        )
+        message = "the courts of California, and of Kansas City"
+        self.assertEqual(self.file.match(message, ()), (NamedCourt(california, 0, len("the courts of California")),))
+        maryland, = (
+            court.id for court in self.court_map.courts.values()
+            if court.level == "state_supreme" and court.state == "MD"
+        )
+        message = "the courts of Maryland, D.C., and the Fourth Circuit"
+        self.assertEqual(self.file.match(message, ()), (
+            NamedCourt(maryland, 0, len("the courts of Maryland")),
+            NamedCourt("ca4", message.index("Fourth"), len(message)),
+        ))
+
+    def test_federal_courts_named_by_tier_beside_a_state_leave_scope_open(self) -> None:
+        for tier in ("district", "trial", "appeals", "appellate", "bankruptcy"):
+            for message in (
+                f"Do federal {tier} courts and California courts agree?",
+                f"Do California courts and the federal {tier} courts agree?",
+                f"federal {tier} courts or the courts of California",
+            ):
+                with self.subTest(message=message):
+                    self.assertEqual(self.file.match(message, ()), ())
+
+    def test_no_map_name_or_derived_form_equals_a_state_form(self) -> None:
+        state_forms = {form for state in scope.STATE_NAMES for form in _state_forms(state)}
+        for court in self.court_map.courts.values():
+            for form in scope._court_forms(self.file._courts[court.id]):
+                self.assertNotIn(form, state_forms, court.id)
+
+    def test_district_of_columbia_circuit_wins_over_the_longer_collective_name(self) -> None:
+        message = "the courts of the District of Columbia Circuit"
+        self.assertEqual(self.file.match(message, ()), (NamedCourt("cadc", message.index("District"), len(message)),))
+
+    def test_circuits_and_districts_keep_their_span_where_state_forms_overlap(self) -> None:
+        # Join on shared words at either end, including only part of a multiword place.
+        before: dict[str, set[str]] = {}
+        after: dict[str, set[str]] = {}
+        for state in scope.STATE_NAMES:
+            for spelling in _state_forms(state):
+                words = spelling.split()
+                for split in range(1, len(words)):
+                    left, right = " ".join(words[:split]), " ".join(words[split:])
+                    before.setdefault(right, set()).add(left)
+                    after.setdefault(left, set()).add(right)
+
+        for court in self.court_map.courts.values():
+            if court.level not in ("circuit", "district"):
+                continue
+            for form in scope._court_forms(self.file._courts[court.id]):
+                words = form.split()
+                for width in range(1, len(words) + 1):
+                    for prefix in before.get(" ".join(words[:width]), ()):
+                        message = f"{prefix} {form}"
+                        start = len(prefix) + 1
+                        self.assertEqual(self.file.match(message, ()), (NamedCourt(court.id, start, len(message)),), message)
+                    for suffix in after.get(" ".join(words[-width:]), ()):
+                        message = f"{form} {suffix}"
+                        self.assertEqual(self.file.match(message, ()), (NamedCourt(court.id, 0, len(form)),), message)
+
     def test_all_committed_circuits_have_abbreviated_citation_forms(self) -> None:
         named_circuits = {"cadc": "D.C. Cir.", "cafc": "Fed. Cir."}
         for court_id in self.court_map.ids_at_level("circuit"):
@@ -514,9 +697,10 @@ class CommittedCourtForms(unittest.TestCase):
 
     def test_all_scoping_map_names_and_derived_forms_match_unless_shared(self) -> None:
         enabled = {
-            (form.pattern.pattern, form.court)
+            (form.pattern.pattern, court)
             for forms in self.file._forms.values() for form in forms
-            if form.court is not None
+            if not form.state_form
+            for court in form.courts
         }
         dropped: set[str] = set()
         for court in self.court_map.courts.values():

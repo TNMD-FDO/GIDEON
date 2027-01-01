@@ -18,7 +18,13 @@ from gideon.host.report import Problem
 from gideon.host.sysio import PathLike, ReadBytesHost, RealHost
 from gideon.turn.citation import CanonicalSpan, PageFacts, PageRow
 from gideon.turn.generation import Connect
-from gideon.turn.matterfacts import FILE_TYPES, Anchor, MatterFacts, passage_facts
+from gideon.turn.matterfacts import (
+    FILE_TYPES,
+    Anchor,
+    MatterFacts,
+    file_metadata,
+    passage_facts,
+)
 from gideon.turn.states import StageWord, State, TurnFailure
 
 # exempt: a starting bound, corrected by the canonical timing.
@@ -30,6 +36,7 @@ _CHUNKS_SQL: Final = (
 )
 _NAMES_SQL: Final = "SELECT doc_id, name FROM public.matter_document_names(%s, %s)"
 _FILE_TYPES_SQL: Final = "SELECT doc_id, file_type FROM public.documents WHERE profile = 'matter' AND doc_id = ANY(%s)"
+_PROPERTIES_SQL: Final = "SELECT doc_id, created, author FROM public.matter_document_properties(%s, %s)"
 # Anchors of one kind never overlap. Only the last start before the chunk can
 # still cover its opening. A sheet name can precede the first row entirely.
 _MATTER_ANCHORS_SQL: Final = """
@@ -168,8 +175,30 @@ def _file_types(rows: Sequence[tuple[object, ...]], requested: set[str]) -> dict
     return types
 
 
+type _FileProperties = tuple[str | None, str | None]
+
+
+def _properties(rows: Sequence[tuple[object, ...]], requested: set[str]) -> dict[str, _FileProperties]:
+    properties: dict[str, _FileProperties] = {}
+    for row in rows:
+        if not isinstance(row, tuple) or len(row) != 3:
+            raise TurnFailure(State.RECORD_REPLY_INVALID, "canonical")
+        doc_id, created, author = row
+        if not (
+            isinstance(doc_id, str) and doc_id in requested and doc_id not in properties
+            and (created is not None or author is not None)
+        ):
+            raise TurnFailure(State.RECORD_REPLY_INVALID, "canonical")
+        try:
+            properties[doc_id] = file_metadata(created, author)
+        except ValueError:
+            raise TurnFailure(State.RECORD_REPLY_INVALID, "canonical") from None
+    return properties
+
+
 def _matter_facts(
     rows: Sequence[tuple[object, ...]], chunks: Mapping[str, _Chunk], types: Mapping[str, str | None],
+    properties: Mapping[str, _FileProperties],
 ) -> dict[str, MatterFacts]:
     anchors: dict[str, list[Anchor]] = defaultdict(list)
     for row in rows:
@@ -183,10 +212,14 @@ def _matter_facts(
             raise TurnFailure(State.RECORD_REPLY_INVALID, "canonical")
         anchors[chunk_id].append((kind, start, end, attrs))
     try:
-        return {
-            key: passage_facts(types[chunk.doc_id], chunk.char_start, chunk.char_end, anchors[key])
-            for key, chunk in chunks.items()
-        }
+        facts = {}
+        for key, chunk in chunks.items():
+            created, author = properties.get(chunk.doc_id, (None, None))
+            facts[key] = passage_facts(
+                types[chunk.doc_id], chunk.char_start, chunk.char_end, anchors[key],
+                file_created=created, file_author=author,
+            )
+        return facts
     except ValueError:
         raise TurnFailure(State.RECORD_REPLY_INVALID, "canonical") from None
 
@@ -296,12 +329,16 @@ async def read_canonical(
             chunks = _chunks(await _fetch_rows(cursor), requested)
             if kb_ids is not None:
                 doc_ids = set(requested.values())
-                await cursor.execute(_NAMES_SQL, (list(kb_ids), sorted(doc_ids)))
+                ordered = sorted(doc_ids)
+                grants = (list(kb_ids), ordered)
+                await cursor.execute(_NAMES_SQL, grants)
                 names = _names(await _fetch_rows(cursor), doc_ids)
-                await cursor.execute(_FILE_TYPES_SQL, (sorted(doc_ids),))
+                await cursor.execute(_FILE_TYPES_SQL, (ordered,))
                 types = _file_types(await _fetch_rows(cursor), doc_ids)
+                await cursor.execute(_PROPERTIES_SQL, grants)
+                properties = _properties(await _fetch_rows(cursor), doc_ids)
                 await cursor.execute(_MATTER_ANCHORS_SQL, params)
-                matter_facts = _matter_facts(await _fetch_rows(cursor), chunks, types)
+                matter_facts = _matter_facts(await _fetch_rows(cursor), chunks, types, properties)
                 page_facts = dict.fromkeys(chunks, PageFacts((), 0, None))
             else:
                 await cursor.execute(_PAGE_ROWS_SQL, params)

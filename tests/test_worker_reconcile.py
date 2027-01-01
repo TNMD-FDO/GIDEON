@@ -137,13 +137,15 @@ class RecordAdapter(unittest.TestCase):
         self.assertEqual(self.connection.statements, [
             (reconcile.BINDINGS_SQL, ()),
             (reconcile.FILES_SQL, ([FILE, OTHER_FILE],)),
-            (reconcile.LIVE_JOBS_SQL, (binding.BINDING_QUEUE,)),
+            (reconcile.LIVE_JOBS_SQL, (binding.BINDING_QUEUE, binding.DROP_HOMES_TASK)),
         ])
         self.assertIn("SELECT kb_id, doc_id, state, learned, own FROM", reconcile.BINDINGS_SQL)
         self.assertIn("NOT starts_with(kb_id, 'session:')", reconcile.BINDINGS_SQL)
         self.assertIn("file_id = ANY(%s)", reconcile.FILES_SQL)
         self.assertIn("status IN ('todo', 'doing')", reconcile.LIVE_JOBS_SQL)
         self.assertIn("args->>'kb_id', args->>'doc_id'", reconcile.LIVE_JOBS_SQL)
+        # A queued home drop carries no tenant, so the read leaves its task out.
+        self.assertIn("task_name <> %s", reconcile.LIVE_JOBS_SQL)
         self.assertEqual(self.connection.commits, 3)
 
     def test_binding_holds_require_boolean_marks(self) -> None:

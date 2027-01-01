@@ -5996,8 +5996,11 @@ class LegalService(TestCase):
             "citations": [{**cited_span["citations"][0], "offset": len(answer)}],
         }
         sentinel = "Fictitious unexpected closing kind."
-        parts = [
+        parts: list[dict[str, Any]] = [
             {"kind": "reach", "text": "Fictitious reach note."},
+            {"kind": "matter_documents", "text": "Invented private archive.zip",
+             "counts": {"ready": 1, "processing": 0, "failed": 1, "total": 2},
+             "failed": [{"name": "Invented hidden file.txt", "container": False, "reasons": {"empty": 1}}], "failed_more": {}},
             {"kind": sentinel, "text": "Fictitious unknown note."},
             {"kind": "footer", "text": "Fictitious footer."},
         ]
@@ -6019,7 +6022,7 @@ class LegalService(TestCase):
             self.assertEqual((code, stderr), (0, ""), stdout)
             records = _records(host, output)
             for case_id, request, shown, cited, kinds in (
-                ("mixed", host.requests[1], 2, 1, ["reach", "unknown", "footer"]),
+                ("mixed", host.requests[1], 2, 1, ["reach", "matter_documents", "unknown", "footer"]),
                 ("empty", host.requests[2], 0, 0, []),
             ):
                 message_id = request["body"]["message_id"]
@@ -6034,6 +6037,7 @@ class LegalService(TestCase):
                 self.assertIsNone(record["failure_state"])
             for text in (sentinel, answer, *(part["text"] for part in parts)):
                 self.assertNotIn(text, stdout)
+            self.assertNotIn("Invented hidden file.txt", stdout)
 
     def test_legal_service_refuses_a_reply_with_an_unreadable_span(self) -> None:
         valid = citation_span(self.answer, "Fictitious citation.")

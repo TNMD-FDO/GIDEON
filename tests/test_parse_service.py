@@ -29,6 +29,7 @@ from gideon.parse import (
     allowlist,
     blockwire,
     health,
+    propertywire,
     protocol,
     server,
     settings,
@@ -684,6 +685,44 @@ class ParseService(unittest.TestCase):
                     "refusal", TEST_LIMITS, reason, payload=reason.encode("ascii")
                 )
 
+    def test_package_properties_cross_the_wire_from_a_real_child(self) -> None:
+        from test_parse_properties import CREATOR, PACKAGE, package_bytes
+
+        kind = propertywire.PACKAGE_KIND
+        with running_server() as root:
+            response, output = self._convert(root, kind, package_bytes(CREATOR, PACKAGE))
+            self.assertIsNone(response.reason)
+            self.assertEqual(propertywire.read_wire(output, kind), propertywire.Properties(None, None, "Aster & Quill"))
+            for data in (package_bytes(None, PACKAGE), package_bytes(CREATOR * 2, PACKAGE)):
+                response, output = self._convert(root, kind, data)
+                self.assertEqual(response.reason, "reader")
+                self.assertEqual(output, b"")
+
+    def test_pdf_properties_from_a_real_child_with_pdfium_stand_in(self) -> None:
+        kind = propertywire.PDF_KIND
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / INPUT_FILE).write_bytes(b"fictitious PDF")
+            (root / LIMITS_FILE).write_text(json.dumps(asdict(TEST_LIMITS)), encoding="ascii")
+            binding = root / "pypdfium2"
+            binding.mkdir()
+            (binding / "raw.py").touch()
+            (binding / "__init__.py").write_text(
+                "class PdfDocument:\n"
+                "    def __init__(self, path, password): pass\n"
+                "    def get_metadata_value(self, key):\n"
+                "        return {'CreationDate': '', 'Author': 'Fictitious Finch'}[key]\n"
+                "    def close(self): pass\n", encoding="ascii",
+            )
+            child = subprocess.run(
+                [sys.executable, "-B", "-m", "gideon.parse.child", READERS[kind]],
+                cwd=root, env={"PYTHONPATH": str(ROOT)}, capture_output=True, check=False,
+            )
+            self.assertEqual(child.returncode, 0)
+            self.assertEqual((child.stdout, child.stderr), (b"", b""))
+            value = propertywire.read_wire((root / OUTPUT_FILE).read_bytes(), kind)
+            self.assertEqual(value, propertywire.Properties(None, None, "Fictitious Finch"))
+
     def test_layout_child_without_snapshots_refuses_models_before_decode(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -992,13 +1031,17 @@ class ThreadedParseService(unittest.TestCase):
             if errors:
                 raise errors[0]
 
-    def test_server_without_detect_answers_invalid(self) -> None:
+    def test_server_without_new_keys_answers_invalid(self) -> None:
+        keys = ("detect", propertywire.PACKAGE_KIND, propertywire.PDF_KIND)
         with patch.dict(TEST_READERS):
-            del TEST_READERS["detect"]
-            with self._running(), connect(self.root) as caller, caller.makefile("rb") as answer:
-                send_header(caller, "detect", 1)
-                self.assertEqual(protocol.decode_answer(answer.read(protocol.ANSWER_SIZE)), "invalid")
-                self.assertEqual(answer.read(), b"")
+            for key in keys:
+                del TEST_READERS[key]
+            with self._running():
+                for key in keys:
+                    with self.subTest(key=key), connect(self.root) as caller, caller.makefile("rb") as answer:
+                        send_header(caller, key, 1)
+                        self.assertEqual(protocol.decode_answer(answer.read(protocol.ANSWER_SIZE)), "invalid")
+                        self.assertEqual(answer.read(), b"")
 
     def test_cleanup_failure_ends_serving_and_marks_server_unusable(self) -> None:
         output = io.StringIO()
@@ -1379,7 +1422,9 @@ class StandardLibraryBoundary(unittest.TestCase):
     THIRD_PARTY = {
         "converter.py": {"docling"},
         "layout.py": {"docling_core"},
+        "ocr.py": {"numpy", "rapidocr"},
         "pdf.py": {"docling_parse", "pypdfium2"},
+        "properties.py": {"pypdfium2"},
     }
 
     def test_parse_imports_only_standard_library_and_its_own_modules(self) -> None:

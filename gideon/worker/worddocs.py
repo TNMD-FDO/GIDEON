@@ -7,7 +7,7 @@ from typing import Final
 from gideon.parse import docwire
 from gideon.parse.word_numbers import LIST_NUMBER_RULE
 
-from . import pdflayout
+from . import pdflayout, transcripts
 from .documents import JSONValue
 from .pipeline import Pipeline
 from .sections import Section
@@ -174,7 +174,8 @@ def _governing_heading(
 def build(
     document: docwire.Document, pipeline: Pipeline, count: Counter, *, ceiling_bytes: int,
 ) -> tuple[
-    str, tuple[Section, ...], tuple[ParagraphAnchor, ...], tuple[tuple[str, int], ...], tuple[tuple[int, int], ...],
+    str, tuple[Section, ...], tuple[ParagraphAnchor | transcripts.TimeAnchor, ...],
+    tuple[tuple[str, int], ...], tuple[tuple[int, int], ...],
 ]:
     """Tile the nonempty stories and anchor each body or note block in file order."""
     if document.form != "document":
@@ -182,6 +183,8 @@ def build(
     text = Text(ceiling_bytes)
     sections: list[Section] = []
     anchors: list[ParagraphAnchor] = []
+    times: tuple[transcripts.TimeAnchor, ...] = ()
+    body_ranges: list[tuple[int, int]] = []
     protected: list[tuple[int, int]] = []
     references: dict[tuple[str, int], int] = {}
     custom_marks: set[tuple[str, int]] = set()
@@ -195,6 +198,7 @@ def build(
             start = text.length
             attrs = compose(text, block, protected, pipeline.chunk_maximum, count)
             if story.name == "body":
+                body_ranges.append((start, text.length))
                 kind = {"paragraph": "body", "row": "table", "heading": "heading"}[block.type]
                 openings.append((start, kind, "element"))
                 _governing_heading(headings, block.level, number, attrs)
@@ -218,9 +222,12 @@ def build(
                 text.append("\n\n")
         if story.name == "body":
             sections.extend(pdflayout.heading_sections(openings, text.length))
+            times = transcripts.build_word(story.blocks, body_ranges)
         else:
             section_type = "unknown" if story.name == "furniture" else "footnote"
             sections.append(Section(section_type, "element", story_start, text.length, None, None, None))
 
     counts = tuple((name, getattr(document.counts, name)) for name in COUNT_NAMES)
-    return "".join(text.pieces), tuple(sections), tuple(anchors), counts, tuple(protected)
+    if times:
+        counts += (("tr_times", len(times)),)
+    return "".join(text.pieces), tuple(sections), (*anchors, *times), counts, tuple(protected)

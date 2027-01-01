@@ -207,6 +207,8 @@ class _MatterParser(menu.CommandParser):
         """Keep malformed options out of the usage diagnostic."""
         if self.get_default("command_path") == "matters import":
             super().error("expected a matter id and a production name, optionally followed by --list [all]")
+        if self.get_default("command_path") == "matters hold":
+            super().error("expected <kb-id> [--lift] [--asked-by <role-id>], or --list alone")
         super().error("expected one matter id and one sign-in address")
 
 
@@ -354,7 +356,7 @@ def build_parser() -> menu.CommandParser:
     reconcile.add_argument("--now", action="store_true", help="run once, immediately")
     reconcile.set_defaults(handler=host_cli.run_users_reconcile, command_path="users reconcile")
 
-    matters = commands.add_parser("matters", help="matter ownership and folder imports")
+    matters = commands.add_parser("matters", help="matter ownership, folder imports, and litigation holds")
     matters_sub = matters.add_subparsers(
         dest="subcommand", metavar="<subcommand>", required=True, parser_class=_MatterParser,
     )
@@ -382,6 +384,16 @@ def build_parser() -> menu.CommandParser:
         help="list files that were not read, or use --list all for every file",
     )
     production.set_defaults(handler=host_cli.run_matters_import, command_path="matters import")
+    hold = matters_sub.add_parser(
+        "hold",
+        help="set or lift a litigation hold on a matter, or list held matters (needs root)",
+        description="Set or lift a litigation hold on a matter, or list held matters. Needs root.",
+    )
+    hold.add_argument("kb_id", nargs="?", metavar="<kb-id>", help="knowledge base ID of the matter to hold")
+    hold.add_argument("--lift", action="store_true", help="lift the hold on this matter")
+    hold.add_argument("--list", action="store_true", help="list held matters and when each hold began in office time")
+    hold.add_argument("--asked-by", metavar="<role-id>", help="record the role ID of the person who asked")
+    hold.set_defaults(handler=host_cli.run_matters_hold, command_path="matters hold")
 
     engine = commands.add_parser("engine", help="serving-engine operations")
     engine_sub = engine.add_subparsers(dest="subcommand", metavar="<subcommand>", required=True)

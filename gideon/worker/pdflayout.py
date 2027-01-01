@@ -1,5 +1,6 @@
 """Check PDF layout against the page text and tile the result by page and section."""
 
+from collections import Counter
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from typing import Final
@@ -12,6 +13,8 @@ from .sections import Section
 PDF_SECTION_TYPES: Final = ("heading", "body", "table", "caption", "footnote", "unknown")
 # exempt: closed anchor states in the order used for upload counts.
 LAYOUT_STATES: Final = ("read", "empty", "model", "timeout", "mismatch", "file")
+# exempt: closed table outcomes in upload count order, with the worker's check last.
+KEEP_CAUSES: Final = ("empty", "unplaced", "unsplit", "mismatch")
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,6 +41,34 @@ def _parts_fit(lines: list[str], regions: tuple[layoutwire.Region, ...]) -> bool
     return True
 
 
+def _grid_fits(region: layoutwire.Region, grid: layoutwire.Grid, lines: list[str]) -> bool:
+    """Check coverage in source order, independent of the grid's reading order."""
+
+    expected = {
+        cell if isinstance(cell, int) else cell.line for row in region.rows for cell in row
+    }
+    ranges: dict[int, list[tuple[int, int]]] = {}
+    for row in grid:
+        for cell in row:
+            for part in cell:
+                ranges.setdefault(part.line, []).append((part.start, part.end))
+    if ranges.keys() != expected:
+        return False
+    for number, spans in ranges.items():
+        line = lines[number]
+        previous = None
+        for start, end in sorted(spans):
+            if previous is None:
+                if start != 0:
+                    return False
+            elif start != previous + 1 or line[previous:start] != " ":
+                return False
+            previous = end
+        if previous != len(line):
+            return False
+    return True
+
+
 def _check(
     text: str, layout: layoutwire.Layout | None, header: pagewire.Header, number: int,
     plain_state: str,
@@ -56,9 +87,17 @@ def _check(
     return record.state, record.regions, lines
 
 
-def _render(region: layoutwire.Region, lines: list[str]) -> str:
+def _render(region: layoutwire.Region, lines: list[str], grid: layoutwire.Grid | None) -> str:
     if region.type != "table":
         return "\n".join(lines[number] for number in region.lines)
+    if grid is not None:
+        return "\n\n".join(
+            "\t".join(
+                " ".join(lines[part.line][part.start:part.end] for part in cell)
+                for cell in row
+            )
+            for row in grid
+        )
     return "\n\n".join(
         "\t".join(
             lines[cell] if isinstance(cell, int) else lines[cell.line][cell.start:cell.end]
@@ -97,20 +136,34 @@ def build(
     openings: list[tuple[int, str, str]] = []
     plain_state = "mismatch" if layout_refused else "file"
     offset = tables = rows = 0
+    outcomes: Counter[str] = Counter()
     for page in pages.pages:
         start = offset
         plain = pages.text[page.char_start:page.char_end]
-        state, verified, lines = _check(plain[:-1], layout, pages.header, page.number, plain_state)
+        if page.ocr is None or page.ocr.state != "read":
+            state, verified, lines = _check(plain[:-1], layout, pages.header, page.number, plain_state)
+        else:
+            # The layout reader saw only the file's own lines.
+            state, verified, lines = "empty", (), []
         if verified:
             for region in verified:
                 openings.append((offset, region.type, "layout"))
-                text = _render(region, lines)
+                grid = region.grid
+                if grid is not None:
+                    if _grid_fits(region, grid, lines):
+                        outcomes["cells"] += 1
+                    else:
+                        outcomes["mismatch"] += 1
+                        grid = None
+                elif region.kept is not None:
+                    outcomes[region.kept] += 1
+                text = _render(region, lines, grid)
                 # Each region ends a paragraph, including the last one on the page.
                 parts.extend((text, "\n\n"))
                 offset += len(text) + 2
                 if region.type == "table":
                     tables += 1
-                    rows += len(region.rows)
+                    rows += len(grid if grid is not None else region.rows)
         else:
             if plain != "\n":
                 openings.append((offset, "unknown", "none"))
@@ -119,4 +172,8 @@ def build(
         spans.append(LaidPage(replace(page, char_start=start, char_end=offset), state))
 
     counts = tuple((f"layout_{state}", sum(item.state == state for item in spans)) for state in LAYOUT_STATES)
-    return "".join(parts), tuple(spans), heading_sections(openings, offset), (*counts, ("tables", tables), ("rows", rows))
+    table_counts = (
+        ("tables", tables), ("rows", rows), ("tables_cells", outcomes["cells"]),
+        *((f"tables_kept_{cause}", outcomes[cause]) for cause in KEEP_CAUSES),
+    )
+    return "".join(parts), tuple(spans), heading_sections(openings, offset), counts + table_counts

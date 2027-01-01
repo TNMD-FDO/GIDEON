@@ -35,7 +35,7 @@ class PdfFixtures(TestCase):
 
     def test_manifest_covers_every_file_and_words_identify_one_page(self) -> None:
         manifest = json.loads((FIXTURES / "manifest.json").read_bytes())
-        self.assertEqual(len(manifest), 22)
+        self.assertEqual(len(manifest), 23)
         self.assertEqual(set(manifest), {path.name for path in FIXTURES.glob("*.pdf")})
         seen: set[str] = set()
         classes: set[str] = set()

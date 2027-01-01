@@ -527,6 +527,7 @@ _BOUND_VALUES: Mapping[str, Mapping[str, str]] = {
     # The shared stack selector renders the same arguments for promote and retire.
     "gideon/host/index/promote.py": {"command": "index promote"},
     "gideon/host/index/retire.py": {"collection": _COLLECTION},
+    "gideon/host/matterhold.py": {"COMMAND_PATH": "matters hold"},
 }
 # Some writers supply explicit command arguments immediately after the renderer call.
 _BOUND_SUFFIXES: Mapping[tuple[str, str], tuple[str, ...]] = {

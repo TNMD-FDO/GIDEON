@@ -317,8 +317,8 @@ def matters_text(holdings: room.Holdings) -> str:
         f"Matters by KB id: {named}; other matters {holdings.other_matters}, chunks {holdings.other_chunks}; "
         f"unbound documents {holdings.unbound_documents}, chunks {holdings.unbound_chunks}. "
         "Removing a file from a matter in the frontend frees that binding's room if the file is also "
-        "bound to another matter. A file's last holding and the room for an unbound file remain reserved "
-        "until the document row leaves ready. No command does that yet. "
+        "bound to another matter. The nightly retention sweep releases a file's last holding "
+        "and the room for an unbound file once nothing holds the document. "
     )
 
 

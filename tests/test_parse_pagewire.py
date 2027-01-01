@@ -6,11 +6,15 @@ from io import BytesIO
 from typing import Any
 from unittest import TestCase
 
+from gideon.parse import limits
 from gideon.parse.limits import LimitExceeded
 from gideon.parse.pagewire import (
+    OCR,
+    OCR_WIRE_VERSION,
     PAGE_WIRE_VERSION,
     Closing,
     Header,
+    OCRLine,
     Page,
     PageWireError,
     PageWriter,
@@ -162,7 +166,7 @@ class Refusals(TestCase):
         with self.assertRaises(PageWireError):
             writer.write(_END)
         for record in (
-            replace(_HEADER, version=PAGE_WIRE_VERSION + 1), replace(_HEADER, version=True),
+            replace(_HEADER, version=OCR_WIRE_VERSION + 1), replace(_HEADER, version=True),
             replace(_HEADER, pages=True), replace(_HEADER, pages=0),
             replace(_HEADER, encrypted=0), replace(_HEADER, repaired=1),  # type: ignore[arg-type]
             replace(_PAGE, number=True), replace(_PAGE, number=0), replace(_PAGE, number=2),
@@ -198,7 +202,176 @@ class Refusals(TestCase):
                     self.reject_record(replace(_PAGE, signals=signals))
 
 
+_OCR_HEADER = replace(_HEADER, version=OCR_WIRE_VERSION)
+_STAMP = OCRLine((0, 0, 1000, 20), None)
+_BODY = OCRLine((30, 40, 900, 1000), 0)
+_READ = OCR("read", None, 1000, 1, (_STAMP, _BODY))
+_RECOVERED = replace(_PAGE, cause="decode", ocr=_READ)
+_OCR_END = replace(_END, unread=1, ocr_read=1)
+
+
+class OCRPages(TestCase):
+    def test_original_bytes(self) -> None:
+        """Keep the original header, page and closing field order and encoding."""
+        expected = (
+            '{"kind":"header","pages":1,"encrypted":false,"repaired":true,"version":'
+            f'{PAGE_WIRE_VERSION}}}\n'
+            '{"kind":"page","number":1,"signals":{"painted":2,"hidden":3,"text_share":1000,'
+            '"hidden_share":13,"image_share":0,"images":0,"shapes":4},"warned":true,"text":"Café\\nΩ"}\n'
+            '{"kind":"closing","pages":1,"unread":0,"characters":'
+            f'{_END.characters}}}\n'
+        ).encode()
+        self.assertEqual(_write(_HEADER, _PAGE, _END), expected)
+        self.assertIsNone(assemble(BytesIO(expected), len(expected)).pages[0].ocr)
+
+    def test_mixed_document(self) -> None:
+        """Keep the decode cause and count the two readers independently."""
+        pages = (
+            _RECOVERED,
+            Page(2, _SIGNALS, False, text="stamp", ocr=OCR("no-text", None, None, 0, (_STAMP,))),
+            Page(3, _SIGNALS, False, text="", ocr=OCR("no-text", None, None, 0, ())),
+            Page(4, _SIGNALS, False, cause="doubt", ocr=OCR("unread", "render", None, 0, ())),
+            Page(5, _SIGNALS, False, text="", ocr=OCR("unread", "engine", None, 0, ())),
+            Page(6, _SIGNALS, False, text="stamp", ocr=OCR("unread", "budget", None, 0, (_STAMP,))),
+            replace(_PAGE, number=7),
+        )
+        expected = "Café\nΩ\nstamp\n\n\n\nstamp\nCafé\nΩ\n"
+        closing = Closing(len(pages), 2, len(expected), 1, 2, 3)
+        wire = _write(replace(_OCR_HEADER, pages=len(pages)), *pages, closing)
+        result = assemble(BytesIO(wire), len(wire))
+        self.assertEqual(result.counts, closing)
+        self.assertEqual(result.text, expected)
+        self.assertEqual(result.pages[0].cause, _RECOVERED.cause)
+        self.assertEqual([span.ocr for span in result.pages], [page.ocr for page in pages])
+        self.assertEqual(json.loads(wire.splitlines()[-1]), {"kind": "closing", **asdict(closing)})
+
+    def _reject(self, page: Page, closing: Closing, header: Header = _OCR_HEADER) -> None:
+        prefix = _write(header)
+        row = {key: value for key, value in asdict(page).items() if value is not None}
+        if page.ocr is not None and page.ocr.cause is None:
+            del row["ocr"]["cause"]
+        middle = json.dumps({"kind": "page", **row}).encode() + b"\n"
+        end = json.dumps({"kind": "closing", **asdict(closing)}).encode() + b"\n"
+        with self.assertRaises(PageWireError) as raised:
+            _write(header, page, closing)
+        self.assertEqual(raised.exception.args, ())
+        with self.assertRaises(PageWireError) as raised:
+            assemble(BytesIO(prefix + middle + end), 10000)
+        self.assertEqual(raised.exception.args, ())
+
+    def test_states_causes_and_line_counts(self) -> None:
+        """Exercise state and cause combinations at both ends of the wire."""
+        for ocr in (
+            replace(_READ, state="private"), replace(_READ, cause="engine"),
+            replace(_READ, state="unread", lines=(_STAMP, _STAMP)),
+            replace(_READ, state="unread", cause="load", lines=(_STAMP, _STAMP)),
+            replace(_READ, state="unread", cause="render"), replace(_READ, state="no-text"),
+            replace(_READ, lines=(_STAMP, _STAMP)), replace(_READ, lines=(_BODY,)),
+            replace(_READ, lines=(_BODY, _STAMP, _BODY)),
+        ):
+            with self.subTest(ocr=ocr):
+                closing = replace(_OCR_END, ocr_read=int(ocr.state == "read"),
+                                  ocr_no_text=int(ocr.state == "no-text"), ocr_unread=int(ocr.state == "unread"))
+                self._reject(replace(_RECOVERED, ocr=ocr), closing)
+        for text in (None, ""):
+            with self.subTest(text=text):
+                self._reject(replace(_RECOVERED, text=text, ocr=replace(_READ, lines=(_BODY,))),
+                             replace(_OCR_END, characters=1))
+
+    def test_text_beside_a_cause_needs_a_result_and_confidence_needs_a_score(self) -> None:
+        """A decoded failure gains text only through OCR, and a score alone gives a confidence."""
+        self._reject(replace(_RECOVERED, ocr=None), replace(_OCR_END, ocr_read=0))
+        self._reject(replace(_RECOVERED, ocr=replace(_READ, confidence=None)), _OCR_END)
+        no_text = OCR("no-text", None, 900, 0, (_STAMP, _STAMP))
+        self._reject(replace(_RECOVERED, ocr=no_text), replace(_OCR_END, ocr_read=0, ocr_no_text=1))
+
+    def test_box_score_confidence_and_omitted(self) -> None:
+        """Reject invalid thousandths, empty or reversed boxes and bad counts."""
+        value: Any
+        for value in (-1, 1001, True, 0.5):
+            with self.subTest(value=value):
+                self._reject(replace(_RECOVERED, ocr=replace(_READ, confidence=value)), _OCR_END)
+                line = replace(_BODY, score=value)
+                self._reject(replace(_RECOVERED, ocr=replace(_READ, lines=(_STAMP, line))), _OCR_END)
+                if value != 1001:
+                    self._reject(replace(_RECOVERED, ocr=replace(_READ, omitted=value)), _OCR_END)
+        for value in (
+            (-1, 0, 2, 3), (0, -1, 2, 3), (0, 0, 1001, 3), (0, 0, 2, 1001),
+            (2, 0, 2, 3), (0, 3, 2, 3), (3, 0, 2, 3), (0, 4, 2, 3),
+            (False, 0, 2, 3), (0, 0, 2, 3.5), (0, 0, 2), (0, 0, 2, 3, 4),
+        ):
+            with self.subTest(box=value):
+                line = replace(_BODY, box=value)
+                self._reject(replace(_RECOVERED, ocr=replace(_READ, lines=(_STAMP, line))), _OCR_END)
+
+    def test_version_and_closing_fields(self) -> None:
+        """Require the declared format and recompute all three totals."""
+        with self.assertRaises(PageWireError):
+            _write(_HEADER, replace(_PAGE, ocr=_READ))
+        wire = _write(_OCR_HEADER, _RECOVERED, _OCR_END)
+        header, page, end = wire.splitlines(keepends=True)
+        first, plain, last = _write(_HEADER, _PAGE, _END).splitlines(keepends=True)
+        recognised = _write(_OCR_HEADER, replace(_PAGE, ocr=_READ)).splitlines(keepends=True)[1]
+        for case in (first + recognised + last, header + plain + last, first + plain + end):
+            with self.assertRaises(PageWireError):
+                assemble(BytesIO(case), len(case))
+        for key in ("ocr_read", "ocr_no_text", "ocr_unread"):
+            with self.subTest(key=key):
+                self._reject(_RECOVERED, replace(_OCR_END, **{key: getattr(_OCR_END, key) + 1}))
+                counts = json.loads(end)
+                del counts[key]
+                with self.assertRaises(PageWireError):
+                    assemble(BytesIO(header + page + json.dumps(counts).encode() + b"\n"), len(wire) + 100)
+
+    def test_malformed_ocr_fields_are_content_free(self) -> None:
+        """Refuse incomplete or malformed nested JSON before constructing spans."""
+        wire = _write(_OCR_HEADER, _RECOVERED, _OCR_END)
+        header, page, end = wire.splitlines(keepends=True)
+        for key, value in (("lines", {}), ("lines", [None]), ("cause", None), ("extra", "private")):
+            with self.subTest(key=key):
+                row = json.loads(page)
+                row["ocr"][key] = value
+                case = header + json.dumps(row).encode() + b"\n" + end
+                with self.assertRaises(PageWireError) as raised:
+                    assemble(BytesIO(case), len(case))
+                self.assertEqual(raised.exception.args, ())
+        for key in ("state", "confidence", "omitted", "lines"):
+            with self.subTest(missing=key):
+                row = json.loads(page)
+                del row["ocr"][key]
+                case = header + json.dumps(row).encode() + b"\n" + end
+                with self.assertRaises(PageWireError):
+                    assemble(BytesIO(case), len(case))
+
+    def test_ocr_budgets_fit_the_parse(self) -> None:
+        """Leave headroom for the decode and engine setup."""
+        self.assertLess(limits.OCR_SECONDS * limits.OCR_THREADS, limits.CPU_SECONDS)
+        self.assertLess(limits.OCR_SECONDS, limits.WALL_SECONDS)
+
+
 class Ceilings(TestCase):
+    def test_ocr_wire_and_recovered_text_bounds(self) -> None:
+        """Charge OCR metadata to the wire and recovered UTF-8 to the text."""
+        wire = _write(_OCR_HEADER, _RECOVERED, _OCR_END)
+        self.assertEqual(assemble(BytesIO(wire), len(wire)).counts, _OCR_END)
+        with self.assertRaises(LimitExceeded):
+            assemble(BytesIO(wire), len(wire) - 1)
+        output = BytesIO()
+        writer = PageWriter(output, len(_write(_OCR_HEADER, _RECOVERED)) - 1)
+        writer.write(_OCR_HEADER)
+        with self.assertRaises(LimitExceeded):
+            writer.write(_RECOVERED)
+        self.assertEqual(output.getvalue(), _write(_OCR_HEADER))
+        size = len("Café\nΩ\n".encode())
+        for bound in (size, size - 1):
+            stream = _Stream(bound)
+            stream.accept(_OCR_HEADER)
+            if bound == size:
+                stream.accept(_RECOVERED)
+            else:
+                with self.assertRaises(LimitExceeded):
+                    stream.accept(_RECOVERED)
+
     """The ceiling bounds both UTF-8 outputs, including their final line feeds."""
 
     def test_wire_bytes_before_write_and_during_assembly(self) -> None:

@@ -288,5 +288,73 @@
       "**Citation**\n\nFictitious Alder Register, leaf 9\n\n*Published*",
       "**Passage**\n\nThe clerk sealed the register."
     ]
+  },
+  "opinion-link": {
+    "passage": {
+      "number": 1,
+      "chunk_id": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+      "pool_rank": 1,
+      "name": "Fictitious Alder Register [1]",
+      "citation": "Fictitious Alder Register, leaf 9 [1]",
+      "document": "See https://ash.invalid/register.",
+      "risk_state": null,
+      "risk_parenthetical": null,
+      "badges": [],
+      "bare_citation": "Fictitious Alder Register, leaf 9",
+      "writing_label": null,
+      "payload": {
+        "doc_id": "fictitious-alder-register",
+        "section_type": "majority",
+        "case": "fictitious-alder-register",
+        "writing": "majority"
+      },
+      "treatment_panel": {
+        "heading": "Treatment signals",
+        "paragraphs": [
+          "The clerk recorded a signal.",
+          "See https://ash.invalid/panel and [notice](/notice)."
+        ]
+      },
+      "opinion_path": "/o/cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+    },
+    "document": [
+      "**Citation**\n\nFictitious Alder Register, leaf 9\n\n*Published*\n\n[Open the full opinion](/o/cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd)",
+      "**Passage**\n\nSee https\\://ash.invalid/register.",
+      "**Treatment signals**\n\nThe clerk recorded a signal.\n\nSee https\\://ash.invalid/panel and [notice]\\(/notice)."
+    ]
+  },
+  "opinion-null": {
+    "passage": {
+      "number": 1,
+      "chunk_id": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+      "pool_rank": 1,
+      "name": "Fictitious Alder Register [1]",
+      "citation": "Fictitious Alder Register, leaf 9 [1]",
+      "document": "See https://ash.invalid/register.",
+      "risk_state": null,
+      "risk_parenthetical": null,
+      "badges": [],
+      "bare_citation": "Fictitious Alder Register, leaf 9",
+      "writing_label": null,
+      "payload": {
+        "doc_id": "fictitious-alder-register",
+        "section_type": "majority",
+        "case": "fictitious-alder-register",
+        "writing": "majority"
+      },
+      "treatment_panel": {
+        "heading": "Treatment signals",
+        "paragraphs": [
+          "The clerk recorded a signal.",
+          "See https://ash.invalid/panel and [notice](/notice)."
+        ]
+      },
+      "opinion_path": null
+    },
+    "document": [
+      "**Citation**\n\nFictitious Alder Register, leaf 9\n\n*Published*",
+      "**Passage**\n\nSee https\\://ash.invalid/register.",
+      "**Treatment signals**\n\nThe clerk recorded a signal.\n\nSee https\\://ash.invalid/panel and [notice]\\(/notice)."
+    ]
   }
 }

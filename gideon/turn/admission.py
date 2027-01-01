@@ -3,7 +3,7 @@
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Final, Self, cast
+from typing import Any, Final, Self, cast
 
 from gideon.api.judged import source_for_header
 from gideon.guardrail.writer import EVAL_SOURCE, bounded_id
@@ -103,7 +103,8 @@ def _history(fields: dict[str, object]) -> tuple[HistoryEntry, ...] | None:
     return tuple(entries)
 
 
-def _kb_ids(fields: dict[str, object]) -> tuple[str, ...] | None:
+def kb_ids(fields: dict[str, object]) -> tuple[str, ...] | None:
+    """Keep the first occurrence of each bounded knowledge-base id."""
     values = _strings(fields, "kb_ids")
     if values is None:
         return None
@@ -127,13 +128,21 @@ def _invalid_constant(_: str) -> None:
     raise TurnFailure(State.INVALID_REQUEST)
 
 
-def parse(body: bytes | bytearray) -> TurnRequest:
-    """Validate the shape of the request before deciding its claim."""
+def request_fields(body: bytes | bytearray) -> dict[str, Any]:
+    """Read a JSON object before applying the route's field rules."""
     try:
         fields = json.loads(body, parse_constant=_invalid_constant)
     except (ValueError, RecursionError):
         raise TurnFailure(State.INVALID_REQUEST) from None
-    if not isinstance(fields, dict) or fields.keys() - _REQUEST_FIELDS:
+    if not isinstance(fields, dict):
+        raise TurnFailure(State.INVALID_REQUEST)
+    return fields
+
+
+def parse(body: bytes | bytearray) -> TurnRequest:
+    """Validate the shape of the request before deciding its claim."""
+    fields = request_fields(body)
+    if fields.keys() - _REQUEST_FIELDS:
         raise TurnFailure(State.INVALID_REQUEST)
 
     message = _string(fields, "message")
@@ -156,7 +165,7 @@ def parse(body: bytes | bytearray) -> TurnRequest:
     if generation is not None and (not generation or len(generation) > _GENERATION_NAME_LIMIT):
         raise TurnFailure(State.INVALID_REQUEST, "generation")
     return TurnRequest(
-        message, history, _kb_ids(fields), _string(fields, "session_token"),
+        message, history, kb_ids(fields), _string(fields, "session_token"),
         _string(fields, "stop_after"), fields.get("evidence", _MISSING_EVIDENCE), overrides,
         message_id=message_id, generation=generation, parent_message_id=parent_message_id, file_ids=_file_ids(fields),
         form_request=form_request or None,

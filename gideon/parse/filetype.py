@@ -1,4 +1,4 @@
-"""Identify uploads by byte signatures, compound directories, member names and decoded text, then apply the allowlist."""
+"""Identify uploads by signatures, directories, member names and decoded text including SubRip captions."""
 
 import codecs
 import re
@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, Final
 
-from . import allowlist, compound, compound_kinds, delimited, encoding
+from . import allowlist, compound, compound_kinds, delimited, encoding, transcript
 from .limits import Limits, ReaderRefusal
 
 # exempt: the head bounds the search for marked text and structural signatures.
@@ -27,7 +27,7 @@ ZIP_SIGNATURES: Final = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08", b"PK00PK",
 # More specific container signatures precede their general signatures. Phone
 # reports precede workbooks, then Word documents, then presentations within ZIPs.
 # A compound signature requires a walk of the root directory before any text rule.
-# Marked text precedes the delimited rule. An assumed reading yields to weak
+# Marked text precedes captions, then delimited text. An assumed reading yields to weak
 # signatures and binary tests.
 STRONG_SIGNATURES: Final = (
     Signature("avi", ((0, b"RIFF"), (8, b"AVI "))),
@@ -302,9 +302,12 @@ def _text_format(source: BinaryIO, head: bytes) -> tuple[str | None, bool]:
     if assumed and controls:
         return None, False
     marked = _marked_text(reading.text[:SIGNATURE_WINDOW].encode("utf-8"))
-    # Use the sheet reader's records before any line-break normalization.
-    if marked == "text" and delimited.records(reading.text) is not None:
-        return "delimited", assumed
+    if marked == "text":
+        if transcript.opens_captions(reading.text):
+            return "subrip", assumed
+        # Use the sheet reader's records before any line-break normalization.
+        if delimited.records(reading.text) is not None:
+            return "delimited", assumed
     return marked, assumed
 
 

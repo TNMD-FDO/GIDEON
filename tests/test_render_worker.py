@@ -98,7 +98,7 @@ class WorkerIdentity(unittest.TestCase):
 
     def test_binding_identity_matches_the_worker(self) -> None:
         for name in (
-            "BIND_TASK", "UNBIND_TASK", "FILL_TASK", "BINDING_QUEUE", "BINDING_PRIORITY", "FILL_PRIORITY",
+            "BIND_TASK", "UNBIND_TASK", "DROP_HOMES_TASK", "FILL_TASK", "BINDING_QUEUE", "BINDING_PRIORITY", "FILL_PRIORITY",
             "BINDING_STATES", "BINDING_FAILURE_REASONS", "TENANT_PATTERN",
         ):
             with self.subTest(name=name):
@@ -269,6 +269,7 @@ class WorkerIdentity(unittest.TestCase):
         self.assertEqual(worker.SECTION_TYPES, sections.SECTION_TYPES)
         self.assertEqual(worker.SECTION_TYPED_BY, sections.TYPED_BY)
         self.assertIn("slide", worker.ANCHOR_KINDS)
+        self.assertEqual(worker.ANCHOR_KINDS[-1], "tr_time")
         self.assertEqual(
             worker.ANCHOR_KINDS, anchors.ANCHOR_KINDS,
             "Fix: keep the rendered anchor kinds in the worker's order.",

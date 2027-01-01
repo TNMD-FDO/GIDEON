@@ -1179,16 +1179,17 @@ class Alerting(unittest.TestCase):
                 self.assertEqual(model["datasource"], {"type": "postgres", "uid": "gideon-rows"})
                 self.assertEqual(model["format"], "table")
                 self.assertTrue(model["rawQuery"])
-                # Only the two stable text columns identify an instance. Its age changes in place.
+                # The id, date and hold identify an instance. Its age changes in place.
                 sql = " ".join(model["rawSql"].split())
                 matters, standing = sql.split(" UNION ALL ")
                 self.assertEqual(matters, (
                     "SELECT kb_id::text AS kb_id, "
                     f"to_char(expires_at AT TIME ZONE '{site_inputs.site.office.timezone}', 'YYYY-MM-DD') AS delete_date, "
+                    "CASE WHEN held_since IS NOT NULL THEN 'held' ELSE '' END AS hold, "
                     "greatest(0, floor(extract(epoch FROM (now() - unowned_since)) / 86400))::bigint AS value "
                     "FROM public.unowned_matters"
                 ))
-                self.assertEqual(standing, "SELECT '', '', -1 AS value")
+                self.assertEqual(standing, "SELECT '', '', '', -1 AS value")
                 self.assertEqual(reduce["model"]["type"], "reduce")
                 self.assertEqual(reduce["model"]["expression"], "A")
                 self.assertEqual(reduce["model"]["reducer"], "last")
@@ -1198,7 +1199,9 @@ class Alerting(unittest.TestCase):
                 self.assertEqual(condition["evaluator"], {"type": "gt", "params": [-1]})
                 self.assertEqual(rule["annotations"]["summary"], (
                     '{{ if $labels.kb_id }}Matter {{ $labels.kb_id }} — days unowned: '
-                    '{{ printf "%.0f" $values.B.Value }}, delete date: {{ $labels.delete_date }} '
+                    '{{ printf "%.0f" $values.B.Value }}, '
+                    '{{ if $labels.hold }}held: would otherwise be deleted{{ else }}delete date:{{ end }} '
+                    '{{ $labels.delete_date }} '
                     '{{- else }}The unowned matters cannot be read{{ end }}'
                 ))
 

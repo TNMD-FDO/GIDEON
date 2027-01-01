@@ -33,6 +33,8 @@ from gideon.api.upstream import (
     UPSTREAM_COMPLETION_READ_TIMEOUT_SECONDS,
     UPSTREAM_CONNECT_TIMEOUT_SECONDS,
 )
+from gideon.casecite.found import FoundCitation
+from gideon.evaluation.turns import legal
 from gideon.host.render.api import (
     API_CHAT_HEADER,
     API_SOURCE_HEADER,
@@ -45,10 +47,13 @@ from gideon.turn import (
     chip,
     endpoint,
     events,
+    history,
     hold,
+    matterfacts,
     notice,
     prompt,
     research,
+    statusline,
 )
 from gideon.turn.answer import AnswerMechanics, _sentence_payloads, stream_state
 from gideon.turn.citation import (
@@ -79,7 +84,7 @@ ENVIRONMENT = {"OPENAI_API_BASE_URLS": api_base_url(), "OPENAI_API_KEYS": KEY}
 QUESTION = "A fictitious research question."
 BODY = {"messages": [{"role": "user", "content": QUESTION}]}
 RETRIEVE_LINE = "Searched the fictitious collection · 2 passages"
-LOOKS: tuple[Literal["inline", "cards"], ...] = ("inline", "cards")
+LOOKS: tuple[Literal["lean", "cards", "inline"], ...] = ("inline", "cards", "lean")
 CARDS_PASSAGE: dict[str, Any] = {
     "number": 1, "chunk_id": "fictitious-chunk", "pool_rank": 2,
     "name": "Fictitious Quay [1]", "citation": "Fictitious Quay [1]",
@@ -135,6 +140,22 @@ def joined_quotation_payloads(case: dict[str, Any]) -> tuple[list[dict[str, Any]
     answer = terminal.answer_event({})
     assert terminal.outcome == "finished" and terminal.end == "complete" and answer is not None
     return [event_data(event, "text") for event in terminal.events], event_data(answer, "answer")
+
+
+def fictitious_span(
+    start: int, text: str, *passages: dict[str, Any],
+    kind: events.SentenceKind = "source_claim", shown: events.SentenceShown = "sentence",
+) -> events.SentencePayload:
+    end = start + len(text)
+    return {
+        "start": start, "end": end, "kind": kind, "shown": shown, "details": (),
+        "citations": [{
+            "offset": end, "passage": passage["number"], "before": " ", "text": passage["citation"],
+            "form": "full", "bare_text": passage["bare_citation"], "unpinciteable_line": None,
+            "pages": None, "pincite": "none", "full_bare_text": passage["bare_citation"],
+        } for passage in passages],
+        "quotations": [], "reason": "source_not_found" if shown == "removed" else None,
+    }
 
 
 class FileRules(unittest.TestCase):
@@ -196,13 +217,17 @@ class FileRules(unittest.TestCase):
             "body", "__request__", "__metadata__", "__user__", "__event_emitter__", "__task__",
         ))
         self.assertEqual(pipe.Valves.__qualname__, "Pipe.Valves")
-        self.assertEqual(pipe.Valves.__annotations__, {"look": Literal["cards", "inline"]})
+        self.assertEqual(pipe.Valves.__annotations__, {"look": Literal["lean", "cards", "inline"]})
         self.assertIsInstance(vars(pipe)["valves"], pipe.Valves)
-        self.assertEqual(pipe.valves.look, "cards")
+        self.assertEqual(pipe.valves.look, "lean")
         self.assertEqual(pipe.Valves(look="inline").look, "inline")
+        self.assertEqual(pipe.Valves(look="lean").look, "lean")
         self.assertFalse(hasattr(pipe, "UserValves"))
         for name in ("Valves", "UserValves", "valves"):
             self.assertFalse(hasattr(PIPE, name))
+
+    def test_status_piece_separator_matches_the_service(self) -> None:
+        self.assertEqual(PIPE._PIECE_SEPARATOR, statusline._PIECE_SEPARATOR)
 
 
 class Request(unittest.TestCase):
@@ -221,6 +246,71 @@ class Request(unittest.TestCase):
             contextwindow.left_out_note(),
             PIPE._alert(PIPE._NOTE, contextwindow.LEFT_OUT_SENTENCE),
         )
+
+    def test_lean_history_names_the_same_cases_as_cards_in_the_service(self) -> None:
+        def name_only(text: str) -> str:
+            # Supply the fictitious reporter spans at the citation adapter seam.
+            findings = [
+                FoundCitation(match.start(), match.end(), "full", "case", None, None, None, None, None, None)
+                for match in re.finditer(r"\b[0-9]+ F\.3d [0-9]+\b", text)
+            ]
+            return history.name_only(text, findings)
+
+        for name, case in turn_fixture("answer-looks.json").items():
+            with self.subTest(case=name):
+                rows = {}
+                for line in case["cards"]["stored"].splitlines():
+                    if line.startswith("| ["):
+                        pill, citation, _ = PIPE._undo_link_escapes(line)[2:-2].split(" | ", 2)
+                        rows[int(pill[1:-1])] = citation.replace(r"\|", "|")
+                shown = {
+                    citation["passage"] for span in case["answer"]["sentences"]
+                    if span["shown"] == "sentence" for citation in span["citations"]
+                }
+                self.assertEqual(set(rows), shown)
+                passages = [passage for passage in case["passages"] if passage["number"] in rows]
+                expected_cases = {passage["payload"]["case"] for passage in passages}
+                cards = name_only(PIPE._strip_history(case["cards"]["stored"]))
+                lean = name_only(PIPE._strip_history(case["lean"]["stored"]))
+                # A short name and a Citation cell can name the same case differently.
+                card_cases = {
+                    passage["payload"]["case"] for passage in passages
+                    if name_only(passage["name"]).strip() in cards
+                }
+                lean_cases = {
+                    passage["payload"]["case"] for passage in passages
+                    if name_only(rows[passage["number"]]).strip() in lean
+                }
+                self.assertEqual(card_cases, expected_cases)
+                self.assertEqual(lean_cases, card_cases)
+
+    def test_lean_history_attributes_each_labelled_claim_once(self) -> None:
+        case = turn_fixture("answer-looks.json")["labelled-writings"]
+        restored = PIPE._strip_history(case["lean"]["stored"])
+        answer = case["answer"]
+        passages = {passage["number"]: passage for passage in case["passages"]}
+        claims = [answer["text"][span["start"]:span["end"]] for span in answer["sentences"]]
+        for index, span in enumerate(answer["sentences"]):
+            with self.subTest(claim=claims[index]):
+                start = restored.index(claims[index])
+                end = restored.index(claims[index + 1], start) if index + 1 < len(claims) else len(restored)
+                label = passages[span["citations"][0]["passage"]]["writing_label"]
+                if label is not None:
+                    self.assertEqual(restored[start:end].count(label), 1)
+                    self.assertNotIn(f"*{label}*", restored[start:end])
+
+    def test_lean_history_uses_only_the_first_pill_row_of_each_group(self) -> None:
+        label = "(Fictitious *Reed*, J., concurring)"
+        drawing = ':::source{subject=" "}\n' + r"Fictitious claim. *(Fictitious \*Reed\*, J., concurring)* [1][2] [3]" + "\n:::"
+        first = f"Fictitious Quay | Dock {label}"
+        other = "Fictitious other source"
+        rows = [PIPE._table_row("[2]", "Fictitious other passage", ""), PIPE._table_row("[3]", other, "")]
+        header = [PIPE._table_row(*PIPE._TABLE_HEADER), PIPE._TABLE_DIVIDER]
+        for first_row in ([], [PIPE._table_row("[1]", first, "")]):
+            with self.subTest(has_first_row=bool(first_row)):
+                stored = drawing + "\n\n" + "\n".join(header + first_row + rows)
+                attribution = first if first_row else f"{label} [1][2]"
+                self.assertEqual(PIPE._strip_history(stored), f"Fictitious claim. {attribution} {other}\n")
 
     def test_inline_history_changes_only_exact_underline_tags(self) -> None:
         text = (
@@ -600,32 +690,114 @@ class Request(unittest.TestCase):
 
 
 class Marking(unittest.TestCase):
+    def test_opinion_route_and_link_match_the_encoder_and_source_fixture(self) -> None:
+        self.assertEqual(PIPE._OPINION_PREFIX, events.OPINION_PREFIX)
+        self.assertEqual(PIPE._PASSAGE_ID.pattern, events.PASSAGE_ID.pattern)
+        self.assertEqual(PIPE._PASSAGE_ID.flags, events.PASSAGE_ID.flags)
+        case = turn_fixture("source-escapes.json")["opinion-link"]
+        entry = case["passage"]
+        path = events.opinion_path(entry["chunk_id"], entry["payload"])
+        self.assertIsNotNone(path)
+        self.assertEqual(entry["opinion_path"], path)
+        link = case["document"][0].split("\n\n")[-1]
+        self.assertEqual(PIPE._OPINION_LINK % path, link)
+        self.assertEqual(PIPE._undo_link_escapes(link), link)
+
+        frame = events.passage(
+            entry["number"], entry["chunk_id"], entry["pool_rank"], name=entry["name"], citation=entry["citation"],
+            document=entry["document"], payload=entry["payload"], bare_citation=entry["bare_citation"],
+            treatment_panel=entry["treatment_panel"],
+        )
+        source, _ = PIPE._read_passage(event_data(frame, "passage"), keep=True)
+        self.assertEqual(source["document"], case["document"])
+
     def test_matter_notes_match_the_turns_document_kind_and_upload_sections(self) -> None:
         self.assertEqual(PIPE._MATTER_DOCUMENT, notice.MATTER_DOCUMENT)
         self.assertEqual(PIPE._MATTER_PARTS, {
             section: label.lower() for section, label in prompt.UPLOAD_SECTION_LABELS.items() if label
         })
         self.assertEqual(PIPE._UPLOAD_SECTION_TYPES, UPLOAD_SECTION_TYPES)
+        self.assertEqual(PIPE._FILE_TYPE_WORDS.keys(), matterfacts.FILE_TYPES)
+        self.assertEqual(tuple(PIPE._SOURCE_FACT_WORDS), matterfacts.SOURCE_FACTS)
 
-    def test_matter_notes_in_both_looks_and_the_sources_table(self) -> None:
+    def assert_matter_notes(
+        self, file_type: str | None, section: str, facts: list[str], notes: str,
+    ) -> None:
         bare = "Fictitious archive [matter]"
+        metadata = {
+            "authority_tier": "matter", "case": "fictitious-upload", "writing": "document", "section_type": section,
+            "file_type": file_type, "source_facts": facts,
+        }
         entry = PIPE._CheckedCitation(0, 1, "", "", pincite="unavailable")
         span = PIPE._CheckedSpan(0, 1, "source_claim", "sentence", (), (entry,), ())
-        for section in UPLOAD_SECTION_TYPES:
+        for look in LOOKS:
+            with self.subTest(section=section, file_type=file_type, facts=facts, look=look):
+                source, passage = PIPE._read_passage(CARDS_PASSAGE | {
+                    "payload": metadata, "bare_citation": bare, "badges": [],
+                }, keep=look == "cards")
+                self.assertEqual(source["document"][0], f"**Citation**\n\n{bare}\n\n*{notes}*")
+                if look == "cards":
+                    rows = PIPE._sources_table([span], {1: passage}, {})
+                    self.assertEqual(rows.splitlines()[-1], f"| [1] | {bare} | {notes} |")
+
+    def test_matter_notes_in_both_looks_and_the_sources_table(self) -> None:
+        types = {
+            "pdf": "PDF", "word": "DOCX", "text": "TXT", "powerpoint": "PPTX", "html": "HTML",
+            "excel": "XLSX", "delimited": "CSV", None: notice.MATTER_DOCUMENT, "fictitious": notice.MATTER_DOCUMENT,
+        }
+        self.assertEqual(set(types), {*matterfacts.FILE_TYPES, None, "fictitious"})
+        for (file_type, word), section in product(types.items(), UPLOAD_SECTION_TYPES):
             part = prompt.UPLOAD_SECTION_LABELS[section].lower()
-            notes = notice.MATTER_DOCUMENT + (f", {part}" if part else "")
-            metadata = {
-                "authority_tier": "matter", "case": "fictitious-upload", "writing": "document", "section_type": section,
-            }
-            for look in LOOKS:
-                with self.subTest(section=section, look=look):
-                    source, passage = PIPE._read_passage(CARDS_PASSAGE | {
-                        "payload": metadata, "bare_citation": bare, "badges": [],
-                    }, keep=look == "cards")
-                    self.assertEqual(source["document"][0], f"**Citation**\n\n{bare}\n\n*{notes}*")
-                    if look == "cards":
-                        rows = PIPE._sources_table([span], {1: passage}, {})
-                        self.assertEqual(rows.splitlines()[-1], f"| [1] | {bare} | {notes} |")
+            if word in ("XLSX", "CSV"):
+                part = ""
+            elif section == "body" and word != notice.MATTER_DOCUMENT:
+                part = "text"
+            self.assert_matter_notes(file_type, section, [], word + (f", {part}" if part else ""))
+
+    def test_matter_facts_follow_the_part_in_display_order(self) -> None:
+        for fact in matterfacts.SOURCE_FACTS:
+            self.assert_matter_notes("word", "table", [fact], "DOCX, table, " + fact.replace("_", " "))
+        self.assert_matter_notes(
+            "pdf", "body", list(reversed(matterfacts.SOURCE_FACTS)),
+            "PDF, text, hidden row, hidden column, hidden sheet, hidden text, scanned text",
+        )
+
+    def test_matter_facts_follow_the_fallback(self) -> None:
+        self.assert_matter_notes(None, "table", ["hidden_row"], "Matter document, table, hidden row")
+        self.assert_matter_notes("fictitious", "body", ["hidden_text"], "Matter document, hidden text")
+
+    def test_spreadsheet_omits_the_labelled_part_before_facts(self) -> None:
+        self.assert_matter_notes("excel", "heading", ["hidden_sheet", "hidden_row"], "XLSX, hidden row, hidden sheet")
+
+    def test_case_notes_ignore_matter_fields(self) -> None:
+        entry = PIPE._CheckedCitation(0, 1, "", "", pincite="unavailable")
+        span = PIPE._CheckedSpan(0, 1, "source_claim", "sentence", (), (entry,), ())
+        for fields in ({}, {"file_type": "pdf", "source_facts": ["scanned_text"]}):
+            with self.subTest(fields=fields):
+                source, passage = PIPE._read_passage(CARDS_PASSAGE | {
+                    "payload": CARDS_PASSAGE["payload"] | fields, "bare_citation": "Fictitious Quay",
+                }, keep=True)
+                self.assertEqual(source["document"][0], "**Citation**\n\nFictitious Quay\n\n*Published, persuasive*")
+                rows = PIPE._sources_table([span], {1: passage}, {})
+                self.assertEqual(rows.splitlines()[-1], "| [1] | Fictitious Quay | Published, persuasive, no pincite |")
+
+    def test_matter_short_name_and_whole_citation(self) -> None:
+        metadata = {
+            "authority_tier": "matter", "case": "fictitious-upload", "writing": "document", "section_type": "body",
+            "file_type": "pdf", "source_facts": [],
+        }
+        source, passage = PIPE._read_passage(CARDS_PASSAGE | {
+            "payload": metadata, "badges": [], "name": "Fictitious [1]",
+            "citation": "Fictitious.pdf [matter] [1]", "bare_citation": "Fictitious.pdf [matter]",
+        }, keep=True)
+        self.assertEqual(source["source"]["name"], "Fictitious\u00a0[1]")
+        entry = PIPE._CheckedCitation(0, 1, "", "", pincite="none")
+        span = PIPE._CheckedSpan(0, 1, "source_claim", "sentence", (), (entry,), ())
+        names = PIPE._card_names({1: passage})
+        body = PIPE._cards_body("A", [span], {1: passage}, names)
+        self.assertEqual(body.splitlines()[0], ':::source{subject="Fictitious"}')
+        rows = PIPE._sources_table([span], {1: passage}, names)
+        self.assertEqual(rows.splitlines()[-1], "| [1] | Fictitious.pdf [matter] | PDF, text |")
 
     def test_case_keeps_treatment_in_the_citation_and_pincite_status_in_the_row(self) -> None:
         case = CARDS_PASSAGE | {
@@ -877,8 +1049,9 @@ class Calls(unittest.IsolatedAsyncioTestCase):
     async def invoke(
         self, *chunks: bytes | BaseException, status_code: int = 200, streamed: bool = True,
         task: str | None = None, user: dict[str, str] | None = USER, body: dict[str, Any] = BODY,
-        look: Literal["cards", "inline"] = "inline",
+        look: Literal["lean", "cards", "inline"] = "inline",
         metadata: dict[str, Any] = METADATA,
+        with_emitter: bool = True,
     ) -> Any:
         self.stream = FakeStream(chunks)
 
@@ -896,7 +1069,7 @@ class Calls(unittest.IsolatedAsyncioTestCase):
         with patch.object(httpx, "AsyncClient", side_effect=connect):
             result = await pipe.pipe(
                 {**body, "stream": streamed}, __request__=signed_request(TOKEN), __metadata__=metadata,
-                __user__=user, __event_emitter__=self.emit, __task__=task,
+                __user__=user, __event_emitter__=self.emit if with_emitter else None, __task__=task,
             )
             if inspect.isasyncgen(result):
                 self.assertTrue(streamed)
@@ -959,36 +1132,90 @@ class Calls(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(timeout["read"], PIPE._SILENCE_SECONDS)
         self.assertGreater(timeout["read"], UPSTREAM_COMPLETION_READ_TIMEOUT_SECONDS)
 
-    async def test_matter_source_keeps_the_file_type_and_ordered_facts_in_both_looks(self) -> None:
+    async def test_matter_source_keeps_the_file_type_ordered_facts_and_metadata_in_both_looks(self) -> None:
+        chunk_id = "ab" * 32
         metadata = {
             "authority_tier": "matter", "case": "fictitious-upload", "writing": "document", "section_type": "table",
             "file_type": "excel", "source_facts": ["hidden_row", "hidden_column", "hidden_sheet"],
+            "file_created": "2096-02-29", "file_author": "Fictitious Laurel Finch",
         }
         frame = events.encode("passage", CARDS_PASSAGE | {
             "name": "Inventory [1]", "citation": "Inventory.txt [matter] [1]",
             "bare_citation": "Inventory.txt [matter]", "document": "Fictitious inventory.",
-            "payload": metadata, "badges": [],
+            "payload": metadata, "badges": [], "opinion_path": None, "chunk_id": chunk_id,
         })
         for look in LOOKS:
             with self.subTest(look=look):
                 self.emitted.clear()
-                await self.invoke(frame, events.answer("Fictitious answer.", "complete", {}), look=look)
+                answer = "Fictitious answer."
+                final, = await self.invoke(frame, events.answer(answer, "complete", {}), look=look)
+                # The cards and lean looks draw an answer with no generate phase as its note.
+                self.assertEqual(final, answer if look == "inline" else f"> [!NOTE]\n> {answer}")
                 source, = self.emitted
                 self.assertEqual(source["type"], "source")
                 self.assertEqual(source["data"]["source"]["name"], "Inventory\u00a0[1]")
-                self.assertEqual(source["data"]["metadata"][1], metadata | {"source": CARDS_PASSAGE["chunk_id"]})
+                self.assertEqual(source["data"]["metadata"][1], metadata | {"source": chunk_id})
+                self.assertEqual(len(source["data"]["document"][0].split("\n\n")), 3)
+
+    async def test_invalid_opinion_paths_stop_the_stream_in_both_looks(self) -> None:
+        entry = turn_fixture("source-escapes.json")["opinion-link"]["passage"]
+        matter = {"authority_tier": "matter", "case": "fictitious-upload", "writing": "document", "section_type": "body"}
+        invalid = {
+            "non-string": {"opinion_path": False},
+            "another id": {"opinion_path": events.OPINION_PREFIX + "ab" * 32},
+            "another prefix": {"opinion_path": "/elsewhere/" + entry["chunk_id"]},
+            "trailing segment": {"opinion_path": entry["opinion_path"] + "/extra"},
+            "malformed id": {"chunk_id": "fixture-chunk", "opinion_path": events.OPINION_PREFIX + "fixture-chunk"},
+            "matter": {"payload": matter},
+        }
+        for label, fields in invalid.items():
+            frame = events.encode("passage", entry | fields)
+            for look in LOOKS:
+                for streamed in (True, False):
+                    with self.subTest(case=label, look=look, streamed=streamed):
+                        result = await self.invoke(
+                            frame, AssertionError("Invalid opinion path must stop the read."), look=look, streamed=streamed,
+                        )
+                        expected = error(PIPE._STREAM_ERROR)
+                        self.assertEqual(result, [expected] if streamed else expected)
+                        self.assertEqual(self.emitted, [])
 
     async def test_matter_requires_an_upload_section_in_both_looks(self) -> None:
         invalid: tuple[dict[str, object], ...] = ({}, {"section_type": "majority"}, {"section_type": []})
         for look in LOOKS:
             for fields in invalid:
                 with self.subTest(look=look, fields=fields):
-                    metadata = {"authority_tier": "matter", "case": "fictitious-upload", "writing": "document", **fields}
+                    metadata = {
+                        "authority_tier": "matter", "case": "fictitious-upload", "writing": "document",
+                        "file_type": None, "source_facts": [], **fields,
+                    }
                     frame = events.encode("passage", CARDS_PASSAGE | {"payload": metadata})
                     self.assertEqual(await self.invoke(
                         frame, AssertionError("Malformed section must stop the read."), look=look,
                     ), [error(PIPE._STREAM_ERROR)])
                     self.assertEqual(self.emitted, [])
+
+    async def test_matter_requires_valid_file_type_and_source_facts_in_both_looks(self) -> None:
+        metadata = {
+            "authority_tier": "matter", "case": "fictitious-upload", "writing": "document", "section_type": "body",
+        }
+        invalid: tuple[dict[str, object], ...] = (
+            {"source_facts": []},
+            {"file_type": [], "source_facts": []},
+            {"file_type": None},
+            {"file_type": None, "source_facts": None},
+            {"file_type": None, "source_facts": "hidden_row"},
+            {"file_type": None, "source_facts": [[]]},
+            {"file_type": None, "source_facts": ["fictitious"]},
+            {"file_type": None, "source_facts": ["hidden_row", "hidden_row"]},
+        )
+        for look, fields in product(LOOKS, invalid):
+            with self.subTest(look=look, fields=fields):
+                frame = events.encode("passage", CARDS_PASSAGE | {"payload": metadata | fields})
+                self.assertEqual(await self.invoke(
+                    frame, AssertionError("Malformed matter fields must stop the read."), look=look,
+                ), [error(PIPE._STREAM_ERROR)])
+                self.assertEqual(self.emitted, [])
 
     async def test_absent_or_null_panel_gives_two_documents_with_treatment_in_the_notes(self) -> None:
         parenthetical = "(fictitious treatment)"
@@ -1057,14 +1284,23 @@ class Calls(unittest.IsolatedAsyncioTestCase):
     async def test_both_looks_emit_the_escaped_documents_of_each_source(self) -> None:
         terminal = events.answer("Fictitious answer.", "complete", {})
         for name, case in turn_fixture("source-escapes.json").items():
-            frame = events.encode("passage", case["passage"])
+            entry = case["passage"]
+            frame = events.encode("passage", entry)
+            without_path = {key: value for key, value in entry.items() if key != "opinion_path"}
+            baseline, _ = PIPE._read_passage(without_path, keep=False)
+            if entry.get("opinion_path") is not None:
+                path = events.opinion_path(entry["chunk_id"], entry["payload"])
+                self.assertEqual(entry["opinion_path"], path)
+                baseline["document"][0] += "\n\n" + PIPE._OPINION_LINK % path
             for look in LOOKS:
                 with self.subTest(case=name, look=look):
                     self.emitted.clear()
                     await self.invoke(frame, terminal, look=look)
                     source, = self.emitted
                     self.assertEqual(source["type"], "source")
+                    self.assertEqual(set(source["data"]["source"]), {"name"})
                     self.assertEqual(source["data"]["document"], case["document"])
+                    self.assertEqual(source["data"], baseline)
 
     async def test_source_citation_is_a_paragraph_between_its_label_and_notes(self) -> None:
         bare_citation = "Fictitious Quay, fictitious folio 3"
@@ -1400,14 +1636,18 @@ class Calls(unittest.IsolatedAsyncioTestCase):
         for reason, passage in malformed_fields(valid, {"writing_label": ("", 42, False, {}, [])}):
             with self.subTest(reason=reason):
                 frame = events.encode("passage", passage)
-                self.emitted.clear()
-                self.assertEqual(await self.invoke(frame, AssertionError("Bad label must stop the read."), look="cards"),
-                                 [error(PIPE._STREAM_ERROR)])
-                self.assertEqual(self.emitted, [])
-                self.assertTrue(self.stream.closed)
-                self.assertEqual(await self.invoke(frame, terminal, look="inline"), baseline)
-                self.assertEqual(self.emitted, [inline_source])
-                self.assertTrue(self.stream.closed)
+                for look in LOOKS:
+                    with self.subTest(look=look):
+                        self.emitted.clear()
+                        if look == "inline":
+                            self.assertEqual(await self.invoke(frame, terminal, look=look), baseline)
+                            self.assertEqual(self.emitted, [inline_source])
+                            self.assertTrue(self.stream.closed)
+                        else:
+                            self.assertEqual(await self.invoke(frame, AssertionError("Bad label must stop the read."), look=look),
+                                             [error(PIPE._STREAM_ERROR)])
+                            self.assertEqual(self.emitted, [])
+                            self.assertTrue(self.stream.closed)
 
     async def test_malformed_cards_passage_fields_fail_closed(self) -> None:
         shared = malformed_fields(CARDS_PASSAGE, {
@@ -1709,6 +1949,18 @@ class Calls(unittest.IsolatedAsyncioTestCase):
                             self.assertLessEqual(stored.count(character), wire.count(character))
                             self.assertNotIn(character, history_text)
                         self.assertNotIn("message", [event["type"] for event in self.emitted])
+                        statuses = [status(RETRIEVE_LINE)]
+                        if case["generate"]:
+                            statuses.append(status("Writing a fictitious answer"))
+                        closing = RETRIEVE_LINE
+                        removal = next((part for part in case["answer"]["parts"] if part["kind"] == "removals"), None)
+                        if look == "lean" and removal is not None and case["answer"]["end"] != "unverified":
+                            statuses.append(status(removal["text"], done=True))
+                            count = sum(reason["count"] for reason in removal["reasons"])
+                            piece = "1 sentence removed" if count == 1 else f"{count} sentences removed"
+                            closing = statusline._PIECE_SEPARATOR.join((closing, piece))
+                        statuses.append(status(closing, done=True))
+                        self.assertEqual([event for event in self.emitted if event["type"] == "status"], statuses)
                         for drawing in drawings:
                             self.assert_closed_cards(drawing)
                             assert_no_green_state(self, drawing)
@@ -1718,14 +1970,14 @@ class Calls(unittest.IsolatedAsyncioTestCase):
                             for event in case["texts"] for span in event.get("sentences", [])
                         ):
                             answer = case["answer"]
-                            if look == "cards":
+                            if look != "inline":
                                 passages = {
                                     entry["number"]: PIPE._read_passage(entry, keep=True)[1]
                                     for entry in case["passages"]
                                 }
                                 text, spans = PIPE._read_spans(answer, passages=passages)
                                 names = PIPE._shown_names(spans, passages, PIPE._card_names(passages))
-                                body = PIPE._draw_cards_body(text, spans, passages, names)
+                                body = PIPE._draw_cards_body(text, spans, passages, names, lean=look == "lean")
                             else:
                                 body = PIPE._insert_marks(*PIPE._read_spans(answer))
                             if answer["end"] == "tripped":
@@ -1750,14 +2002,218 @@ class Calls(unittest.IsolatedAsyncioTestCase):
                             if expected["history"]:
                                 expected_history.append({"role": "assistant", "text": expected["history"]})
                             self.assertEqual(history, expected_history)
-                            if look == "cards":
+                            if look != "inline":
                                 for entry in history[1:]:
                                     self.assertNotRegex(
                                         entry["text"], r"(?m)^:::|^> \[!(?:CAUTION|WARNING|NOTE|IMPORTANT)\]|^\| ",
                                     )
                                     self.assertNotRegex(entry["text"], r"\[\d+ sentences? removed\]|</?u>")
-                        if look == "cards":
+                        if look != "inline":
                             assert_no_green_state(self, stored)
+
+    async def test_lean_groups_interleaved_citations_and_ends_runs_at_prose(self) -> None:
+        case = turn_fixture("answer-looks.json")["cited"]
+        passages = case["passages"][:3]
+        first = "The fictitious lantern is lit."
+        second = "The fictitious dock is open."
+        analysis = "Fictitious timing may matter."
+        detail = "a fictitious blue hat"
+        fact = f"You described {detail}."
+        placeholder = "[Fictitious placeholder.]"
+        text = f"{first} {second} {analysis} {first} {fact} {second} {placeholder} {first}\nFictitious heading\n{second}"
+        spans: list[events.SentencePayload] = []
+        cursor = 0
+        for sentence, numbers in (
+            (first, (2, 3, 1, 2)), (second, (3,)), (analysis, ()), (first, (1,)),
+            (fact, ()), (second, (3,)), (placeholder, ()), (first, (1,)), (second, (3,)),
+        ):
+            start = text.index(sentence, cursor)
+            cursor = start + len(sentence)
+            span = fictitious_span(
+                start, sentence, *(passages[number - 1] for number in numbers),
+                shown="placeholder" if sentence == placeholder else "sentence",
+            )
+            if sentence == analysis:
+                span["kind"] = "analysis"
+            elif sentence == fact:
+                span["kind"] = "user_fact"
+                first_detail = start + fact.index(detail)
+                span["details"] = ((first_detail, first_detail + len(detail)),)
+            spans.append(span)
+        stored, = await self.invoke(
+            *(events.encode("passage", passage) for passage in passages),
+            events.phase("generate", 1, line="Writing a fictitious answer"),
+            events.text(text, spans), events.answer(text, "complete", {}, sentences=spans), look="lean",
+        )
+        expected = "\n\n".join((
+            f':::source{{subject=" "}}\n{first}[2][1] [3] {second}[3]\n:::',
+            analysis,
+            f':::source{{subject=" "}}\n{first}[1]\n:::',
+            f"You described <u>{detail}</u>.",
+            f':::source{{subject=" "}}\n{second}[3]\n:::',
+            placeholder,
+            f':::source{{subject=" "}}\n{first}[1]\n:::',
+            "Fictitious heading",
+            f':::source{{subject=" "}}\n{second}[3]\n:::',
+        ))
+        self.assertEqual(self.drawings(), [expected])
+        self.assertTrue(stored.startswith(expected + "\n\n| Source | Citation | Notes |"))
+
+    async def test_lean_removed_runs_collapse_only_their_gaps(self) -> None:
+        passages = turn_fixture("answer-looks.json")["cited"]["passages"]
+        first_passage, second_passage = passages[0], passages[2]
+        first = "The fictitious lantern is lit."
+        second = "The fictitious dock is open."
+        removed = notice.REMOVAL_NOTICE
+        first_box = f':::source{{subject=" "}}\n{first}[1]\n:::'
+        second_box = f':::source{{subject=" "}}\n{second}[3]\n:::'
+        joined = f':::source{{subject=" "}}\n{first}[1] {second}[3]\n:::'
+        separated = first_box + "\n\n" + second_box
+        for count in (1, 3):
+            run = " \t ".join([removed] * count)
+            for position, text, expected in (
+                ("inside", f"{first}  {run} \t {second}", joined),
+                ("start of answer", f"{run} {first}", first_box),
+                ("paragraph start", f"{first}\n\n{run} {second}", separated),
+                ("paragraph end", f"{first} {run}\n\n{second}", separated),
+                ("whole paragraph", f"{first}\n\n{run}\n\n{second}", separated),
+                ("end of answer", f"{first} {run}\n\n", first_box),
+                ("whole answer", f"{run}\n\n", ""),
+                ("single line breaks", f"{first}\n{run}\n{second}",
+                 f':::source{{subject=" "}}\n{first}[1]\n{second}[3]\n:::'),
+            ):
+                with self.subTest(count=count, position=position):
+                    spans = [fictitious_span(match.start(), removed, shown="removed")
+                             for match in re.finditer(re.escape(removed), text)]
+                    for sentence, passage in ((first, first_passage), (second, second_passage)):
+                        if sentence in text:
+                            spans.append(fictitious_span(text.index(sentence), sentence, passage))
+                    spans.sort(key=lambda span: span["start"])
+                    self.emitted.clear()
+                    stored, = await self.invoke(
+                        events.encode("passage", first_passage), events.encode("passage", second_passage),
+                        events.phase("generate", 1, line="Writing a fictitious answer"),
+                        events.text(text, spans), events.answer(text, "complete", {}, sentences=spans), look="lean",
+                    )
+                    self.assertEqual(self.drawings(), [expected])
+                    if expected:
+                        self.assertTrue(stored.startswith(expected + "\n\n| Source | Citation | Notes |"))
+                    else:
+                        self.assertEqual(stored, "")
+
+    async def test_lean_removal_between_analysis_and_user_fact_preserves_the_detail(self) -> None:
+        first = "Fictitious timing may matter."
+        detail = "a fictitious blue hat"
+        fact = f"You described {detail}."
+        removed = notice.REMOVAL_NOTICE
+        text = f"{first} {removed} {fact}"
+        fact_span = fictitious_span(text.index(fact), fact, kind="user_fact")
+        detail_start = text.index(detail)
+        fact_span["details"] = ((detail_start, detail_start + len(detail)),)
+        spans = [
+            fictitious_span(0, first, kind="analysis"), fictitious_span(text.index(removed), removed, shown="removed"),
+            fact_span,
+        ]
+        stored, = await self.invoke(
+            events.phase("generate", 1, line="Writing a fictitious answer"),
+            events.text(text, spans), events.answer(text, "complete", {}, sentences=spans), look="lean",
+        )
+        expected = f"{first} You described <u>{detail}</u>."
+        self.assertEqual(self.drawings(), [expected])
+        self.assertEqual(stored, expected)
+
+    async def test_lean_labels_and_pill_groups_follow_the_claim_or_whole_quote(self) -> None:
+        case = turn_fixture("answer-looks.json")["labelled-writings"]
+        majority, writing, footnote = case["passages"][:3]
+        label = "(Fictitious *Reed*\r\nJ., concurring)"
+        writing = writing | {"writing_label": label}
+        footnote = footnote | {"writing_label": label}
+        lead = "The fictitious writing stated:"
+        quote = "“The pier opened.”"
+        first = f"{lead} {quote}"
+        second = "“The dock stayed shut.”"
+        third = "The fictitious keeper agreed."
+        removed = notice.REMOVAL_NOTICE
+        text = f"{first} {removed} {second} {third}"
+        first_span = fictitious_span(0, first, writing, majority, footnote, writing)
+        first_span["quotations"] = [{"start": first.index(quote), "end": len(first), "whole": True}]
+        second_span = fictitious_span(text.index(second), second, majority, writing, footnote)
+        second_span["quotations"] = [{"start": second_span["start"], "end": second_span["end"], "whole": True}]
+        spans = [
+            first_span, fictitious_span(text.index(removed), removed, shown="removed"), second_span,
+            fictitious_span(text.index(third), third, majority, writing, footnote),
+        ]
+        stored, = await self.invoke(
+            *(events.encode("passage", passage) for passage in (majority, writing, footnote)),
+            events.phase("generate", 1, line="Writing a fictitious answer"),
+            events.text(text, spans), events.answer(text, "complete", {}, sentences=spans), look="lean",
+        )
+        escaped = r"*(Fictitious \*Reed\* J., concurring)*"
+        expected = (
+            f':::source{{subject=" "}}\n{lead} {escaped} [2][3] [1]\n\n'
+            f"> The pier opened.\n\n> The dock stayed shut.\n\n[1] {escaped} [2][3]\n\n"
+            f"{third}[1] {escaped} [2][3]\n:::"
+            f"\n\n> [!CAUTION]\n> {writing['name']}: treatment signal {writing['risk_parenthetical']}."
+        )
+        self.assertEqual(self.drawings(), [expected])
+        self.assertTrue(stored.startswith(expected + "\n\n| Source | Citation | Notes |"))
+        for passage in (majority, writing, footnote):
+            self.assertIn(f"| [{passage['number']}] | {passage['bare_citation']} |", stored)
+
+    async def test_lean_treatment_alerts_follow_the_first_box_in_signal_order(self) -> None:
+        case = turn_fixture("answer-looks.json")["cited"]
+        caution, negative_a, negative_b = case["passages"][-3:]
+        first = "The fictitious ledger describes the dock."
+        second = "The fictitious bell and ferry agree."
+        third = "The fictitious bell is mentioned again."
+        text = f"{first} {second}\n\n{third}"
+        spans = [
+            fictitious_span(0, first, caution), fictitious_span(text.index(second), second, negative_b, negative_a),
+            fictitious_span(text.index(third), third, negative_a),
+        ]
+        stored, = await self.invoke(
+            *(events.encode("passage", passage) for passage in (caution, negative_a, negative_b)),
+            events.phase("generate", 1, line="Writing a fictitious answer"),
+            events.text(text, spans), events.answer(text, "complete", {}, sentences=spans), look="lean",
+        )
+        def signal(passage: dict[str, Any]) -> str:
+            name = passage["name"].removesuffix(f" [{passage['number']}]")
+            return f"> {name}: treatment signal {passage['risk_parenthetical']}."
+
+        expected = "\n\n".join((
+            f':::source{{subject=" "}}\n{first}[5] {second}[7] [6]\n:::',
+            f"> [!CAUTION]\n{signal(negative_b)}\n>\n{signal(negative_a)}",
+            f"> [!WARNING]\n{signal(caution)}",
+            f':::source{{subject=" "}}\n{third}[6]\n:::',
+        ))
+        self.assertEqual(self.drawings(), [expected])
+        self.assertTrue(stored.startswith(expected + "\n\n| Source | Citation | Notes |"))
+
+    async def test_lean_blockquote_claims_keep_one_quote_and_their_attribution_in_the_readers(self) -> None:
+        label = "(dissenting opinion)"
+        dissent = CARDS_PASSAGE | {"writing_label": label, "bare_citation": "Fictitious Quay, fictitious folio 9"}
+        first = "> The fictitious ledger records the vote."
+        second = "The fictitious clerk recorded a dissent."
+        text = f"{first} {second}"
+        spans = [fictitious_span(0, first, dissent), fictitious_span(text.index(second), second, dissent)]
+        frames = (
+            events.encode("passage", dissent), events.phase("generate", 1, line="Writing a fictitious answer"),
+            events.text(text, spans), events.answer(text, "complete", {}, sentences=spans),
+        )
+        stored, = await self.invoke(*frames, look="lean")
+        # Both sentences stay on the one quoted line, so the page keeps them in one quotation.
+        self.assertTrue(stored.startswith(
+            f':::source{{subject=" "}}\n{first} *{label}* [1] {second} *{label}* [1]\n:::'
+        ))
+        history = PIPE._strip_history(stored)
+        self.assertEqual(history.count(dissent["bare_citation"]), 2)
+        self.assertNotIn(label, history)
+        cards, = await self.invoke(*frames, look="cards")
+        self.assertIn(f"{first}[1] {second}[1]", cards)
+        # The label is product text, so the quoted claim reads as it does in a card.
+        shape = legal.stored_shape(guardrail, stored)
+        self.assertNotIn(label, shape)
+        self.assertEqual(shape, legal.stored_shape(guardrail, cards))
 
     async def test_existing_answer_fixtures_hold_no_site_in_the_text_the_pipe_escapes(self) -> None:
         for fixture in ("answer-looks.json", "answer-drawings.json"):
@@ -1832,9 +2288,19 @@ class Calls(unittest.IsolatedAsyncioTestCase):
                 sentence, = await self.invoke(*answer_look_frames(by_sentence), look=look)
                 self.assertEqual(self.drawings()[-1], paragraph_drawing)
                 self.assertEqual(sentence, paragraph)
-                if look == "cards":
+                if look != "inline":
                     for drawing in self.drawings():
                         self.assertEqual(drawing.count(":::source{"), 1)
+
+    async def test_new_cases_finish_identically_under_sentence_and_paragraph_drawings(self) -> None:
+        looks = turn_fixture("answer-looks.json")
+        drawings = turn_fixture("answer-drawings.json")
+        for name in ("three-sources", "grouped-writings", "removed-single", "removed-runs"):
+            self.assertEqual(looks[name]["answer"], drawings[name]["answer"])
+            for look in LOOKS:
+                with self.subTest(case=name, look=look):
+                    self.assertEqual(looks[name][look]["stored"], drawings[name][look]["stored"])
+                    self.assertEqual(looks[name][look]["streamed"][-1], drawings[name][look]["streamed"][-1])
 
     async def test_real_hold_draws_the_same_finished_answer_under_both_units(self) -> None:
         hit = replace(CITATION_HIT, reporter_cites=("999 F.3d 42",))
@@ -1926,14 +2392,14 @@ class Calls(unittest.IsolatedAsyncioTestCase):
                             *released, final, look=look,
                         )
                         self.assertEqual(len(self.drawings()), len(released))
-                        if look == "cards":
+                        if look != "inline":
                             passages = {
                                 passage["number"]: PIPE._read_passage(passage, keep=True)[1]
                                 for passage in passage_payloads
                             }
                             text, spans = PIPE._read_spans(answer, passages=passages)
                             names = PIPE._shown_names(spans, passages, PIPE._card_names(passages))
-                            body = PIPE._draw_cards_body(text, spans, passages, names)
+                            body = PIPE._draw_cards_body(text, spans, passages, names, lean=look == "lean")
                             self.assertEqual(stored.rsplit("\n\n", 1)[-1].splitlines(), expected_table)
                         else:
                             body = PIPE._insert_marks(*PIPE._read_spans(answer))
@@ -2128,6 +2594,67 @@ class Calls(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(self.emitted, [])
                     self.assertTrue(self.stream.closed)
 
+    async def test_lean_removals_status_uses_the_counts_and_the_note_keeps_only_reach(self) -> None:
+        text = "The fictitious answer has a surviving sentence."
+        generate = "Writing a fictitious answer"
+        removal_sentence = "Fictitious removal explanation mentioning 99."
+        reach = "Searched the fictitious collection."
+        for counts, retrieve, keep_reach, streamed in product(
+            ((1,), (2, 3)), (RETRIEVE_LINE, None), (True, False), (True, False),
+        ):
+            with self.subTest(counts=counts, retrieve=retrieve, reach=keep_reach, streamed=streamed):
+                self.emitted.clear()
+                parts: list[events.ClosingPartPayload] = [{
+                    "kind": "removals", "text": removal_sentence,
+                    "reasons": [{"reason": f"fictitious-{index}", "count": count} for index, count in enumerate(counts)],
+                }]
+                expected = text
+                if keep_reach:
+                    parts.append({"kind": "reach", "text": reach})
+                    expected += f"\n\n> [!NOTE]\n> {reach}"
+                phases = [events.phase("retrieve", {}, line=retrieve)] if retrieve is not None else []
+                phases.append(events.phase("generate", 1, line=generate))
+                self.assertEqual(await self.invoke(
+                    *phases, events.text(text), events.answer(text, "complete", {}, parts=parts),
+                    look="lean", streamed=streamed,
+                ), [expected] if streamed else expected)
+                expected_events: list[dict[str, object]] = [status(retrieve)] if retrieve is not None else []
+                expected_events.append(status(generate))
+                if streamed:
+                    expected_events.append({"type": "replace", "data": {"content": text}})
+                total = sum(counts)
+                piece = "1 sentence removed" if total == 1 else f"{total} sentences removed"
+                closing = statusline._PIECE_SEPARATOR.join((retrieve, piece)) if retrieve is not None else piece
+                expected_events.extend((status(removal_sentence, done=True), status(closing, done=True)))
+                self.assertEqual(self.emitted, expected_events)
+
+    async def test_lean_closes_normally_without_removals_or_on_a_handled_error(self) -> None:
+        phase = events.phase("retrieve", {}, line=RETRIEVE_LINE)
+        text = "Fictitious answer without removals."
+        generate = events.phase("generate", 1, line="Writing a fictitious answer")
+        case = turn_fixture("answer-looks.json")["replaced-unverified"]
+        for frames, expected, seen in (
+            ((phase, generate, events.answer(text, "complete", {})), text,
+             [status(RETRIEVE_LINE), status("Writing a fictitious answer")]),
+            ((phase, events.encode("answer", case["answer"])), case["cards"]["stored"], [status(RETRIEVE_LINE)]),
+            ((phase, events.failure(TurnFailure(State.INVALID_REQUEST))),
+             error(cast(str, TurnFailure(State.INVALID_REQUEST).to_body()["error"]["message"])), [status(RETRIEVE_LINE)]),
+            ((phase, httpx.ReadTimeout("fictitious interruption")), error(PIPE._CONNECTION_ERROR), [status(RETRIEVE_LINE)]),
+        ):
+            self.emitted.clear()
+            self.assertEqual(await self.invoke(*frames, look="lean"), [expected])
+            self.assertEqual(self.emitted, [*seen, status(RETRIEVE_LINE, done=True)])
+
+    async def test_lean_with_no_emitter_still_returns_the_finished_answer(self) -> None:
+        case = turn_fixture("answer-looks.json")["cited"]
+        for streamed in (True, False):
+            with self.subTest(streamed=streamed):
+                expected = case["lean"]["stored"]
+                self.assertEqual(await self.invoke(
+                    *answer_look_frames(case), look="lean", streamed=streamed, with_emitter=False,
+                ), [expected] if streamed else expected)
+                self.assertEqual(self.emitted, [])
+
     async def test_removed_span_with_a_reason_keeps_its_text(self) -> None:
         text = notice.REMOVAL_NOTICE
         span = {"start": 0, "end": len(text), "kind": "source_claim", "shown": "removed", "details": []}
@@ -2174,7 +2701,7 @@ class Calls(unittest.IsolatedAsyncioTestCase):
                 stored, = await self.invoke(
                     events.phase("generate", 1, line="Writing a fictitious answer"), *frames, terminal, look=look,
                 )
-                expected = "[2 sentences removed]" if look == "cards" else final.text
+                expected = {"inline": final.text, "cards": "[2 sentences removed]", "lean": ""}[look]
                 self.assertEqual(self.drawings(), [expected])
                 self.assertEqual(stored, expected)
 
@@ -2199,6 +2726,30 @@ class Calls(unittest.IsolatedAsyncioTestCase):
             {"role": "user", "text": QUESTION},
             {"role": "assistant", "text": f"{notice.ANALYSIS_LABEL} {text}"},
         ])
+
+    async def test_history_strips_mixed_looks_by_their_marks(self) -> None:
+        cases = turn_fixture("answer-looks.json")
+        messages = []
+        expected = []
+        for name, look in (("addresses", "inline"), ("same-name", "cards"), ("grouped-writings", "lean")):
+            question = f"Fictitious question about {name}."
+            rendering = cases[name][look]
+            messages.extend([
+                {"role": "user", "content": question},
+                {"role": "assistant", "content": rendering["stored"]},
+            ])
+            expected.extend([
+                {"role": "user", "text": question},
+                {"role": "assistant", "text": rendering["history"]},
+            ])
+        messages.append({"role": "user", "content": QUESTION})
+        for look in LOOKS:
+            with self.subTest(look=look):
+                await self.invoke(
+                    events.answer("Fictitious follow-up answer.", "complete", {}),
+                    body={"messages": messages}, look=look,
+                )
+                self.assertEqual(json.loads(self.requests[-1].content)["history"], expected)
 
     async def test_each_answer_end_word_yields_only_the_service_text(self) -> None:
         for end in get_args(events.EndWord):
@@ -2405,14 +2956,46 @@ class Calls(unittest.IsolatedAsyncioTestCase):
 
     async def test_read_timeout_is_a_fixed_error_and_cancellation_passes_through(self) -> None:
         phase = events.phase("retrieve", {}, line=RETRIEVE_LINE)
-        self.assertEqual(await self.invoke(phase, httpx.ReadTimeout("fictitious internal detail")),
-                         [error(PIPE._CONNECTION_ERROR)])
-        self.assertEqual(self.emitted, [status(RETRIEVE_LINE), status(RETRIEVE_LINE, done=True)])
-        self.assertTrue(self.stream.closed)
-        self.emitted.clear()
         text = "Fictitious released text."
+        for look in LOOKS:
+            with self.subTest(look=look):
+                self.emitted.clear()
+                self.assertEqual(await self.invoke(phase, httpx.ReadTimeout("fictitious internal detail"), look=look),
+                                 [error(PIPE._CONNECTION_ERROR)])
+                self.assertEqual(self.emitted, [status(RETRIEVE_LINE), status(RETRIEVE_LINE, done=True)])
+                self.assertTrue(self.stream.closed)
+                self.emitted.clear()
+                with self.assertRaises(asyncio.CancelledError):
+                    await self.invoke(phase, events.text(text), asyncio.CancelledError(), look=look)
+                self.assertEqual(self.emitted, [status(RETRIEVE_LINE), {"type": "replace", "data": {"content": text}}])
+                self.assertEqual(self.drawings()[-1], text)
+                self.assertTrue(self.stream.closed)
+
+    async def test_lean_stop_keeps_the_last_box_and_sends_no_closing_status(self) -> None:
+        case = turn_fixture("answer-looks.json")["cited"]
+        first_drawing_frames = answer_look_frames(case)[:len(case["passages"]) + 3]
         with self.assertRaises(asyncio.CancelledError):
-            await self.invoke(phase, events.text(text), asyncio.CancelledError())
-        self.assertEqual(self.emitted, [status(RETRIEVE_LINE), {"type": "replace", "data": {"content": text}}])
-        self.assertEqual(self.drawings()[-1], text)
+            await self.invoke(*first_drawing_frames, asyncio.CancelledError(), look="lean")
+        self.assertEqual(self.drawings(), case["lean"]["streamed"][:1])
+        self.assertEqual([event for event in self.emitted if event["type"] == "status"], [
+            status(RETRIEVE_LINE), status("Writing a fictitious answer"),
+        ])
         self.assertTrue(self.stream.closed)
+
+    async def test_lean_stop_history_keeps_label_words_and_pills(self) -> None:
+        case = turn_fixture("answer-looks.json")["labelled-writings"]
+        with self.assertRaises(asyncio.CancelledError):
+            await self.invoke(*answer_look_frames(case)[:-1], asyncio.CancelledError(), look="lean")
+        self.assertEqual(self.drawings(), case["lean"]["streamed"])
+        restored = PIPE._strip_history(self.drawings()[-1])
+        passages = {passage["number"]: passage for passage in case["passages"]}
+        with_pills = []
+        with_names = []
+        for span in case["answer"]["sentences"]:
+            claim = case["answer"]["text"][span["start"]:span["end"]]
+            number = span["citations"][0]["passage"]
+            label = passages[number]["writing_label"]
+            with_names.append(f"{claim} {label}" if label else claim)
+            with_pills.append(f"{claim} {label} [{number}]" if label else f"{claim}[{number}]")
+        self.assertEqual(restored.strip(), " ".join(with_pills))
+        self.assertEqual(history.name_only(restored, ()).strip(), " ".join(with_names))

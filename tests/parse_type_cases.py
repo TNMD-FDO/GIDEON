@@ -87,6 +87,7 @@ TYPE_CASES = (
             ("text", "An invented café note.", ACCEPTED_TYPES["text"]),
             ("delimited", "Item,Count\nCafé,7\n", ACCEPTED_TYPES["sheet"]),
             ("html", "<html><p>Invented café</p></html>", ACCEPTED_TYPES["html"]),
+            ("subrip", "1\n0:00:01,020 --> 0:00:04,500\nCafé\n", ACCEPTED_TYPES["captions"]),
         )
     ),
 )

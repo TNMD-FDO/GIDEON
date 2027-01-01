@@ -33,6 +33,7 @@ from dataclasses import dataclass, field
 from typing import Literal
 
 from gideon.evaluation.discovery_marks import UNREADABLE_WORD
+from gideon.parse import ocrlines
 
 _FOLDS = str.maketrans("‘’‚‛“”„‟‐‑‒–—―−", "''''\"\"\"\"-------")
 
@@ -73,29 +74,12 @@ def normalise(text: str) -> str:
     return "\n".join(" ".join(line.split()) for line in folded.splitlines() if line.strip())
 
 
-def _same_line(first: Item, second: Item) -> bool:
-    _, top, _, bottom = first.box
-    _, other_top, _, other_bottom = second.box
-    overlap = min(bottom, other_bottom) - max(top, other_top)
-    return 2 * overlap > min(bottom - top, other_bottom - other_top)
+def _items(items: Iterable[Item]) -> Iterable[ocrlines.Item]:
+    return (ocrlines.Item(item.text, item.box, item.score) for item in items)
 
 
 def assemble(items: Iterable[Item]) -> str:
-    lines: list[list[Item]] = []
-    for item in sorted(items, key=lambda item: item.box[1]):
-        if not item.text.strip():
-            continue
-        matches = [line for line in lines if any(_same_line(item, member) for member in line)]
-        if not matches:
-            lines.append([item])
-            continue
-        matches[0].append(item)
-        for line in matches[1:]:
-            matches[0].extend(line)
-            lines.remove(line)
-    return "\n".join(
-        " ".join(item.text for item in sorted(line, key=lambda item: item.box[0])) for line in lines
-    )
+    return "\n".join(line.text for line in ocrlines.assemble(_items(items)))
 
 
 def word_recall(reference: str, text: str) -> float:
@@ -355,20 +339,4 @@ def failed_score(reference: str, any_of: Sequence[str]) -> tuple[TextScore, Capt
 
 
 def confidence(items: Iterable[Item]) -> Confidence:
-    weighted = total = 0.0
-    characters = scored = omitted = 0
-    for item in items:
-        if (
-            not isinstance(item.score, (int, float))
-            or isinstance(item.score, bool)
-            or not 0 <= item.score <= 1
-        ):
-            omitted += 1
-            continue
-        weighted += len(item.text) * item.score
-        characters += len(item.text)
-        total += item.score
-        scored += 1
-    return Confidence(
-        weighted / characters if characters else None, total / scored if scored else None, omitted
-    )
+    return Confidence(*ocrlines.confidence(_items(items)))

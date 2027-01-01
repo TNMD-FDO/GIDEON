@@ -700,7 +700,7 @@ _PIPE_LAST_MILE: Final[SliceSpec] = SliceSpec(
     gate_fail="a pair failed or a comparison mode was unproven",
     gate_fix=(
         "Review the failing ids and their differences in the report. If every case failed at shape or footer, "
-        "check the Legal chat's look Valve is set to cards, then retry."
+        "check the Legal chat's look Valve is set to lean or cards, then retry."
     ),
     categories=frozenset({_LOOKUP_CATEGORY, _UNANSWERABLE_CATEGORY, _SECTION_ATTRIBUTION_CATEGORY, _TREATMENT_CATEGORY}),
     turn_calls=lastmile_slice.turn_calls,

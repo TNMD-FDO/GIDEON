@@ -18,6 +18,7 @@ from gideon.host import (
     engine,
     install,
     logs,
+    matterhold,
     matterimport,
     matterreassign,
     preflight,
@@ -122,6 +123,8 @@ def run_matters_import(args: argparse.Namespace) -> int:
 def run_matters_reassign(args: argparse.Namespace) -> int:
     """Run a matter transfer without exposing the address in a diagnostic."""
     return _guarded("matters reassign", matterreassign.run_matters_reassign, args, echo=False)
+def run_matters_hold(args: argparse.Namespace) -> int:
+    return _guarded(matterhold.COMMAND_PATH, matterhold.run_matters_hold, args)
 
 
 def run_audit_query(args: argparse.Namespace) -> int:

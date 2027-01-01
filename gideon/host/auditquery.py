@@ -148,11 +148,14 @@ def _text_row(row: dict[str, object], zone: ZoneInfo) -> str:
         f"{instant.astimezone(zone).isoformat()} {report.one_line(kind)} "
         f"user={_field(row['user_id'])} chat={_field(row['chat_id'])} kb={report.one_line(knowledge)}"
     )
-    if kind not in {"research_turn", "conflicts_wall_denial"}:
+    hold_event = kind in {"matter_hold_set", "matter_hold_lifted"}
+    if not hold_event and kind not in {"research_turn", "conflicts_wall_denial"}:
         return line
     detail = row["detail"]
     if not isinstance(detail, dict):
         raise ValueError("expected audit details")
+    if hold_event:
+        return f"{line} asked_by={_field(detail.get('asked_by'))}"
     line += f" result={_field(detail.get('result'))}"
     if kind == "conflicts_wall_denial":
         return f"{line} reason={_field(detail.get('reason'))}"

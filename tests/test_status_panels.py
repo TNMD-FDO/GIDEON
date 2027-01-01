@@ -172,6 +172,8 @@ class StatusPanels(unittest.TestCase):
             ("no unowned matters", {}, (("unowned matters", "", "none"),)),
             ("marked matter", {"matters_reply": (0, fixture._matter_row(), "")},
              (("unowned matters", "×", "1 — fictitious-kb"),)),
+            ("held matter", {"matters_reply": (0, fixture._matter_row(held=True), "")},
+             (("unowned matters", "×", "held: would otherwise be deleted"),)),
             ("matters unread", {"matters_reply": (3, "", "")},
              (("unowned matters", "×", "could not read"),)),
             ("window unread", {"window_reply": OSError("Fixture window unavailable")},

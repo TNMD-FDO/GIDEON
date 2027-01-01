@@ -14,7 +14,7 @@ from test_turn_prompt import fictitious_instruction
 
 from gideon.extraction.contract import ExactObject, ObjectType
 from gideon.host.index.serving import StoreNames
-from gideon.turn import attachments, notice, objectleg
+from gideon.turn import attachments, citedcases, notice, objectleg
 from gideon.turn.carry import Thread, provenance_entry
 from gideon.turn.casenames import CASE_NAME_MAX_CASES, CASE_NAME_PATTERN_ID
 from gideon.turn.config import effective_config
@@ -31,7 +31,7 @@ from gideon.turn.objectleg import (
 from gideon.turn.objects import CAPTION_PATTERN_ID, ObjectSearch, TurnObject
 from gideon.turn.plan import PlanFallback, QueryPlan
 from gideon.turn.prompt import (
-    LEGAL_INSTRUCTION_2,
+    LEGAL_INSTRUCTION_3,
     ObjectReference,
     OutOfCorpusCourt,
     OutOfCorpusObject,
@@ -77,6 +77,48 @@ class TurnProvenance(unittest.TestCase):
         )
         self.carry = provenance_entry(Thread("no_parent"), seated=0)
         self.attachments = attachments.provenance_entry(attachments.Counts())
+        self.cited_cases = citedcases.provenance_entry("off")
+
+    def test_cited_case_entry_timing_support_and_status_counts(self) -> None:
+        own = self.final_set.hits[0]
+        own_hits = (own, replace(own, number=2, chunk_id="fixture-second", pool_rank=2, rank=2))
+        new_hits = tuple(replace(
+            own, number=i, chunk_id=f"fixture-case-{i}", pool_rank=i, rank=i, seat="cited_case",
+        ) for i in range(3, 3 + citedcases.CITED_CASE_SEATS))
+        carried = replace(own, number=len(own_hits) + len(new_hits) + 1, chunk_id="fixture-carried", seat="carried")
+        final_set = replace(self.final_set, hits=(*own_hits, *new_hits, carried), carried_count=1,
+                            cited_case_count=len(new_hits), counts={**self.final_set.counts, "budget_dropped": 0})
+        config = effective_config(reranker=False)
+        assert isinstance(config, dict)
+        generation = PinnedGeneration("fixture-gen", "fixture-caselaw", "fixture-space", self.lockfiles,
+                                      FICTITIOUS_PIPELINE, StoreNames("fixture-lexical", "fixture-dense"))
+        object_leg = ObjectLegResult({}, None, 0, 0, 0, {}, cap=0, past_cap=(), past_cap_legs=0)
+        timings = TurnTimings(record=0, extraction=0, plan=0, embedding=0, dense=(RequestSpan(0, 1),), controlling=None,
+                              lexical=(), objects=None, fusion=0, rerank_passages=0, rerank_queue=0, rerank=0,
+                              passages=0, total=2, cited_cases=0.25)
+        search = citedcases.provenance_entry("searched", seated=len(new_hits))
+        reply = reply_body(
+            generation, FusionResult((), {}), final_set, config=config, legs={}, objects=(), object_leg=object_leg,
+            stated_scope=None, retrieval_config_hash="fixture-hash", timings=timings, plan_outcome=None, route=None,
+            sub_queries=(), exemption=None, out_of_corpus_scope=False, history_counts=HistoryCounts(0, 0),
+            every_instance=False, carry=self.carry, attachments=self.attachments, cited_cases=search,
+        )
+        provenance, timing = reply["provenance"], reply["timings_ms"]
+        assert isinstance(provenance, dict) and isinstance(timing, dict)
+        self.assertEqual(provenance["cited_cases"], search)
+        self.assertEqual((provenance["support"]["count"], provenance["support"]["level"]), (2, "thin"))
+        self.assertEqual(timing, replace(timings, cited_cases=0).to_milliseconds() | {"cited_cases": 250.0})
+        facts = status_line_facts(
+            lockfiles=self.lockfiles, plan_outcome=None, objects=(), object_leg=object_leg, stated_scope=None,
+            final_set=final_set, court_file=self.court_file, out_of_corpus_scope=False,
+        )
+        self.assertEqual((facts.passage_count, facts.cited_case_count, facts.carried_count), (2, len(new_hits), 1))
+        prompt = prompt_provenance(
+            version=LEGAL_INSTRUCTION_3, lockfiles=self.lockfiles, plan_outcome=None, objects=(), object_leg=object_leg,
+            stated_scope=None, final_set=final_set, court_file=self.court_file,
+            searched_corpus=self.court_file.searched_corpus(self.lockfiles, None),
+        )
+        self.assertEqual(prompt.cited_case_numbers, tuple(hit.number for hit in new_hits))
 
     def _case_name_reply(
         self, run: CaseNameRun, objects: tuple[TurnObject, ...], object_leg: ObjectLegResult,
@@ -96,7 +138,7 @@ class TurnProvenance(unittest.TestCase):
             object_leg=object_leg, stated_scope=None, retrieval_config_hash="fixture-config-hash", timings=timings,
             plan_outcome=None, route=None, sub_queries=(), exemption=None, out_of_corpus_scope=False,
             history_counts=HistoryCounts(0, 0), every_instance=False, carry=self.carry, attachments=self.attachments,
-            case_name_run=run,
+            case_name_run=run, cited_cases=self.cited_cases,
         )
         provenance = reply["provenance"]
         assert isinstance(provenance, dict)
@@ -311,8 +353,16 @@ class TurnProvenance(unittest.TestCase):
                 )
                 facts = looked_for_facts(objects=(obj,), object_leg=leg, stated_scope=None)
                 self.assertIs(facts.recognized, recognized)
-                self.assertEqual((facts.items, facts.not_found, facts.not_searched), ((), (), ()))
-                self.assertEqual(notice.looked_for_paragraph(facts), "" if recognized else none_recognized)
+                items = (notice.LookedForItem("case_name"),) if recognized and searched else ()
+                self.assertEqual(facts.items, items)
+                self.assertEqual(facts.not_found, () if hits else items)
+                self.assertEqual(facts.not_searched, ())
+                paragraph = "" if recognized else none_recognized
+                if items:
+                    paragraph = "Looked for: a case named by its parties."
+                    if not hits:
+                        paragraph += " Not found in GIDEON's corpus: a case named by its parties."
+                self.assertEqual(notice.looked_for_paragraph(facts), paragraph)
 
     def test_repeated_statute_has_one_search_and_one_display_even_beside_a_party_name(self) -> None:
         statute = "18 U.S.C. § 9901"
@@ -363,6 +413,7 @@ class TurnProvenance(unittest.TestCase):
             objects=objects, object_leg=object_leg, stated_scope=None, final_set=final_set,
             plan_outcome=None, route=None, sub_queries=(), exemption=None, out_of_corpus_scope=False,
             history_counts=HistoryCounts(0, 0), every_instance=False, carry=self.carry, attachments=self.attachments,
+            cited_cases=self.cited_cases,
         )
 
         entries, final_detail = reply["objects"], reply["final_set"]
@@ -377,7 +428,7 @@ class TurnProvenance(unittest.TestCase):
         self.assertIs(facts.scope_emptied, False)
         self.assertEqual(facts.overflow, OverflowCounts(searched=2, past_cap=1, unseated=1))
         prompt = prompt_provenance(
-            version=LEGAL_INSTRUCTION_2, lockfiles=self.lockfiles, plan_outcome=None, objects=objects, object_leg=object_leg,
+            version=LEGAL_INSTRUCTION_3, lockfiles=self.lockfiles, plan_outcome=None, objects=objects, object_leg=object_leg,
             stated_scope=None, final_set=final_set, court_file=self.court_file,
             searched_corpus=self.court_file.searched_corpus(self.lockfiles, None),
         )
@@ -402,7 +453,7 @@ class TurnProvenance(unittest.TestCase):
         )
         self.assertIs(facts.scope_emptied, False)
         prompt = prompt_provenance(
-            version=LEGAL_INSTRUCTION_2, lockfiles=self.lockfiles, plan_outcome=None, objects=objects, object_leg=object_leg,
+            version=LEGAL_INSTRUCTION_3, lockfiles=self.lockfiles, plan_outcome=None, objects=objects, object_leg=object_leg,
             stated_scope=None, final_set=self.final_set, court_file=self.court_file,
             searched_corpus=self.court_file.searched_corpus(self.lockfiles, None),
         )
@@ -461,7 +512,7 @@ class TurnProvenance(unittest.TestCase):
                     objects=objects, object_leg=object_leg, stated_scope=scope, final_set=self.final_set,
                     plan_outcome=None, route=None, sub_queries=(), exemption=None, out_of_corpus_scope=False,
                     history_counts=HistoryCounts(0, 0), every_instance=False, case_cite_outcomes=outcomes, carry=self.carry,
-                    attachments=self.attachments,
+                    attachments=self.attachments, cited_cases=self.cited_cases,
                 )
                 self.assertEqual(out_of_corpus_case_cites(objects, object_leg, scope), objects[1:4])
                 references = looked_for_facts(objects=objects, object_leg=object_leg, stated_scope=scope)
@@ -476,7 +527,7 @@ class TurnProvenance(unittest.TestCase):
                 self.assertIs(references.scoped, scope is not None)
                 searched = self.court_file.searched_corpus(self.lockfiles, scope)
                 prompt = prompt_provenance(
-                    version=LEGAL_INSTRUCTION_2, lockfiles=self.lockfiles, plan_outcome=None, objects=objects, object_leg=object_leg,
+                    version=LEGAL_INSTRUCTION_3, lockfiles=self.lockfiles, plan_outcome=None, objects=objects, object_leg=object_leg,
                     stated_scope=scope, final_set=self.final_set, court_file=self.court_file, searched_corpus=searched,
                 )
                 resolved = "unresolved" if scope is None else "unresolved_in_scope"
@@ -576,7 +627,7 @@ class TurnProvenance(unittest.TestCase):
         )
         final_set = FinalSet(hits, {"budget_dropped": 0}, "ok", ())
         prompt = prompt_provenance(
-            version=LEGAL_INSTRUCTION_2, lockfiles=lockfiles, plan_outcome=None, objects=objects, object_leg=object_leg,
+            version=LEGAL_INSTRUCTION_3, lockfiles=lockfiles, plan_outcome=None, objects=objects, object_leg=object_leg,
             stated_scope=scope, final_set=final_set, court_file=court_file,
             searched_corpus=court_file.searched_corpus(lockfiles, scope),
         )
@@ -618,7 +669,7 @@ class TurnProvenance(unittest.TestCase):
             objects=(), object_leg=ObjectLegResult({}, None, 3, 0, 0, {}, cap=0, past_cap=(), past_cap_legs=0),
             stated_scope=None, final_set=self.final_set, plan_outcome=None, route=None, sub_queries=(),
             exemption=None, out_of_corpus_scope=False, history_counts=HistoryCounts(0, 0), every_instance=False,
-            carry=self.carry,
+            carry=self.carry, cited_cases=self.cited_cases,
             attachments=self.attachments, floor_collections={TURN_COLLECTION, MATTERS_COLLECTION}, granted={kb}, matter_run=run,
         )
         self.assertEqual(provenance["filters"], {
@@ -650,12 +701,13 @@ class TurnProvenance(unittest.TestCase):
             {
                 shared.chunk_id: {
                     first: MatterCopies(0, ()),
-                    second: MatterCopies(1, (("other-chunk", "other-doc"),)),
+                    second: MatterCopies(4, (("other-chunk", "other-doc"),), unchecked=3),
                 },
                 other.chunk_id: {second: MatterCopies(2, (("third-chunk", "third-doc"), ("fourth-chunk", "fourth-doc")))},
                 _CUT.chunk_id: {first: MatterCopies(1, (("cut-chunk", "cut-doc"),))},
                 corpus.chunk_id: {second: MatterCopies(1, (("corpus-chunk", "corpus-doc"),))},
             },
+            documents={first: {"ready": 2, "processing": 3, "failed": 1, "total": 6}},
         )
         selected = replace(
             self.final_set.hits[0], number=2, chunk_id=shared.chunk_id, pool_rank=2, rank=2, authority_tier="matter",
@@ -673,7 +725,7 @@ class TurnProvenance(unittest.TestCase):
             object_leg=ObjectLegResult({}, None, 3, 0, 0, {}, cap=0, past_cap=(), past_cap_legs=0),
             retrieval_config_hash="fixture-hash", timings=timings, plan_outcome=None, route=None, sub_queries=(),
             exemption=None, out_of_corpus_scope=False, history_counts=HistoryCounts(0, 0), every_instance=False,
-            carry=self.carry,
+            carry=self.carry, cited_cases=self.cited_cases,
             attachments=entry, floor_collections=(MATTERS_COLLECTION, TURN_COLLECTION), granted=(second, first), matter_run=run,
         )
         provenance = reply["provenance"]
@@ -685,10 +737,11 @@ class TurnProvenance(unittest.TestCase):
         self.assertEqual(provenance["matters"], {
             "gen_id": run.gen_id, "reservation": run.reservation,
             "by_kb": {
-                first: {"dense": 2, "lexical": 0, "pool_seats": 1, "final_hits": 1, "copies": {}},
+                first: {"dense": 2, "lexical": 0, "pool_seats": 1, "final_hits": 1, "copies": {},
+                        "documents": {"ready": 2, "processing": 3, "failed": 1, "total": 6}},
                 second: {"dense": 1, "lexical": 3, "pool_seats": 2, "final_hits": 1, "copies": {
-                    shared.chunk_id: {"count": 1, "members": [{"chunk_id": "other-chunk", "doc_id": "other-doc"}]},
-                    other.chunk_id: {"count": 2, "members": [
+                    shared.chunk_id: {"count": 4, "unchecked": 3, "members": [{"chunk_id": "other-chunk", "doc_id": "other-doc"}]},
+                    other.chunk_id: {"count": 2, "unchecked": 0, "members": [
                         {"chunk_id": "third-chunk", "doc_id": "third-doc"},
                         {"chunk_id": "fourth-chunk", "doc_id": "fourth-doc"},
                     ]},
@@ -728,7 +781,7 @@ class TurnProvenance(unittest.TestCase):
                     retrieval_config_hash="fixture-config-hash", timings=stages, plan_outcome=None, route=None,
                     sub_queries=(), exemption=None, out_of_corpus_scope=False, history_counts=counts,
                     every_instance=every_instance, later_copies=later_copies, carry=self.carry,
-                    attachments=self.attachments,
+                    attachments=self.attachments, cited_cases=self.cited_cases,
                 )
                 provenance, timing_ms = reply["provenance"], reply["timings_ms"]
                 assert isinstance(provenance, dict) and isinstance(timing_ms, dict)
@@ -778,6 +831,7 @@ class TurnProvenance(unittest.TestCase):
                     stated_scope=None, final_set=selected, plan_outcome=None, route=None, sub_queries=(),
                     exemption=None, out_of_corpus_scope=not order, history_counts=HistoryCounts(0, 0), every_instance=False,
                     carry=self.carry, attachments=self.attachments, prior_counts={"read": 3, "counted": 1, "shared": 1},
+                    cited_cases=self.cited_cases,
                 )
                 self.assertEqual(entry["citation_prior"], {
                     "read": 3, "counted": 1, "shared": 1, "moved": 0, "unfactored": order,
@@ -813,6 +867,7 @@ class TurnProvenance(unittest.TestCase):
             retrieval_config_hash="fixture-config-hash", timings=timings, plan_outcome=None, route=None,
             sub_queries=(), exemption=None, out_of_corpus_scope=False, history_counts=HistoryCounts(0, 0),
             every_instance=False, amendment_run=run, carry=self.carry, attachments=self.attachments,
+            cited_cases=self.cited_cases,
         )
         self.assertEqual(reply["pool"], [own.to_wire(), appended.to_wire()])
         self.assertEqual(reply["final_set"], [item.to_wire() for item in final_set.hits])
@@ -851,7 +906,7 @@ class TurnProvenance(unittest.TestCase):
                     objects=(), object_leg=object_leg, stated_scope=stated_scope, final_set=final_set,
                     plan_outcome=None, route=None, sub_queries=(), exemption=None, out_of_corpus_scope=rule_applied,
                     history_counts=HistoryCounts(0, 0), every_instance=False, carry=self.carry,
-                    attachments=self.attachments,
+                    attachments=self.attachments, cited_cases=self.cited_cases,
                 )
                 filters, support, final_detail = reply["filters"], reply["support"], reply["final_set"]
                 assert isinstance(filters, dict) and isinstance(support, dict) and isinstance(final_detail, dict)
@@ -899,7 +954,8 @@ class TurnProvenance(unittest.TestCase):
             "dense": 2000, "controlling": 1000, "lexical": 2000, "objects": 1000, "later_copies": 0, "carry": 0,
             "attachments": 0, "fusion": 250,
             "rerank_passages": 500, "rerank_queue": 125, "rerank": 750, "passages": 250, "total": 12000,
-            "amendment_search": 0, "citation_prior": 0, "retrieval": 5250,  # [0, 4] and [5, 6] plus fusion
+            "amendment_search": 0, "citation_prior": 0, "cited_cases": 0,
+            "retrieval": 5250,  # [0, 4] and [5, 6] plus fusion
         }
         self.assertEqual(stages.to_milliseconds(), expected)
         self.assertEqual(replace(stages, attachments=0.625).to_milliseconds(), {**expected, "attachments": 625})
@@ -932,7 +988,7 @@ class TurnProvenance(unittest.TestCase):
         for outcome, mode in ((None, "off"), (plan, "on"), (PlanFallback("timeout", 0), "fallback")):
             with self.subTest(mode=mode):
                 self.assertEqual(prompt_provenance(
-                    version=LEGAL_INSTRUCTION_2, lockfiles=self.lockfiles, plan_outcome=outcome, objects=(),
+                    version=LEGAL_INSTRUCTION_3, lockfiles=self.lockfiles, plan_outcome=outcome, objects=(),
                     object_leg=ObjectLegResult({}, None, 3, 0, 0, {}, cap=0, past_cap=(), past_cap_legs=0),
                     stated_scope=None, final_set=self.final_set, court_file=self.court_file,
                     searched_corpus=self.court_file.searched_corpus(self.lockfiles, None),
@@ -962,7 +1018,7 @@ class TurnProvenance(unittest.TestCase):
             generation, fusion, final_set, config=config, legs={}, objects=(), object_leg=object_leg,
             stated_scope=None, retrieval_config_hash="fixture-hash", timings=timings, plan_outcome=None, route=None,
             sub_queries=(), exemption=None, out_of_corpus_scope=False, history_counts=HistoryCounts(0, 0),
-            every_instance=False, carry=entry, attachments=self.attachments,
+            every_instance=False, carry=entry, attachments=self.attachments, cited_cases=self.cited_cases,
         )
         self.assertEqual(reply["pool"], [pool.to_wire(), tail.to_wire()])
         self.assertEqual(reply["final_set"], [own.to_wire(), carried.to_wire()])
@@ -979,7 +1035,7 @@ class TurnProvenance(unittest.TestCase):
         )
         self.assertEqual((facts.passage_count, facts.carried_count, facts.budget_emptied), (1, 1, False))
         prompt = prompt_provenance(
-            version=LEGAL_INSTRUCTION_2, lockfiles=self.lockfiles, plan_outcome=None, objects=(), object_leg=object_leg, stated_scope=None,
+            version=LEGAL_INSTRUCTION_3, lockfiles=self.lockfiles, plan_outcome=None, objects=(), object_leg=object_leg, stated_scope=None,
             final_set=final_set, court_file=self.court_file, searched_corpus=self.court_file.searched_corpus(self.lockfiles, None),
         )
         self.assertEqual(prompt.carried_numbers, (carried.number,))

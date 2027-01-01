@@ -31,7 +31,8 @@ class Config(unittest.TestCase):
             "hierarchy.mode", "hierarchy.weights", "citation_prior",
             "final_reserved_controlling", "final_reserved_matter", "final_reserved_exact_object",
             "per_document_cap", "per_hit_chunks",
-            "context_budget_tokens", "carry.last_answer", "abstention.floor", "abstention.out_of_corpus_scope", "abstention.thin_below",
+            "context_budget_tokens", "carry.last_answer", "carry.cited_cases",
+            "abstention.floor", "abstention.out_of_corpus_scope", "abstention.thin_below",
         })
         self.assertEqual(RETRIEVAL_CONFIG["dense.rescore"], "on")
         self.assertEqual(RETRIEVAL_CONFIG["dense.oversampling"], 3.0)
@@ -64,6 +65,28 @@ class Config(unittest.TestCase):
             effective_config({"rerank.stage2": "on"}, reranker=False),
             OverrideRefusal("rerank.stage2", "override_invalid"),
         )
+
+    def test_cited_cases_depends_on_the_last_answer_switch(self) -> None:
+        key: Final = "carry.cited_cases"
+        self.assertEqual(RETRIEVAL_CONFIG[key], "on")
+        for reranker in (True, False):
+            release = effective_config(reranker=reranker)
+            assert not isinstance(release, OverrideRefusal)
+            for value in ("on", "off"):
+                with self.subTest(reranker=reranker, value=value):
+                    config = effective_config({key: value}, reranker=reranker)
+                    assert not isinstance(config, OverrideRefusal)
+                    self.assertEqual(config, {**release, key: value})
+                    self.assertEqual(config_hash(config) == config_hash(release), value == release[key])
+            invalid_values: tuple[object, ...] = (None, True, False, 0, 1, "ON", "", [], "fictitious-arm")
+            for invalid in invalid_values:
+                self.assertEqual(effective_config({key: invalid}, reranker=reranker),
+                                 OverrideRefusal(key, "override_invalid"))
+            for overrides in ({"carry.last_answer": "off"}, {"carry.last_answer": "off", key: "off"}):
+                self.assertEqual(effective_config(overrides, reranker=reranker),
+                                 {**release, "carry.last_answer": "off", key: "off"})
+            self.assertEqual(effective_config({key: "on", "carry.last_answer": "off"}, reranker=reranker),
+                             OverrideRefusal(key, "override_invalid"))
 
     def test_amendment_search_switch_is_independent_of_reranking(self) -> None:
         self.assertEqual(RETRIEVAL_CONFIG["amendment_search"], "off")
@@ -145,7 +168,9 @@ class Config(unittest.TestCase):
             assert not isinstance(baseline, OverrideRefusal)
             for value in ("on", "off"):
                 config = effective_config({key: value}, reranker=reranker)
-                self.assertEqual(config, {**baseline, key: value})
+                # With no carried passages there is no thread, so the cited-case search goes off with them.
+                dependent = {"carry.cited_cases": "off"} if value == "off" else {}
+                self.assertEqual(config, {**baseline, key: value, **dependent})
                 assert not isinstance(config, OverrideRefusal)
                 self.assertEqual(config_hash(config) == config_hash(baseline), value == baseline[key])
             for invalid in (True, None, 1, "fictitious-arm"):

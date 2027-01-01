@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Literal, Protocol, cast
 
 from gideon.turn import casenames, lookedfor
 from gideon.turn.fusion import FusionResult
-from gideon.turn.notice import LookedForFacts, OverflowCounts
+from gideon.turn.notice import LookedForFacts, LookedForItem, OverflowCounts
 from gideon.turn.plan import PLAN_VERSION, QueryPlan
 from gideon.turn.prompt import (
     Instruction,
@@ -77,10 +77,11 @@ class AmendmentRun:
 
 @dataclass(frozen=True, slots=True)
 class MatterCopies:
-    """Exact count and bounded chunk/document id pairs excluding the seated chunk."""
+    """Copies beside the seat; the count includes the unlisted remainder no whole check reached."""
 
     count: int
     members: tuple[tuple[str, str], ...]
+    unchecked: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,6 +93,7 @@ class MatterRun:
     counts: Mapping[str, Mapping[str, int]]
     seats: Mapping[str, tuple[str, ...]]
     copies: Mapping[str, Mapping[str, MatterCopies]] = field(default_factory=dict)
+    documents: Mapping[str, Mapping[str, int]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -194,6 +196,7 @@ class TurnTimings:
     matters: float | None = None
     matter_spans: tuple[RequestSpan, ...] = ()
     case_name_spans: Sequence[RequestSpan] = ()
+    cited_cases: float = 0.0
 
     def to_milliseconds(self) -> dict[str, float]:
         return {
@@ -217,6 +220,7 @@ class TurnTimings:
             "passages": self.passages * 1000,
             "amendment_search": self.amendment_search * 1000,
             **({"matters": self.matters * 1000} if self.matters is not None else {}),
+            "cited_cases": self.cited_cases * 1000,
             "retrieval": retrieval_milliseconds(
                 (
                     *self.dense, self.controlling, *self.lexical, self.objects, *self.servable, self.later_copies,
@@ -338,6 +342,7 @@ class StatusLineFacts:
     scope_emptied: bool
     overflow: OverflowCounts
     carried_count: int = 0
+    cited_case_count: int = 0
 
 
 def status_line_facts(
@@ -347,7 +352,7 @@ def status_line_facts(
 ) -> StatusLineFacts:
     """Read the searched labels, named scope, unresolved references, and final set size."""
 
-    passage_count = len(final_set.hits) - final_set.carried_count
+    passage_count = len(final_set.hits) - final_set.carried_count - final_set.cited_case_count
     return StatusLineFacts(
         lockfiles=tuple(lockfiles),
         named_courts=_named_courts(stated_scope, court_file),
@@ -359,6 +364,7 @@ def status_line_facts(
         fallback=plan_outcome is not None and plan_outcome.mode == "fallback",
         passage_count=passage_count,
         carried_count=final_set.carried_count,
+        cited_case_count=final_set.cited_case_count,
         budget_emptied=passage_count == 0 and cast(int, final_set.counts["budget_dropped"]) > 0,
         scope_emptied=out_of_corpus_scope,
         overflow=OverflowCounts(
@@ -373,19 +379,17 @@ def looked_for_facts(
 ) -> LookedForFacts:
     """Read the question's own references over the completed objects the object leg ran on.
 
-    A party name is left out of the lists, though it may have taken a leg and pushed one of
-    the question's own references past the cap. A case named by its parties and searched by
-    name still counts as recognized, since Legal did search for it; a query plan's caption
-    does not, so the text never depends on the model's plan.
+    A case named by its parties and searched by name is listed by kind, never as typed. A
+    query plan's caption is left out, so the text never depends on the model's plan.
     """
 
-    own = [
-        (obj.index, item) for obj in objects
-        if (item := lookedfor.looked_for_item(obj.exact, obj.indexed_spelling)) is not None
-    ]
-    recognized = bool(own) or any(
-        obj.exact.pattern_id == casenames.CASE_NAME_PATTERN_ID and obj.index in object_leg.owners for obj in objects
-    )
+    own = []
+    for obj in objects:
+        if obj.exact.pattern_id == casenames.CASE_NAME_PATTERN_ID:
+            if obj.index in object_leg.owners:
+                own.append((obj.index, LookedForItem("case_name")))
+        elif (item := lookedfor.looked_for_item(obj.exact, obj.indexed_spelling)) is not None:
+            own.append((obj.index, item))
     unresolved = _out_of_corpus_objects(objects, object_leg, stated_scope)
     past_cap = set(object_leg.past_cap)
     references = []
@@ -394,7 +398,7 @@ def looked_for_facts(
             continue
         owner = object_leg.owners.get(index)
         references.append((item, owner, owner is not None and index in unresolved))
-    return lookedfor.looked_for_facts(references, recognized=recognized, scoped=stated_scope is not None)
+    return lookedfor.looked_for_facts(references, recognized=bool(own), scoped=stated_scope is not None)
 
 
 def prompt_provenance(
@@ -426,6 +430,7 @@ def prompt_provenance(
             ObjectReference(obj.index, obj.exact.type) for obj in objects if object_leg.owners.get(obj.index) in unseated
         ),
         carried_numbers=tuple(hit.number for hit in final_set.hits if hit.seat == "carried"),
+        cited_case_numbers=tuple(hit.number for hit in final_set.hits if hit.seat == "cited_case"),
     )
 
 
@@ -446,7 +451,7 @@ def _support_provenance(
 ) -> dict[str, object]:
     return {
         "level": final_set.support_level,
-        "count": final_set.counts.get("own_hits", len(final_set.hits) - final_set.carried_count),
+        "count": final_set.counts.get("own_hits", len(final_set.hits) - final_set.carried_count - final_set.cited_case_count),
         "thin_below": config["abstention.thin_below"],
         "floor": final_set.counts.get("floor"),
         "dropped": final_set.counts.get("floor_dropped", 0),
@@ -491,6 +496,7 @@ def _matter_provenance(
             if kb in copies and group is not None and group.count:
                 copies[kb][entry.chunk_id] = {
                     "count": group.count,
+                    "unchecked": group.unchecked,
                     "members": [{"chunk_id": chunk, "doc_id": doc} for chunk, doc in group.members],
                 }
         if entry.chunk_id in final_ids:
@@ -503,6 +509,7 @@ def _matter_provenance(
             kb: {
                 "dense": run.counts[kb]["dense"],
                 "lexical": run.counts[kb]["lexical"],
+                **({"documents": dict(run.documents[kb])} if kb in run.documents else {}),
                 "pool_seats": pool_seats[kb],
                 "final_hits": final_hits[kb],
                 "copies": copies[kb],
@@ -550,6 +557,7 @@ def retrieval_provenance(
     exemption: SupportExemption | None, out_of_corpus_scope: bool, history_counts: HistoryCounts, every_instance: bool,
     carry: dict[str, object],
     attachments: dict[str, int],
+    cited_cases: dict[str, object],
     case_cite_outcomes: Mapping[int, CaseCiteOutcome] | None = None,
     later_copies: dict[str, object] | None = None,
     prior_counts: Mapping[str, int] | None = None,
@@ -642,6 +650,7 @@ def retrieval_provenance(
         "citation_prior": prior,
         "carry": carry,
         "attachments": attachments,
+        "cited_cases": cited_cases,
         "amendment_search": _amendment_provenance(amendment_run, final_set),
         "case_names": _case_name_provenance(case_name_run, object_leg),
         "fusion": dict(fusion.counts),
@@ -678,6 +687,7 @@ def reply_body(
     exemption: SupportExemption | None, out_of_corpus_scope: bool, history_counts: HistoryCounts, every_instance: bool,
     carry: dict[str, object],
     attachments: dict[str, int],
+    cited_cases: dict[str, object],
     case_cite_outcomes: Mapping[int, CaseCiteOutcome] | None = None,
     later_copies: dict[str, object] | None = None,
     prior_counts: Mapping[str, int] | None = None,
@@ -707,6 +717,7 @@ def reply_body(
             out_of_corpus_scope=out_of_corpus_scope, history_counts=history_counts, every_instance=every_instance,
             case_cite_outcomes=case_cite_outcomes,
             later_copies=later_copies, prior_counts=prior_counts, carry=carry, attachments=attachments,
+            cited_cases=cited_cases,
             amendment_run=amendment_run,
             matter_run=matter_run, floor_collections=floor_collections, granted=granted,
             case_name_run=case_name_run,

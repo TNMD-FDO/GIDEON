@@ -93,6 +93,7 @@ def load_converter(
             artifacts_path=view,
             accelerator_options=AcceleratorOptions(device=AcceleratorDevice.CPU, num_threads=LAYOUT_THREADS),
             layout_batch_size=1,  # A failed batch should cost only the page that failed.
+            table_batch_size=1,  # exempt: isolate table-stage failures to one page too.
             do_table_structure=table_model,
             document_timeout=budget,
             do_ocr=False,

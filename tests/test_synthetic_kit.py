@@ -225,7 +225,7 @@ class StateHost(SyntheticHost):
             **self.court_map.courts, **{court.id: court for court in state_courts},
         })
         self.present_courts.append("examplecb")
-        question = f"{QUESTION}: Have the courts of {synthetic.STATE_NAMES['OR']} required written notice?"
+        question = f"{QUESTION}: Does {synthetic.STATE_NAMES['OR']} law require written notice?"
         self.replies = [
             _reply({"question": question, "answer": ANSWER, "passage": PASSAGE}),
             _reply({"answer": CLOSED}), _verdict(),
@@ -1784,6 +1784,7 @@ class NearMissDraft(unittest.TestCase):
 
     def test_state_question_discards_precede_retrace_and_closed_book(self) -> None:
         for question, reason in (
+            ("Do Oregon courts require written notice?", "court-named"),
             ("Did the Oregon Supreme Court apply 99 U.S.C. § 1234?", "court-named"),
             ("Did the Supreme Court require written notice?", "court-named"),
             ("Did the courts require notice under 99 U.S.C. § 1234?", "object-named"),

@@ -3,7 +3,7 @@
 import asyncio
 import re
 from collections import defaultdict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from datetime import date
@@ -491,7 +491,9 @@ async def read_treatment(
     requested = set(ids)
     connections = AsyncExitStack()
 
-    async def open_record(coordinates: RecordCoordinates) -> AsyncConnection[tuple[object, ...]]:
+    async def open_record(
+        coordinates: RecordCoordinates,
+    ) -> tuple[AsyncConnection[tuple[object, ...]], Callable[[], Awaitable[None]]]:
         password = coordinates.password_file.read_text(encoding="utf-8").strip()
         if not password:
             raise TurnFailure(State.RECORD_UNAVAILABLE, "treatment")
@@ -499,8 +501,17 @@ async def read_treatment(
             host=coordinates.host, port=coordinates.port, dbname=coordinates.database_name,
             user=coordinates.role, password=password, autocommit=True,
         )
-        connections.push_async_callback(connection.close)
-        return connection
+        closed = False
+
+        async def close() -> None:
+            # Once only: a pooled connection given back may already be another read's.
+            nonlocal closed
+            if not closed:
+                closed = True
+                await connection.close()
+
+        connections.push_async_callback(close)
+        return connection, close
 
     async def fetch(
         connection: AsyncConnection[tuple[object, ...]], sql: str, params: tuple[object, ...],
@@ -513,7 +524,7 @@ async def read_treatment(
                 raise TurnFailure(State.RECORD_REPLY_INVALID, "treatment") from None
 
     async def read_rows() -> TreatmentRead:
-        generation = await open_record(record)
+        generation, close_generation = await open_record(record)
         pipeline_rows = await fetch(generation, _PIPELINE_SQL, (binding.gen_id,))
         if len(pipeline_rows) != 1 or not isinstance(pipeline_rows[0], tuple) or len(pipeline_rows[0]) != 1:
             raise TurnFailure(State.RECORD_REPLY_INVALID, "treatment")
@@ -535,7 +546,9 @@ async def read_treatment(
             named_lists = {cluster_id: _named_signal(treatment, {}, {}) for cluster_id, treatment in treatments.items()}
             return TreatmentRead(True, MappingProxyType(named_lists), MappingProxyType({}))
 
-        corpus = await open_record(corpus_record)
+        # The generation's reads are done; given back first, so no read waits on a second connection while holding one.
+        await close_generation()
+        corpus, _ = await open_record(corpus_record)
         scope = (sorted(binding.snapshot_dates), sorted(binding.court_ids))
         universe: tuple[object, ...]
         if pick_rule is None:

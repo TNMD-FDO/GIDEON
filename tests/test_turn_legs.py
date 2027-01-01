@@ -5,6 +5,7 @@ import json
 import tempfile
 import unittest
 from dataclasses import replace
+from hashlib import sha256
 from itertools import product
 from pathlib import Path
 from typing import Any, Literal
@@ -15,6 +16,7 @@ from gideon.turn import dense, lexical
 from gideon.turn.fusion import LegHit
 from gideon.turn.provenance import RequestSpan, TurnTimings, retrieval_milliseconds
 from gideon.turn.states import CREDENTIAL_EMPTY, State, TurnFailure
+from gideon.worker.dense import point_id as worker_point_id
 
 FIXTURES = Path(__file__).with_name("fixtures") / "turn"
 VECTOR = [0.2, 0.4]
@@ -38,6 +40,37 @@ def invalid_court_metadata(fields: dict[str, Any]) -> dict[str, dict[str, Any]]:
 
 
 class Legs(unittest.TestCase):
+    def test_cited_case_dense_filter_composes_with_courts(self) -> None:
+        chunks = [sha256(f"fictitious chunk {i}".encode()).hexdigest() for i in range(3)]
+        point_ids = tuple(dense.point_id(chunk_id) for chunk_id in chunks)
+        self.assertEqual(point_ids, tuple(worker_point_id(chunk_id) for chunk_id in chunks))
+        ids = frozenset(point_ids)
+        for courts in (None, self.controlling_courts):
+            body = dense.query_body(VECTOR, LIMIT, collapse=True, rescore=True, oversampling=2.5, courts=courts)
+            expected = dict(body)
+            expected["filter"] = {"must": [
+                *([] if courts is None else [{"key": "court", "match": {"any": sorted(courts)}}]),
+                {"has_id": sorted(ids)},
+            ]}
+            self.assertEqual(dense.query_body(
+                VECTOR, LIMIT, collapse=True, rescore=True, oversampling=2.5, courts=courts, point_ids=ids,
+            ), expected)
+
+    def test_cited_case_lexical_filter_is_inside_the_query(self) -> None:
+        ids = ("fictitious-document-a", "fictitious-document-b")
+        for collapse, courts in product((True, False), (None, ("fx-court-b", "fx-court-a"))):
+            with self.subTest(collapse=collapse, courts=courts):
+                expected = {
+                    **lexical.query_body(MESSAGE, LIMIT, collapse=collapse, courts=courts),
+                    "query": {"bool": {
+                        "must": [{"match": {"text": MESSAGE}}],
+                        "filter": [{"terms": {"doc_id": list(ids)}}],
+                    }},
+                }
+                self.assertEqual(lexical.query_body(
+                    MESSAGE, LIMIT, collapse=collapse, courts=courts, doc_ids=ids,
+                ), expected)
+
     def setUp(self) -> None:
         self.secret = Path(self.enterContext(tempfile.TemporaryDirectory())) / "secret"
         self.secret.write_text("fixture-store-secret", encoding="utf-8")

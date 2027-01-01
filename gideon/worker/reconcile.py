@@ -58,7 +58,7 @@ SESSION_REMOVING_SQL: Final = (
 FILES_SQL: Final = "SELECT file_id, doc_id FROM public.owui_files WHERE file_id = ANY(%s)"
 LIVE_JOBS_SQL: Final = (
     "SELECT task_name, args->>'kb_id', args->>'doc_id' FROM public.procrastinate_jobs "
-    "WHERE queue_name = %s AND status IN ('todo', 'doing')"
+    "WHERE queue_name = %s AND status IN ('todo', 'doing') AND task_name <> %s"
 )
 OPEN_SQL: Final = "SELECT public.binding_open(%s, %s, %s, %s)"
 CLOSE_SQL: Final = "SELECT public.binding_close(%s, %s, %s)"
@@ -190,7 +190,8 @@ class PsycopgReconcileRecord(documents.PsycopgDocumentRecord):
         return dict(self._pairs(FILES_SQL, (list(file_ids),))) if file_ids else {}
 
     def live_jobs(self) -> set[tuple[str, str, str]]:
-        rows = self._read(LIVE_JOBS_SQL, (binding.BINDING_QUEUE,))
+        # A home drop shares the queue but names no tenant, so it is no binding's job.
+        rows = self._read(LIVE_JOBS_SQL, (binding.BINDING_QUEUE, binding.DROP_HOMES_TASK))
         if any(len(row) != 3 or not all(isinstance(value, str) for value in row) for row in rows):
             raise ReconcileFailure("database")
         return {(task, kb_id, doc_id) for task, kb_id, doc_id in rows}

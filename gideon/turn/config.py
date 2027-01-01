@@ -41,6 +41,7 @@ RetrievalConfig = TypedDict(
         "per_hit_chunks": int,
         "context_budget_tokens": int,
         "carry.last_answer": Literal["on", "off"],
+        "carry.cited_cases": Literal["on", "off"],
         "abstention.floor": float,
         "abstention.out_of_corpus_scope": Literal["on", "off"],
         "abstention.thin_below": int,
@@ -95,6 +96,7 @@ RETRIEVAL_CONFIG: Final[Mapping[str, object]] = MappingProxyType({
     "per_hit_chunks": 3,  # E12 governs when neighbour expansion is enabled.
     "context_budget_tokens": 40_000,  # E25 corrects the retrieved-token budget.
     "carry.last_answer": "on",  # E72 reads the follow-up's carried passages.
+    "carry.cited_cases": "on",  # E100 decided the search inside previously cited cases on its paired reading.
     "abstention.floor": 0.5,  # E26 tunes this placeholder; 0 is the off state.
     "abstention.out_of_corpus_scope": "on",  # E61 reads off against on; on abstains on an out-of-corpus scope.
     "abstention.thin_below": 3,  # exempt: thin support is one or two hits.
@@ -129,7 +131,7 @@ def _valid_override(key: str, value: object, *, reranker: bool) -> bool:
             return type(value) is int and value > 0
         case (
             "collapse" | "dense.rescore" | "abstention.out_of_corpus_scope" | "carry.last_answer"
-            | "amendment_search" | "query_plan.message_legs"
+            | "carry.cited_cases" | "amendment_search" | "query_plan.message_legs"
             | "case_name_search" | "citation_prior"
         ):
             return isinstance(value, str) and value in ("on", "off")
@@ -201,6 +203,10 @@ def effective_config(
         if overrides is not None and "query_plan.message_legs" in overrides and effective["query_plan.message_legs"] == "on":
             return OverrideRefusal("query_plan.message_legs", "override_invalid")
         effective["query_plan.message_legs"] = "off"
+    if effective["carry.last_answer"] == "off":
+        if overrides is not None and "carry.cited_cases" in overrides and effective["carry.cited_cases"] == "on":
+            return OverrideRefusal("carry.cited_cases", "override_invalid")
+        effective["carry.cited_cases"] = "off"
     weights = effective["hierarchy.weights"]
     release_weights = cast(Mapping[str, float], RETRIEVAL_CONFIG["hierarchy.weights"])
     effective["hierarchy.weights"] = MappingProxyType({tier: float(weights[tier]) + 0.0 for tier in release_weights})

@@ -16,6 +16,10 @@ CPU_SECONDS: Final = 6_000
 LAYOUT_SECONDS: Final = 1_200
 # E73 starting value: the thread count assumed by the CPU bound.
 LAYOUT_THREADS: Final = 4
+# E73 starting value: leave room for decoding and model load within the CPU bound.
+OCR_SECONDS: Final = 600
+# E73 starting value: the processor count the OCR engine was measured at.
+OCR_THREADS: Final = 8
 # E73 starting value: twice the census's 1 GiB decoded PDF bound, for input and output.
 SCRATCH_BYTES: Final = 2 * 1024**3
 # E73 starting value: four times the scratch bound, allowing reuse of the space.

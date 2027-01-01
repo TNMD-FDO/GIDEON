@@ -14,7 +14,7 @@ When retrieval finds no support, the stream goes directly from `retrieve` to `an
 |---|---|---|
 | `number` | Positive integer | The passage number within this turn. Citation entries refer to this number. |
 | `chunk_id` | String | The identifier of the retrieved chunk. |
-| `pool_rank` | Positive integer | The chunk's rank in the retrieval pool before reranking and final selection, or, for a turn answered from evidence supplied with the request, its place in that evidence. A passage cited earlier in the conversation and carried into this turn that the retrieval pool lacks takes a place after the pool's last entry. |
+| `pool_rank` | Positive integer | The chunk's rank in the retrieval pool before reranking and final selection, or, for a turn answered from evidence supplied with the request, its place in that evidence. A passage cited earlier in the conversation and carried into this turn, or found by searching the cases the last answer cited, that the retrieval pool lacks takes a place after the pool's last entry. |
 | `name` | String | The short display name for the passage. |
 | `citation` | String | The server-rendered citation for the passage. An answer's citation entries can use a different form or include a pinpoint reference. |
 | `document` | String | The passage text. |
@@ -25,7 +25,10 @@ When retrieval finds no support, the stream goes directly from `retrieve` to `an
 | `bare_citation` | String | The full-form citation with any section label retained and the treatment parenthetical, badges, and passage marker omitted. |
 | `writing_label` | String or `null` | The citation's section label for a concurrence, dissent, concurrence-dissent, plurality, syllabus, or headmatter, including the author and the byline's form when shown. A footnote whose recorded parent is one of these sections carries its parent's label without the footnote mark. All other sections carry `null`. |
 | `treatment_panel` | Object or `null` | The panel's `heading` string and `paragraphs` array of strings in display order. |
+| `opinion_path` | String or `null` | The path to the full opinion, relative to the frontend's address. Matter passages carry `null`. Other passages carry `null` unless `chunk_id` consists of exactly 64 lowercase hexadecimal characters. |
 | `payload` | Object | Retrieval metadata for this passage, including its `doc_id` and `section_type`. Passages from the same case share `case`. Passages from the same writing within that case share `writing` when that writing's label is also the same. A footnote with a labelled parent takes its parent's `writing`. All other footnotes use the value “footnote”. Group passages into sources by `case` and `writing` together. |
+
+When `opinion_path` is a string, it consists of `/o/` followed by the passage's `chunk_id`. The page requires the reader's frontend session. Show the path as one link per source.
 
 The two risk fields are `null` together when there is no signal to display. When the fields are set, `citation` still includes the same parenthetical.
 
@@ -43,9 +46,9 @@ For `name`, the server removes the final extension once if it appears in the lis
 
 For example, passage 3 from a table in `Inventory.txt` has `name` equal to `Inventory [3]`, `citation` equal to `Inventory.txt [matter] [3]`, and `bare_citation` equal to `Inventory.txt [matter]`. The full and short citation forms are identical and carry no page number.
 
-The `attribution` joins the displayed file name when available, `Matter document`, and the section's label, `Heading`, `Table`, `Caption`, or `Footnote`, with a vertical bar surrounded by spaces. A `body` or `unknown` section adds no label. An unnamed passage therefore starts with `Matter document`. The `badges` array is empty. The fields `risk_state`, `risk_parenthetical`, `writing_label`, and `treatment_panel` are all `null`.
+The `attribution` joins the displayed file name when available, `Matter document`, and the section's label, `Heading`, `Table`, `Caption`, or `Footnote`, with a vertical bar surrounded by spaces. A `body` or `unknown` section adds no label. An unnamed passage therefore starts with `Matter document`. The `badges` array is empty. The fields `risk_state`, `risk_parenthetical`, `writing_label`, `treatment_panel`, and `opinion_path` are all `null`.
 
-Every matter passage carries `file_type` and `source_facts` in its `payload`. A case-law passage carries neither key.
+Every matter passage carries `file_type`, `source_facts`, `file_created`, and `file_author` in its `payload`. These keys are absent from case-law passages.
 
 ### File types
 
@@ -60,6 +63,23 @@ Every matter passage carries `file_type` and `source_facts` in its `payload`. A 
 | `word` | Word document | `.docx` |
 | `powerpoint` | PowerPoint presentation | `.pptx` |
 | `html` | Web page | `.html`, `.htm` |
+
+### File metadata
+
+These values come from the file's own record of its creation. Either can be wrong. The server never sends the last-saved date or the last editor.
+
+| Key | Type | Meaning |
+|---|---|---|
+| `file_created` | String or `null` | The calendar day written in the file, in `YYYY-MM-DD` form. |
+| `file_author` | String or `null` | The recorded author, with runs of whitespace folded to single spaces and leading and trailing spaces removed, up to 100 characters. |
+
+The server keeps the recorded day without converting time zones. Word, Excel, and PowerPoint usually record UTC. A PDF usually records its writer's local time.
+
+Both values are `null` for plain text, delimited files, web pages, ZIP listings, and documents read before this release. Both are also `null` when the server skipped the metadata read or the read failed while the upload still finished.
+
+Either value can be `null` independently when the file omits it. The server drops an author that is empty after cleaning. It drops an invalid creation date or one on or before 1980-01-01, a common default for an unset date. If the file gives a time and zone, the server drops the date when that instant falls after the upload began. With only a day to compare, the server allows one day ahead of the upload's UTC date because the writer's time zone may already be on the next day.
+
+A `null` means no value reached the turn. The file may still contain one.
 
 ### Source facts
 
@@ -91,7 +111,7 @@ The server sends applicable keys in the order shown. A passage can carry at most
 |---|---|---|
 | `stage` | String | `retrieve` |
 | `retrieval` | Object | The retrieval result: the selected passages, their support level, timings, and provenance. A turn that searched also carries the ranked pool; a turn answered from evidence supplied with the request carries none, and its provenance's `evidence` reads `frozen`. |
-| `line` | String | Display text for the retrieval status. When passages are carried from an earlier answer, the count of passages selected for this question is followed by `{count} from the last answer`. |
+| `line` | String | Display text for the retrieval status. When passages are found by searching the cases the last answer cited, the count of passages selected for this question is followed by `{count} from cases cited earlier`. When passages are carried from an earlier answer, `{count} from the last answer` follows. |
 
 ### `generate`
 
@@ -161,7 +181,7 @@ The terminal answer can include a heading absent from earlier `text` events when
 
 ## A reply replaced whole
 
-A reply replaced whole carries a notice in `text` and an empty `sentences` array. This happens when the end word is `abstained` or `unverified`, or when the end word is `complete` and the stream went directly from `retrieve` to `answer`. An `abstained` or direct `complete` reply can carry only the `attachments` part. Its notice already names the courts it concerns. Most such notices list the courts searched when there are any. When the server declines to answer because a question names only courts outside the corpus, the `abstained` reply instead carries a notice listing every court the corpus holds, which includes courts the turn did not search, because the reader needs to know what a question without the court would search. A direct `complete` reply to such a question still lists the courts searched. An `unverified` reply carries a `reach` part if there are searched courts to list.
+A reply replaced whole carries a notice in `text` and an empty `sentences` array. This happens when the end word is `abstained` or `unverified`, or when the end word is `complete` and the stream went directly from `retrieve` to `answer`. An `abstained` or direct `complete` reply can carry `attachments`, `matter_documents`, or both. Its notice already names the courts it concerns. Most such notices list the courts searched when there are any. When the server declines to answer because a question names only courts outside the corpus, the `abstained` reply instead carries a notice listing every court the corpus holds, which includes courts the turn did not search, because the reader needs to know what a question without the court would search. A direct `complete` reply to such a question still lists the courts searched. An `unverified` reply carries a `reach` part if there are searched courts to list.
 
 An `abstained` or direct `complete` notice also names the references the server looked for in normalized form or by kind, and an `abstained` notice ends with suggestions for asking again.
 
@@ -174,6 +194,9 @@ Each closing part carries one labelled paragraph. Its text is separate from the 
 | `kind` | String | The kind of closing paragraph. |
 | `text` | String | The paragraph's text, with no separator before it. Reply composition adds any blank line. |
 | `reasons` | Array of removal reason entries | Present on `removals`. Each entry gives the count for a reason found in the answer's removed spans. |
+| `counts` | Object | Present on `matter_documents`. Gives the document counts across all named matters. |
+| `failed` | Array of objects | Present on `matter_documents`. Lists the failed documents and archives named in the paragraph. |
+| `failed_more` | Object | Present on `matter_documents`. Counts the remaining failed documents by reason. |
 
 ### Closing part kinds
 
@@ -186,6 +209,7 @@ The server sends the applicable parts in this order.
 | `cut_short` | The end word is `truncated`. | A notice that generation reached its length limit. |
 | `removals` | At least one final span has `shown` set to `removed`. | The number of sentences removed and why they were removed. |
 | `attachments` | On any end word when at least one named file was not searched. | Gives counts in order for files still being prepared, files that could not be read, and files left out for lack of room. Omits empty groups and file identifiers. |
+| `matter_documents` | On any end word when the turn searched at least one named matter. | Gives the number of matter documents ready for the search, how many were still processing, and which could not be read. |
 | `reach` | The answer carries the corpus notes, a reply with no checked sentence has searched courts to list, or there are references not searched or left out for length. | Names references not searched or left out for length by count. A checked answer without corpus notes lists those counts alone. The other forms list searched courts and the case-law date when available. With the corpus notes, the part also describes the limits of the answer and gives any closing sentence. |
 | `statutes` | A shown, checked sentence cites a source, and the question, the shown answer, or a cited passage names a section of the United States Code. | Names up to three sections, and says when there are others. Says the service holds no statutes and Congress may have changed them since the cited opinions were decided, and tells the reader to check the statutes' text. It gives the year of the newest cited opinion that cites any of the sections, the unnamed ones included, unless one of those opinions has no known decision date. |
 | `footer` | The answer carries the corpus notes. | The corpus used for verification, what the checks do not establish (support for the proposition, the court's holding, and contrary authority), and the limits of the treatment signals. |
@@ -198,6 +222,69 @@ The entries follow the order of the Removal reasons table below. The server incl
 |---|---|---|
 | `reason` | String | The reason word shared by the counted spans. |
 | `count` | Positive integer | The number of removed spans with this reason. |
+
+## Matter documents
+
+The server takes a snapshot before it sends the first matter search request. A document counts as ready only if its state was `ready` and its binding to the matter was `indexed` in that snapshot. A document that finishes indexing during the search contributes no passages from that matter to this answer.
+
+The `matter_documents` part covers all named matters together. A document shared by several matters counts once. It counts as ready if it was ready in any of them. The figures exclude chat attachments. A turn using frozen evidence or searching only a chat's files has no `matter_documents` part.
+
+The `counts` object holds four non-negative integers.
+
+| Field | Meaning |
+|---|---|
+| `ready` | Documents available to the search, whether or not they produced a hit. |
+| `processing` | Documents still being read or waiting for a complete binding. |
+| `failed` | Documents that could not be read, including each refused file inside a ready archive. |
+| `total` | The sum of `ready`, `processing`, and `failed`. |
+
+The `failed` array lists up to five entries in name order, with document id breaking ties. An entry has a display `name` (`Matter document` when there is no agreed name), a boolean `container`, and a `reasons` object mapping reason words to positive integer counts. When `container` is false, the entry describes one failed document. When true, the name belongs to an archive and the counts cover its unread files. The archive takes one place in the list however many files failed inside it.
+
+The `failed_more` object maps each remaining reason word to the number of documents left out for that reason. Adding these counts to the counts in every listed entry gives `counts.failed`. With no failures, `failed` is an empty array and `failed_more` is an empty object.
+
+### Matter failure reasons
+
+| Reason | Phrase |
+|---|---|
+| `media` | an audio or video file |
+| `case-file` | a phone extraction report |
+| `database` | a database file |
+| `disk-image` | a disk image |
+| `program` | a program or a system file |
+| `encrypted` | encrypted |
+| `empty` | nothing in it to read |
+| `zeros` | only zero bytes |
+| `unlisted` | a type of file not read in this release |
+| `undecodable` | not readable as text |
+| `unparseable` | could not be read |
+| `damaged` | damaged |
+| `split` | one part of a split archive |
+| `members` | more files than one archive may hold |
+| `pages` | more pages than one file may hold |
+| `memory` | too large or too complex to read |
+| `cpu` | too large or too complex to read |
+| `wall` | too large or too complex to read |
+| `written` | too large or too complex to read |
+| `scratch` | too large or too complex to read |
+| `processes` | too large or too complex to read |
+| `nesting` | too large or too complex to read |
+| `deadline` | not ready in time, send it again |
+| `interrupted` | interrupted, send it again |
+| `room` | no room for more files right now |
+| `path` | its path inside the archive cannot be shown |
+| `archive-nesting` | an archive inside too many others to open |
+| `ratio` | it expands too far for its size |
+| `too-large` | larger than accepted |
+| `unsupported` | stored in a way that is not read |
+| `withdrawn` | withdrawn |
+
+A link to an archive nested too deeply uses `archive-nesting`. A document whose internal structure is too complex uses `nesting`.
+
+### Matter search provenance
+
+In the `retrieve` phase, each searched matter's `retrieval.provenance.matters.by_kb[<id>].documents` holds the same four figures for that matter alone. A shared document can count in more than one matter, so adding the per-matter figures can overstate the distinct total. A request with `stop_after` set to `retrieve` returns these figures in the retrieval result's provenance and has no closing parts.
+
+Each group in the matter's `copies` object counts copies besides the selected chunk. The server checks the listed copies against the same snapshot and drops each copy that was not ready from both `members` and `count`. The `unchecked` number is the remainder beyond the list that the server could not check. It is included in `count`. Only a group with `unchecked` equal to zero has a fully checked count.
 
 ## Sentence spans
 
@@ -326,7 +413,7 @@ To get the final reply as one text, apply inline composition and then read the c
 1. Apply inline composition to `text` and `sentences`.
 2. For `refusal`, append its text. Put a blank line (`\n\n`) before it if the original `text` contains a non-whitespace character or any span lists a citation.
 3. For `thin_support`, `reach`, `statutes`, and `footer`, append a blank line followed by the part's text.
-4. Skip `cut_short`, `removals`, `attachments`, and any unrecognized kind in this composition.
+4. Skip `cut_short`, `removals`, `attachments`, `matter_documents`, and any unrecognized kind in this composition.
 
 Suppose a truncated answer has `The log lists a hearing.` as its text and a span that places `Fictitious Quay [1]` at offset `23` with one space as `before`. Its `cut_short` part gives the length-limit notice. Its `reach` and `footer` parts supply the two closing paragraphs in the composed reply below.
 

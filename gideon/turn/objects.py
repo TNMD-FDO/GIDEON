@@ -126,6 +126,15 @@ def folding_finder(finder: CitationFinder) -> Callable[[str], tuple[CitationRead
     return find
 
 
+def locked_finder(finder: freeform.Finder) -> freeform.Finder:
+    """Serialize the hold's citation reads with extraction for the adapter's whole run."""
+    def find(text: str) -> Sequence[freeform.FinderResult]:
+        with _EXTRACTION_LOCK:
+            return finder(text)
+
+    return find
+
+
 def _check_deadline(deadline: float, word: FailureWord) -> None:
     if monotonic() >= deadline:
         raise TurnFailure(State.RETRIEVAL_TIMEOUT, word)

@@ -9,6 +9,9 @@ PAGE_CLASSES: Final = (
     "typed", "typed-picture", "scan-text-layer", "scan-no-text-layer", "stamp-only", "blank", "unread",
 )
 
+# E88 starting value: route scans, stamps over scans and failed decodes to OCR.
+OCR_CLASSES: Final = frozenset({"scan-no-text-layer", "stamp-only", "unread"})
+
 # E88 starting value: record the rule used when the anchor was written.
 PAGE_CLASS_RULE: Final = 1
 # E88 starting value: images covering half the page reach the scan band.

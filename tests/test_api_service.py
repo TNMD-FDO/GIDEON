@@ -13,8 +13,10 @@ from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
-from psycopg import AsyncConnection
+import test_turn_endpoint as turns
+from psycopg import AsyncConnection, pq
 from starlette.applications import Starlette
+from test_turn_recordpool import Driver
 
 from gideon import guardrail
 from gideon.api import __main__ as api_main
@@ -24,8 +26,9 @@ from gideon.api.priority import EVAL_PRIORITY
 from gideon.api.relay import UPSTREAM_ERROR
 from gideon.api.settings import RecordCoordinates, Settings, load_settings
 from gideon.api.upstream import UPSTREAM_COMPLETION_READ_TIMEOUT_SECONDS, EngineClient
-from gideon.turn import frontend, measures, objects
+from gideon.turn import frontend, measures, objects, recordpool
 from gideon.turn.endpoint import TurnEndpoint
+from gideon.turn.matterstatus import STATUS_PATH
 from gideon.turn.scope import CourtFileError
 
 API_KEY = "fixture-api-key"
@@ -300,6 +303,32 @@ class ApiService(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_default_record_connections_open_on_the_first_legal_read_and_close_at_shutdown(self) -> None:
+        fixture = turns.TurnEndpointFixture()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        driver = Driver()
+        self.enterContext(patch.object(recordpool._Connection, "connect", driver.connect))
+        app = create_app(
+            fixture.settings, case_extractor=fixture.case_extractor, citation_finder=fixture.citation_finder,
+            frontend_transport=httpx.MockTransport(fixture.frontend_upstream),
+        )
+        self.assertFalse(driver.sockets)
+
+        async def run() -> None:
+            async with app.router.lifespan_context(app), httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://fixture-api",
+            ) as client:
+                self.assertFalse(driver.sockets)
+                response = await client.post("/turn", json=turns.RETRIEVE, headers=fixture.headers(fixture.settings))
+                self.assertEqual(response.json()["error"]["code"], "no_live_generation")
+                self.assertIn(fixture.settings.record.role.encode(), [socket.user for socket in driver.sockets])
+                self.assertIn(guardrail.writer.TRIP_DATABASE_USER.encode(), [socket.user for socket in driver.sockets])
+                self.assertTrue(all(socket.status == pq.ConnStatus.OK for socket in driver.sockets))
+            self.assertTrue(all(socket.status == pq.ConnStatus.BAD for socket in driver.sockets))
+
+        asyncio.run(run())
+
     def test_lifespan_loads_only_missing_case_adapter_entries(self) -> None:
         loaded = objects.CaseAdapter(Mock(), Mock())
         extractor, finder = Mock(), Mock()
@@ -368,6 +397,7 @@ class ApiService(unittest.TestCase):
             return httpx.Response(200, json={"data": []}, request=request)
 
         for method, path in (("GET", "/v1/models"), ("POST", "/v1/chat/completions"), ("POST", "/turn"),
+                             ("POST", STATUS_PATH),
                              ("PUT", process.PROCESS_PATH)):
             with self.subTest(path=path):
                 response = self.request(httpx.MockTransport(engine), method, path)
@@ -375,6 +405,27 @@ class ApiService(unittest.TestCase):
                 self.assertEqual(response.headers["www-authenticate"], "Bearer")
                 self.assertEqual(response_body(response)["error"]["type"], "invalid_request_error")
         self.assertEqual(calls, [])
+
+    def test_status_requires_the_service_key_and_logs_the_template(self) -> None:
+        upstream = Mock()
+        for key, status in ((None, 401), (EXTRACTION_KEY, 401), (API_KEY, 400)):
+            headers = {SOURCE_HEADER: EVAL_IDENTITY}
+            if key:
+                headers["Authorization"] = f"Bearer {key}"
+            with self.subTest(status=status), self.assertLogs("gideon.api.request", level="INFO") as logs:
+                response = self.request(httpx.MockTransport(upstream), "POST", STATUS_PATH + "?fixture-query",
+                                        headers=headers, json={"fixture-private": "fixture-text"})
+                self.assertEqual(response.status_code, status)
+                line, = logs.output
+                if key == API_KEY:
+                    self.assertEqual(response_body(response)["error"]["code"], "invalid_request")
+                    self.assertIn(f"POST {STATUS_PATH} {status}", line)
+                else:
+                    self.assertEqual(response.headers["www-authenticate"], "Bearer")
+                    self.assertEqual(response_body(response)["error"]["type"], "invalid_request_error")
+                for private in (API_KEY, EXTRACTION_KEY, "fixture-query", "fixture-private", "fixture-text"):
+                    self.assertNotIn(private, line)
+        upstream.assert_not_called()
 
     def test_models_with_a_wrong_key_is_refused_before_the_engine(self) -> None:
         calls: list[httpx.Request] = []

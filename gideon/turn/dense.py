@@ -2,6 +2,7 @@
 
 import asyncio
 import time
+import uuid
 from collections.abc import Callable, Sequence, Set
 from http import HTTPStatus
 from pathlib import Path
@@ -18,9 +19,15 @@ from gideon.turn.tier import PRECEDENTIAL_VALUES
 DENSE_TIMEOUT_SECONDS: Final = 2.0
 
 
+def point_id(chunk_id: str) -> str:
+    """Return the canonical UUID made from the chunk id's first 32 hex digits."""
+
+    return str(uuid.UUID(hex=chunk_id[:32]))
+
+
 def query_body(
     vector: Sequence[float], limit: int, *, collapse: bool, rescore: bool, oversampling: float,
-    courts: Set[str] | None = None,
+    courts: Set[str] | None = None, point_ids: Set[str] | None = None,
 ) -> dict[str, object]:
     """Build the plain or grouped vector query for one leg."""
 
@@ -34,8 +41,13 @@ def query_body(
         body.update(group_by="dupe_cluster", group_size=1)
     if rescore:
         body["params"] = {"quantization": {"rescore": True, "oversampling": oversampling}}
+    must: list[dict[str, object]] = []
     if courts is not None:
-        body["filter"] = {"must": [{"key": "court", "match": {"any": sorted(courts)}}]}
+        must.append({"key": "court", "match": {"any": sorted(courts)}})
+    if point_ids is not None:
+        must.append({"has_id": sorted(point_ids)})
+    if must:
+        body["filter"] = {"must": must}
     return body
 
 
@@ -82,7 +94,8 @@ def parse_reply(reply: object, *, collapse: bool, leg: LegWord = "dense") -> tup
 
 async def search(
     client: httpx.AsyncClient, key_file: Path, collection: str, vector: Sequence[float], limit: int, *,
-    collapse: bool, rescore: bool, oversampling: float, courts: Set[str] | None = None, leg: LegWord = "dense",
+    collapse: bool, rescore: bool, oversampling: float, courts: Set[str] | None = None,
+    point_ids: Set[str] | None = None, leg: LegWord = "dense",
     clock: Callable[[], float] = time.monotonic, timeout: float = DENSE_TIMEOUT_SECONDS,
 ) -> tuple[tuple[LegHit, ...], RequestSpan]:
     """Send one request with the mounted key and return its hits and request span."""
@@ -90,7 +103,9 @@ async def search(
     path = f"/collections/{collection}/points/query"
     if collapse:
         path += "/groups"
-    body = query_body(vector, limit, collapse=collapse, rescore=rescore, oversampling=oversampling, courts=courts)
+    body = query_body(
+        vector, limit, collapse=collapse, rescore=rescore, oversampling=oversampling, courts=courts, point_ids=point_ids,
+    )
     try:
         key = key_file.read_text(encoding="utf-8").strip()
         if not key:

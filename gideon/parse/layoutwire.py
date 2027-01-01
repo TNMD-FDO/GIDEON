@@ -8,9 +8,13 @@ from typing import BinaryIO, ClassVar, Final
 from .limits import PDF_OUTPUT_BYTES, LimitExceeded
 
 # exempt: identifies the record format shared by the reader and worker.
-LAYOUT_WIRE_VERSION: Final = 1
+LAYOUT_WIRE_VERSION: Final = 2
 # E90 starting value: identifies the region assignment and table splitting rule.
 LAYOUT_RULE: Final = 1
+# E90 starting value: identifies the rule binding words to predicted table cells.
+CELL_RULE: Final = 1
+# exempt: closed reasons the reader keeps code's rows.
+KEEP_CAUSES: Final = frozenset({"empty", "unplaced", "unsplit"})
 # exempt: closed page states and section types of the layout wire.
 STATES: Final = frozenset({"read", "empty", "model", "timeout"})
 # exempt: section types admitted by the upload layout contract.
@@ -27,6 +31,7 @@ class Header:
     pages: int
     version: int = LAYOUT_WIRE_VERSION
     rule: int = LAYOUT_RULE
+    cells: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,6 +44,7 @@ class Part:
 
 
 Cell = int | Part
+Grid = tuple[tuple[tuple[Part, ...], ...], ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,6 +52,8 @@ class Region:
     type: str
     lines: tuple[int, ...] = ()
     rows: tuple[tuple[Cell, ...], ...] = ()
+    grid: Grid | None = None
+    kept: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,6 +74,8 @@ class Closing:
     regions: int
     tables: int
     rows: int
+    grids: int = 0
+    kept: int = 0
 
 
 Record = Header | Page | Closing
@@ -82,16 +92,20 @@ def _natural(value: object) -> bool:
     return type(value) is int and value >= 0
 
 
+def _validate_part(part: Part) -> None:
+    if not all(_natural(value) for value in (part.line, part.start, part.end)):
+        raise LayoutWireError
+    if part.end <= part.start:
+        raise LayoutWireError
+
+
 def _row(cells: tuple[Cell, ...], seen: set[int]) -> None:
     if not isinstance(cells, tuple) or not cells:
         raise LayoutWireError
     previous: Part | None = None
     for cell in cells:
         if isinstance(cell, Part):
-            if not all(_natural(value) for value in (cell.line, cell.start, cell.end)):
-                raise LayoutWireError
-            if cell.end <= cell.start:
-                raise LayoutWireError
+            _validate_part(cell)
             if previous is not None and previous.line == cell.line:
                 if cell.start != previous.end + 1:
                     raise LayoutWireError
@@ -106,7 +120,24 @@ def _row(cells: tuple[Cell, ...], seen: set[int]) -> None:
             previous = None
 
 
-def _validate_page(page: Page) -> None:
+def _validate_grid(grid: Grid, lines: int) -> None:
+    if not isinstance(grid, tuple) or not grid:
+        raise LayoutWireError
+    for row in grid:
+        if not isinstance(row, tuple) or not any(row) or len(row) != len(grid[0]):
+            raise LayoutWireError
+        for cell in row:
+            if not isinstance(cell, tuple):
+                raise LayoutWireError
+            for part in cell:
+                if not isinstance(part, Part):
+                    raise LayoutWireError
+                _validate_part(part)
+                if part.line >= lines:
+                    raise LayoutWireError
+
+
+def _validate_page(page: Page, cells: int) -> None:
     if (
         not _natural(page.lines) or not isinstance(page.state, str) or page.state not in STATES
         or not isinstance(page.digest, str) or not re.fullmatch("[0-9a-f]{64}", page.digest)
@@ -126,6 +157,15 @@ def _validate_page(page: Page) -> None:
             or region.type not in REGION_TYPES
             or not isinstance(region.lines, tuple) or not isinstance(region.rows, tuple)
         ):
+            raise LayoutWireError
+        if cells and region.type == "table":
+            if (region.grid is None) == (region.kept is None):
+                raise LayoutWireError
+            if region.grid is not None:
+                _validate_grid(region.grid, page.lines)
+            elif not isinstance(region.kept, str) or region.kept not in KEEP_CAUSES:
+                raise LayoutWireError
+        elif region.grid is not None or region.kept is not None:
             raise LayoutWireError
         if region.type == "table":
             if region.lines or not region.rows:
@@ -164,6 +204,7 @@ class _Stream:
                 not isinstance(record, Header) or not _natural(record.pages) or not record.pages
                 or not _natural(record.version) or record.version != LAYOUT_WIRE_VERSION
                 or not _natural(record.rule) or record.rule != LAYOUT_RULE
+                or not _natural(record.cells) or record.cells not in (0, CELL_RULE)
             ):
                 raise LayoutWireError
             self.header = record
@@ -174,12 +215,14 @@ class _Stream:
                 or record.number > self.header.pages
             ):
                 raise LayoutWireError
-            _validate_page(record)
+            _validate_page(record, self.header.cells)
             self.counts = Closing(
                 record.number, counts.read + int(record.state == "read"),
                 counts.regions + len(record.regions),
                 counts.tables + sum(region.type == "table" for region in record.regions),
                 counts.rows + sum(len(region.rows) for region in record.regions),
+                counts.grids + sum(region.grid is not None for region in record.regions),
+                counts.kept + sum(region.kept is not None for region in record.regions),
             )
         elif (
             isinstance(record, Closing) and record.pages == self.header.pages
@@ -207,6 +250,9 @@ class LayoutWriter:
             else:
                 for region in data["regions"]:
                     del region["lines" if region["type"] == "table" else "rows"]
+                    for key in ("grid", "kept"):
+                        if region[key] is None:
+                            del region[key]
         line = json.dumps({"kind": record.kind, **data}, separators=(",", ":")).encode() + b"\n"
         self._stream.charge(len(line))
         self._output.write(line)
@@ -219,15 +265,39 @@ def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return data
 
 
+def _grid(data: object) -> Grid:
+    if not isinstance(data, list):
+        raise LayoutWireError
+    rows = []
+    for row in data:
+        if not isinstance(row, list):
+            raise LayoutWireError
+        cells = []
+        for cell in row:
+            if not isinstance(cell, list):
+                raise LayoutWireError
+            cells.append(tuple(Part(**part) for part in cell))
+        rows.append(tuple(cells))
+    return tuple(rows)
+
+
 def _region(data: dict[str, object]) -> Region:
     kind = data["type"]
-    if kind == "table" and data.keys() == {"type", "rows"} and isinstance(data["rows"], list):
+    if kind == "table" and isinstance(data["rows"], list):
+        if data.keys() - {"type", "rows", "grid", "kept"}:
+            raise LayoutWireError
+        kept = None
+        if "kept" in data:
+            if not isinstance(data["kept"], str):
+                raise LayoutWireError
+            kept = data["kept"]
         rows = []
         for row in data["rows"]:
             if not isinstance(row, list):
                 raise LayoutWireError
             rows.append(tuple(Part(**cell) if isinstance(cell, dict) else cell for cell in row))
-        return Region(kind, rows=tuple(rows))
+        grid = _grid(data["grid"]) if "grid" in data else None
+        return Region(kind, rows=tuple(rows), grid=grid, kept=kept)
     if (
         isinstance(kind, str) and kind != "table" and data.keys() == {"type", "lines"}
         and isinstance(data["lines"], list)
@@ -240,7 +310,7 @@ def _decode(line: bytes) -> Record:
     try:
         data = json.loads(line.decode("utf-8"), object_pairs_hook=_unique)
         kind = data.pop("kind")
-        if kind == Header.kind and "version" in data and "rule" in data:
+        if kind == Header.kind and {"version", "rule", "cells"} <= data.keys():
             return Header(**data)
         if kind == Page.kind and ("regions" in data) == (data["state"] == "read"):
             if "regions" in data:
@@ -248,7 +318,7 @@ def _decode(line: bytes) -> Record:
                     raise LayoutWireError
                 data["regions"] = tuple(_region(region) for region in data["regions"])
             return Page(**data)
-        if kind == Closing.kind:
+        if kind == Closing.kind and {"grids", "kept"} <= data.keys():
             return Closing(**data)
     except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
         raise LayoutWireError from None

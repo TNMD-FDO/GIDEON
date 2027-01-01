@@ -85,10 +85,11 @@ class SourceChips(unittest.TestCase):
                     section_type=passage.section_type, risk=None)
             for base, hit, passage, name in zip(self.citation_hits[:5], hits, passages, names, strict=True)
         )
+        created, author = "2096-02-29", "Fictitious Willow Finch"
         facts = {
             hits[0].chunk_id: MatterFacts("delimited", ()),
             hits[1].chunk_id: MatterFacts("delimited", ("hidden_column",)),
-            hits[2].chunk_id: MatterFacts("excel", ("hidden_row", "hidden_column", "hidden_sheet")),
+            hits[2].chunk_id: MatterFacts("excel", ("hidden_row", "hidden_column", "hidden_sheet"), created, author),
             hits[3].chunk_id: MatterFacts(None, ()),
             hits[4].chunk_id: MatterFacts("pdf", ("scanned_text",)),
         }
@@ -107,14 +108,16 @@ class SourceChips(unittest.TestCase):
             self.assertEqual(source.payload, hit.to_wire() | {
                 "case": hit.doc_id, "writing": "document", "section_type": passage.section_type,
                 "file_type": facts[hit.chunk_id].file_type, "source_facts": list(facts[hit.chunk_id].source_facts),
+                "file_created": facts[hit.chunk_id].file_created, "file_author": facts[hit.chunk_id].file_author,
             })
             self.assertEqual(source.badge_keys, ())
             self.assertIsNone(source.risk_state)
             self.assertIsNone(source.risk_parenthetical)
             self.assertIsNone(source.writing_label)
             self.assertIsNone(source.treatment_panel)
-            for private in (lead, passage.text):
+            for private in (lead, passage.text, created, author):
                 self.assertNotIn(private, repr(source))
+            for private in (lead, passage.text):
                 self.assertNotIn(private, repr(source.payload))
 
         for missing in (None, {}, {hits[0].chunk_id: facts[hits[0].chunk_id]}):
@@ -147,10 +150,12 @@ class SourceChips(unittest.TestCase):
                                court_form="6th Cir.", decided_date=date(2099, 3, 4))
         source, = chip.build_chips(
             (hit,), (passage,), (citation_hit,), (None,), research.RESEARCH_CONFIG,
-            matter_facts={hit.chunk_id: MatterFacts("text", ())},
+            matter_facts={hit.chunk_id: MatterFacts("word", (), "2096-02-29", "Fictitious Willow Finch")},
         )
         self.assertNotIn("file_type", source.payload)
         self.assertNotIn("source_facts", source.payload)
+        self.assertNotIn("file_created", source.payload)
+        self.assertNotIn("file_author", source.payload)
         self.assertEqual(source.name, f"Bureau (6th Cir. 2099) [{hit.number}]")
         self.assertEqual(source.bare_citation, "United States v. Bureau, 999 F.3d 42 (6th Cir. 2099)")
         self.assertEqual(source.citation, f"{source.bare_citation} [{hit.number}]")

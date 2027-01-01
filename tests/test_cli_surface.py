@@ -21,6 +21,7 @@ from unittest.mock import patch
 import test_drillretry
 import test_importwalk
 import test_install
+import test_matterhold
 import test_matterimport
 import test_restore
 import test_upgrade
@@ -939,6 +940,67 @@ class MatterCommands(unittest.TestCase):
         self.assertIn("gideon matters reassign:", err.getvalue())
         self.assertIn("Fix:", err.getvalue())
         self.assertNotIn(address, err.getvalue())
+
+
+class MatterHoldCommands(unittest.TestCase):
+    def test_hold_forms(self) -> None:
+        parser = build_parser()
+        for flags, expected in (
+            (["fixture-kb"], ("fixture-kb", False, False, None)),
+            (["fixture-kb", "--lift", "--asked-by", "fixture-role"], ("fixture-kb", True, False, "fixture-role")),
+            (["--list"], (None, False, True, None)),
+        ):
+            with self.subTest(flags=flags):
+                args = parser.parse_args(["matters", "hold", *flags])
+                self.assertEqual(args.command_path, "matters hold")
+                self.assertEqual((args.kb_id, args.lift, args.list, args.asked_by), expected)
+
+    def test_hold_help(self) -> None:
+        for path in (["matters"], ["matters", "hold"]):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as caught:
+                main([*path, "--help"])
+            self.assertEqual(caught.exception.code, 0)
+            help_text = collapsed(out.getvalue()).lower()
+            for phrase in ("set or lift a litigation hold", "list held matters", "root"):
+                self.assertIn(phrase, help_text)
+        for flag in ("<kb-id>", "--list", "--lift", "--asked-by <role-id>"):
+            self.assertIn(flag, help_text)
+
+    def test_hold_runs_through_the_guard_to_postgres(self) -> None:
+        host = test_matterhold.host_for(f"set|{test_matterhold.START}\n")
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            patch("gideon.host.matterhold.RealHost", return_value=host),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+        ):
+            code = main(["matters", "hold", "fixture-kb"], host=host_without_units())
+        self.assertEqual((code, out.getvalue(), err.getvalue()), (
+            0, f"matter fixture-kb: held since {test_matterhold.LOCAL}\n", "",
+        ))
+        (_, sql), = host.calls
+        self.assertIn("public.matter_hold_record", sql or "")
+
+    def test_hold_guards_unexpected_errors(self) -> None:
+        error = io.StringIO()
+        with (
+            patch("gideon.host.matterhold.run_matters_hold", side_effect=RuntimeError("fixture failure")),
+            contextlib.redirect_stderr(error),
+        ):
+            self.assertEqual(main(["matters", "hold", "--list"], host=host_without_units()), 1)
+        self.assertIn("gideon matters hold: internal error", error.getvalue())
+
+    def test_hold_usage_errors_echo_no_stray_value(self) -> None:
+        stray = "fictional-astronomer"
+        for flags in (["fixture-kb", "--asked-by", "fixture-role", stray], ["fixture-kb", f"--frobnicate={stray}"]):
+            with self.subTest(argc=len(flags)):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as caught:
+                    build_parser().parse_args(["matters", "hold", *flags])
+                self.assertEqual(caught.exception.code, 2)
+                self.assertNotIn(stray, err.getvalue())
+                self.assertIn("expected <kb-id> [--lift] [--asked-by <role-id>], or --list alone", err.getvalue())
 
 
 class TablesCommands(unittest.TestCase):

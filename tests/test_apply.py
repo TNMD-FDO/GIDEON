@@ -3838,7 +3838,7 @@ class NewStages(unittest.TestCase):
             out,
         )
         self.assertIn(
-            f"gideon_retention, gideon_owners, gideon_import, {owuiowner.CALLER}, {owuiowner.DEFINER}, "
+            f"gideon_retention, gideon_owners, gideon_holds, gideon_import, {owuiowner.CALLER}, {owuiowner.DEFINER}, "
             f"{stores.OWUI_READER_ROLE}; created databases:",
             out,
         )

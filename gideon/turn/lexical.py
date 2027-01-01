@@ -26,12 +26,14 @@ def court_filter(courts: Sequence[str]) -> dict[str, dict[str, list[str]]]:
 
 def query_body(
     message: str, limit: int, *, collapse: bool, courts: Sequence[str] | None = None,
+    doc_ids: Sequence[str] | None = None,
 ) -> dict[str, object]:
     """Build the lexical match query with the requested court filter and cluster collapse.
 
     The court filter is a ``post_filter``: it returns the hits and scores a filter inside the
     query's ``bool`` returns, collapse included, while the match keeps its top-k skipping, which
     an in-query filter over most of the index costs about six times over.
+    Document ids restrict the match inside the query, so the limit is taken within those documents.
     """
 
     body: dict[str, object] = {
@@ -39,6 +41,11 @@ def query_body(
         "size": limit,
         "_source": ["dupe_cluster", "boilerplate", "court", "precedential"],
     }
+    if doc_ids is not None:
+        body["query"] = {"bool": {
+            "must": [body["query"]],
+            "filter": [{"terms": {"doc_id": list(doc_ids)}}],
+        }}
     if courts is not None:
         body["post_filter"] = court_filter(courts)
     if collapse:
@@ -80,12 +87,12 @@ def parse_reply(reply: object, *, leg: LegWord = "lexical") -> tuple[LegHit, ...
 
 async def search(
     client: httpx.AsyncClient, user: str, password_file: Path, index: str, message: str, limit: int, *,
-    collapse: bool, courts: Sequence[str] | None = None,
+    collapse: bool, courts: Sequence[str] | None = None, doc_ids: Sequence[str] | None = None,
     clock: Callable[[], float] = time.monotonic, timeout: float = LEXICAL_TIMEOUT_SECONDS,
 ) -> tuple[tuple[LegHit, ...], RequestSpan]:
     """Send one request with the mounted password and return its hits and request span."""
 
-    body = query_body(message, limit, collapse=collapse, courts=courts)
+    body = query_body(message, limit, collapse=collapse, courts=courts, doc_ids=doc_ids)
     try:
         password = password_file.read_text(encoding="utf-8").strip()
         if not password:

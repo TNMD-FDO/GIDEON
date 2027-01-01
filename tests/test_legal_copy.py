@@ -73,6 +73,7 @@ class FileRules(unittest.TestCase):
         for name in (
             "_UNDERLINE_OPEN", "_UNDERLINE_CLOSE", "_CARD_OPEN", "_CARD_CLOSE", "_TABLE_HEADER",
             "_TABLE_DIVIDER", "_ALERT_OPEN", "_CAUTION", "_WARNING", "_NOTE", "_IMPORTANT", "_ALERT_MARKERS",
+            "_WRITING_LABEL_MARK",
         ):
             with self.subTest(mark=name):
                 self.assertEqual(getattr(ACTION, name), getattr(PIPE, name))
@@ -141,6 +142,7 @@ class PasteVersions(unittest.TestCase):
         pastes = turn_fixture("answer-pastes.json")
         self.assertEqual(set(pastes) - {"pieces"}, set(looks))
         for name, case in looks.items():
+            self.assertEqual(len(pastes[name]), 3, name)
             self.assertEqual(set(pastes[name]), set(test_legal_pipe.LOOKS), name)
             for look in test_legal_pipe.LOOKS:
                 with self.subTest(case=name, look=look):
@@ -162,7 +164,7 @@ class PasteVersions(unittest.TestCase):
                 plain, html = ACTION._write_plain(blocks), ACTION._write_html(blocks)
                 self.assertEqual(plain.count(paragraph), 1)
                 self.assertEqual(html.count(escape(paragraph)), 1)
-                if look == "cards":
+                if look != "inline":
                     self.assertIn(f"Warning:\n    {parts['cut_short']}\n\nWarning:\n    {paragraph}\n\nSources", plain)
                     self.assertIn(
                         f"<p><b>Warning:</b> {escape(parts['cut_short'])}</p><p><b>Warning:</b> {escape(paragraph)}</p><table>",

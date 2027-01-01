@@ -61,7 +61,7 @@ files:
     owners:
       - "grafana"
   "grafana/provisioning/alerting/rules.yaml":
-    sha256: "8ed753087b99c5071b40edb4f1eb03637e718178bc8939e180dc9e99e17ae04d"
+    sha256: "29a072a9634b41fadba49e21afcc4f3444b890730484d0082190e941fe117ffe"
     mode: "0644"
     owners:
       - "grafana"
@@ -136,7 +136,7 @@ files:
     owners:
       - "open-webui"
   "open-webui/manifest.yaml":
-    sha256: "1829350243f0ff83a91f952312fb9fc81c642bc85e646552579c36ec769bf049"
+    sha256: "503710925b5ee618056766a3f8dfc1d69971e25d55fb2a375f72784d4cf20473"
     mode: "0644"
     owners: []
   "gideon-api/instruction.txt":

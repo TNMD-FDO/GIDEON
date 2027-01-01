@@ -149,6 +149,8 @@ Each of the three commands prints one row per stage and exits 0 only when every 
 
 A restore returns the box to a backup set's state: its file roots, Postgres, and the derived stores' indexes. It verifies the whole source while the stack still serves, so nothing live stops before the set is known to be whole.
 
+Before a restore, an upgrade, or `gideon upgrade --rollback`, run `gideon matters hold --list` and save the list outside the database, taking it again right before each one so it holds every hold set since the last. Restoring a point before a hold removes its audit row along with the hold, leaving no trace of either. If the server cannot answer, use the office's own record of litigation holds as the authority.
+
 On the build box, a computer systems administrator restores real user data outside the agent session and shares only IDs and counts with the session.
 
 `gideon restore --from staging` restores the newest local set, while `--from target` first fetches a snapshot from the target into a side directory. That copy is verified and re-owned before anything live is touched.
@@ -193,6 +195,10 @@ On a host that is not the build box but whose `gideon-registry` is still active,
 **After every restore, before apply**, run `gideon host provision --only roots-wall`. Restore sets each managed `/data` directory it copies or installs to the mode provision declares, whatever the set recorded. The command checks access under both roots without changing them. If a row fails, follow the fix it prints and [docs/runbooks/install-upgrade.md §4](install-upgrade.md#4-re-runs-and-refusals).
 
 After `gideon restore --from target`, check the `stores:` row for the directories it removed. A `backup-staging.fetch-<label>` or `backup-staging.replaced-<label>` directory that remains is already closed to other accounts: the fetch sets its directory to the staging directory's mode, and the swap closes live staging before it moves it aside. Keep the replaced copy until you verify recovery, then remove both directories. A directory an earlier release left open fails `roots-wall`. Follow [docs/runbooks/install-upgrade.md §4](install-upgrade.md#4-re-runs-and-refusals) and repeat the check.
+
+After `apply`, compare the new list with the saved record. Set any missing holds again. Restoring a point between a hold's start and its release brings it back. Confirm each extra hold's release with the office before lifting it.
+
+`gideon upgrade --rollback` restores holds as of the pre-upgrade backup, so a hold set after the upgrade is missing afterwards and only the list taken right before the rollback names it. If the previous release lacks the command, keep that list and set its missing holds once the upgrade succeeds on retry. Earlier releases without holds delete no matters by age.
 
 For the content-addressed store, restore compares the set's pinned listing with the live names and adds only objects the live store lacks, hashing each object it adds against its name. It never replaces a live object of that name, even when its size differs, and never deletes a live object. The `files:` row reports `data-bulk-cas: added N object(s), M left out`.
 

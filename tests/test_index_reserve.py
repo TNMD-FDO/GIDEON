@@ -445,8 +445,8 @@ class Guard(unittest.TestCase):
                 ))
                 self.assertEqual(advice, (
                     "Removing a file from a matter in the frontend frees that binding's room if the file is also "
-                    "bound to another matter. A file's last holding and the room for an unbound file remain reserved "
-                    "until the document row leaves ready. No command does that yet. "
+                    "bound to another matter. The nightly retention sweep releases a file's last holding "
+                    "and the room for an unbound file once nothing holds the document. "
                 ))
 
     def test_resident_fix_groups_states_omits_live_and_names_the_stack_gc(self) -> None:

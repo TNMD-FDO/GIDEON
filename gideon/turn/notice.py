@@ -10,10 +10,10 @@ The corpus notes close a checked answer that shows an authority or has a closing
 
 import re
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date
-from typing import Final, Literal, Protocol
+from typing import Final, Literal, Protocol, TypedDict
 
 _OPENING: Final = "Legal found nothing in GIDEON's corpus that supports an answer to this question."
 _SEARCHED: Final = "Searched: {courts}, case law as of {case_law_date}."
@@ -43,6 +43,8 @@ _STATUTES_CHECK_ONE: Final = "Check the statute's text before you rely on this a
 _STATUTES_CHECK_MANY: Final = "Check each statute's text before you rely on this answer."
 # exempt: display bound for the statute notice.
 STATUTE_SECTION_CAP: Final = 3
+# exempt: display bound for failed matter document names.
+MATTER_FAILED_NAME_CAP: Final = 5
 # exempt: display bound for the looked-for paragraph.
 LOOKED_FOR_CAP: Final = 5
 _LOOKED_FOR: Final = "Looked for: {items}."
@@ -68,6 +70,7 @@ REFERENCE_FORMS: Final[dict[str, str]] = {
 }
 _KIND_PHRASES: Final = {
     "case_cite": ("a case citation", "{count} case citations"),
+    "case_name": ("a case named by its parties", "{count} cases named by their parties"),
     "docket": ("a docket number", "{count} docket numbers"),
     "bare_section": ("a section number with no title", "{count} section numbers with no title"),
     "bare_rule": ("a rule number with no rule set", "{count} rule numbers with no rule set"),
@@ -103,6 +106,10 @@ _SUGGEST_NOT_FOUND_MANY: Final = (
     "Legal found no match for some references in your question. "
     "Check how each is typed, or ask about the point of law without them."
 )
+_SUGGEST_NOT_FOUND_ALL: Final = (
+    "Legal found no match for any of the references it looked for. "
+    "Check how each is typed, or ask about the point of law without them."
+)
 _SUGGEST_NAMED_COURT: Final = (
     "Your question named a court, so Legal searched only the courts listed above. "
     "To search every court GIDEON holds, ask again without naming a court."
@@ -134,6 +141,35 @@ VERIFYING_PLACEHOLDER: Final = "[verifying…]"
 REMOVAL_NOTICE: Final = "[A sentence has been removed. Legal could not confirm it against the passages it found.]"
 # Leads an uploaded passage's citation and chip when its document shows no agreed name.
 MATTER_DOCUMENT: Final = "Matter document"
+MATTER_FAILURE_PHRASES: Final[dict[str, str]] = {
+    "media": "an audio or video file",
+    "case-file": "a phone extraction report",
+    "database": "a database file",
+    "disk-image": "a disk image",
+    "program": "a program or a system file",
+    "encrypted": "encrypted",
+    "empty": "nothing in it to read",
+    "zeros": "only zero bytes",
+    "unlisted": "a type of file not read in this release",
+    "undecodable": "not readable as text",
+    "unparseable": "could not be read",
+    "damaged": "damaged",
+    "split": "one part of a split archive",
+    "members": "more files than one archive may hold",
+    "pages": "more pages than one file may hold",
+    **dict.fromkeys(
+        ("memory", "cpu", "wall", "written", "scratch", "processes", "nesting"), "too large or too complex to read",
+    ),
+    "deadline": "not ready in time, send it again",
+    "interrupted": "interrupted, send it again",
+    "room": "no room for more files right now",
+    "path": "its path inside the archive cannot be shown",
+    "archive-nesting": "an archive inside too many others to open",
+    "ratio": "it expands too far for its size",
+    "too-large": "larger than accepted",
+    "unsupported": "stored in a way that is not read",
+    "withdrawn": "withdrawn",
+}
 # Follows a full-form citation showing a reporter cite with no computed page.
 UNPINCITEABLE_LINE: Final = "(pincite unavailable — no page data for this text)"
 NOTHING_SURVIVES_NOTICE: Final = (
@@ -288,6 +324,7 @@ _SUGGESTION_PATTERN = "(?:" + "|".join(
     re.escape(first) + "".join(rf"(?: {re.escape(later)})?" for later in following)
     for first, following in (
         (_SUGGEST_NOT_FOUND, (_SUGGEST_NAMED_COURT, _SUGGEST_PAST_CAP)),
+        (_SUGGEST_NOT_FOUND_ALL, (_SUGGEST_NAMED_COURT, _SUGGEST_PAST_CAP)),
         (_SUGGEST_NOT_FOUND_MANY, (_SUGGEST_NAMED_COURT, _SUGGEST_PAST_CAP)),
         (_SUGGEST_NAMED_COURT, (_SUGGEST_PAST_CAP, _SUGGEST_NONE_RECOGNIZED)),
         (_SUGGEST_PAST_CAP, (_SUGGEST_NONE_RECOGNIZED,)),
@@ -375,6 +412,7 @@ class LookedForFacts:
     others: bool = False
     not_found: tuple[LookedForItem, ...] = ()
     not_found_others: bool = False
+    every_missed: bool = False
     not_searched: tuple[LookedForItem, ...] = ()
     scoped: bool = False
 
@@ -386,6 +424,9 @@ class LookedForFacts:
                 raise ValueError("state code sections have no search")
         if self.not_found and not self.items:
             raise ValueError("a missing reference requires a search")
+        same_lists = bool(self.not_found) and self.not_found == self.items and self.not_found_others == self.others
+        if (self.every_missed and not same_lists) or (same_lists and not self.others and not self.every_missed):
+            raise ValueError("invalid every-missed reading")
         if any(item.text is not None or item.form != "state_code" for item in self.not_searched):
             raise ValueError("invalid unsearched kind")
         if len(self.not_searched) > 1:
@@ -426,13 +467,28 @@ class StatuteFacts:
             raise ValueError("invalid statute opinion year")
 
 
+class FailedDocument(TypedDict):
+    name: str
+    container: bool
+    reasons: dict[str, int]
+
+
+class _MatterDocuments(TypedDict):
+    counts: dict[str, int]
+    failed: list[FailedDocument]
+    failed_more: dict[str, int]
+
+
 @dataclass(frozen=True, slots=True)
 class ClosingPart:
     """One labelled paragraph of an answer's close."""
 
-    kind: Literal["refusal", "thin_support", "cut_short", "removals", "attachments", "reach", "statutes", "footer"]
+    kind: Literal[
+        "refusal", "thin_support", "cut_short", "removals", "attachments", "matter_documents", "reach", "statutes", "footer",
+    ]
     text: str = field(repr=False)
     counts: tuple[tuple[RemovalReason, int], ...] = ()
+    matter_documents: _MatterDocuments | None = field(default=None, repr=False)
 
 
 def removal_reason(check: str, reason: str) -> RemovalReason:
@@ -485,6 +541,87 @@ def attachment_part(counts: _AttachmentCounts) -> ClosingPart | None:
             "Ask your CSA to free room."
         )
     return ClosingPart("attachments", " ".join(sentences)) if sentences else None
+
+
+class _MatterCounts(Protocol):
+    def provenance(self) -> dict[str, int]: ...
+
+
+class _FailedEntry(Protocol):
+    @property
+    def name(self) -> str: ...
+
+    @property
+    def container(self) -> bool: ...
+
+    @property
+    def reasons(self) -> Mapping[str, int]: ...
+
+
+class _MatterGroup(Protocol):
+    @property
+    def counts(self) -> _MatterCounts: ...
+
+    @property
+    def failed(self) -> Sequence[_FailedEntry]: ...
+
+    @property
+    def failed_more(self) -> Mapping[str, int]: ...
+
+
+def _failure_summary(reasons: Mapping[str, int]) -> str:
+    ordered = sorted(reasons, key=lambda reason: (-reasons[reason], reason))
+    return ", ".join(f"{reasons[word]} {MATTER_FAILURE_PHRASES[word]}" for word in ordered)
+
+
+def _failed_document(entry: FailedDocument) -> str:
+    name = entry["name"]
+    reasons = entry["reasons"]
+    if not entry["container"]:
+        return f"{name} ({MATTER_FAILURE_PHRASES[next(iter(reasons))]})"
+    files = sum(reasons.values())
+    noun = "file" if files == 1 else "files"
+    return f"{name}: {files} {noun} inside not read ({_failure_summary(reasons)})"
+
+
+def matter_documents_part(group: _MatterGroup | None) -> ClosingPart | None:
+    """Describe the distinct documents held across the turn's named matters."""
+    if group is None:
+        return None
+    counts = group.counts.provenance()
+    ready, total, processing = counts["ready"], counts["total"], counts["processing"]
+    noun = "document" if total == 1 else "documents"
+    opening = f"{ready} of {total} matter {noun} ready" if total else "No matter document is ready"
+    if processing:
+        opening += f" · {processing} processing"
+    sentences = [opening + "."]
+    if not ready:
+        sentences.append("No matter document was searched for this answer.")
+    elif processing == 1:
+        sentences.append("The document still processing was not searched for this answer.")
+    elif processing:
+        sentences.append("The documents still processing were not searched for this answer.")
+
+    listed = [
+        FailedDocument(name=entry.name, container=entry.container, reasons=dict(entry.reasons))
+        for entry in group.failed[:MATTER_FAILED_NAME_CAP]
+    ]
+    more = Counter(group.failed_more)
+    for entry in group.failed[MATTER_FAILED_NAME_CAP:]:
+        more.update(entry.reasons)
+    failed = counts["failed"]
+    if failed:
+        entries = [_failed_document(item) for item in listed]
+        if more:
+            entries.append(f"and {sum(more.values())} more ({_failure_summary(more)})")
+        subject = "1 matter document could not be read and was" if failed == 1 else (
+            f"{failed} matter documents could not be read and were"
+        )
+        sentences.append(f"{subject} not searched: {'; '.join(entries)}.")
+    return ClosingPart(
+        "matter_documents", " ".join(sentences),
+        matter_documents={"counts": counts, "failed": listed, "failed_more": dict(more)},
+    )
 
 
 def _removals_part(reasons: Sequence[RemovalReason]) -> ClosingPart:
@@ -568,7 +705,7 @@ def closing_parts(
     corpus: _SearchedCorpus, lockfiles: Sequence[str], *, checked_text: bool, cited_text: bool, support_level: str,
     closing_sentence: Literal["scope", "every_instance"] | None = None, refusal: str | None = None,
     truncated: bool = False, removal_reasons: Sequence[RemovalReason] = (),
-    attachments: ClosingPart | None = None,
+    attachments: ClosingPart | None = None, matter_documents: ClosingPart | None = None,
     overflow: OverflowCounts = _NO_OVERFLOW, statutes: StatuteFacts | None = None,
 ) -> tuple[ClosingPart, ...]:
     """Label the closing paragraphs in display order."""
@@ -588,6 +725,8 @@ def closing_parts(
         parts.append(_removals_part(removal_reasons))
     if attachments is not None:
         parts.append(attachments)
+    if matter_documents is not None:
+        parts.append(matter_documents)
     searched = ""
     if corpus.court_names and (carries_notes or not checked_text):
         searched = searched_sentence(corpus.court_names, corpus.case_law_date)
@@ -660,7 +799,10 @@ def _abstention_close(facts: LookedForFacts | None, past_cap: int) -> str:
     if facts is not None:
         if facts.not_found:
             several = facts.not_found_others or sum(item.count for item in facts.not_found) > 1
-            suggestions.append(_SUGGEST_NOT_FOUND_MANY if several else _SUGGEST_NOT_FOUND)
+            if several and facts.every_missed:
+                suggestions.append(_SUGGEST_NOT_FOUND_ALL)
+            else:
+                suggestions.append(_SUGGEST_NOT_FOUND_MANY if several else _SUGGEST_NOT_FOUND)
         if facts.scoped:
             suggestions.append(_SUGGEST_NAMED_COURT)
         if past_cap > 0:

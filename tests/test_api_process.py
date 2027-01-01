@@ -447,7 +447,8 @@ class Process(unittest.TestCase):
             ("members", 422, "This zip archive holds more files than GIDEON reads from one archive."),
             *((reason, 422, "This file is too large or too complex for GIDEON to read.")
               for reason in sorted(BOUND_REASONS - {"pages", "members"})),
-            ("media", 422, f"This is an audio or video file, which GIDEON does not read. {sentence}"),
+            ("media", 422, "This is an audio or video file, which GIDEON does not read. "
+             f"Its transcript can be uploaded instead, as a Word, text, or captions (.srt) file. {sentence}"),
             ("case-file", 422, f"This is a phone extraction report, which GIDEON does not read in this release. {sentence}"),
             ("database", 422, f"This is a database file, which GIDEON does not read. {sentence}"),
             ("disk-image", 422, f"This is a disk image, which GIDEON does not read. {sentence}"),

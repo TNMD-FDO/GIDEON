@@ -19,6 +19,7 @@ from gideon.worker import chunker, dense, documents, lexical, settings
 
 BIND_TASK: Final = "gideon.worker.tasks.bind"
 UNBIND_TASK: Final = "gideon.worker.tasks.unbind"
+DROP_HOMES_TASK: Final = "gideon.worker.tasks.drop_homes"
 FILL_TASK: Final = "gideon.worker.tasks.fill"
 BINDING_QUEUE: Final = "binding"
 BINDING_PRIORITY: Final = 1  # exempt: bindings precede corpus jobs alongside uploads.
@@ -34,6 +35,10 @@ HOME_WORD: Final = "matter:home"
 WRITER_LOCK_CLASS: Final = 0x484F4D45  # exempt: mechanics, the document writer's session lock class.
 # Waits for an upload still writing the document's home, then releases at commit.
 WRITER_WAIT_SQL: Final = "SELECT pg_advisory_xact_lock(%s, hashtext(%s))"
+# A drop commits its ledger deletion before touching points, so the lock lasts until close.
+WRITER_LOCK_SQL: Final = "SELECT pg_advisory_lock(%s, hashtext(%s))"
+DROP_READ_SQL: Final = "SELECT public.document_drop_read(%s, %s::uuid)"
+DROP_SETTLE_SQL: Final = "SELECT public.document_drop_settle(%s, %s::uuid)"
 HASH_PATTERN: Final = re.compile(r"[0-9a-f]{64}")
 
 STATE_SQL: Final = "SELECT state FROM kb_documents WHERE kb_id = %s AND doc_id = %s"
@@ -210,6 +215,10 @@ class BindingRecord(Protocol):
     def settle_homes(self, homes: ListedHomes, target: Generation, copies: Mapping[str, str]) -> None: ...
     def mark_indexed(self, kb_id: str, doc_id: str) -> bool: ...
     def wait_for_writer(self, doc_id: str) -> None: ...
+    def lock_writer(self, doc_id: str) -> None: ...
+    def read_drop(self, doc_id: str, drop_id: str) -> tuple[str, ...] | None: ...
+    def delete_homes(self, homes: ListedHomes) -> None: ...
+    def settle_drop(self, doc_id: str, drop_id: str) -> None: ...
     def settle(
         self, space: str, kb_id: str, doc_id: str, chunks: Sequence[chunker.NewChunk],
         homes: ListedHomes | None = None,
@@ -310,6 +319,30 @@ class PsycopgBindingRecord(documents.PsycopgDocumentRecord):
         """Wait for an upload execution still holding the document, so its late upsert is listed."""
 
         self._run(((WRITER_WAIT_SQL, (WRITER_LOCK_CLASS, doc_id)),))
+
+    def lock_writer(self, doc_id: str) -> None:
+        """Keep the upload writer's session lock across commits until this record closes."""
+
+        self._run(((WRITER_LOCK_SQL, (WRITER_LOCK_CLASS, doc_id)),))
+
+    def read_drop(self, doc_id: str, drop_id: str) -> tuple[str, ...] | None:
+        rows = self._run(((DROP_READ_SQL, (doc_id, drop_id)),), read=True)
+        if not rows:
+            return None
+        # A standing drop with no hashes still needs a store listing for an interrupted upload.
+        if rows == [(None,)]:
+            return ()
+        if any(len(row) != 1 or not isinstance(row[0], str) or not HASH_PATTERN.fullmatch(row[0]) for row in rows):
+            raise BindingFailure("database")
+        return tuple(row[0] for row in rows)
+
+    def delete_homes(self, homes: ListedHomes) -> None:
+        self._run(((HOME_DELETE_SQL, (*_home_points(homes), header.BARE_HEADER_HASH)),))
+
+    def settle_drop(self, doc_id: str, drop_id: str) -> None:
+        rows = self._run(((DROP_SETTLE_SQL, (doc_id, drop_id)),), read=True)
+        if rows not in ([("settled",)], [("absent",)]):
+            raise BindingFailure("database")
 
     def mark_indexed(self, kb_id: str, doc_id: str) -> bool:
         rows = self._run(((MARK_SQL, (kb_id, doc_id)),), read=True)
@@ -652,6 +685,83 @@ def _index_binding(
         local_failure = BindingFailure("local", type(exc).__name__)
         log_failure(operation, job_id, doc_id, local_failure, time.monotonic() - started, len(chunks))
         raise local_failure from None
+
+
+def validate_drop(doc_id: str, drop_id: str, job_id: int | None) -> None:
+    """Check the deferred arguments before opening a writer session."""
+
+    if (type(job_id) is not int or job_id < 1 or not isinstance(doc_id, str)
+            or not HASH_PATTERN.fullmatch(doc_id) or not isinstance(drop_id, str)):
+        raise BindingFailure("invalid")
+    try:
+        if str(uuid.UUID(drop_id)) != drop_id:
+            raise BindingFailure("invalid")
+    except ValueError:
+        raise BindingFailure("invalid") from None
+
+
+def log_drop(
+    job_id: int | None, doc_id: str, result: str | BindingFailure, seconds: float, generations: int = 0, points: int = 0,
+) -> None:
+    """Restrict the report to checked ids and counts because a store refusal can contain payload text."""
+
+    safe_doc = doc_id if isinstance(doc_id, str) and HASH_PATTERN.fullmatch(doc_id) else "-"
+    outcome = f"reason={result.reason}" if isinstance(result, BindingFailure) else f"state={result}"
+    logger.info("drop_homes job_id=%s doc_id=%s generations=%d points=%d %s seconds=%.3f",
+                job_id if type(job_id) is int else "-", safe_doc, generations, points, outcome, seconds)
+
+
+def drop_homes(
+    doc_id: str, drop_id: str, job_id: int | None, record: BindingRecord, vector_store: VectorStore,
+) -> None:
+    """Keep the writer lock until close so a new upload cannot lose its homes during deletion."""
+
+    started = time.monotonic()
+    generations: Sequence[Generation] = ()
+    deleted = 0
+    try:
+        validate_drop(doc_id, drop_id, job_id)
+        generations = record.generations()
+        _gate(generations)
+        record.lock_writer(doc_id)
+        hashes = record.read_drop(doc_id, drop_id)
+        standing = None if hashes is None else record.document(doc_id)
+        if hashes is None:
+            state = "stale"
+        elif standing is not None and standing.status == "ready":
+            # A ready upload of the same bytes wrote its homes over these same point ids.
+            record.settle_drop(doc_id, drop_id)
+            state = "standing"
+        elif standing is not None and standing.status == "processing":
+            # The upload waits on this lock and has written nothing; the nightly ask runs the drop again.
+            state = "waiting"
+        else:
+            # No row, or a failed upload, which holds no homes and drops none it did not write.
+            homes = _listed_homes(generations, doc_id, vector_store)
+            listed = {name: len(ids) for name, ids in homes.items()}
+            # A repair can erase a point before its ledger row, so include the recorded hashes on every pass.
+            known = {home_point_id(doc_id, digest): digest for digest in hashes}
+            for row in generations:
+                homes.setdefault(row.gen_id, {}).update(known)
+            record.delete_homes(homes)
+            for name, ids in homes.items():
+                vector_store.delete_ids(name, list(ids), absent=True)
+                deleted += listed.get(name, 0)
+            for row in generations:
+                if vector_store.keyless_ids(row.gen_id, doc_id, absent=True):
+                    raise BindingFailure("count-mismatch")
+            record.settle_drop(doc_id, drop_id)
+            state = "settled"
+        log_drop(job_id, doc_id, state, time.monotonic() - started, len(generations), deleted)
+    except (BindingFailure, dense.DenseFailure, OSError, ValueError, KeyError, TypeError) as exc:
+        if isinstance(exc, BindingFailure):
+            failure = exc
+        elif isinstance(exc, dense.DenseFailure):
+            failure = store_failure(exc)
+        else:
+            failure = BindingFailure("local", type(exc).__name__)
+        log_drop(job_id, doc_id, failure, time.monotonic() - started, len(generations), deleted)
+        raise failure from None
 
 
 def unbind(

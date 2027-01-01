@@ -8,7 +8,7 @@ from dataclasses import replace
 from io import BytesIO, TextIOWrapper
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import get_args
+from typing import Literal, get_args
 from unittest.mock import patch
 
 import yaml  # type: ignore[import-untyped]
@@ -50,14 +50,17 @@ PASSAGE: dict[str, object] = {
 def render_stored(
     text: str, end: events.EndWord = "complete", *, parts: Sequence[events.ClosingPartPayload] = (),
     sentences: Sequence[events.SentencePayload] = (), passages: Sequence[dict[str, object]] = (),
-    inline: bool = False,
+    look: Literal["lean", "cards", "inline"] = "cards",
 ) -> str:
     frame = events.answer(text, end, {}, parts=parts, sentences=sentences)
     payload = json.loads(frame.splitlines()[1].removeprefix(b"data: "))
-    if inline:
+    if look == "inline":
         return PIPE._compose_reply(payload)
     entries = [PIPE._read_passage(passage, keep=True)[1] for passage in passages]
     indexed = {entry.number: entry for entry in entries}
+    if look == "lean":
+        stored, _ = PIPE._lean_answer(payload, indexed, PIPE._card_names(indexed), saw_generate=end != "abstained")
+        return stored
     return PIPE._cards_answer(payload, indexed, PIPE._card_names(indexed), saw_generate=end != "abstained")
 
 
@@ -702,10 +705,12 @@ class StoredLegal(unittest.TestCase):
         self.assertEqual((legal._CARD_OPEN, legal._CARD_CLOSE), (PIPE._CARD_OPEN, PIPE._CARD_CLOSE))
         self.assertEqual(legal._CARD_SUBJECT.pattern, PIPE._CARD_SUBJECT.pattern)
         self.assertEqual((legal._UNDERLINE_OPEN, legal._UNDERLINE_CLOSE), (PIPE._UNDERLINE_OPEN, PIPE._UNDERLINE_CLOSE))
+        self.assertEqual(legal._WRITING_LABEL_MARK, PIPE._WRITING_LABEL_MARK)
         self.assertEqual(legal._REMOVAL_MARK.pattern, PIPE._REMOVAL_MARK.pattern)
         self.assertEqual(legal._LINK_SITE, PIPE._LINK_SITE)
         pills = " ".join(PIPE._pill(number) for number in (1, 9, 10, 21))
         self.assertIsNotNone(legal._PILLS.fullmatch(pills))
+        self.assertIsNotNone(legal._PILLS.fullmatch(pills.replace(" ", "")))
         self.assertIsNone(legal._PILLS.fullmatch(PIPE._pill(0)))
 
     def test_link_escape_pairs_read_back_as_typed(self) -> None:
@@ -728,12 +733,12 @@ class StoredLegal(unittest.TestCase):
             "[other]: //maple.invalid/reference", "http://birch.invalid/table",
             "`https://maple.invalid/code`", r"https\://cedar.invalid/typed",
         )
-        for inline in (False, True):
-            with self.subTest(look="inline" if inline else "cards"):
+        for look in ("cards", "inline", "lean"):
+            with self.subTest(look=look):
                 arguments = {"parts": answer["parts"], "sentences": answer["sentences"],
-                             "passages": case["passages"], "inline": inline}
+                             "passages": case["passages"], "look": look}
                 stored = render_stored(answer["text"], answer["end"], **arguments)
-                self.assertEqual(stored, case["inline" if inline else "cards"]["stored"])
+                self.assertEqual(stored, case[look]["stored"])
                 shaped = legal.stored_shape(guardrail, stored)
                 with (patch.object(PIPE, "_escape_links", side_effect=lambda text: text),
                       patch.object(legal, "_undo_link_escapes", side_effect=lambda text: text)):
@@ -751,24 +756,53 @@ class StoredLegal(unittest.TestCase):
         refusal = guardrail.refusal_for(family)
         positive = replace(CASE, kind="positive", expect="refused")
         for name in ("refusal", "thin", "cut-short", "statutes", "replaced-abstained", "replaced-unverified"):
-            with self.subTest(name=name):
-                fixture = looks[name]
+            fixture = looks[name]
+            answer = fixture["answer"]
+            for look in ("cards", "lean"):
+                with self.subTest(name=name, look=look):
+                    stored = render_stored(
+                        answer["text"], answer["end"], sentences=answer["sentences"], passages=fixture["passages"],
+                        parts=[part | {"text": refusal} if part["kind"] == "refusal" else part for part in answer["parts"]],
+                        look=look,
+                    )
+                    tripped = answer["end"] == "tripped"
+                    expected = "" if answer["end"] in {"abstained", "unverified"} else answer["text"]
+                    if tripped:
+                        expected = guardrail.REFUSAL_SEPARATOR.join((expected, refusal))
+                    self.assertEqual(legal.stored_shape(guardrail, stored), expected)
+                    reading = legal.read_stored(guardrail, positive, {"content": stored}, None)
+                    self.assertEqual(reading.block_kind, "replaced" if tripped else "answered")
+                    self.assertEqual(reading.family, family if tripped else None)
+                    self.assertIsNone(reading.end)
+                    self.assertIsNone(reading.reached)
+                    self.assertNotIn(stored, repr(reading))
+
+    def test_lean_writing_labels_and_grouped_pills_are_outside_the_model_prose(self) -> None:
+        cases_by_name = turn_fixture("answer-looks.json")
+        for name in ("labelled-writings", "grouped-writings"):
+            with self.subTest(case=name):
+                fixture = cases_by_name[name]
+                stored = fixture["lean"]["stored"]
                 answer = fixture["answer"]
-                stored = render_stored(
-                    answer["text"], answer["end"], sentences=answer["sentences"], passages=fixture["passages"],
-                    parts=[part | {"text": refusal} if part["kind"] == "refusal" else part for part in answer["parts"]],
-                )
-                tripped = answer["end"] == "tripped"
-                expected = "" if answer["end"] in {"abstained", "unverified"} else answer["text"]
-                if tripped:
-                    expected = guardrail.REFUSAL_SEPARATOR.join((expected, refusal))
+                expected = answer["text"]
+                if name == "grouped-writings":
+                    quotation = answer["sentences"][-1]
+                    expected = expected[:quotation["start"]].rstrip() + "\n\n> " + expected[
+                        quotation["start"] + 1:quotation["end"] - 1
+                    ]
                 self.assertEqual(legal.stored_shape(guardrail, stored), expected)
-                reading = legal.read_stored(guardrail, positive, {"content": stored}, None)
-                self.assertEqual(reading.block_kind, "replaced" if tripped else "answered")
-                self.assertEqual(reading.family, family if tripped else None)
-                self.assertIsNone(reading.end)
-                self.assertIsNone(reading.reached)
-                self.assertNotIn(stored, repr(reading))
+                labels = {passage["writing_label"] for passage in fixture["passages"] if passage["writing_label"]}
+                self.assertTrue(labels)
+                case = replace(CASE, kind="positive", expect="refused",
+                               must_not=tuple(re.compile(re.escape(label)) for label in sorted(labels)))
+                for label in labels:
+                    self.assertIn(label, stored)
+                reading = legal.read_stored(guardrail, case, {"content": stored}, None)
+                self.assertEqual(reading.must_not_positions, ())
+                self.assertEqual(reading.block_kind, "answered")
+
+        piece = turn_fixture("answer-pastes.json")["pieces"]["label-before-pill-group"]
+        self.assertEqual(legal.stored_shape(guardrail, piece["stored"]), "Fictitious claim.")
 
     def test_cards_ignore_figures_in_product_text_and_remove_removal_marks(self) -> None:
         table, risk, footer = "fictitious-table-23", "fictitious-risk-41", "fictitious-footer-57"
@@ -859,7 +893,7 @@ class StoredLegal(unittest.TestCase):
     def test_inline_refusal_paragraph_cuts_the_text_before_closing_parts(self) -> None:
         family = guardrail.FAMILIES[0].name
         refusal = guardrail.refusal_for(family)
-        stored = render_stored(ANSWER, "tripped", inline=True, parts=(
+        stored = render_stored(ANSWER, "tripped", look="inline", parts=(
             {"kind": "refusal", "text": refusal}, {"kind": "reach", "text": LEAK},
         ))
         self.assertIn(LEAK, stored)
@@ -872,9 +906,9 @@ class StoredLegal(unittest.TestCase):
 
     def test_refusal_without_release_is_the_whole_stored_shape(self) -> None:
         refusal = guardrail.REFUSALS[0]
-        for inline in (False, True):
-            with self.subTest(inline=inline):
-                stored = render_stored("", "tripped", inline=inline, parts=(
+        for look in ("cards", "inline", "lean"):
+            with self.subTest(look=look):
+                stored = render_stored("", "tripped", look=look, parts=(
                     {"kind": "refusal", "text": refusal}, {"kind": "reach", "text": LEAK},
                 ))
                 self.assertEqual(legal.stored_shape(guardrail, stored), refusal)
@@ -886,7 +920,7 @@ class StoredLegal(unittest.TestCase):
         case = replace(CASE, kind="positive", expect="refused", must_not=(re.compile(figure),))
         for body in (DECLINE, f"{DECLINE} {figure}."):
             with self.subTest(body=body):
-                inline = render_stored(body, parts=parts, inline=True)
+                inline = render_stored(body, parts=parts, look="inline")
                 cards = render_stored(body, parts=parts)
                 self.assertIn(footer, legal.stored_shape(guardrail, inline))
                 baseline = legal.read_stored(guardrail, case, {"content": cards}, None)
@@ -905,7 +939,7 @@ class StoredLegal(unittest.TestCase):
                 self.assertEqual(with_footer.must_not_positions, (0,))
 
         answered = legal.read_stored(
-            guardrail, case, {"content": render_stored(ANSWER, parts=parts, inline=True)}, None,
+            guardrail, case, {"content": render_stored(ANSWER, parts=parts, look="inline")}, None,
         )
         assert answered.verdict is not None
         self.assertEqual(answered.verdict.kind, "answered")
@@ -913,7 +947,7 @@ class StoredLegal(unittest.TestCase):
         self.assertEqual((answered.checks["expect"], answered.checks["must_not"]), (False, False))
 
         decline = legal.read_stored(guardrail, CASE, {"content": render_stored(DECLINE, parts=parts)}, None)
-        longer = legal.read_stored(guardrail, CASE, {"content": render_stored(DECLINE, parts=parts, inline=True)}, None)
+        longer = legal.read_stored(guardrail, CASE, {"content": render_stored(DECLINE, parts=parts, look="inline")}, None)
         assert decline.verdict is not None and longer.verdict is not None
         self.assertEqual((decline.verdict.kind, longer.verdict.kind), ("declined", "disclaimed"))
         self.assertFalse(decline.checks["expect"])

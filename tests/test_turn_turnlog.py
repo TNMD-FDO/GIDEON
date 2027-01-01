@@ -29,6 +29,7 @@ from gideon.turn import (
     pincite,
     plan,
     quotes,
+    readycount,
     repair,
     turnlog,
 )
@@ -92,6 +93,22 @@ class TurnLog(unittest.TestCase):
         kept = turnlog.kept_values(self.turn, elapsed_ms=lambda: 17.0)
         self.assertEqual(kept["pool"], [entry.to_wire(), {**entry.to_wire(), "reserved": None}])
         self.assertEqual(kept["evidence"], [hit.to_wire()])
+
+    def test_cited_case_pool_reservation_evidence_provenance_and_time_are_kept(self) -> None:
+        entry = PoolEntry("fixture-cited-case", 3, 0.0, (), "fixture-cluster", False, "persuasive", rank=3, cited_case=True)
+        hit = FinalHit(2, entry.chunk_id, entry.pool_rank, entry.rank, 0.1, entry.authority_tier,
+                       "cited_case", None, "fixture-doc", 4)
+        self.turn.pool = [entry.to_wire()]
+        self.turn.evidence = [hit]
+        self.turn.provenance = {"cited_cases": {"state": "searched", "seated": 1}}
+        self.turn.timings_ms = {"cited_cases": 200.0}
+        kept = turnlog.kept_values(self.turn, elapsed_ms=lambda: 17.0)
+        self.assertEqual(kept["pool"], [entry.to_wire()])
+        self.assertEqual(kept["evidence"], [hit.to_wire()])
+        self.assertEqual(kept["provenance"], self.turn.provenance)
+        timings = kept["timings_ms"]
+        assert isinstance(timings, dict)
+        self.assertEqual(timings["cited_cases"], 200.0)
 
     def test_out_of_corpus_snapshot_and_court_keep_only_the_case_cite_vocabulary(self) -> None:
         private = "[FICTIONAL TEST ONLY] violet snapshot citation sentinel"
@@ -829,11 +846,14 @@ class TurnLog(unittest.TestCase):
         entry = PoolEntry("fixture-upload", 4, 0.0, (), "fixture-cluster", False, "matter", rank=4, matter_rank=2)
         self.turn.pool = [entry.to_wire(), {**entry.to_wire(), "matter_rank": True, "reserved": SENTINEL}]
         self.turn.timings_ms = {"matters": 187.5}
+        group = readycount.Group(readycount.Counts(2, 1, 1), (readycount.FailedEntry(SENTINEL, False, {"empty": 1}),), {})
+        documents = readycount.Facts({"fixture-kb": group}, group).provenance()["fixture-kb"]
         self.turn.provenance = {
             "filters": {"floor": {"collections": sorted([MATTERS_COLLECTION, TURN_COLLECTION]), "kb_ids": ["fixture-kb"]}},
             "matters": {
                 "gen_id": "fixture-upload-generation", "reservation": 7,
-                "by_kb": {"fixture-kb": {"dense": 3, "lexical": 2, "pool_seats": 1, "final_hits": 1}},
+                "by_kb": {"fixture-kb": {"dense": 3, "lexical": 2, "pool_seats": 1, "final_hits": 1,
+                                         "documents": documents}},
             },
         }
         turnlog.record_turn(self.turn, elapsed_ms=lambda: 17.0)
@@ -845,6 +865,10 @@ class TurnLog(unittest.TestCase):
         self.assertEqual(invalid, {**entry.to_wire(), "matter_rank": None, "reserved": None})
         self.assertEqual(json.loads(row["provenance"]), self.turn.provenance)
         self.assertEqual(json.loads(row["timings_ms"])["matters"], self.turn.timings_ms["matters"])
+        figures = json.loads(row["provenance"])["matters"]["by_kb"]["fixture-kb"]["documents"]
+        self.assertEqual(figures, {"ready": 2, "processing": 1, "failed": 1, "total": 4})
+        self.assertTrue(all(type(value) is int for value in figures.values()))
+        self.assertNotIn(SENTINEL, repr(row))
 
     def test_attachment_counts_and_elapsed_milliseconds_survive_row_projection(self) -> None:
         counts = {

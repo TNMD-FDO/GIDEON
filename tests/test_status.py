@@ -164,9 +164,9 @@ def _window_event(starts_at: datetime | None = None, ends_at: datetime | None = 
 def _matter_row(
     kb_id: str = "fictitious-kb", *, total: int = 1,
     since: datetime = NOW - timedelta(days=12, hours=3),
-    expiry: datetime = NOW + timedelta(days=40, hours=-10),
+    expiry: datetime = NOW + timedelta(days=40, hours=-10), held: bool = False,
 ) -> str:
-    return f"{total}|{kb_id}|{since.isoformat()}|{expiry.isoformat()}\n"
+    return f"{total}|{kb_id}|{since.isoformat()}|{expiry.isoformat()}|{int(held)}\n"
 
 
 def _developer_lines(stdout: str) -> tuple[str, ...]:
@@ -788,6 +788,10 @@ class Status(unittest.TestCase):
         ]
         self.assertEqual(matter_argv[matter_argv.index("-U") + 1], METRICS_ROLE)
         self.assertIn("count(*) OVER ()", query)
+        self.assertIn(
+            "CASE WHEN held_since IS NOT NULL THEN '1' ELSE '0' END FROM public.unowned_matters",
+            " ".join(query.split()),
+        )
         self.assertIn("ORDER BY expires_at, kb_id", query)
         self.assertIn(f"LIMIT {glance._MATTER_LIMIT}", query)
         self.assertNotRegex(query, r"\b(?:INSERT|UPDATE|DELETE|MERGE|TRUNCATE|owner_user_id)\b")
@@ -822,12 +826,13 @@ class Status(unittest.TestCase):
         expiry = datetime(2099, 3, 25, 2, tzinfo=UTC)
         rows = (
             _matter_row("sample-A", total=3, expiry=expiry)
-            + _matter_row("sample_B", total=3, since=NOW - timedelta(hours=7), expiry=expiry)
+            + _matter_row("sample_B", total=3, since=NOW - timedelta(hours=7), expiry=expiry, held=True)
             + _matter_row("sample-C", total=3, since=NOW - timedelta(minutes=18), expiry=expiry + timedelta(days=1))
         )
         detail = (
             "3 — sample-A unowned 12d 3h, delete date 2099-03-24; "
-            "sample_B unowned 7h, delete date 2099-03-24; sample-C unowned 18m, delete date 2099-03-25"
+            "sample_B unowned 7h, held: would otherwise be deleted 2099-03-24; "
+            "sample-C unowned 18m, delete date 2099-03-25"
         )
         for installed in (False, True):
             with self.subTest(installed=installed), command_form(installed):
@@ -870,12 +875,15 @@ class Status(unittest.TestCase):
 
     def test_bad_unowned_rows_refuse_the_whole_read_with_the_postgres_fix(self) -> None:
         good = _matter_row()
+        before_hold = good.rpartition("|")[0]
         cases = (
+            before_hold, before_hold + "|", before_hold + "|2", before_hold + "|10",
+            _matter_row(total=2, held=True) + _matter_row("other", total=2).replace("|0\n", "|invalid\n"),
             "broken", good.rstrip() + "|extra", good.replace("1|", "unknown|", 1),
             good.replace("1|", "0|", 1), _matter_row(total=2),
             _matter_row(""), _matter_row("bad id"), _matter_row("session:invented"),
             _matter_row(since=NOW.replace(tzinfo=None)), _matter_row(expiry=NOW.replace(tzinfo=None)),
-            "1|fictional|invalid|2099-04-01T00:00:00Z", "1|fictional|2099-01-01T00:00:00Z|",
+            "1|fictional|invalid|2099-04-01T00:00:00Z|0", "1|fictional|2099-01-01T00:00:00Z||1",
             _matter_row(expiry=NOW - timedelta(days=20)),
             _matter_row(total=2) + _matter_row(total=2),
             _matter_row(total=2) + _matter_row("other", total=1),
@@ -908,7 +916,7 @@ class Status(unittest.TestCase):
             (1, FakeGrafana((_alert("Matter unowned", NOW.isoformat()),))),
             (2, FakeGrafana(error=grafana.GrafanaError("fictitious Grafana failure"))),
         )
-        replies = ((0, "", ""), (0, _matter_row(), ""), (1, "", ""))
+        replies = ((0, "", ""), (0, _matter_row(), ""), (0, _matter_row(held=True), ""), (1, "", ""))
         for build_box, reply, (expected, reader) in product((False, True), replies, pages):
             with self.subTest(build_box=build_box, reply=reply, expected=expected):
                 host = self.make_host(build_box=build_box, matters_reply=reply)

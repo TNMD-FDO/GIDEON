@@ -29,6 +29,58 @@ def _document(*records: docwire.Record) -> docwire.Document:
 
 
 class WordDocuments(unittest.TestCase):
+    def test_time_anchors_follow_all_paragraphs_and_include_composed_marks(self) -> None:
+        notice = "Draft for review"
+        spoken = "[00:00:09]  Kite\nflies"
+        under = "Original"
+        note = "[00:00:10] Check wind"
+        document = _document(
+            Story("body"),
+            Block("row", cells=("Recording", "Kite"), table=1, row=1),
+            Block("row", cells=("SHA-256", "Digest"), table=1, row=2),
+            Block("paragraph", notice, marks=(Mark("comment", "Draft comment", 0),)),
+            Block("paragraph", spoken, marks=(Mark("deleted", "Old", 1),)),
+            Block("paragraph", under, marks=(Mark("comment", "Check", 0),)),
+            Block("paragraph", note, marks=(Mark("comment", "Review", 0),)),
+            Block("paragraph", "Processing record"),
+            Block("row", cells=("Engine", "Wind"), table=2, row=1), StoryEnd(),
+            Story("footnotes"), Block("paragraph", "Tail", ordinal=1), StoryEnd(),
+        )
+        text, _, anchors, counts, protected = worddocs.build(
+            document, _PIPELINE, len, ceiling_bytes=WORD_OUTPUT_BYTES,
+        )
+        *paragraphs, segment, moment = anchors
+        self.assertEqual([a.kind for a in paragraphs], ["paragraph"] * 9)
+        self.assertEqual([a.kind for a in (segment, moment)], ["tr_time", "tr_time"])
+        self.assertEqual(text[segment.char_start:segment.char_end], (
+            spoken + "\n[Deleted: Old]\n\n" + under + "\n[Comment: Check]"
+        ))
+        self.assertEqual(text[moment.char_start:moment.char_end], note + "\n[Comment: Review]")
+        for anchor in (segment, moment):
+            self.assertEqual(anchor.attrs["notice"], [paragraphs[2].char_start, paragraphs[2].char_end])
+        self.assertEqual([text[a:b] for a, b in protected], [
+            "[Comment: Draft comment]", "[Deleted: Old]", "[Comment: Check]", "[Comment: Review]",
+        ])
+        self.assertEqual(counts, (
+            *((name, getattr(document.counts, name)) for name in worddocs.COUNT_NAMES), ("tr_times", 2),
+        ))
+
+    def test_summary_keeps_only_its_paragraphs_and_original_counts(self) -> None:
+        document = _document(
+            Story("body"), Block("row", cells=("Recording", "Kite"), table=1, row=1),
+            Block("row", cells=("SHA-256", "Digest"), table=1, row=2),
+            Block("paragraph", "At [00:00:09] the kite flew."), StoryEnd(),
+        )
+        text, _, anchors, counts, protected = worddocs.build(
+            document, _PIPELINE, len, ceiling_bytes=WORD_OUTPUT_BYTES,
+        )
+        self.assertEqual(text, "Recording\tKite\n\nSHA-256\tDigest\n\nAt [00:00:09] the kite flew.")
+        self.assertEqual([(a.kind, a.label) for a in anchors], [
+            ("paragraph", "1"), ("paragraph", "2"), ("paragraph", "3"),
+        ])
+        self.assertEqual(counts, tuple((name, getattr(document.counts, name)) for name in worddocs.COUNT_NAMES))
+        self.assertEqual(protected, ())
+
     def test_only_the_original_word_counts_reach_the_ready_line(self) -> None:
         self.assertEqual(worddocs.COUNT_NAMES, (
             "pictures", "symbols", "nested_tables", "cell_changes", "paragraphs", "headings", "tables", "rows",

@@ -44,7 +44,8 @@ _MATTER_LIMIT: Final = 5
 _UNOWNED_MATTERS_SQL: Final = f"""\
 SELECT count(*) OVER (), kb_id,
        to_char(unowned_since AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
-       to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+       to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
+       CASE WHEN held_since IS NOT NULL THEN '1' ELSE '0' END
 FROM public.unowned_matters
 ORDER BY expires_at, kb_id
 LIMIT {_MATTER_LIMIT}
@@ -256,7 +257,9 @@ def unowned_matters_fact(
         if len(rows) != min(total, _MATTER_LIMIT):
             return invalid
         for line in rows:
-            count, kb_id, marked, expiry = line.split("|")
+            count, kb_id, marked, expiry, held = line.split("|")
+            if held not in ("0", "1"):
+                return invalid
             if count != str(total) or not ID_SHAPE.fullmatch(kb_id) or kb_id in seen:
                 return invalid
             seen.add(kb_id)
@@ -265,7 +268,8 @@ def unowned_matters_fact(
             if since is None or expires_at is None or expires_at <= since:
                 return invalid
             delete_date = expires_at.astimezone(zone).date()
-            details.append(f"{kb_id} unowned {age_text(now, since)}, delete date {delete_date}")
+            label = "held: would otherwise be deleted" if held == "1" else "delete date"
+            details.append(f"{kb_id} unowned {age_text(now, since)}, {label} {delete_date}")
     except (ValueError, OverflowError):
         return invalid
     if total > len(rows):

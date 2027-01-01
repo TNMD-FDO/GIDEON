@@ -1291,7 +1291,10 @@ class Promote(unittest.TestCase):
         self.assertIn("unbound documents 2, chunks 17", out)
         self.assertLess(out.index("Other resident collections:"), out.index("Matters by KB id:"))
         self.assertLess(out.index("Matters by KB id:"), out.index("Select a larger"))
-        self.assertIn("No command does that yet.", out)
+        self.assertIn(
+            "The nightly retention sweep releases a file's last holding and the room for an unbound file "
+            "once nothing holds the document.", out,
+        )
 
     def test_memory_refuses_when_another_generation_holds_more_than_its_points(self) -> None:
         label = "corpus-2098-01-02"

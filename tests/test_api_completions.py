@@ -41,6 +41,7 @@ from gideon.host.render.api import (
     API_USER_NAME_HEADER,
     API_USER_ROLE_HEADER,
 )
+from gideon.turn import recordpool
 
 API_KEY = "fixture-api-key"
 ENGINE_KEY = "fixture-engine-key"
@@ -1658,11 +1659,13 @@ class ApiCompletions(unittest.TestCase):
                 request=request,
             )
 
-        response = self.request(
-            httpx.MockTransport(engine),
-            body=b'{"model":"fixture-general","stream":true}',
-            headers={"Authorization": f"Bearer {API_KEY}"},
-        )
+        with patch.object(recordpool._Connection, "connect", side_effect=AssertionError("General reached Postgres")) as connect:
+            response = self.request(
+                httpx.MockTransport(engine),
+                body=json.dumps({"model": MODEL_ID, "stream": True}).encode(),
+                headers={"Authorization": f"Bearer {API_KEY}"},
+            )
+            connect.assert_not_called()
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.body, completion)

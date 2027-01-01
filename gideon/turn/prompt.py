@@ -195,6 +195,15 @@ _UNSEATED_OBJECT_LINE: Final = (
 _STATED_SCOPE_LINE: Final = "The courts named in the question were {named}. {search}"
 _SEARCHED_COURTS_LINE: Final = "The courts searched within that scope were {searched}."
 _NO_NAMED_COURTS_LINE: Final = "No named court is in GIDEON's corpus."
+_CITED_CASE_MARK: Final = " | From a case cited earlier in this conversation"
+_CITED_CASE_PASSAGE_LINE: Final = (
+    "Passage {number} is from a case cited earlier in this conversation, found by searching that case for this question. "
+    "Use it only where the question concerns it."
+)
+_CITED_CASE_PASSAGES_LINE: Final = (
+    "Passages {first} to {last} are from cases cited earlier in this conversation, found by searching those cases "
+    "for this question. Use them only where the question concerns them."
+)
 _CARRIED_MARK: Final = " | Cited earlier in this conversation"
 _CARRIED_PASSAGE_LINE: Final = (
     "Passage {number} was cited earlier in this conversation and is not among those selected for this question. "
@@ -220,6 +229,7 @@ class EvidenceHit:
     risk_state: RiskState | None = None
     risk_parenthetical: str | None = field(default=None, repr=False)
     carried: bool = False
+    cited_case: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -258,6 +268,7 @@ class PromptProvenance:
     unsearched_objects: Sequence[ObjectReference] = ()
     unseated_objects: Sequence[ObjectReference] = ()
     carried_numbers: Sequence[int] = ()
+    cited_case_numbers: Sequence[int] = ()
 
 
 _EVIDENCE_LABEL: Final = "Evidence"
@@ -296,6 +307,9 @@ class Instruction:
     stated_scope_line: str
     searched_courts_line: str
     no_named_courts_line: str
+    cited_case_mark: str
+    cited_case_passage_line: str
+    cited_case_passages_line: str
     carried_mark: str
     carried_passage_line: str
     carried_passages_line: str
@@ -312,8 +326,8 @@ class Instruction:
     repair_entry: str
 
 
-LEGAL_INSTRUCTION_2: Final = Instruction(
-    id="legal-instruction@2",
+LEGAL_INSTRUCTION_3: Final = Instruction(
+    id="legal-instruction@3",
     system_parts=(CLOSED_BOOK, SOURCE_TAGS, SENTENCE_KINDS, TREATMENT_INSTRUCTION, ARITHMETIC_REFUSAL),
     thin_support=THIN_SUPPORT,
     tier_labels=TIER_LABELS,
@@ -330,6 +344,9 @@ LEGAL_INSTRUCTION_2: Final = Instruction(
     stated_scope_line=_STATED_SCOPE_LINE,
     searched_courts_line=_SEARCHED_COURTS_LINE,
     no_named_courts_line=_NO_NAMED_COURTS_LINE,
+    cited_case_mark=_CITED_CASE_MARK,
+    cited_case_passage_line=_CITED_CASE_PASSAGE_LINE,
+    cited_case_passages_line=_CITED_CASE_PASSAGES_LINE,
     carried_mark=_CARRIED_MARK,
     carried_passage_line=_CARRIED_PASSAGE_LINE,
     carried_passages_line=_CARRIED_PASSAGES_LINE,
@@ -345,19 +362,19 @@ LEGAL_INSTRUCTION_2: Final = Instruction(
     repair_reason_lines=_REPAIR_REASON_LINES,
     repair_entry=_REPAIR_ENTRY,
 )
-_AFTER_TREATMENT: Final = LEGAL_INSTRUCTION_2.system_parts.index(TREATMENT_INSTRUCTION) + 1
-LEGAL_INSTRUCTION_CANNOT_TELL_1: Final = replace(
-    LEGAL_INSTRUCTION_2,
-    id="legal-instruction-cannot-tell@1",
+_AFTER_TREATMENT: Final = LEGAL_INSTRUCTION_3.system_parts.index(TREATMENT_INSTRUCTION) + 1
+LEGAL_INSTRUCTION_CANNOT_TELL_2: Final = replace(
+    LEGAL_INSTRUCTION_3,
+    id="legal-instruction-cannot-tell@2",
     system_parts=(
-        *LEGAL_INSTRUCTION_2.system_parts[:_AFTER_TREATMENT],
+        *LEGAL_INSTRUCTION_3.system_parts[:_AFTER_TREATMENT],
         CANNOT_TELL_INSTRUCTION,
-        *LEGAL_INSTRUCTION_2.system_parts[_AFTER_TREATMENT:],
+        *LEGAL_INSTRUCTION_3.system_parts[_AFTER_TREATMENT:],
     ),
 )
 INSTRUCTIONS: Final[Mapping[str, Instruction]] = MappingProxyType({
-    LEGAL_INSTRUCTION_2.id: LEGAL_INSTRUCTION_2,
-    LEGAL_INSTRUCTION_CANNOT_TELL_1.id: LEGAL_INSTRUCTION_CANNOT_TELL_1,
+    LEGAL_INSTRUCTION_3.id: LEGAL_INSTRUCTION_3,
+    LEGAL_INSTRUCTION_CANNOT_TELL_2.id: LEGAL_INSTRUCTION_CANNOT_TELL_2,
 })
 
 
@@ -382,8 +399,8 @@ def instruction_digest(version: Instruction) -> str:
 
 # Changed or added text takes a new id and a new pinned digest.
 INSTRUCTION_DIGESTS: Final[Mapping[str, str]] = MappingProxyType({
-    "legal-instruction-cannot-tell@1": "32e9b2d864112e0b82244e1dd9f7f3047c6e8213477b2abd1a4b1275c8798970",
-    "legal-instruction@2": "4df85b0e118412427629998f07e996f0af457459ed8bb651f533226d620966bb",
+    "legal-instruction-cannot-tell@2": "afbe92905ee25b93c007f6cbe53060225663a14f47aa9dd520a809d7a0aac090",
+    "legal-instruction@3": "f2b3730cc0de7ef4d53d861b86d9b975989cd60a34148ab89578c951ee634e74",
 })
 
 
@@ -438,6 +455,8 @@ def _evidence_block(hits: Sequence[EvidenceHit], version: Instruction) -> str:
         if hit.risk_state is not None:
             treatment = " ".join(part for part in (hit.risk_state, hit.risk_parenthetical) if part)
             heading += version.treatment_signal.format(treatment=treatment)
+        if hit.cited_case:
+            heading += version.cited_case_mark
         if hit.carried:
             heading += version.carried_mark
         blocks.append(f"{heading}\n{hit.text}")
@@ -476,6 +495,12 @@ def _provenance_block(provenance: PromptProvenance, version: Instruction) -> str
         (provenance.unseated_objects, "unseated", version.unseated_object_line),
     ):
         lines.extend(template.format(label=_object_label(entry, kind, version), number=entry.index + 1) for entry in entries)
+    if len(provenance.cited_case_numbers) == 1:
+        lines.append(version.cited_case_passage_line.format(number=provenance.cited_case_numbers[0]))
+    elif provenance.cited_case_numbers:
+        lines.append(version.cited_case_passages_line.format(
+            first=provenance.cited_case_numbers[0], last=provenance.cited_case_numbers[-1],
+        ))
     if len(provenance.carried_numbers) == 1:
         lines.append(version.carried_passage_line.format(number=provenance.carried_numbers[0]))
     elif provenance.carried_numbers:

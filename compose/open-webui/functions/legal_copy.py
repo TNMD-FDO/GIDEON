@@ -21,6 +21,7 @@ _NOTHING_TO_COPY = "There is no answer text to copy."
 # The Pipe's stored answer marks.
 _UNDERLINE_OPEN = "<u>"
 _UNDERLINE_CLOSE = "</u>"
+_WRITING_LABEL_MARK = "*"
 
 _CARD_OPEN = ':::source{subject="%s"}'
 _CARD_CLOSE = ":::"
@@ -35,7 +36,14 @@ _IMPORTANT = "IMPORTANT"
 _CARD_SUBJECT = re.compile(re.escape(_CARD_OPEN) % r'([^"\r\n]*)')
 _ALERT_MARKERS = frozenset(_ALERT_OPEN % kind for kind in (_CAUTION, _WARNING, _NOTE, _IMPORTANT))
 _SOURCE_ROW = re.compile(r"\| \[[1-9][0-9]*\] \| (?:\\\||[^|])* \| [^|]* \|")
-_PILLS = re.compile(r"\[[1-9][0-9]*\](?: \[[1-9][0-9]*\])*")
+_PILL_PATTERN = r"\[[1-9][0-9]*\]"
+_LABEL_PATTERN = (
+    rf"{re.escape(_WRITING_LABEL_MARK)}(?:\\.|[^{re.escape(_WRITING_LABEL_MARK)}\\\r\n])+"
+    rf"{re.escape(_WRITING_LABEL_MARK)}"
+)
+_LABEL_BEFORE_PILLS = re.compile(rf"({_LABEL_PATTERN})(?= {_PILL_PATTERN})")
+_PILL_GROUP = rf"(?:{_LABEL_PATTERN} )?(?:{_PILL_PATTERN})+"
+_PILLS = re.compile(rf"{_PILL_GROUP}(?: {_PILL_GROUP})*")
 _UNDERLINE_TAGS = re.compile(f"({re.escape(_UNDERLINE_OPEN)}|{re.escape(_UNDERLINE_CLOSE)})")
 _LINK_SITE = re.compile(
     r"(?P<prefix><[a-z][a-z0-9+.-]{1,31})\\*:"
@@ -254,17 +262,38 @@ def _html_inline(text: str) -> str:
     return "".join(escaped)
 
 
+def _label_words(marked: str) -> str:
+    return re.sub(rf"\\([\\{re.escape(_WRITING_LABEL_MARK)}])", r"\1", marked[1:-1])
+
+
+def _html_lean_prose(text: str) -> str:
+    return "".join(
+        f"<i>{html.escape(_label_words(part), quote=True)}</i>" if index % 2 else _html_inline(part)
+        for index, part in enumerate(_LABEL_BEFORE_PILLS.split(text))
+    )
+
+
 def _html_card(card: _Card) -> str:
     leading, following = _card_paragraphs(card)
-    heading = f"<b>{_html_inline(card.subject)}.</b>"
-    if leading:
-        heading += f" {_html_inline(leading)}"
-    paragraphs = [f"<p>{heading}</p>"]
+    lean = not card.subject.strip()
+    inline = _html_lean_prose if lean else _html_inline
+    paragraphs = []
+    if not lean:
+        heading = f"<b>{_html_inline(card.subject)}.</b>"
+        if leading:
+            heading += f" {_html_inline(leading)}"
+        paragraphs.append(f"<p>{heading}</p>")
+    elif leading:
+        paragraphs.append(f"<p>{inline(leading)}</p>")
     for part in following:
         if isinstance(part, _Quote):
-            paragraphs.append(f"<blockquote><p>{_html_inline(_quoted(part))}</p></blockquote>")
+            # A claim written as a blockquote can carry its labels inside the quoted words.
+            quoted = inline(f"“{part.words}”")
+            if part.pills:
+                quoted += f" {inline(part.pills)}"
+            paragraphs.append(f"<blockquote><p>{quoted}</p></blockquote>")
         else:
-            paragraphs.append(f"<p>{_html_inline(part)}</p>")
+            paragraphs.append(f"<p>{inline(part)}</p>")
     return "".join(paragraphs)
 
 
@@ -308,11 +337,24 @@ def _without_underlines(text: str) -> str:
 
 def _plain_card(card: _Card) -> str:
     leading, following = _card_paragraphs(card)
-    heading = f"{card.subject}."
-    if leading:
-        heading += f" {leading}"
-    lines = [heading]
-    lines.extend(f"    {_quoted(part)}" if isinstance(part, _Quote) else part for part in following)
+    lean = not card.subject.strip()
+
+    def prose(text: str) -> str:
+        return _LABEL_BEFORE_PILLS.sub(lambda match: _label_words(match[1]), text) if lean else text
+
+    lines = []
+    if not lean:
+        heading = f"{card.subject}."
+        if leading:
+            heading += f" {leading}"
+        lines.append(heading)
+    elif leading:
+        lines.append(prose(leading))
+    for part in following:
+        if isinstance(part, _Quote):
+            lines.append(f"    {_quoted(part._replace(words=prose(part.words), pills=prose(part.pills)))}")
+        else:
+            lines.append(prose(part))
     return "\n".join(lines)
 
 

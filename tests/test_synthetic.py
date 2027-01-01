@@ -1686,6 +1686,7 @@ class NearMissRules(unittest.TestCase):
     def test_state_names_match_the_court_vocabulary_and_geography(self) -> None:
         self.assertEqual(set(synthetic.STATE_NAMES), set(courts.STATE_CODES))
         self.assertEqual({name.casefold() for name in synthetic.STATE_NAMES.values()}, scope.STATE_NAMES)
+        self.assertEqual(scope._STATE_CODES, {name.casefold(): code for code, name in synthetic.STATE_NAMES.items()})
         path = Path(__file__).resolve().parents[1] / "tools/courtmap/geography.yaml"
         loaded = geography.load_geography(path)
         assert loaded.geography is not None, geography.render_errors(loaded.errors)

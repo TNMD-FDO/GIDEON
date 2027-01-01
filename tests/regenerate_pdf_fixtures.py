@@ -44,9 +44,40 @@ class Page:
     crop: tuple[int, int, int, int] | None = None
     runs: tuple[Run, ...] = ()
     rows: tuple[Row, ...] = ()
+    printed_rows: tuple[tuple[str, ...], ...] = ()
+
+
+def _cells_page() -> Page:
+    """A merged heading above two columns and a two-line entry in the body."""
+
+    rows = (
+        ("Moonwick Provisions", "", "Dispatch"),
+        ("Parcel", "Depot", "Bundles"),
+        ("Cloudberry\nsyrup", "Brindleport", "17"),
+        ("Thistledown flour", "Mallowgate", "32"),
+        ("Sunpetal tea", "Dewbridge", "46"),
+        ("Bramblewax candles", "Hearthfen", "58"),
+    )
+    # The first divider stops below the merged heading.
+    rules = [f"72 {y} m 540 {y} l S" for y in (690, 648, 606, 546, 504, 462, 420)]
+    rules.extend(f"{x} 420 m {x} 690 l S" for x in (72, 384, 540))
+    rules.append("228 420 m 228 648 l S")
+    runs: list[Run] = []
+    for row, baseline in zip(rows, (664, 622, 573, 520, 478, 436), strict=True):
+        for left, value in zip((84, 240, 396), row, strict=True):
+            lines = value.splitlines()
+            top = baseline + 9 * (len(lines) - 1)
+            for index, line in enumerate(lines):
+                runs.append((left, top - 18 * index, 14 if row in rows[:2] else 12, line))
+    return Page(
+        tuple(word for _, _, _, text in runs for word in text.split()),
+        size=(612, 792), drawing="\n".join(rules), runs=tuple(runs),
+        printed_rows=tuple(tuple(cell.replace("\n", " ") for cell in row) for row in rows),
+    )
 
 
 FILES: dict[str, tuple[Page, ...]] = {
+    "invented-cells.pdf": (_cells_page(),),
     "invented-pages.pdf": (
         Page(("Juniper", "ledger")),
         Page((), page_class="blank", ink=False),
@@ -324,6 +355,7 @@ def fixtures() -> dict[str, bytes]:
                     **({"annotation_rect": STAMP_RECT} if page.annotation else {}),
                     "ink": page.ink, "warned": page.warned, "cause": page.cause,
                     **({"rows": page.rows} if page.rows else {}),
+                    **({"printed_rows": page.printed_rows} if page.printed_rows else {}),
                 }
                 for page in pages
             ],

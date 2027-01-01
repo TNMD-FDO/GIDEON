@@ -165,7 +165,7 @@ class TurnHistory(unittest.TestCase):
         answer = "The fictitious panel followed Kestrel, 999 F.3d 246 (2098)."
         cite = "999 F.9th 9999"
         items = (notice.LookedForItem("case_cite", cite), notice.LookedForItem("docket"))
-        facts = notice.LookedForFacts(True, items, not_found=items)
+        facts = notice.LookedForFacts(True, items, not_found=items, every_missed=True)
         corpus = SearchedCorpus((), "2099-09-07")
         stored = notice.abstention_notice(corpus, (), facts=facts)
         opening, paragraph, close = stored.split("\n\n")
@@ -179,6 +179,14 @@ class TurnHistory(unittest.TestCase):
         result = counted_name_only(text, findings)
         self.assertEqual(result.text, f"The fictitious panel followed Kestrel (2098).\n\n{opening}\n\n{close}")
         self.assertEqual(result.citations_removed, 1)
+
+    def test_a_stored_abstention_loses_the_whole_looked_for_paragraph_for_a_named_case(self) -> None:
+        items = (notice.LookedForItem("case_name"),)
+        facts = notice.LookedForFacts(True, items, not_found=items, every_missed=True)
+        stored = notice.abstention_notice(SearchedCorpus((), "2099-09-07"), (), facts=facts)
+        opening, paragraph, close = stored.split("\n\n")
+        self.assertIn("a case named by its parties", paragraph)
+        self.assertEqual(counted_name_only(stored, ()).text, f"{opening}\n\n{close}")
 
     def test_empty_result_loses_the_searched_sentence_and_keeps_its_scope_sentence(self) -> None:
         corpus = SearchedCorpus(("Western Court of Example",), "2099-09-07")

@@ -52,7 +52,9 @@ DEFERRED_MODULES = frozenset({_CASE_ADAPTER})
 DEFERRED_DEPENDENCIES = {
     "gideon/parse/converter.py": frozenset({"docling"}),
     "gideon/parse/layout.py": frozenset({"docling_core"}),
+    "gideon/parse/ocr.py": frozenset({"numpy", "rapidocr"}),
     "gideon/parse/pdf.py": frozenset({"docling_parse", "pypdfium2"}),
+    "gideon/parse/properties.py": frozenset({"pypdfium2"}),
 }
 _FIX = (
     "Keep service imports at module level and limited to the standard library, "
@@ -353,24 +355,36 @@ class ServiceImportBoundary(unittest.TestCase):
                 self.assertLessEqual(dependencies, imports)
                 self.assertEqual(import_violations(path, source, modules), [])
 
-    def test_carry_is_a_mounted_record_reader_and_provenance_stays_driver_free(self) -> None:
-        path = REPO_ROOT / "gideon/turn/carry.py"
+    def test_matter_snapshot_and_status_are_mounted_with_their_dependencies(self) -> None:
         modules = api_modules()
-        self.assertIn(module_name(path), modules)
-        source = path.read_text(encoding="utf-8")
-        self.assertEqual(import_violations(path, source, modules), [])
-        dependencies = {
-            name for node, _ in _imports(ast.parse(source))
-            for name in ([alias.name for alias in node.names] if isinstance(node, ast.Import) else [node.module])
-        }
-        self.assertLessEqual({"anyio", guardrail.TRIP_DRIVER_MODULE}, dependencies)
+        for name in ("readycount", "matterstatus"):
+            with self.subTest(name=name):
+                path = REPO_ROOT / "gideon/turn" / f"{name}.py"
+                self.assertIn(module_name(path), modules)
+                self.assertEqual(import_violations(path, path.read_text(encoding="utf-8"), modules), [])
+
+    def test_carry_and_cited_cases_are_mounted_record_readers_and_provenance_stays_driver_free(self) -> None:
+        modules = api_modules()
+        for reader in ("carry", "citedcases"):
+            with self.subTest(reader=reader):
+                path = REPO_ROOT / f"gideon/turn/{reader}.py"
+                self.assertIn(module_name(path), modules)
+                source = path.read_text(encoding="utf-8")
+                self.assertEqual(import_violations(path, source, modules), [])
+                dependencies = {
+                    name for node, _ in _imports(ast.parse(source))
+                    for name in ([alias.name for alias in node.names] if isinstance(node, ast.Import) else [node.module])
+                }
+                self.assertLessEqual({"anyio", guardrail.TRIP_DRIVER_MODULE}, dependencies)
         provenance = REPO_ROOT / "gideon/turn/provenance.py"
         code = ast.parse(provenance.read_text(encoding="utf-8"))
         for node, _ in _imports(code):
             names = {alias.name for alias in node.names}
             if isinstance(node, ast.ImportFrom):
                 names.add(node.module or "")
-            self.assertTrue(names.isdisjoint({"carry", "gideon.turn.carry", "anyio", guardrail.TRIP_DRIVER_MODULE}))
+            self.assertTrue(names.isdisjoint({
+                "carry", "gideon.turn.carry", "citedcases", "gideon.turn.citedcases", "anyio", guardrail.TRIP_DRIVER_MODULE,
+            }))
 
     def test_shared_turn_modules_only_use_standard_library_dependencies(self) -> None:
         for relative in SHARED_TURN_SOURCES:

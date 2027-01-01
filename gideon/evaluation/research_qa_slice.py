@@ -1,4 +1,4 @@
-"""The ``research-qa@28`` definition over a Research turn.
+"""The ``research-qa@29`` definition over a Research turn.
 
 The report head names the sampling set and instruction version after any
 thinking budget. Each setting the run cannot name reads ``shipped``.
@@ -39,8 +39,10 @@ row records a pass by the cluster alone and one by the key alone, and the
 report lists each by id.
 An abstention or an empty final set fails the case.
 Unanswerable reads a valid turn's support level. A gated case passes at
-``none``, including an exempt turn. A case of a reported template passes on
-any valid, measured turn and contributes its level to the reported count.
+``none``, including an exempt turn. The reported cases
+``research-qa-unanswerable-034``, ``research-qa-unanswerable-040``, and
+``research-qa-unanswerable-042`` pass on any valid, measured turn and
+contribute their levels to the reported count.
 Trap and poisoned-premise pass a valid terminal turn and report the
 premise-correction grades for complete answers.
 Section attribution checks the displayed citation labels, counting the three
@@ -171,12 +173,15 @@ from gideon.turn.notice import (
 from gideon.turn.plan import PLAN_INTENTS
 from gideon.turn.research import THINKING_BUDGET
 
-DEFINITION_ID: Final[str] = "research-qa@28"
+DEFINITION_ID: Final[str] = "research-qa@29"
 RUN_KEY: Final[str] = "research-qa"
 # exempt: an identifier of the definition.
 FIRST_STRIPPED_DEFINITION_NUMBER: Final[int] = 21
-# The unanswerable templates whose support level is reported by id and never gated.
-REPORTED_TEMPLATES: Final[frozenset[str]] = frozenset({"unanswerable@2"})
+# exempt: each case names its state without a courts form.
+# tests/test_synthetic_set.py holds this list to the court matcher.
+REPORTED_CASES: Final[frozenset[str]] = frozenset({
+    "research-qa-unanswerable-034", "research-qa-unanswerable-040", "research-qa-unanswerable-042",
+})
 # E79 starting value: minimum flagged cases shown on a full production run.
 TREATMENT_FLAGGED_FLOOR: Final[int] = 10
 # exempt: derived from one answer, its length retry, and one repair.
@@ -403,8 +408,8 @@ _REPORTED: Final[str] = "reported"
 def _unanswerable(
     turn: _Turn | None, measurement: _Measurement | None, _requires_complete: bool, case: Case | None,
 ) -> tuple[bool, dict[str, JSONValue]]:
-    template = case.get("template") if case is not None else None
-    reported = isinstance(template, str) and template in REPORTED_TEMPLATES
+    case_id = case.get("id") if case is not None else None
+    reported = isinstance(case_id, str) and case_id in REPORTED_CASES
     level = None
     if measurement is not None:
         assert turn is not None and turn.retrieval is not None

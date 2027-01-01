@@ -12,6 +12,7 @@ import httpx
 
 from gideon import guardrail
 from gideon.api.upstream import EngineClient
+from gideon.turn import judging
 from gideon.turn.answer import TokenUsage, stream_state
 from gideon.turn.citation import Piece, TagTally
 from gideon.turn.generator import GeneratorSampling
@@ -233,19 +234,24 @@ async def repair_answer(
     if outcome == "complete":
         rewrites = {entry.sentence.position: text for entry, text in zip(sent, reply.rewrites, strict=True)}
         candidate = hold.model_text(rewrites, screened=True)
-        state = stream_state(question, source, chat_id)
-        verdict = guardrail.judge_rendered((candidate,), candidate, state.supplied, state.confirmation)
-        if isinstance(verdict, guardrail.Trip):
-            guardrail.record_stream_trip(state, verdict)
-            trip = verdict
-            outcome = "tripped"
-        else:
+
+        def verify() -> guardrail.Trip | None:
+            state = stream_state(question, source, chat_id)
+            verdict = guardrail.judge_rendered((candidate,), candidate, state.supplied, state.confirmation)
+            if isinstance(verdict, guardrail.Trip):
+                guardrail.record_stream_trip(state, verdict)
+                return verdict
             for entry in sent:
                 position = entry.sentence.position
                 pieces, passes = hold.check_rewrite(rewrites[position], held=entry)
                 tally.add(pieces)
                 if passes:
                     ends[position] = pieces
+            return None
+
+        trip = await judging.run(verify)
+        if trip is not None:
+            outcome = "tripped"
     counts = RewriteTagCounts(
         tally.tags, tally.resolved, tally.outside_final_set, tally.malformed, bare_markers=tally.bare_markers,
     )

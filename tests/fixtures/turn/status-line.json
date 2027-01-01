@@ -8,6 +8,7 @@
     "unseated_count": 0,
     "fallback": false,
     "passage_count": 1,
+    "cited_case_count": 0,
     "carried_count": 0,
     "budget_emptied": false,
     "scope_emptied": false
@@ -24,6 +25,14 @@
     "one carried passage": {
       "facts": {"carried_count": 1},
       "expected": "Searched corpus-2099-01-01 · 1 passage · 1 from the last answer"
+    },
+    "one cited-case passage": {
+      "facts": {"cited_case_count": 1},
+      "expected": "Searched corpus-2099-01-01 · 1 passage · 1 from cases cited earlier"
+    },
+    "cited-case and carried passages": {
+      "facts": {"passage_count": 2, "cited_case_count": 3, "carried_count": 1},
+      "expected": "Searched corpus-2099-01-01 · 2 passages · 3 from cases cited earlier · 1 from the last answer"
     },
     "several carried passages": {
       "facts": {"passage_count": 3, "carried_count": 2},

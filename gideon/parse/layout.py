@@ -2,6 +2,7 @@
 
 import os
 from bisect import bisect_left, bisect_right
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from hashlib import sha256
 from itertools import pairwise
@@ -10,7 +11,17 @@ from typing import Any, Final
 
 from . import pdf
 from .converter import ConverterError, load_converter, make_view
-from .layoutwire import Cell, Closing, Header, LayoutWriter, Page, Part, Region
+from .layoutwire import (
+    CELL_RULE,
+    Cell,
+    Closing,
+    Grid,
+    Header,
+    LayoutWriter,
+    Page,
+    Part,
+    Region,
+)
 from .limits import LAYOUT_SECONDS, LAYOUT_THREADS, LimitExceeded, Limits, ReaderRefusal
 from .pageclass import Rectangle
 from .pagewire import page_text
@@ -46,17 +57,45 @@ _TYPES: Final = {
 
 
 @dataclass(frozen=True, slots=True)
+class _Word:
+    box: Rectangle
+    start: int
+    end: int
+
+
+@dataclass(frozen=True, slots=True)
 class _Lines:
     digest: str
     boxes: list[Rectangle]
     lengths: list[int]
     cuts: list[tuple[int, ...]]
+    words: list[tuple[_Word, ...]] | None
+
+
+@dataclass(frozen=True, slots=True)
+class _Structure:
+    rows: int
+    columns: int
+    boxes: dict[tuple[int, int], Rectangle]
+
+    def locate(self, word: Rectangle) -> tuple[int, int] | None:
+        """Boxes are in row order. Only a greater overlap displaces the first."""
+
+        best = 0.0
+        target = None
+        for position, box in self.boxes.items():
+            share = _share(word, box)
+            if share > best:
+                best = share
+                target = position
+        return target
 
 
 @dataclass(frozen=True, slots=True)
 class _Place:
     label: str
     box: Rectangle
+    structure: _Structure | None = None
 
     @property
     def picture(self) -> bool:
@@ -67,7 +106,7 @@ class _Place:
         return self.picture or _TYPES.get(self.label) == "table"
 
 
-def _decode(document: Any, number: int) -> _Lines:
+def _decode(document: Any, number: int, cells: bool) -> _Lines:
     try:
         page = document.get_page(number)
         lines, boxes = pdf.kept_lines(page)
@@ -75,14 +114,21 @@ def _decode(document: Any, number: int) -> _Lines:
     except MemoryError:
         raise
     except Exception:  # noqa: BLE001 - a failed decode of the page or its cells leaves this page empty.
-        return _Lines(sha256(b"").hexdigest(), [], [], [])
+        return _Lines(sha256(b"").hexdigest(), [], [], [], [] if cells else None)
     # A word more than half inside a line must have its vertical centre inside it.
     words.sort(key=_word_middle)
-    cuts = [_cuts(line, box, words) for line, box in zip(lines, boxes, strict=True)]
-    return _Lines(sha256(page_text(lines).encode()).hexdigest(), boxes, [len(line) for line in lines], cuts)
+    cuts = []
+    kept: list[tuple[_Word, ...]] | None = [] if cells else None
+    for line, box in zip(lines, boxes, strict=True):
+        ranges: Iterable[_Word] = _line_words(line, box, words)
+        if kept is not None:
+            ranges = tuple(ranges)
+            kept.append(ranges)
+        cuts.append(_cuts(line, box, ranges))
+    return _Lines(sha256(page_text(lines).encode()).hexdigest(), boxes, [len(line) for line in lines], cuts, kept)
 
 
-def _lines(input_path: Path, limits: Limits, log: int) -> list[_Lines]:
+def _lines(input_path: Path, limits: Limits, log: int, cells: bool) -> list[_Lines]:
     document = pdf._load(input_path, log, word_cells=True)
     try:
         count = document.number_of_pages()
@@ -91,7 +137,7 @@ def _lines(input_path: Path, limits: Limits, log: int) -> list[_Lines]:
         pages = []
         for number in range(1, count + 1):
             try:
-                pages.append(_decode(document, number))
+                pages.append(_decode(document, number, cells))
             finally:
                 document.unload_pages((number, number + 1))
         return pages
@@ -115,8 +161,8 @@ def _word_middle(word: tuple[Rectangle, str]) -> float:
     return (box[1] + box[3]) / 2
 
 
-def _cuts(line: str, box: Rectangle, words: list[tuple[Rectangle, str]]) -> tuple[int, ...]:
-    """Find the single spaces that can become tabs while the page is still loaded.
+def _line_words(line: str, box: Rectangle, words: list[tuple[Rectangle, str]]) -> Iterator[_Word]:
+    """Yield ranges only when the words reconstruct the entire line.
 
     A word belongs only when the line covers strictly more than half its area.
     The offsets count characters in the normalized line, not bytes or glyphs.
@@ -130,17 +176,25 @@ def _cuts(line: str, box: Rectangle, words: list[tuple[Rectangle, str]]) -> tupl
         key=lambda word: word[0][0],
     )
     if not all(text for _, text in inside) or " ".join(text for _, text in inside) != line:
-        return ()
+        return
+
+    position = 0
+    for bounds, text in inside:
+        end = position + len(text)
+        yield _Word(bounds, position, end)
+        position = end + 1
+
+
+def _cuts(line: str, box: Rectangle, words: Iterable[_Word]) -> tuple[int, ...]:
+    """Find the single spaces that can become tabs in code's rows."""
 
     cuts = []
-    position = 0
-    for (previous, text), (following, _) in pairwise(inside):
-        position += len(text)
-        gap = following[0] - previous[2]
+    for word, following in pairwise(words):
+        gap = following.box[0] - word.box[2]
+        text = line[word.start:word.end]
         leader = len(text) >= LEADER_MIN and _LEADER_CHARS.issuperset(text)
-        if leader or 1000 * gap > CELL_GAP * (top - bottom):
-            cuts.append(position)
-        position += 1
+        if leader or 1000 * gap > CELL_GAP * (box[3] - box[1]):
+            cuts.append(word.end)
     return tuple(cuts)
 
 
@@ -181,7 +235,7 @@ def _settle(places: list[_Place]) -> list[_Place]:
     return sorted(visible, key=lambda place: (place.label != "page_header", place.label == "page_footer"))
 
 
-def _rows(lines: _Lines, numbers: list[int]) -> tuple[tuple[Cell, ...], ...]:
+def _bands(lines: _Lines, numbers: list[int]) -> list[list[int]]:
     """Group by the first line's vertical band before ordering a row left to right."""
 
     rows: list[list[int]] = []
@@ -194,9 +248,12 @@ def _rows(lines: _Lines, numbers: list[int]) -> tuple[tuple[Cell, ...], ...]:
                 rows[-1].append(number)
                 continue
         rows.append([number])
+    return rows
 
+
+def _rows(lines: _Lines, bands: list[list[int]]) -> tuple[tuple[Cell, ...], ...]:
     result = []
-    for row in rows:
+    for row in bands:
         cells: list[Cell] = []
         for number in sorted(row, key=lambda n: lines.boxes[n][0]):
             if not lines.cuts[number]:
@@ -209,6 +266,45 @@ def _rows(lines: _Lines, numbers: list[int]) -> tuple[tuple[Cell, ...], ...]:
             cells.append(Part(number, start, lines.lengths[number]))
         result.append(tuple(cells))
     return tuple(result)
+
+
+def _grid(
+    structure: _Structure | None, bands: list[list[int]], words: list[tuple[_Word, ...]],
+) -> Grid | str:
+    """Bind only PDF words, using predicted boxes in row order to break ties."""
+
+    if structure is None:
+        return "empty"
+    if any(not words[number] for band in bands for number in band):
+        return "unsplit"
+
+    filled: dict[tuple[int, int], list[Part]] = {}
+    for band in bands:
+        # The parser can deliver the right-hand line first on a shared baseline.
+        runs: list[tuple[float, tuple[int, int], Part]] = []
+        for number in band:
+            previous = None
+            for word in words[number]:
+                target = structure.locate(word.box)
+                if target is None:
+                    return "unplaced"
+                if target == previous:
+                    left, _, first = runs[-1]
+                    runs[-1] = (left, target, Part(number, first.start, word.end))
+                else:
+                    runs.append((word.box[0], target, Part(number, word.start, word.end)))
+                previous = target
+        for _, position, part in sorted(runs, key=lambda run: run[0]):
+            filled.setdefault(position, []).append(part)
+
+    # A span contributes only at its start. Skip rows covered entirely by spans.
+    used = sorted({row for row, _ in filled})
+    if not used:
+        return "empty"
+    return tuple(
+        tuple(tuple(filled.get((row, column), ())) for column in range(structure.columns))
+        for row in used
+    )
 
 
 def _regions(lines: _Lines, places: list[_Place]) -> tuple[Region, ...]:
@@ -231,7 +327,16 @@ def _regions(lines: _Lines, places: list[_Place]) -> tuple[Region, ...]:
             continue
         kind = _TYPES.get(place.label, "unknown")
         if kind == "table":
-            regions.append(Region(kind, rows=_rows(lines, numbers)))
+            bands = _bands(lines, numbers)
+            rows = _rows(lines, bands)
+            if lines.words is None:
+                regions.append(Region(kind, rows=rows))
+            else:
+                result = _grid(place.structure, bands, lines.words)
+                if isinstance(result, str):
+                    regions.append(Region(kind, rows=rows, kept=result))
+                else:
+                    regions.append(Region(kind, rows=rows, grid=result))
         else:
             regions.append(Region(kind, tuple(numbers)))
     if orphans:
@@ -239,7 +344,37 @@ def _regions(lines: _Lines, places: list[_Place]) -> tuple[Region, ...]:
     return tuple(regions)
 
 
-def _places(document: Any) -> dict[int, list[_Place]]:
+def _structure(item: Any, document: Any, number: int) -> _Structure | None:
+    """Read only the start positions and crop-box geometry of predicted cells."""
+
+    data = getattr(item, "data", None)
+    if data is None or not getattr(data, "table_cells", None):
+        return None
+    if data.num_rows == 1 and data.num_cols == 1:
+        return None
+    boxes: dict[tuple[int, int], Rectangle] = {}
+    for cell in data.table_cells:
+        row, column = cell.start_row_offset_idx, cell.start_col_offset_idx
+        box = getattr(cell, "bbox", None)
+        if (
+            box is None or not (0 <= row < data.num_rows and 0 <= column < data.num_cols)
+            or (row, column) in boxes
+        ):
+            return None
+        origin = getattr(box, "coord_origin", None)
+        origin = getattr(origin, "value", origin)
+        if origin == "TOPLEFT":
+            height = document.pages[number].size.height
+            bounds = (box.l, height - box.b, box.r, height - box.t)
+        elif origin == "BOTTOMLEFT":
+            bounds = (box.l, box.b, box.r, box.t)
+        else:
+            return None
+        boxes[row, column] = bounds
+    return _Structure(data.num_rows, data.num_cols, dict(sorted(boxes.items())))
+
+
+def _places(document: Any, cells: bool) -> dict[int, list[_Place]]:
     from docling_core.types.doc import ContentLayer  # type: ignore[import-not-found]
 
     pages: dict[int, list[_Place]] = {}
@@ -249,21 +384,26 @@ def _places(document: Any) -> dict[int, list[_Place]]:
         for location in item.prov:
             # Both provenance and pdf._bounds use bottom-left crop-box points.
             box = location.bbox
-            pages.setdefault(location.page_no, []).append(_Place(item.label, (box.l, box.b, box.r, box.t)))
+            structure = None
+            if cells and _TYPES.get(item.label) == "table":
+                structure = _structure(item, document, location.page_no)
+            pages.setdefault(location.page_no, []).append(
+                _Place(item.label, (box.l, box.b, box.r, box.t), structure),
+            )
     return pages
 
 
-def _write(output_path: Path, pages: list[_Lines], result: Any) -> None:
+def _write(output_path: Path, pages: list[_Lines], result: Any, cells: bool) -> None:
     available = {page.page_no for page in result.pages}
     failures = {
         error.page_no: "timeout" if error.category == "timeout" else "model"
         for error in result.errors if error.page_no is not None
     }
-    places = _places(result.document)
-    read = regions = tables = rows = 0
+    places = _places(result.document, cells)
+    read = regions = tables = rows = grids = kept = 0
     with output_path.open("wb") as output:
         writer = LayoutWriter(output)
-        writer.write(Header(len(pages)))
+        writer.write(Header(len(pages), cells=CELL_RULE if cells else 0))
         for number, lines in enumerate(pages, start=1):
             assigned: tuple[Region, ...] = ()
             if not lines.boxes:
@@ -277,11 +417,13 @@ def _write(output_path: Path, pages: list[_Lines], result: Any) -> None:
                 regions += len(assigned)
                 tables += sum(region.type == "table" for region in assigned)
                 rows += sum(len(region.rows) for region in assigned)
+                grids += sum(region.grid is not None for region in assigned)
+                kept += sum(region.kept is not None for region in assigned)
             writer.write(Page(number, state, len(lines.boxes), lines.digest, assigned))
-        writer.write(Closing(len(pages), read, regions, tables, rows))
+        writer.write(Closing(len(pages), read, regions, tables, rows, grids, kept))
 
 
-def read_path(input_path: Path, output_path: Path, limits: Limits) -> None:
+def _read(input_path: Path, output_path: Path, limits: Limits, *, cells: bool) -> None:
     """Set thread pools before either native parser or model imports in the child."""
 
     os.environ.setdefault("OMP_NUM_THREADS", str(LAYOUT_THREADS))
@@ -294,12 +436,12 @@ def read_path(input_path: Path, output_path: Path, limits: Limits) -> None:
             snapshots = os.environ.get(MODEL_SNAPSHOTS_ENV)
             if snapshots is None:
                 raise ConverterError("snapshots")
-            pages = _lines(input_path, limits, log)
+            pages = _lines(input_path, limits, log, cells)
             view = Path.cwd()
             make_view(read_model_snapshots(snapshots), view)
-            converter, _, _ = load_converter(view, table_model=False, budget=LAYOUT_SECONDS)
+            converter, _, _ = load_converter(view, table_model=cells, budget=LAYOUT_SECONDS)
             result = converter.convert(input_path, raises_on_error=False)
-            _write(output_path, pages, result)
+            _write(output_path, pages, result, cells)
     except LimitExceeded:
         raise
     except ConverterError as exc:
@@ -313,3 +455,15 @@ def read_path(input_path: Path, output_path: Path, limits: Limits) -> None:
     else:
         return
     raise failure
+
+
+def read_path(input_path: Path, output_path: Path, limits: Limits) -> None:
+    """Read layout with code's table rows alone."""
+
+    _read(input_path, output_path, limits, cells=False)
+
+
+def read_cells_path(input_path: Path, output_path: Path, limits: Limits) -> None:
+    """Read layout and bind the page's words to predicted table cells."""
+
+    _read(input_path, output_path, limits, cells=True)

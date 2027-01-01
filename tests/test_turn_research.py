@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from gideon.turn import research
 from gideon.turn.config import RETRIEVAL_CONFIG, config_hash
-from gideon.turn.prompt import LEGAL_INSTRUCTION_2, LEGAL_INSTRUCTION_CANNOT_TELL_1
+from gideon.turn.prompt import LEGAL_INSTRUCTION_3, LEGAL_INSTRUCTION_CANNOT_TELL_2
 from gideon.turn.research import (
     ADMITTED_VALUES,
     ANALYSIS_REPAIR,
@@ -181,7 +181,7 @@ class TurnResearch(unittest.TestCase):
 
     def test_instruction_defaults_to_the_release_and_admits_only_registered_ids(self) -> None:
         """Hold Legal's instruction key to the registered versions."""
-        self.assertEqual(RESEARCH_CONFIG[INSTRUCTION], LEGAL_INSTRUCTION_CANNOT_TELL_1.id)
+        self.assertEqual(RESEARCH_CONFIG[INSTRUCTION], LEGAL_INSTRUCTION_CANNOT_TELL_2.id)
         for version_id in INSTRUCTION_IDS:
             with self.subTest(version_id=version_id):
                 self.assertIsNotNone(INSTRUCTION_PATTERN.fullmatch(version_id))
@@ -194,14 +194,14 @@ class TurnResearch(unittest.TestCase):
                 self.assertEqual(check_research_config({**RESEARCH_CONFIG, INSTRUCTION: value}), INSTRUCTION)
 
     def test_cannot_tell_is_the_release_and_the_previous_version_changes_the_turn_hash(self) -> None:
-        candidate = LEGAL_INSTRUCTION_CANNOT_TELL_1.id
+        candidate = LEGAL_INSTRUCTION_CANNOT_TELL_2.id
         self.assertTrue(valid_instruction(candidate))
         effective = effective_research_config(None, instruction=candidate)
         self.assertIsNone(check_research_config(effective))
         self.assertEqual(effective[INSTRUCTION], candidate)
         self.assertEqual(turn_hash(RETRIEVAL_CONFIG, effective), turn_hash(RETRIEVAL_CONFIG))
-        incumbent = effective_research_config(None, instruction=LEGAL_INSTRUCTION_2.id)
-        self.assertEqual(incumbent[INSTRUCTION], LEGAL_INSTRUCTION_2.id)
+        incumbent = effective_research_config(None, instruction=LEGAL_INSTRUCTION_3.id)
+        self.assertEqual(incumbent[INSTRUCTION], LEGAL_INSTRUCTION_3.id)
         self.assertNotEqual(turn_hash(RETRIEVAL_CONFIG, effective), turn_hash(RETRIEVAL_CONFIG, incumbent))
         self.assertEqual(effective_research_config(None)[INSTRUCTION], candidate)
 

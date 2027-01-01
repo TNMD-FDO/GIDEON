@@ -35,6 +35,7 @@ class TurnStates(unittest.TestCase):
     def test_file_request_and_attachment_stage_keep_their_failure_words(self) -> None:
         self.assertEqual(TurnFailure(State.INVALID_REQUEST, "file_ids").to_body()["error"]["param"], "file_ids")
         self.assertEqual(TurnFailure(State.RECORD_UNAVAILABLE, "attachments").word, "attachments")
+        self.assertEqual(TurnFailure(State.RECORD_UNAVAILABLE, "ready_count").word, "ready_count")
 
     def test_only_store_failures_keep_a_cause(self) -> None:
         for state in State:

@@ -458,7 +458,7 @@ class LastMileCommand(unittest.TestCase):
         self.assertEqual(len(frontend.deleted_chats), len(results))
         sql = _write_sql(host)
         self.assertEqual(_binding(sql, "run_verdict"), "fail")
-        self.assertEqual(json.loads(_binding(sql, "overrides"))[SLICE][DEFINITION_KEY], "pipe-last-mile@4")
+        self.assertEqual(json.loads(_binding(sql, "overrides"))[SLICE][DEFINITION_KEY], "pipe-last-mile@5")
         for index, row in enumerate(results):
             metrics = _result_metrics(sql, index)
             self.assertEqual(metrics, row.metrics)

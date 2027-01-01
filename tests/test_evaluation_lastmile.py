@@ -155,13 +155,23 @@ def placed(entries: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
     result = []
     for ordinal, entry in enumerate(entries, 1):
         citation_block, *documents = entry["document"]
-        label, citation, notes = citation_block.split("\n\n")
+        label, citation, notes_and_link = citation_block.split("\n\n", 2)
         result.append({
             **entry,
             "source": {**entry["source"], "name": name_marker.sub(f"\u00a0[{ordinal}]", entry["source"]["name"])},
-            "document": ["\n\n".join((label, marker.sub(f" [{ordinal}]", citation), notes)), *documents],
+            "document": ["\n\n".join((label, marker.sub(f" [{ordinal}]", citation), notes_and_link)), *documents],
         })
     return result
+
+
+def stored_for_chunk(entry: dict[str, Any], chunk_id: str) -> dict[str, Any]:
+    """Give a stored-only source its own id in the metadata and opinion link."""
+    citation, *documents = entry["document"]
+    return {
+        **entry,
+        "metadata": [item | {"source": chunk_id} for item in entry["metadata"]],
+        "document": [citation.replace(entry["metadata"][0]["source"], chunk_id), *documents],
+    }
 
 
 def read_door(frames: Sequence[bytes], prompt: str = QUESTION) -> lastmile.DoorReading:
@@ -173,7 +183,7 @@ def read_door(frames: Sequence[bytes], prompt: str = QUESTION) -> lastmile.DoorR
 
 
 def render_pipe(
-    frames: Sequence[bytes], *, inline: bool = False,
+    frames: Sequence[bytes], *, look: Literal["lean", "cards", "inline"] = "cards",
 ) -> tuple[str, list[dict[str, Any]]]:
     """Feed the encoded events through the Pipe's turn and capture its source events."""
 
@@ -188,7 +198,7 @@ def render_pipe(
         client = httpx.AsyncClient(transport=transport)
         with patch.object(httpx, "AsyncClient", return_value=client):
             content = await PIPE._turn(
-                "http://fixture-api/turn", b"{}", {}, emit, streamed=True, look="inline" if inline else "cards",
+                "http://fixture-api/turn", b"{}", {}, emit, streamed=True, look=look,
             )
         assert isinstance(content, str), content
         return content
@@ -290,6 +300,108 @@ class LastMile(unittest.TestCase):
         self.assertEqual(stored.owed_form(None), "noted")
         self.assertEqual(stored.removed_sentences, 0)
         self.assertEqual(stored.blocks[-1].table_rows, len(case["passages"]))
+
+    def test_each_lean_fixture_has_its_own_block_sequence(self) -> None:
+        shapes = {
+            "addresses": ("thin-support", "card", "prose", "prose", "prose", "prose", "prose", "prose", "prose",
+                          "sources-table", "note", "footer"),
+            "cited": ("card", "card", "prose", "card", "card", "card", "treatment", "treatment",
+                      "sources-table", "note", "unknown"),
+            "same-name": ("card", "treatment", "treatment", "sources-table"),
+            "shown-names": ("card", "treatment", "sources-table"),
+            "thin": ("unknown", "card", "sources-table", "note", "unknown"),
+            "refusal": ("card", "unknown", "sources-table", "note"),
+            "cut-short": ("card", "unknown", "sources-table", "note", "unknown"),
+            "statutes": ("card", "unknown", "statutes", "sources-table", "note", "unknown"),
+            "uncited": ("prose",),
+            "replaced-abstained": ("note",),
+            "replaced-unverified": ("note",),
+            "replaced-complete": ("note",),
+            "joined-quotation": ("card", "sources-table"),
+            "pincite-full-then-short": ("card", "sources-table"),
+            "pincite-short-then-full": ("card", "sources-table"),
+            "pincite-short-alone-with-page": ("card", "sources-table"),
+            "pincite-short-alone-with-none": ("card", "sources-table"),
+            "pincite-both-forms-different-pages": ("card", "sources-table"),
+            "pincite-docket": ("card", "sources-table"),
+            "hyphenated-caption": ("card", "sources-table"),
+            "labelled-writings": ("card", "treatment", "sources-table"),
+            "three-sources": ("card", "treatment", "sources-table", "note", "footer"),
+            "grouped-writings": ("card", "sources-table", "note", "footer"),
+            "removed-single": ("card", "sources-table", "note", "footer"),
+            "removed-runs": ("card", "card", "card", "card", "card", "sources-table", "note", "footer"),
+            "matter-document": ("card", "card", "sources-table"),
+            "matter-address": ("card", "sources-table"),
+            "matter-facts": ("card", "card", "card", "card", "sources-table"),
+            "attachments": ("unknown", "unknown", "card", "sources-table", "note", "unknown"),
+            "attachments-replaced": ("note",),
+        }
+
+        drawing_shapes = {
+            "address-split": ("prose",),
+            "shared-box": ("card", "sources-table"),
+            "paragraph-split": ("card", "prose", "sources-table"),
+            "sentence-split": ("card", "prose", "sources-table"),
+            "continued-paragraph": ("prose", "card", "prose", "sources-table"),
+            "flagged-source": ("card", "treatment", "sources-table"),
+            "placeholder": ("card", "sources-table"),
+            "tripped": ("card", "unknown", "sources-table"),
+            "citation-only": ("prose", "card", "sources-table"),
+            "same-name": ("card", "treatment", "sources-table"),
+            "lower-pill": ("card", "treatment", "sources-table"),
+            "joined-quotation": ("card", "sources-table"),
+            "pincite-full-then-short-split": ("card", "sources-table"),
+            "labelled-writings": ("card", "treatment", "sources-table"),
+            "three-sources": ("card", "treatment", "sources-table", "note", "footer"),
+            "grouped-writings": ("card", "sources-table", "note", "footer"),
+            "removed-single": ("card", "sources-table", "note", "footer"),
+            "removed-runs": ("card", "card", "card", "card", "card", "sources-table", "note", "footer"),
+        }
+
+        def unknown_alerts(content: str) -> tuple[str, ...]:
+            return tuple(
+                paragraph for paragraph in content.split("\n\n") if paragraph.startswith("> [!")
+                and tuple(block.kind for block in lastmile.read_stored(paragraph, None).blocks) == ("unknown",)
+            )
+
+        for fixture, expected in (("answer-looks.json", shapes), ("answer-drawings.json", drawing_shapes)):
+            cases = turn_fixture(fixture)
+            self.assertEqual(set(cases), set(expected))
+            for name, case in cases.items():
+                with self.subTest(fixture=fixture, case=name):
+                    lean_content = case["lean"]["stored"]
+                    cards_content = case["cards"]["stored"]
+                    lean = lastmile.read_stored(lean_content, None)
+                    cards = lastmile.read_stored(cards_content, None)
+                    self.assertEqual(tuple(block.kind for block in lean.blocks), expected[name])
+                    self.assertEqual(lean.removed_sentences, 0)
+                    self.assertEqual((lean.checked, lean.cited), (cards.checked, cards.cited))
+                    self.assertEqual(
+                        sum(block.table_rows for block in lean.blocks), sum(block.table_rows for block in cards.blocks),
+                    )
+                    unknown = unknown_alerts(lean_content)
+                    self.assertEqual(unknown, unknown_alerts(cards_content))
+                    self.assertEqual(len(unknown), expected[name].count("unknown"))
+
+    def test_lean_service_notices_pass_the_released_comparison(self) -> None:
+        cases = (
+            stream("abstained", fixed_text=notice.abstention_notice(CORPUS, ())),
+            stream("complete", fixed_text=notice.empty_result(CORPUS, ())),
+            stream("unverified"),
+            stream("tripped"),
+            stream("truncated", statutes=STATUTE_FACTS),
+            stream(),
+            stream(cited=False),
+            stream(support="thin", closing_sentence="scope"),
+        )
+        for frames in cases:
+            door = read_door(frames)
+            with self.subTest(end=door.end, form=door.form, support=door.support_level):
+                content, sources = render_pipe(frames, look="lean")
+                row = lastmile.compare(door, lastmile.read_stored(content, sources))
+                self.assertNotIn("unknown", row.shape)
+                self.assertIsNone(row.difference)
+
 
     def test_statute_alerts_are_counted_without_comparing_the_two_turns_text(self) -> None:
         other = notice.StatuteFacts((notice.StatuteSection("21", "9902"),), year=2098)
@@ -394,7 +506,7 @@ class LastMile(unittest.TestCase):
         for kind, position, planted, planted_sources in plants:
             with self.subTest(kind=kind, position=position):
                 self.assert_difference(door, planted, planted_sources, kind, position)
-        inline, sources = render_pipe(frames, inline=True)
+        inline, sources = render_pipe(frames, look="inline")
         row = lastmile.compare(door, lastmile.read_stored(inline, sources))
         assert row.difference is not None
         self.assertIn(row.difference.kind, ("shape", "footer"))
@@ -404,7 +516,7 @@ class LastMile(unittest.TestCase):
         door = read_door(frames)
         content, sources = render_pipe(frames)
         first, second = sources
-        extra = {**first, "metadata": [{"source": "e" * 64} for _ in first["document"]]}
+        extra = stored_for_chunk(first, "e" * 64)
         for planted, counts in (
             ([second, first], (2, 0, 0, True)),
             ([second], (1, 1, 0, False)),
@@ -445,9 +557,9 @@ class LastMile(unittest.TestCase):
         content, sources = render_pipe(frames)
         first, second = sources
         citation_block, passage_block = second["document"]
-        citation_label, citation, notes = citation_block.split("\n\n")
-        wrong_cite = {**second, "document": [f"{citation_label}\n\nFictitious wrong citation [2]\n\n{notes}", passage_block]}
-        wrong_notes = {**second, "document": [f"{citation_label}\n\n{citation}\n\n*Fictitious wrong notes*", passage_block]}
+        _, citation, notes, _ = citation_block.split("\n\n")
+        wrong_cite = {**second, "document": [citation_block.replace(citation, citation + "!"), passage_block]}
+        wrong_notes = {**second, "document": [citation_block.replace(notes, "*Fictitious wrong notes*"), passage_block]}
         passage_label, _, _ = passage_block.partition("\n\n")
         wrong_passage = {**second, "document": [citation_block, f"{passage_label}\n\nFictitious wrong passage."]}
         flagged_citation, *other_blocks = first["document"]
@@ -472,10 +584,7 @@ class LastMile(unittest.TestCase):
         first, second = sources
         wrong_first = {**first, "source": second["source"]}
         malformed = {**second, "metadata": [{}, second["metadata"][1]]}
-        unrelated = [
-            {**source, "metadata": [{"source": str(ordinal) * 64} for _ in source["document"]]}
-            for ordinal, source in enumerate(sources, 1)
-        ]
+        unrelated = [stored_for_chunk(source, str(ordinal) * 64) for ordinal, source in enumerate(sources, 1)]
         for planted, ordinal in (
             ([wrong_first, malformed], 2),
             ([wrong_first, first, malformed], 2),
@@ -489,8 +598,8 @@ class LastMile(unittest.TestCase):
         self.assert_difference(door, content, [], "source", 1)
 
         # A stored-only chip follows the same rules as a shared chip.
-        stored_only = {**first, "metadata": [{"source": "e" * 64} for _ in first["document"]]}
-        citation, passage, panel = first["document"]
+        stored_only = stored_for_chunk(first, "e" * 64)
+        citation, passage, panel = stored_only["document"]
         for broken in (
             {**stored_only, "source": {"name": ""}},
             {**stored_only, "document": ["", passage, panel]},
@@ -513,10 +622,21 @@ class LastMile(unittest.TestCase):
         content, sources = render_pipe(frames)
         second, first = placed(sources[::-1])
         citation_block, passage_block, panel = first["document"]
-        citation_label, citation, notes = citation_block.split("\n\n")
+        citation_label, citation, notes, link = citation_block.split("\n\n")
         passage_label, _, text = passage_block.partition("\n\n")
         metadata = first["metadata"]
+        another_link = second["document"][0].split("\n\n")[-1]
+        other_words = "[Fictitious page](" + link.partition("](")[2]
+        matter = [metadata[0], metadata[1] | {"authority_tier": "matter"}, metadata[2]]
+        escaped = PIPE._escape_links(link)
+        self.assertNotEqual(escaped, link)
+        self.assertEqual(lastmile._undo_link_escapes(escaped), link)
         cases = (
+            ("another id", {"document": [citation_block.replace(link, another_link), passage_block, panel]}),
+            ("other words", {"document": [citation_block.replace(link, other_words), passage_block, panel]}),
+            ("matter link", {"metadata": matter}),
+            ("fifth paragraph", {"document": [citation_block + "\n\nFictitious extra.", passage_block, panel]}),
+            ("escaped link", {"document": [citation_block.replace(link, escaped), passage_block, panel]}),
             ("one document", {"document": [citation_block], "metadata": metadata[:1]}),
             ("four documents", {"document": [*first["document"], panel], "metadata": [*metadata, metadata[2]]}),
             ("wrong citation label", {"document": [f"**Fictitious label**\n\n{citation}\n\n{notes}", passage_block, panel]}),
@@ -530,7 +650,9 @@ class LastMile(unittest.TestCase):
         )
         for label, change in cases:
             with self.subTest(case=label):
-                self.assert_difference(door, content, [second, {**first, **change}], "source", 2)
+                planted = [second, {**first, **change}]
+                self.assertIsNone(lastmile.read_stored(content, planted).sources[1])
+                self.assert_difference(door, content, planted, "source", 2)
         for index, bad in product((1, 2), ({"source": second["metadata"][0]["source"]}, {}, None)):
             with self.subTest(metadata_index=index, metadata_entry=bad):
                 broken = metadata.copy()
@@ -539,7 +661,8 @@ class LastMile(unittest.TestCase):
 
     def test_source_words_and_line_break_pattern_match_the_pipe(self) -> None:
         for name in (
-            "_CITATION_LABEL", "_PASSAGE_LABEL", "_PUBLISHED", "_UNPUBLISHED", "_UNKNOWN_PUBLICATION",
+            "_CITATION_LABEL", "_OPINION_PREFIX", "_OPINION_LINK", "_PASSAGE_LABEL",
+            "_PUBLISHED", "_UNPUBLISHED", "_UNKNOWN_PUBLICATION",
             "_PERSUASIVE_NOTE", "_SOURCE_TREATMENT_NOTE", "_LINE_BREAK",
         ):
             with self.subTest(name=name):
@@ -594,6 +717,15 @@ class LastMile(unittest.TestCase):
 
                 entry, = sources
                 citation, passage, *panel = entry["document"]
+                if pair["passage"].get("opinion_path") is not None:
+                    path = events.opinion_path(pair["passage"]["chunk_id"], pair["passage"]["payload"])
+                    self.assertEqual(pair["passage"]["opinion_path"], path)
+                    self.assertTrue(citation.endswith("\n\n" + PIPE._OPINION_LINK % path))
+                    label, cite, notes, link = citation.split("\n\n")
+                    planted = "\n\n".join((label, cite + "!", notes, link))
+                    changed_citation = {**entry, "document": [planted, passage, *panel]}
+                    self.assertIsNotNone(lastmile.read_stored(content, [changed_citation]).sources[0])
+                    self.assert_difference(door, content, [changed_citation], "source", pair["passage"]["number"])
                 changed = {**entry, "document": [citation, passage[:-1] + "!", *panel]}
                 self.assert_difference(door, content, [changed], "source", pair["passage"]["number"])
 
@@ -613,14 +745,14 @@ class LastMile(unittest.TestCase):
         case = turn_fixture("answer-looks.json")["addresses"]
         frames = answer_look_frames(case)
         door = door_for_look(case)
-        for inline in (False, True):
-            with self.subTest(look="inline" if inline else "cards"):
-                content, sources = render_pipe(frames, inline=inline)
-                self.assertEqual(content, case["inline" if inline else "cards"]["stored"])
+        for look in ("inline", "cards", "lean"):
+            with self.subTest(look=look):
+                content, sources = render_pipe(frames, look=look)
+                self.assertEqual(content, case[look]["stored"])
                 stored = lastmile.read_stored(content, sources)
                 with (patch.object(PIPE, "_escape_links", side_effect=lambda text: text),
                       patch.object(lastmile, "_undo_link_escapes", side_effect=lambda text: text)):
-                    baseline_content, baseline_sources = render_pipe(frames, inline=inline)
+                    baseline_content, baseline_sources = render_pipe(frames, look=look)
                     baseline = lastmile.read_stored(baseline_content, baseline_sources)
                 self.assertNotEqual(content, baseline_content)
                 self.assertEqual(stored, baseline)
@@ -630,9 +762,9 @@ class LastMile(unittest.TestCase):
                         comparison = replace(door, mode=mode)
                         row = lastmile.compare(comparison, stored)
                         self.assertEqual(row, lastmile.compare(comparison, baseline))
-                        if not inline and mode == "parts":
+                        if look != "inline" and mode == "parts":
                             self.assertIsNone(row.difference)
-        self.assertEqual(lastmile.DEFINITION_ID, "pipe-last-mile@4")
+        self.assertEqual(lastmile.DEFINITION_ID, "pipe-last-mile@5")
 
     def test_the_chunk_id_form_is_the_staging_digest(self) -> None:
         # The definition fullmatches the eval set's one SHA-256 home, the staging digest's form.
@@ -818,6 +950,13 @@ class LastMile(unittest.TestCase):
                 row = lastmile.compare(door, lastmile.read_stored(content, sources))
                 self.assertIsNone(row.difference)
                 self.assertEqual((row.door_removals, row.stored_removals, row.removal_marks), (len(reasons), len(reasons), 1))
+
+                lean_content, lean_sources = render_pipe(frames, look="lean")
+                lean = lastmile.compare(door, lastmile.read_stored(lean_content, lean_sources))
+                self.assertNotIn("unknown", lean.shape)
+                self.assertIsNone(lean.difference)
+                self.assertIn("removals", lean.compared)
+                self.assertEqual((lean.door_removals, lean.stored_removals, lean.removal_marks), (len(reasons), 0, 0))
 
                 other_reasons = (*reasons, reasons[0])
                 other_notice, = (

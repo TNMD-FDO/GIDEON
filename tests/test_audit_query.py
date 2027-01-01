@@ -179,6 +179,21 @@ class AuditQuery(unittest.TestCase):
         code, out, err = invoke(host, "--kb", KB, "--json")
         self.assertEqual((code, err, json.loads(out)), (0, "", [turn, denial, other]))
 
+    def test_hold_events_show_the_asker_or_a_dash_and_keep_the_whole_json_row(self) -> None:
+        for kind in ("matter_hold_set", "matter_hold_lifted"):
+            for asker in ("support-37", None):
+                with self.subTest(kind=kind, asker=asker):
+                    detail = {"held_since": "2099-06-05T11:12:13+00:00"}
+                    if asker is not None:
+                        detail["asked_by"] = asker
+                    row = planted_row(35, f"{DAY} 08:03", kind=kind, user_id=None, chat_id=None, detail=detail)
+                    host = FakeHost([row])
+                    instant = datetime.fromisoformat(row["at"]).astimezone(ZONE).isoformat()
+                    line = f"{instant} {kind} user=- chat=- kb={KB} asked_by={asker or '-'}"
+                    self.assertEqual(invoke(host, "--kb", KB), (0, f"{line}\n1 audit row.\n", ""))
+                    code, out, err = invoke(host, "--kb", KB, "--json")
+                    self.assertEqual((code, err, json.loads(out)), (0, "", [row]))
+
     def test_selectors_intersect_and_reach_the_metrics_reader_on_stdin_only(self) -> None:
         match = planted_row(41, f"{DAY} 09:00", kb_ids=[OTHER_KB, KB])
         host = FakeHost([

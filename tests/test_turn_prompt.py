@@ -30,7 +30,7 @@ from gideon.turn.hold import (
 from gideon.turn.kinds import DetailType
 from gideon.turn.matterlegs import UPLOAD_SECTION_TYPES
 from gideon.turn.prompt import (
-    LEGAL_INSTRUCTION_2,
+    LEGAL_INSTRUCTION_3,
     OBJECT_LABELS,
     SECTION_LABELS,
     THIN_SUPPORT,
@@ -81,7 +81,7 @@ def _fixture_wording(version: Instruction) -> dict[str, Any]:
 @contextmanager
 def fictitious_instruction() -> Iterator[Instruction]:
     """Register a distinct wording for one test's eval turns."""
-    version = replace(LEGAL_INSTRUCTION_2, **_fixture_wording(LEGAL_INSTRUCTION_2))
+    version = replace(LEGAL_INSTRUCTION_3, **_fixture_wording(LEGAL_INSTRUCTION_3))
     with (
         patch.object(research, "INSTRUCTION_IDS", (*research.INSTRUCTION_IDS, version.id)),
         patch.object(prompt, "INSTRUCTIONS", MappingProxyType({**prompt.INSTRUCTIONS, version.id: version})),
@@ -91,18 +91,18 @@ def fictitious_instruction() -> Iterator[Instruction]:
 
 class InstructionRegistry(unittest.TestCase):
     def test_cannot_tell_adds_only_one_part_after_treatment(self) -> None:
-        candidate = prompt.LEGAL_INSTRUCTION_CANNOT_TELL_1
-        self.assertNotEqual(candidate.id, LEGAL_INSTRUCTION_2.id)
+        candidate = prompt.LEGAL_INSTRUCTION_CANNOT_TELL_2
+        self.assertNotEqual(candidate.id, LEGAL_INSTRUCTION_3.id)
         parts = list(candidate.system_parts)
         paragraph = parts.index(prompt.CANNOT_TELL_INSTRUCTION)
         self.assertEqual(paragraph, parts.index(prompt.TREATMENT_INSTRUCTION) + 1)
         parts.pop(paragraph)
-        self.assertEqual(replace(candidate, id=LEGAL_INSTRUCTION_2.id, system_parts=tuple(parts)), LEGAL_INSTRUCTION_2)
+        self.assertEqual(replace(candidate, id=LEGAL_INSTRUCTION_3.id, system_parts=tuple(parts)), LEGAL_INSTRUCTION_3)
 
     def test_registered_versions_have_matching_ids_and_pinned_digests(self) -> None:
         self.assertCountEqual(prompt.INSTRUCTIONS, research.INSTRUCTION_IDS)
         self.assertEqual(prompt.INSTRUCTION_DIGESTS.keys(), prompt.INSTRUCTIONS.keys())
-        self.assertIs(RELEASE, prompt.LEGAL_INSTRUCTION_CANNOT_TELL_1)
+        self.assertIs(RELEASE, prompt.LEGAL_INSTRUCTION_CANNOT_TELL_2)
         for version_id, version in prompt.INSTRUCTIONS.items():
             with self.subTest(version_id=version_id):
                 self.assertIsNotNone(research.INSTRUCTION_PATTERN.fullmatch(version_id))
@@ -249,6 +249,32 @@ class LegalPrompt(unittest.TestCase):
                     "\n\n".join(expected), old_provenance + "\n" + case["line"], question,
                 )))
 
+    def test_cited_case_mark_and_lines_precede_the_carry(self) -> None:
+        evidence, provenance, question = self.recorded[-1]["content"].rsplit("\n\n", 2)
+        title, *passages = evidence.split("\n\n")
+        for numbers, line in (
+            ((1,), "Passage 1 is from a case cited earlier in this conversation, found by searching that case for "
+                   "this question. Use it only where the question concerns it."),
+            ((1, 2), "Passages 1 to 2 are from cases cited earlier in this conversation, found by searching those cases "
+                     "for this question. Use them only where the question concerns them."),
+        ):
+            with self.subTest(numbers=numbers):
+                carried = len(numbers) + 1
+                hits = tuple(replace(hit, cited_case=hit.number in numbers, carried=hit.number == carried) for hit in self.hits)
+                expected = [title]
+                for hit, passage in zip(hits, passages, strict=True):
+                    heading, text = passage.split("\n", 1)
+                    if hit.cited_case:
+                        heading += " | From a case cited earlier in this conversation"
+                    if hit.carried:
+                        heading += " | Cited earlier in this conversation"
+                    expected.append(f"{heading}\n{text}")
+                carried_line = (f"Passage {carried} was cited earlier in this conversation and is not among those "
+                                "selected for this question. Use it only where the question concerns it.")
+                self.assertEqual(self.user_content(hits, replace(
+                    self.provenance, cited_case_numbers=numbers, carried_numbers=(carried,),
+                )), "\n\n".join(("\n\n".join(expected), "\n".join((provenance, line, carried_line)), question)))
+
     def test_stated_scope_adds_only_the_recorded_filter_line(self) -> None:
         scope = self.stated_scope
         named = scope["named_courts"]
@@ -384,9 +410,9 @@ class LegalPrompt(unittest.TestCase):
     def test_cannot_tell_paragraph_reaches_only_the_candidate_system_message(self) -> None:
         for level in ("ok", "thin"):
             with self.subTest(level=level):
-                candidate = legal_system(level, version=prompt.LEGAL_INSTRUCTION_CANNOT_TELL_1)
+                candidate = legal_system(level, version=prompt.LEGAL_INSTRUCTION_CANNOT_TELL_2)
                 self.assertIn(prompt.CANNOT_TELL_INSTRUCTION, candidate)
-                self.assertNotIn(prompt.CANNOT_TELL_INSTRUCTION, legal_system(level, version=LEGAL_INSTRUCTION_2))
+                self.assertNotIn(prompt.CANNOT_TELL_INSTRUCTION, legal_system(level, version=LEGAL_INSTRUCTION_3))
 
     def test_thin_instruction_follows_the_common_system_prefix(self) -> None:
         common = self.recorded[0]["content"]

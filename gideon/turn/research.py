@@ -27,7 +27,7 @@ type ReleaseUnit = Literal["paragraph", "sentence"]
 RELEASE_UNITS: Final[tuple[ReleaseUnit, ReleaseUnit]] = ("paragraph", "sentence")
 SAMPLING_IDS: Final = ("card-thinking@1", "card-instruct@1", "card-instruct-no-penalty@1")
 
-INSTRUCTION_IDS: Final = ("legal-instruction@2", "legal-instruction-cannot-tell@1")
+INSTRUCTION_IDS: Final = ("legal-instruction@3", "legal-instruction-cannot-tell@2")
 INSTRUCTION_PATTERN: Final = re.compile(r"legal-instruction(?:-[a-z0-9]+){0,4}@[1-9][0-9]{0,2}")
 
 RESEARCH_CONFIG: Final[Mapping[str, object]] = MappingProxyType({
@@ -40,7 +40,7 @@ RESEARCH_CONFIG: Final[Mapping[str, object]] = MappingProxyType({
     ANALYSIS_REPAIR: "off",  # E57 measures holding analysis-rule breaks for repair.
     PARAPHRASE_PINCITE: "off",  # E98 measures narrowing paraphrase pincites to matched words.
     SAMPLING: "card-thinking@1",  # E42 measures Legal sampling. Other sets are for eval arms alone.
-    INSTRUCTION: "legal-instruction-cannot-tell@1",  # E89 names Legal's release instruction. Other versions are eval-only.
+    INSTRUCTION: "legal-instruction-cannot-tell@2",  # E89 names Legal's release instruction. Other versions are eval-only.
     "evidence_order": "tier",  # E29 measures the order of evidence in the prompt.
     "history_form": "name_only",  # exempt: the prompt carries earlier answers without citation strings.
     "analysis_marker": "on",  # exempt: the gate marks the sentences it classifies as analysis.

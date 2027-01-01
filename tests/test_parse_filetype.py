@@ -20,7 +20,9 @@ from gideon.parse import (
     encoding,
     filetype,
     pdf,
+    propertywire,
     text,
+    transcript,
 )
 from gideon.parse.limits import Limits, ReaderRefusal
 from gideon.parse.readers import READERS, load_reader
@@ -208,6 +210,21 @@ class FileTypes(unittest.TestCase):
         for data in (b"DHAV\xf0" + PAD, b"DAHUA\x00\x01" + PAD):
             with self.subTest(data=data):
                 self.assertEqual(self.format_of(data), "unrecognised")
+
+    def test_captions_precede_delimited_and_an_export_stays_text(self) -> None:
+        data = b"1\r00:00:00,000 --> 00:00:01,500\rInvented, words"
+        with patch.object(delimited, "records", side_effect=AssertionError("delimited rule called")):
+            self.assertEqual(self.format_of(data, "fictitious.csv"), "subrip")
+        export = b"Kite\nKite, uploaded Tuesday. Processed Wednesday\n\n[00:00:02] Fly"
+        self.assertEqual(self.format_of(export, "fictitious.srt"), "text")
+
+    def test_assumed_captions_yield_to_a_binary_signature(self) -> None:
+        data = b"\n\r\r\n1\n00:00:00,000 --> 00:00:01,500\nCaf\xe9"
+        reading = encoding.settle(data)
+        self.assertTrue(reading.facts.assumed)
+        self.assertTrue(transcript.opens_captions(reading.text))
+        self.assertEqual(self.format_of(data), "network-capture")
+        self.assertEqual(self.format_of(data[4:]), "subrip")
 
     def test_delimited_rule_reads_the_whole_text(self) -> None:
         data = b"Invented,Count\n" * filetype.SIGNATURE_WINDOW
@@ -430,12 +447,14 @@ class FileTypes(unittest.TestCase):
         self.assertIs(reader, filetype.read_path)
         detect = load_reader(READERS["detect"])
         self.assertIs(detect, filetype.detect)
-        # The layout reader is a second pass over an accepted PDF, never a type's own reader.
+        # The layout, cells, OCR, and properties readers are second passes over an accepted file, never a type's own reader.
         self.assertEqual(set(READERS), {
-            "filetype", "detect", "layout", *(entry.reader_key for entry in allowlist.ACCEPTED_TYPES.values()),
+            "filetype", "detect", "layout", "layout-cells", "ocr", propertywire.PACKAGE_KIND, propertywire.PDF_KIND,
+            *(entry.reader_key for entry in allowlist.ACCEPTED_TYPES.values()),
         })
         expected_wires = {
             "text": b"text text",
+            "subrip": b"captions text",
             "delimited": b"sheet delimited",
             "ooxml-sheet": b"sheet excel",
             "pdf": b"pdf pdf",
@@ -450,6 +469,9 @@ class FileTypes(unittest.TestCase):
         for case in cases:
             with self.subTest(name=case.name):
                 self.assertEqual(self.format_of(case.data, case.name), case.format_key)
+                if case.format_key == "subrip":
+                    self.assertTrue(transcript.opens_captions(encoding.settle(case.data).text))
+                    self.assertTrue(transcript.opens_captions(text.read_text(case.data).text))
                 self.assertEqual(allowlist.verdict_for(case.format_key), case.verdict)
                 source = self.root / case.name
                 if isinstance(case.verdict, str):

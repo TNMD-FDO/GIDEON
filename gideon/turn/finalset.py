@@ -42,7 +42,7 @@ class FinalHit:
     rank: int
     stage2_score: float | None
     authority_tier: str
-    seat: Literal["pin", "controlling", "matter", "score", "frozen", "amendment", "carried"]
+    seat: Literal["pin", "controlling", "matter", "score", "frozen", "amendment", "cited_case", "carried"]
     object: int | None
     doc_id: str
     tokens: int
@@ -61,6 +61,7 @@ class FinalSet:
     floor_dropped: tuple[str, ...]
     carried_count: int = 0
     appended_entries: tuple[PoolEntry, ...] = field(default=(), repr=False)
+    cited_case_count: int = 0
 
 
 def support_level(size: int, thin_below: int) -> SupportLevel:

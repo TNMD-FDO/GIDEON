@@ -14,13 +14,17 @@ READERS: Final[Mapping[str, str]] = MappingProxyType({
     "text": "gideon.parse.text:read_path",
     "sheet": "gideon.parse.sheet:read_path",
     "pdf": "gideon.parse.pdf:read_path",
+    "ocr": "gideon.parse.ocr:read_path",
     "word": "gideon.parse.word:read_path",
     "presentation": "gideon.parse.presentation:read_path",
     "html": "gideon.parse.webpage:read_path",
     "layout": "gideon.parse.layout:read_path",
+    "layout-cells": "gideon.parse.layout:read_cells_path",
     "zip": "gideon.parse.archive:read_path",
     "filetype": "gideon.parse.filetype:read_path",
     "detect": "gideon.parse.filetype:detect",
+    "package-properties": "gideon.parse.properties:read_package",
+    "pdf-properties": "gideon.parse.properties:read_pdf",
 })
 
 

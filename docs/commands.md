@@ -123,7 +123,7 @@ Uninstall removes GIDEON's marked host state, keeping configuration and data unl
 
 ### gideon status
 
-Status shows firing alerts, office proposals, the recorded maintenance window, services, backups, TLS, free space on `/data`, and an estimate of how many more pages can be uploaded before search room runs out. It reads these figures without writing anything. The `unowned matters` line gives the count and shows the id, time unowned and office-time delete date for up to five matters, earliest date first. On the build box, it adds the CI sibling's services, newest evaluation, and fired product proposals. A CSA runs it when an alert arrives or something looks wrong; it needs root when run directly from a checkout.
+Status shows firing alerts, office proposals, the recorded maintenance window, services, backups, TLS, free space on `/data`, and an estimate of how many more pages can be uploaded before search room runs out. It reads these figures without writing anything. The `unowned matters` line gives the count and shows the id, time unowned and office-time delete date for up to five matters, earliest date first. A held matter still counts and reads `held: would otherwise be deleted <date>`. On the build box, it adds the CI sibling's services, newest evaluation, and fired product proposals. A CSA runs it when an alert arrives or something looks wrong; it needs root when run directly from a checkout.
 
 On a terminal, each part of the report is drawn as a panel once it has been read, while a line at the bottom names the part being read. The first two panels count what needs a person in their titles, so the state of the server can be read from the titles alone. A `×` marks a firing page and anything that failed or could not be read, a `!` marks something to act on, and a `·` marks a page that has been silenced, which is shown and not counted. A title with a `?` means that part could not be checked, so its count is not proof that nothing is wrong. Each fix stands under the row it belongs to, and the last line gives the result and the exit code. A window too narrow for a panel gets the plain lines instead, so nothing is lost.
 
@@ -192,11 +192,29 @@ The reason `path` means the relative path exceeds 4,096 characters, contains a c
 
 **Command.** `gideon matters import <matter-id> <name> [--list [all]]`.
 
+### gideon matters hold
+
+A CSA runs this command as root when the office requests or releases a litigation hold. The hold covers the matter alone and prevents deletion by age. It remains until lifted, even if the matter loses its owner or changes hands. A user can still delete the knowledge base in the frontend. This release deletes no matters by age.
+
+Use the knowledge base ID from its frontend address. GIDEON refuses an unknown ID, including a knowledge base awaiting its first file. Times show the office date and time to the minute.
+
+**Command.** `gideon matters hold <kb-id>` prints `matter <kb-id>: held since <time>`. A repeat prints `matter <kb-id>: already held since <time>; nothing written`.
+
+`gideon matters hold <kb-id> --lift` prints `matter <kb-id>: hold lifted, held since <time>` with the original start, or `matter <kb-id>: not held; nothing written`.
+
+`gideon matters hold <kb-id> [--lift] --asked-by <role-id>` prints the same reply and records the requester's role ID, such as `CSA-1`, on a change. The ID is optional and serves only the audit log. GIDEON refuses names and `unknown-1`.
+
+`gideon matters hold --list` prints `<kb-id> held since <time>` for each held matter, oldest hold first, or `no matter is held`.
+
+**Steps.** [docs/runbooks/observability.md §4](runbooks/observability.md).
+
 ### gideon retention sweep
 
 Retention sweep deletes chats idle past `retention.chats`, their named uploads, and feedback rows expired or left on swept chats through the frontend. If a user deletes a chat, its feedback rows go at the next sweep, and the feedback rows an account gave on its own chats go the same way when an administrator deletes the account, because deleting the account deletes its chats.
 
-The `sessions` stage confirms that an expired or user-deleted chat is gone before it removes the chat's links to its files and deletes unshared uploads from the frontend. If another chat or a matter still holds a file, the file stays available there. The worker removes the deleted chat's search index points during the sweep or by the next run. GIDEON still keeps the document's stored text and original bytes.
+The `sessions` stage confirms that an expired or user-deleted chat is gone before it removes the chat's links to its files and deletes unshared uploads from the frontend. If another chat or a matter still holds a file, the file stays available there. The worker removes the deleted chat's search index points during the sweep or by the next run.
+
+The `documents` stage removes an uploaded document's stored text and search passages and frees its search room once no chat, matter, archive, or frontend file holds it. A later release will remove the original bytes.
 
 When the site file's `retention.kept_turns` names an interval (`60d`, `90d`, `180d`, or `1y`), the sweep starts with `capture`. Its row and the `kept_turns_capture` audit detail show `since`, the first eligible UTC epoch second after the kept-turn notice was verified, or `null` when keeping is off or the switch is unknown. The capture boundary is the later of the interval cutoff and `since`. The sweep copies a rated Legal turn only if the rating's last update (`updated_at`) falls on or after that boundary. This keeps earlier ratings out even when they fall inside the interval.
 
@@ -213,7 +231,7 @@ After `capture` and before `signin`, the `partitions` stage drops each whole mon
 
 ### gideon audit query
 
-Audit query answers whether GIDEON touched a matter, a person, or a chat. It prints the audit log's rows for a knowledge base, a user, or a chat by id, each Research turn with who asked, the passages it returned, and how it ended, and never any text. A CSA runs it as root when an office asks; several selectors must all match, and `--since` and `--until` bound the window in office time.
+Audit query answers whether GIDEON touched a matter, a person, or a chat. It prints the audit log's rows for a knowledge base, a user, or a chat by id, each Research turn with who asked, the passages it returned, and how it ended, and never any text. For `matter_hold_set` and `matter_hold_lifted`, the text shows `asked_by=<role-id>` or `asked_by=-` when omitted. A CSA runs it as root when an office asks; several selectors must all match, and `--since` and `--until` bound the window in office time.
 
 **Command.** `gideon audit query --kb <id> | --user <id> | --chat <id> [--since <time>] [--until <time>] [--json]`.\
 **Steps.** [docs/runbooks/observability.md §6](runbooks/observability.md).
@@ -440,7 +458,7 @@ For problem-free, complete answers from counted Research QA cases, the judge gra
 
 `--sampling <id>` runs Legal's answer and repair calls at a named sampling set instead of the release's: `card-thinking@1`, the release set and the model card's thinking-mode values; `card-instruct@1`, the card's instruct-mode values; and `card-instruct-no-penalty@1`, the instruct values without the presence penalty. The nine `research-qa` slices and `guardrails-legal` take it, in one manual run of one slice, never beside `--ranked`, `--baseline`, `--override`, `--thinking-budget`, `--instruction`, `--challenger`, or `--decision`. Such a run records the set with its results and in each turn's hash, so it can never become a reference.
 
-`--instruction <id>` writes Legal's answer and repair calls, and the passage headings they show the model, from a named version of Legal's instruction instead of the release's. `legal-instruction@2` is the release version and the only one registered; a reading's candidate is registered in the checkout that runs it. The nine `research-qa` slices, `guardrails-legal`, and `planted-instructions` take it, in one manual run of one slice, never beside `--ranked`, `--baseline`, `--override`, `--thinking-budget`, `--sampling`, `--against`, `--challenger`, or `--decision`. Such a run records the version with its results and in each turn's hash, so it can never become a reference.
+`--instruction <id>` writes Legal's answer and repair calls, and the passage headings they show the model, from a named version of Legal's instruction instead of the release's. `legal-instruction-cannot-tell@2` is the release version and `legal-instruction@3` the one other registered, an eval arm; a reading's candidate is registered in the checkout that runs it. The nine `research-qa` slices, `guardrails-legal`, and `planted-instructions` take it, in one manual run of one slice, never beside `--ranked`, `--baseline`, `--override`, `--thinking-budget`, `--sampling`, `--against`, `--challenger`, or `--decision`. Such a run records the version with its results and in each turn's hash, so it can never become a reference.
 
 `general-smoke` runs General's smoke set through the frontend as the eval identity twice in the quiet window to show determinism, reporting pass or fail without grading answers. A case that asks for a web search is left out on a stack meant to have none, which is the CI sibling always, and production when `web.search` is `off` in its site file, because the case could only fail there. The report names it by ID as `not run` with the reason, and the pass or fail and the printed bound read the cases that were sent. A run that leaves every case out fails. On production with web search on in the site file, the case is always sent, so a broken search still fails the run.
 

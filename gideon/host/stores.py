@@ -85,6 +85,7 @@ ROLE_SPECS: Final[tuple[RoleSpec, ...]] = (
     RoleSpec("gideon_ro_grafana", "postgres_gideon_ro_grafana_password"),
     RoleSpec("gideon_retention"),
     RoleSpec("gideon_owners"),
+    RoleSpec("gideon_holds"),
     RoleSpec(
         "gideon_import",
         functions=(
@@ -111,7 +112,7 @@ DATABASE_SPECS: Final[tuple[DatabaseSpec, ...]] = (
             "gideon_audit", "gideon_ro_metrics", "gideon_eval", "gideon_worker",
             "gideon_ro_turn", "gideon_ro_session", "gideon_keeper", "gideon_upload",
             "gideon_ro_sibling", "gideon_ro_grafana", "gideon_retention",
-            "gideon_owners", "gideon_import",
+            "gideon_owners", "gideon_holds", "gideon_import",
         ),
         temporary_roles=("gideon_worker",),
     ),

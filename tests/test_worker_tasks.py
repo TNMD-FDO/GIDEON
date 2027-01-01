@@ -9,13 +9,14 @@ import json
 import tempfile
 import threading
 import unittest
+import uuid
 from collections.abc import Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 
 import httpx
 import procrastinate
@@ -151,7 +152,8 @@ class RecoveryTask(unittest.TestCase):
             {tasks.VERIFY_TASK, tasks.RECOVERY_TASK, room.ROOM_TASK, fetch.FETCH_TASK,
              staging.STAGE_TASK, caselaw.CASELAW_TASK, agreement.AGREEMENT_TASK,
              lexical.LEXICAL_TASK, dense.DENSE_TASK, worker.OVERRULED_TASK, dupes.DUPES_TASK,
-             upload.UPLOAD_TASK, binding.BIND_TASK, binding.UNBIND_TASK, binding.FILL_TASK, regroup.REGROUP_TASK, reconcile.RECONCILE_TASK},
+             upload.UPLOAD_TASK, binding.BIND_TASK, binding.UNBIND_TASK, binding.DROP_HOMES_TASK, binding.FILL_TASK,
+             regroup.REGROUP_TASK, reconcile.RECONCILE_TASK},
         )
         reading = app.tasks[room.ROOM_TASK]
         self.assertEqual(reading.queue, tasks.RECOVERY_QUEUE)
@@ -208,6 +210,7 @@ class RecoveryTask(unittest.TestCase):
         for name, function, priority in (
             (binding.BIND_TASK, tasks.bind, binding.BINDING_PRIORITY),
             (binding.UNBIND_TASK, tasks.unbind, binding.BINDING_PRIORITY),
+            (binding.DROP_HOMES_TASK, tasks.drop_homes, binding.BINDING_PRIORITY),
             (binding.FILL_TASK, tasks.fill, binding.FILL_PRIORITY),
         ):
             registered_binding = app.tasks[name]
@@ -463,6 +466,74 @@ class RecoveryTask(unittest.TestCase):
             tasks.unbind(context, "fictitious-tenant", doc_id)
         for constructor in (record, vector_store, lexical_store, embedder):
             constructor.assert_not_called()
+
+    def test_drop_homes_task_accepts_the_record_ids_and_closes_the_lock_holder_last(self) -> None:
+        doc_id = hashlib.sha256(b"fictitious dropped document").hexdigest()
+        drop_id = str(uuid.uuid5(uuid.NAMESPACE_DNS, "fictitious-drop.invalid"))
+        context = procrastinate.JobContext(
+            app=procrastinate.App(connector=InMemoryConnector()),
+            job=procrastinate.jobs.Job(id=17, queue=binding.BINDING_QUEUE, lock=doc_id,
+                                      queueing_lock=None, task_name=binding.DROP_HOMES_TASK),
+            start_timestamp=0.0, abort_reason=lambda: None,
+        )
+        arguments = {"doc_id": doc_id, "drop_id": drop_id}
+        tasks.register_tasks(context.app)
+        registered = context.app.tasks[binding.DROP_HOMES_TASK]
+        self.assertEqual(binding.DROP_HOMES_TASK, f"{tasks.__name__}.{tasks.drop_homes.__name__}")
+        for refusal in ("none", "record", "store", "run", "close"):
+            with self.subTest(refusal=refusal):
+                clients = Mock()
+                configuration = SimpleNamespace()
+                if refusal == "close":
+                    clients.vectors.close.side_effect = OSError("fictitious private store")
+                with (
+                    patch.object(settings, "load_settings", return_value=configuration),
+                    patch.object(binding, "PsycopgBindingRecord", return_value=clients.record,
+                                 side_effect=binding.BindingFailure("database") if refusal == "record" else None),
+                    patch.object(dense, "HttpxVectorStore", return_value=clients.vectors,
+                                 side_effect=dense.DenseFailure("store") if refusal == "store" else None),
+                    patch.object(binding, "drop_homes",
+                                 side_effect=binding.BindingFailure("database") if refusal == "run" else None) as run,
+                    patch.object(lexical, "HttpxStore") as lexical_store,
+                    patch.object(dense, "HttpxEmbedder") as embedder,
+                    ThreadPoolExecutor(max_workers=1) as pool,
+                ):
+                    future = pool.submit(registered.func, context, **arguments)
+                    if refusal in ("none", "close"):
+                        future.result(timeout=5)
+                    else:
+                        with self.assertRaises(binding.BindingFailure):
+                            future.result(timeout=5)
+                lexical_store.assert_not_called()
+                embedder.assert_not_called()
+                if refusal == "record":
+                    self.assertFalse(clients.mock_calls)
+                elif refusal == "store":
+                    clients.record.close.assert_called_once_with()
+                    clients.vectors.close.assert_not_called()
+                else:
+                    run.assert_called_once_with(doc_id, drop_id, context.job.id, clients.record, clients.vectors)
+                    self.assertEqual(clients.mock_calls, [call.vectors.close(), call.record.close()])
+
+    def test_drop_homes_task_refuses_bad_arguments_before_opening_a_writer(self) -> None:
+        doc_id = hashlib.sha256(b"fictitious deferred home").hexdigest()
+        drop_id = str(uuid.uuid5(uuid.NAMESPACE_DNS, "invented-removal.invalid"))
+        for doc, drop, job in (
+            ("private document", drop_id, 1), (doc_id.upper(), drop_id, 1), (doc_id[:-1], drop_id, 1),
+            (doc_id, "private file", 1), (doc_id, drop_id.upper(), 1), (doc_id, drop_id.replace("-", ""), 1),
+            (doc_id, "{" + drop_id + "}", 1), (doc_id, drop_id, 0), (doc_id, drop_id, None), (doc_id, drop_id, True),
+        ):
+            with (
+                self.subTest(doc=doc, drop=drop, job=job),
+                patch.object(settings, "load_settings") as load,
+                self.assertLogs(binding.logger.name, "INFO") as output,
+                self.assertRaisesRegex(binding.BindingFailure, "invalid"),
+            ):
+                tasks.drop_homes(Mock(job=SimpleNamespace(id=job)), doc, drop)
+            load.assert_not_called()
+            self.assertEqual(len(output.output), 1)
+            self.assertNotIn("private", output.output[0])
+            self.assertNotIn(drop, output.output[0])
 
     def test_unbind_task_uses_no_embedder_and_closes_clients(self) -> None:
         doc_id, tenant = "a" * 64, "fictitious-tenant"

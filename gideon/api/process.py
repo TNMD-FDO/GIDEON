@@ -61,7 +61,11 @@ MEMBERS_TEXT: Final = "This zip archive holds more files than GIDEON reads from 
 BOUND_TEXT: Final = "This file is too large or too complex for GIDEON to read."
 UNPARSEABLE_TEXT: Final = "GIDEON could not read this file."
 TYPE_REFUSAL_TEXTS: Final = MappingProxyType({
-    "media": f"This is an audio or video file, which GIDEON does not read. {accepted_sentence()}",
+    "media": (
+        "This is an audio or video file, which GIDEON does not read. "
+        "Its transcript can be uploaded instead, as a Word, text, or captions (.srt) file. "
+        f"{accepted_sentence()}"
+    ),
     "case-file": (
         "This is a phone extraction report, which GIDEON does not read in this release. "
         f"{accepted_sentence()}"

@@ -61,13 +61,16 @@ class PoolEntry:
     carried: bool = False
     appended: bool = False  # Placed past the pool's tail by the amendment search.
     matter_rank: int | None = None
+    cited_case: bool = False  # Placed past the pool's tail by the cited-case search.
 
     @property
-    def reserved(self) -> Literal["controlling", "carried", "amendment", "matter"] | None:
+    def reserved(self) -> Literal["controlling", "carried", "amendment", "cited_case", "matter"] | None:
         if self.matter_rank is not None:
             return "matter"
         if self.carried:
             return "carried"
+        if self.cited_case:
+            return "cited_case"
         if self.appended:
             return "amendment"
         return "controlling" if self.controlling_rank is not None else None

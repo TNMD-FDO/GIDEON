@@ -10,7 +10,7 @@ from gideon.api.progress import REASONING_KEYS
 from gideon.api.sse import DONE_EVENT
 from gideon.turn import events, freeform
 from gideon.turn.citation import CitationHit, Piece, TagReader
-from gideon.turn.events import ClosingPartPayload, EndWord, SentencePayload
+from gideon.turn.events import EndWord, SentencePayload
 from gideon.turn.hold import (
     HoldReport,
     HoldResult,
@@ -153,14 +153,9 @@ class AnswerStep:
 
         if self.end is None:
             return None
-        payloads: list[ClosingPartPayload] = []
-        for part in parts:
-            payload: ClosingPartPayload = {"kind": part.kind, "text": part.text}
-            if part.kind == "removals":
-                payload["reasons"] = [{"reason": reason, "count": count} for reason, count in part.counts]
-            payloads.append(payload)
         return events.answer(
-            self._text, self.end, timings_ms, family=self.family, sentences=_sentence_payloads(self._sentences), parts=payloads,
+            self._text, self.end, timings_ms, family=self.family, sentences=_sentence_payloads(self._sentences),
+            parts=[events.closing_part_payload(part) for part in parts],
         )
 
 

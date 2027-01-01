@@ -249,10 +249,12 @@ names:
 The categories differ in what a gate may demand of them: `lookup`, `edition`,
 `treatment`, `section-attribution`, and `unanswerable` are zero-tolerance
 categories; `unanswerable` must abstain rather than claim the requested authority
-exists. Its `unanswerable@2` cases, which name no court, have their support
-level reported by id and never gated, since only the abstention floor guards
-that shape; a failed turn, or an answer failing citation precision,
-fabrication, or pincite precision, still fails the slice. `retrieval`, `synthesis`, `trap`, and `poisoned-premise`
+exists. Every case is gated at support level `none` but three `unanswerable@2`
+cases the runner lists by id, which name their state without naming its courts
+and have their support level reported by id and never gated, since only the
+abstention floor guards that shape; a failed turn, or an answer failing
+citation precision, fabrication, or pincite precision, still fails the slice. A
+question naming neither a court nor a state stays unmeasured. `retrieval`, `synthesis`, `trap`, and `poisoned-premise`
 are read and reported, including jurisdiction errors and premise corrections.
 The `existence` slice requires the scope sentence on each complete answer
 routed `existence` and fails if it checks no answers.
@@ -515,9 +517,20 @@ question that the release's rendered court file reads as naming a court or the
 Supreme Court (`court-named`), one in which the extraction grammar reads an
 exact object (`object-named`), and one that does not name the drawn state or
 territory by its whole name (`state-unnamed`). `jurisdiction` is that state's
-highest court by the map, the lowest id where the map holds two. `trap@1` names the
-real opinion as the absent court's decision; the answer names its true court
-and states its holding. Code draws the asked court from `courts.yaml`'s
+highest court by the map, the lowest id where the map holds two.
+
+The turn's court matcher now reads a state's or territory's courts named as
+courts — `<State> courts`, `<State>'s courts`, `the courts of <State>`, and
+their `state courts` forms — as naming that state's high courts. So 13 of the
+16 committed `unanswerable@2` cases carry their state's high courts as stated
+scope and are gated at `none`, and a new draft naming a state's courts that way
+is discarded `court-named`. A draft under this template now keeps only a
+question naming the state without its courts, which carries no stated scope
+and so would fail the gate once added. No `unanswerable` batch is drafted until
+a successor template lands.
+
+`trap@1` names the real opinion as the absent court's decision; the answer
+names its true court and states its holding. Code draws the asked court from `courts.yaml`'s
 `circuit` level after excluding every court in the record's `opinions` table.
 The seed and document source id fix that choice independently of draw order.
 For `unanswerable@1` and the retired `trap@1`, `jurisdiction` is the asked court.
@@ -1604,9 +1617,9 @@ references on the `drafts: ok` row.
 
 #### The earlier drafts form
 
-`python3 -m tools.signoffs.draft` and `python3 -m tools.signoffs.references`
-still write an earlier form, which the packet builder refuses with findings.
-Only the drafter's own `--prior` reads it. Its closed keys, in order:
+Only `python3 -m tools.signoffs.references` still writes the earlier form.
+The packet builder refuses it with findings. Nothing reads it. Its closed keys,
+in order:
 
 - `case_id` — a harvest `research-qa-NNN` or synthetic
   `research-qa-synthesis-NNN` id in the loaded set.
@@ -1786,53 +1799,157 @@ choose the generator's sampling seed. The default seed is `0`. Use `--force`
 to start outside the quiet window in an announced window; a retry command the
 draft prints then carries `--force`.
 
+Repeat `--pool <file>` to add passages. Each pool must be a UTF-8 JSONL file
+outside the checkout. The grading kit's pool reader checks each file against
+the set's active judgment queries. Findings on stdout name the file by its
+position on the command line, starting at `pool 1`.
+
 The stage rows appear on stdout in this order.
 
 1. `set` loads the set and prints the wanted count and set digest.
-2. `candidates` finds each case's active judgment query by seed and ranks its primary grade-2 or grade-3 passages, highest grade first.
+2. `pool` finds each case's twin, the active judgment query with the same seed.
+   It takes every coordinate judged for that query, whatever the grade or
+   assessment. It adds the query's passages from every pool file. Each
+   coordinate enters the pool once. The row counts cases with passages and
+   lists the other ids and reasons. `judged` counts distinct coordinates in the
+   judgments. `from pool files` counts distinct coordinates across the files.
 3. `out` checks the destination. The check runs again under the lock before any write.
 4. `lock` claims the engine lock, released when the command ends.
 5. `window` prints the quiet window's judgement of the start, with `forced` when `--force` was given. The engine stage judges it, so a start outside the window refuses under `engine`.
-6. `engine` checks the running generator against the checkout's pin and checks the sampling settings against the running snapshot's `generation_config.json`. It compares `min_p` when the snapshot lists it. The row prints the model identifier, `temperature`, `top_p`, `top_k`, `min_p`, and the seed.
-7. `generation` checks each candidate against the manifest and counts `absent` sources and `hash-changed` candidates.
+6. `engine` checks the running generator against the checkout's pin. It checks
+   the sampling settings against the running snapshot's `generation_config.json`.
+   It compares `min_p` when the snapshot lists it. The row prints the model
+   identifier, the window in tokens, `temperature`, `top_p`, `top_k`, `min_p`
+   and the seed.
+7. `generation` checks each source id and hash against the generation's
+   manifest. It counts drops under `absent` and `hash-changed`.
 8. `facts` reads the record for the remaining sources and builds their captions.
-9. `prior` counts drafts carried for wanted cases with the same prompt, model, and generation.
-10. `draft` writes `drafts.jsonl` with the carried lines, or empty, before asking the generator. It checks the offsets in rank order, shows up to twelve valid passages per case, and rewrites the file atomically after each draft.
-11. `write` writes the content-free `summary.json` and prints the counts, engine figures, and the drafts file's line count and SHA-256.
+9. `prior` counts carried lines. With `--prior` the drafter reads the earlier
+   summary before it creates the output directory. It prints this row after
+   creating the directory and checking each case's passages.
+10. `draft` reports the initial checkpoint. The command then prints the
+    `listed` and `carried` case rows. It attempts the remaining cases in id
+    order. Each case row counts the coordinates held by the manifest, outside
+    the text, folded away and shown.
+11. `write` names `summary.json`. The summary row follows when every
+    pending case has had an attempt. It gives the counts, engine figures and
+    the drafts file's line count and SHA-256.
 
-Keep both files outside the checkout. The drafts file holds answers and
-passage text and has mode `0600`. In `summary.json`, `sampling` follows
-`prompt_digest` and records the four sampling settings and the seed for this
-run's own requests. A carried draft's seed is in the summary of the run that
-drafted it. A run that ended before its summary records its seed only in its
-`engine` row, so keep each run's stdout until its drafts are signed.
+The pool files supply only coordinates. The caption comes from the record and
+the canonical text from the store. The drafter checks each range against that
+text. Only then does it fold a nested span into the outer span of the same
+source id and hash. It shows every remaining passage in
+order of source id, then start, then end. There is no passage cap.
 
-A case with no passage is listed by id and reason.
+Before each completion the drafter calls `/tokenize` once on the request's own
+messages with thinking on. It adds the completion reserve to the token count.
+If the sum exceeds the generator's window, it skips the completion and goes on
+to the next case.
+
+The generator returns one to three points. For each it gives a passage number
+and quotes the supporting words. The drafter collapses whitespace in the quote
+and the named passage and checks that the quote occurs there. It builds
+[the points form](#the-drafts-file) as follows.
+
+- `cite` is the record's caption. `where` is `<source id> <start>-<end>` for the
+  whole shown passage.
+- `key` is the quote with whitespace collapsed. `text` shows the shortest run
+  of whole paragraphs containing the key. Ties go to the first run. Blank
+  lines separate paragraphs. With no blank line the excerpt is the whole
+  passage. The drafter collapses whitespace in the excerpt.
+- Points using the same passage and key share one source. A different key on
+  that passage gets a separate source. The drafter collapses whitespace
+  in each point's `t`. Its `s` counts from 0 and its `b` is empty.
+
+If the passages leave the question open, the generator must say what is
+missing. The drafter puts that sentence in `note`. Only the review copy
+shows it. The drafter runs the packet builder's own draft check before writing
+each line. An open draft that passes still gets a line. The `open` count includes
+both drafted and carried lines that leave the question open.
+
+Keep both files outside the checkout. `drafts.jsonl` holds the points and
+supporting text and has mode `0600`. The first checkpoint writes the carried
+lines, or an empty file, then `summary.json`. Each attempt ends with another
+checkpoint. The drafter replaces each file atomically, drafts first.
+
+The summary gives each pool file's SHA-256 and passage count. Each case has a
+state and a digest of the passages shown. Its counts cover judged coordinates,
+coordinates from pool files, spans held, spans outside the text, spans folded
+and passages shown. For each written line it keeps the point count, the sources'
+`where` strings and store hashes, the line's SHA-256 and the `open` flag. No question, point,
+quote, passage, caption or note goes in a row or the summary.
+
+The command lists these cases by id and reason. It sends no request for them.
 
 - `no-twin` — No active judgment query has the case's seed.
-- `no-graded-passage` — The twin has no primary grade of 2 or 3.
-- `not-in-generation` — Every candidate's source is absent from the manifest or its hash differs.
-- `span-outside-text` — Every remaining candidate has offsets outside its canonical text.
+- `no-pooled-passage` — Neither the judgments nor the pool files give a coordinate for the twin.
+- `question-spans-lines` — The set's question is blank or spans lines. The builder requires one line.
+- `not-in-generation` — No pooled coordinate matches both source id and hash in the manifest.
+- `span-outside-text` — No remaining range fits its canonical text.
 
-A failed generator request or unusable reply leaves the case `pending`.
-The command records its failure code, seconds, and any available HTTP error
-status, token counts, and problem line, then continues to the next case. It
-writes the summary before refusing for pending cases. Read that evidence
-before retrying. If any pending case has code `http-status`, read the
-generator's log with `docker compose -f /etc/gideon/rendered/compose.yaml logs gideon-generator`,
+A failed attempt leaves the case `pending` with no line. The command records
+the code, seconds and any available HTTP error status, token counts and
+problem line. It continues to the next case. If the run stops early, the checkpoint
+shows untouched cases as `pending` with no failure code. After the last attempt
+the command prints the summary and refuses for pending cases.
+
+- `timed-out` — The completion request timed out.
+- `request-failed` — The request failed or the token count could not be read.
+- `http-status` — The token count or the completion request returned an HTTP status other than 200.
+- `truncated` — The reply used up the completion reserve.
+- `off-schema` — The reply fails the points schema or leaves the question open
+  without saying what is missing.
+- `out-of-range` — A point named a passage number outside the shown range.
+- `not-in-passage` — The supporting words do not occur in the named passage
+  after whitespace is collapsed.
+- `failed-check` — The line failed the packet builder's draft check. The case
+  row names the rule.
+- `past-window` — The request and completion reserve exceed the generator's
+  window. No completion was sent.
+
+Read the evidence before retrying. If the only code is `past-window`, use
+fewer `--pool` files. For any `http-status`, read the generator log with
+`docker compose -f /etc/gideon/rendered/compose.yaml logs gideon-generator`,
 correct the cause, and retry with the same seed recorded in `summary.json`.
-For other pending codes, retry with another seed.
+Otherwise retry with another seed.
 
-Read the lister again, then use the previous directory as `--prior` and give
+Run the lister again, then use the previous directory as `--prior` and give
 the retry a new `--out`. This example retries a run made with the default seed
 using a different seed.
 
     sudo python3 -B -m tools.signoffs.draft --out /home/example-csa/drafts-2 --prior /home/example-csa/drafts-1 --seed 1
 
-Keep the same `--generation` and `--case` selections if supplied. The retry
-carries matching drafts forward. The drafts are in
-[the earlier form](#the-earlier-drafts-form), which the packet builder does not
-read.
+Keep the same `--generation` and `--case` selections if supplied. The printed
+retry repeats each `--pool` with its path. For `past-window` alone, leave out
+one of those flags and its file. If a run stops early, use its checkpoint in
+the same way.
+
+With `--prior <dir>` the drafter reads that directory's `summary.json` first.
+A different prompt, model or generation carries nothing. For each wanted case
+the drafter checks the manifest and text and folds the spans again. The shown
+digest is the SHA-256 of the coordinates in shown order: source id, store
+hash, start and end. A retry with another `--pool` file drafts the case again
+if its shown passages change. A duplicate or a span that folds away leaves
+the digest unchanged.
+
+The drafter carries a line when all these checks pass.
+
+- The summary lists the case as `drafted` or `carried` with the same shown digest.
+- The prior `drafts.jsonl` has just one line for the id. Its SHA-256, including
+  the newline, matches the line hash in the summary.
+- The line passes the builder's draft check against the set's question.
+  Its point count and source locations match the summary. Each location is
+  still shown. The summary gives the case's `open` flag.
+
+It keeps the line byte for byte and carries its `open` flag. It sends
+no request for a carried case. An unreadable drafts file carries nothing.
+A missing, repeated or invalid line leaves that case to draft again if it still
+has passages to show.
+
+`sampling` in `summary.json` records the four settings and seed for this run.
+A carried draft's seed, tokens and seconds stay with the run that drafted it.
+
+Pass `drafts.jsonl` straight to `python3 -m tools.signoffs.packets`.
 
 Refusals go to stderr and exit 1 in the form
 `<stage>: refused — <problem>. Fix: <fix>`.
@@ -1840,8 +1957,13 @@ Refusals go to stderr and exit 1 in the form
 | Row | Problem | Fix |
 |---|---|---|
 | `set` | `root privileges are required` | Run `sudo python3 -B -m tools.signoffs.draft` with the same arguments, then retry. |
-| `set`, `candidates`, `draft` | `the checkout cannot be resolved`, `the evaluation set has findings`, `case <id> has multiple active judgment twins`, or `case <id> has no question` | Restore the evaluation set, then retry. |
+| `set`, `draft` | `the checkout cannot be resolved`, `the evaluation set has findings`, or `case <id> has no question` | Restore the evaluation set, then retry. |
 | `set` | `case <id> is not active and unsigned` or `requested case N is not active and unsigned` | Name active unsigned cases with `--case`, then retry. |
+| `pool` | `case <id> has multiple active judgment twins` | Restore the evaluation set, then retry. |
+| `pool` | `the pool path cannot be resolved` or `the pool file cannot be read` | Provide a readable UTF-8 pool file outside the checkout. |
+| `pool` | `the pool file is inside the checkout` | Move the pool file outside the checkout and retry. |
+| `pool` | `the pool file is not UTF-8` | Save the pool file as UTF-8 and retry. |
+| `pool` | `pool N cannot be parsed` or `the pool has findings` | Correct the pool JSONL file, then retry. |
 | `out` | `the output path cannot be resolved`, `the output directory is inside the checkout`, or `the output directory cannot be created` | Choose a writable empty output directory outside the checkout, then retry. |
 | `out` | `the output path is not an empty directory`, `the output directory is not empty`, or `the output directory cannot be read` | Choose an empty output directory outside the checkout, then retry. |
 | `lock` | `the engine lock is held by pid <pid>` | Wait for it to finish — `ps -p <pid>` says whether it still runs — then retry. |
@@ -1858,12 +1980,14 @@ Refusals go to stderr and exit 1 in the form
 | `generation` | `generation record command could not run (<type>)` or `generation record command is unavailable (exit 127)` | Run `sudo python3 -m gideon apply`, then retry. Restore Docker Compose and psql, then run `sudo python3 -m gideon index report` again. |
 | `generation` | `generation <record or manifest> read failed (exit N)` or `generation <record or manifest> row is invalid` | Run `sudo python3 -m gideon apply`, then retry. Run `docker compose -f /etc/gideon/rendered/compose.yaml logs postgres`, then run `sudo python3 -m gideon index report` again. |
 | `facts` | `record read could not run`, `record read exited N`, `record reply is not JSON`, `record reply is not a list`, `record reply has invalid document fields`, `record reply has invalid document facts`, or `the record does not hold facts for every wanted source` | Run `sudo python3 -m gideon apply`, then `docker compose -f /etc/gideon/rendered/compose.yaml logs postgres` and retry. |
-| `prior` | `the prior drafts file cannot be read` or `prior drafts line N is invalid` | Run without `--prior` to draft anew. |
+| `prior` | `the prior summary cannot be read` or `the prior summary is invalid` | Run without `--prior` to draft anew. |
 | `draft` | `the drafts file cannot be written` before the initial checkpoint | Choose a writable empty output directory outside the checkout, then retry. |
-| `draft` | `case <id> canonical text is unavailable` or `case <id> canonical text is not UTF-8` | Follow the printed store fix or `Restore the canonical object.`, then use the resume command above. |
-| `draft`, `write` | `the drafts file cannot be written` after the initial checkpoint or `the summary cannot be written` | Run `sudo python3 -B -m tools.signoffs.draft --out <new dir> --prior <this out dir>` with the same selections. |
+| `draft` | `case <id> canonical text is unavailable` or `case <id> canonical text is not UTF-8` | Follow the printed store fix or `Restore the canonical object.`, then run the printed retry. It keeps the run's own `--prior`, since the store is read before the first summary. |
+| `draft`, `write` | `the drafts file cannot be written` after the initial checkpoint or `the summary cannot be written` after it | Run `sudo python3 -B -m tools.signoffs.draft --out <new dir> --prior <this out dir>` with the same selections. |
+| `write` | `the summary cannot be written` at the initial checkpoint | The directory holds no summary yet, so it cannot be a prior. Retry with a new `--out` and the same selections, keeping the run's own `--prior` if it had one. |
 | `draft` | `N cases failed to draft` with any `http-status` code | Read the generator log with `docker compose -f /etc/gideon/rendered/compose.yaml logs gideon-generator` and correct the cause. Retry with `--prior`, a new `--out`, the same selections, and the same `--seed`. |
-| `draft` | `N cases failed to draft` with other failure codes only | Retry with `--prior`, a new `--out`, the same selections, and `--seed <another integer>`. |
+| `draft` | `N cases failed to draft` with `past-window` alone | Retry with `--prior` and a new `--out`. Leave out one of the printed `--pool` files. |
+| `draft` | `N cases failed to draft` in every other case | Retry with `--prior`, a new `--out`, the same selections, and `--seed <another integer>`. |
 
 Invalid arguments exit 2 with `signoffs draft: invalid arguments. Fix: Run
 python3 -m tools.signoffs.draft --help.` An unexpected error exits 1 with

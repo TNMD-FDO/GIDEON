@@ -39,6 +39,7 @@ READABLE_TABLES: Final = (
     "generation_documents",
     "generation_gold",
     "guardrail_trips",
+    "held_matters",
     "index_generations",
     "known_overruled",
     "lockfile_sources",

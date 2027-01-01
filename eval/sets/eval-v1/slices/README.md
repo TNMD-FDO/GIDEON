@@ -117,10 +117,10 @@ in `../research-qa/synthetic-unanswerable.jsonl`, both templates' cases in the
 one list. The list stays in the export
 with its cases and changes only by append, with a superseding case appended
 after its predecessor. The case file's `synthetic-unanswerable.held-out.ids`
-sidecar defines the held-out split. The runner gates by the case's template:
-an `unanswerable@1` case must find no support, while an `unanswerable@2`
-case's support level is reported by id and never gated. A failed turn or a
-failed answer row fails the slice whichever the template, and a run that
+sidecar defines the held-out split. The runner gates every case at no
+support but the three `unanswerable@2` cases it lists by id, whose support
+level is reported by id and never gated. A failed turn or a
+failed answer row fails the slice whichever the case, and a run that
 selects no gated case fails as unproven.
 
 The `research-qa-section-attribution` slice has one list, `synthetic.ids`, for

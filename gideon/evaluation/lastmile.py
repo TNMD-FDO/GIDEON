@@ -1,4 +1,4 @@
-"""The ``pipe-last-mile@4`` comparison of the Research door and Legal's stored reply.
+"""The ``pipe-last-mile@5`` comparison of the Research door and Legal's stored reply.
 
 This docstring is the definition's home. A change to a released rule takes the next ``@N``.
 
@@ -18,7 +18,10 @@ such block sets the position.
 The comparison checks stored sources in stored order for malformed entries
 and repeated chunk ids. An entry is malformed unless it has a name and two
 or three non-empty documents. The first is the Citation label, a citation
-paragraph, and a notes paragraph.
+paragraph, and a notes paragraph. A case-law entry may add a fourth
+paragraph containing only the Pipe's link to that entry's own opinion page.
+The reader verifies the stored link before undoing escapes and omits the
+link from the comparison.
 The second is the Passage label and the passage body. An optional third
 counts as a treatment panel. Each document has metadata with the same
 digest-shaped chunk id. The door and stored sources must share at least one
@@ -80,7 +83,7 @@ from gideon import guardrail
 from gideon.evaluation.evalset import SHA256_PATTERN
 from gideon.turn import events, notice, reach
 
-DEFINITION_ID: Final = "pipe-last-mile@4"
+DEFINITION_ID: Final = "pipe-last-mile@5"
 
 type Mode = Literal["whole", "parts"]
 type Form = Literal["noted", "uncited", "unchecked"]
@@ -116,6 +119,8 @@ _LINK_SITE = re.compile(
 )
 
 _CITATION_LABEL = "**Citation**"
+_OPINION_PREFIX = "/o/"
+_OPINION_LINK = "[Open the full opinion](%s)"
 _PASSAGE_LABEL = "**Passage**"
 _PUBLISHED = "Published"
 _UNPUBLISHED = "Unpublished"
@@ -409,16 +414,21 @@ def _source(entry: object) -> _Source | None:
         or not isinstance(metadata, list) or len(metadata) != len(documents) or not isinstance(metadata[0], Mapping)
     ):
         return None
-    documents = [_undo_link_escapes(document) for document in documents]
     citation = documents[0].split("\n\n")
-    passage_label, _, text = documents[1].partition("\n\n")
     chunk_id = metadata[0].get("source")
     if (
-        len(citation) != 3 or citation[0] != _CITATION_LABEL or not citation[1].strip() or not citation[2].strip()
-        or passage_label != _PASSAGE_LABEL or not text.strip()
+        len(citation) not in (3, 4) or citation[0] != _CITATION_LABEL or not citation[1].strip() or not citation[2].strip()
         or not isinstance(chunk_id, str) or not SHA256_PATTERN.fullmatch(chunk_id)
         or any(not isinstance(item, Mapping) or item.get("source") != chunk_id for item in metadata[1:])
     ):
+        return None
+    if len(citation) == 4:
+        if metadata[1].get("authority_tier") == "matter" or citation[3] != _OPINION_LINK % (_OPINION_PREFIX + chunk_id):
+            return None
+        citation.pop()
+    documents = [_undo_link_escapes(document) for document in ("\n\n".join(citation), *documents[1:])]
+    passage_label, _, text = documents[1].partition("\n\n")
+    if passage_label != _PASSAGE_LABEL or not text.strip():
         return None
     return _Source(
         _Chip(name.translate(_SOURCE_NAME_ORDINARY), documents[0], documents[1], chunk_id), len(documents) == 3,

@@ -42,8 +42,9 @@ seal, document identity shared with uploads, list outcomes and counts, table
 permissions, and the server log after a refused batch.
 The build hold cases exercise upload admission, generation state writes and the
 worker's room readings against the same migrated record.
-The matter cases check ownership events, audit rows, reader and writer privileges,
-and the frontend totals for users and a multi-page knowledge listing.
+The matter cases check ownership events, litigation holds through ownership and
+binding changes, both views, audit rows, reader and writer privileges, and the
+frontend totals for users and a multi-page knowledge listing.
 
 The frontend upload cases send text, audio and video/webm files to the stub
 extraction hook, check a staged media refusal in the stored file, and prove
@@ -100,8 +101,10 @@ import gideon
 import gideon.host.secrets as secret_files
 from gideon.evaluation.turns import browser, chromium, run
 from gideon.host import (
+    documentends,
     keepingrecord,
     keptturns,
+    matterhold,
     matterimport,
     matterowners,
     owui,
@@ -117,7 +120,11 @@ from gideon.host.index import generations, matters, room
 from gideon.host.index import record as indexrecord
 from gideon.host.models import HardwareProfile, load_models_lock, select_profile
 from gideon.host.render import worker
-from gideon.host.render.api import EXTRACTION_SIZE_LIMIT_MB, UPLOAD_ROLE
+from gideon.host.render.api import (
+    EXTRACTION_SIZE_LIMIT_MB,
+    TURN_READER_ROLE,
+    UPLOAD_ROLE,
+)
 from gideon.host.render.owui import (
     ALLOWED_ENDPOINTS,
     AUDIO_STT_PLACEHOLDER_CONTENT_TYPE,
@@ -2060,10 +2067,11 @@ class ApplyManifestContract(FrontendContract):
         self.assertEqual(self._sweep_sql(f"SELECT session_file_claim('{uuid.uuid4()}', ARRAY[]::text[]);"), "claimed")
         self.assertEqual(self._upload_sql(f"SELECT count(*) FROM {table};", role=keptturns.SUPERUSER), "0")
 
-    def _race_session_file(
+    def _race_record_calls(
         self, first: str, first_role: str, second: str, second_role: str,
+        *, locktype: str = "advisory",
     ) -> tuple[str, str]:
-        """Commit the first call only after Postgres sees the other session waiting for its advisory lock."""
+        """Wait for the peer's lock request so both transactions overlap even on a slow host."""
 
         name = f"fixture-file-{uuid.uuid4().hex}"
         winner = f"""
@@ -2074,7 +2082,7 @@ class ApplyManifestContract(FrontendContract):
             RESET ROLE;
             DO $blocked$ BEGIN
                 FOR probe IN 1..300 LOOP
-                    IF EXISTS (SELECT FROM pg_locks WHERE locktype = 'advisory' AND NOT granted
+                    IF EXISTS (SELECT FROM pg_locks WHERE locktype = '{locktype}' AND NOT granted
                                AND pg_backend_pid() = ANY(pg_blocking_pids(pid))) THEN RETURN; END IF;
                     PERFORM pg_sleep(0.1);
                 END LOOP;
@@ -2112,13 +2120,13 @@ class ApplyManifestContract(FrontendContract):
                 claim = f"SELECT session_file_claim('{file}', ARRAY[]::text[]);"
                 if bind_first:
                     self.assertEqual(
-                        self._race_session_file(bind, UPLOAD_ROLE, claim, partitiondrops.RETENTION_ROLE),
+                        self._race_record_calls(bind, UPLOAD_ROLE, claim, partitiondrops.RETENTION_ROLE),
                         (f"{doc}|pending", "held"),
                     )
                     self._assert_session_files(chat, file, bindings=1)
                 else:
                     self.assertEqual(
-                        self._race_session_file(claim, partitiondrops.RETENTION_ROLE, bind, UPLOAD_ROLE),
+                        self._race_record_calls(claim, partitiondrops.RETENTION_ROLE, bind, UPLOAD_ROLE),
                         ("claimed", "|unrecorded"),
                     )
                     self.assertIsNone(self._session_tenant(chat))
@@ -2282,6 +2290,456 @@ class ApplyManifestContract(FrontendContract):
             reverse = pool.submit(bind_pair, "reverse", right, left, "forward", left_doc)
             for result in (forward, reverse):
                 self.assertEqual(result.result().splitlines(), ["pending", "pending", "2"])
+
+    @staticmethod
+    def _document_remove(doc: str, files: list[str], run_id: str) -> str:
+        gone = ", ".join(f"'{file}'" for file in files)
+        return (
+            f"SELECT public.document_remove('{doc}', ARRAY[{gone}]::text[], "
+            f"'{run_id}'::uuid, '{gideon.__version__}');"
+        )
+
+    def _document_rows(self, doc: str) -> dict[str, Any]:
+        """Read all seven tables together so a refusal can be checked against the same snapshot."""
+
+        fields = []
+        for table in (
+            "documents", "chunks", "anchors", "sections", "document_members", "owui_files", "document_citations",
+        ):
+            where = f"r.container = '{doc}' OR r.member = '{doc}'" if table == "document_members" else f"r.doc_id = '{doc}'"
+            fields.append(
+                f"'{table}', ARRAY(SELECT to_jsonb(r) FROM public.{table} AS r "
+                f"WHERE {where} ORDER BY to_jsonb(r))"
+            )
+        return json.loads(self._upload_sql(
+            f"SELECT jsonb_build_object({', '.join(fields)});", role=keptturns.SUPERUSER,
+        ))
+
+    def _document_drops(self, doc: str) -> list[dict[str, Any]]:
+        return self._matter_rows(f"SELECT * FROM public.document_home_drops WHERE doc_id = '{doc}'")
+
+    def _drop_hashes(self, doc: str, drop: str) -> list[str | None]:
+        # An array preserves the null for a matched empty drop, which unaligned psql prints as a blank.
+        return json.loads(self._upload_sql(
+            f"SELECT array_to_json(ARRAY(SELECT public.document_drop_read('{doc}', '{drop}')));"
+        ))
+
+    def _settle_drop(self, doc: str, drop: str) -> str:
+        return self._upload_sql(f"SELECT public.document_drop_settle('{doc}', '{drop}');")
+
+    def _document_jobs(self, doc: str) -> list[dict[str, Any]]:
+        # The upload and every drop share the execution lock, so identify the task as well.
+        return self._matter_rows(
+            "SELECT id, queue_name, task_name, priority, lock, queueing_lock, args, status, scheduled_at "
+            f"FROM public.procrastinate_jobs WHERE task_name = '{worker.DROP_HOMES_TASK}' "
+            f"AND (lock = '{doc}' OR args->>'doc_id' = '{doc}') ORDER BY id"
+        )
+
+    def _assert_document_defer(self, job: dict[str, Any], doc: str, drop: str) -> None:
+        self.assertEqual(job, {
+            "id": job["id"], "queue_name": worker.BINDING_QUEUE, "task_name": worker.DROP_HOMES_TASK,
+            "priority": worker.BINDING_PRIORITY, "lock": doc, "queueing_lock": None,
+            "args": {"doc_id": doc, "drop_id": drop}, "status": "todo", "scheduled_at": None,
+        })
+
+    def _document_refusal(self, doc: str, files: list[str], answer: str) -> None:
+        before = self._document_rows(doc)
+        drops, jobs = self._document_drops(doc), self._document_jobs(doc)
+        reserved = self._room_snapshot()["reserved_chunks"]
+        run_id = str(uuid.uuid4())
+        self.assertEqual(self._sweep_sql(self._document_remove(doc, files, run_id)), answer)
+        self.assertEqual(self._document_rows(doc), before)
+        self.assertEqual(self._document_drops(doc), drops)
+        self.assertEqual(self._document_jobs(doc), jobs)
+        self.assertEqual(self._room_snapshot()["reserved_chunks"], reserved)
+        self.assertEqual(self._session_audit(run_id), [])
+
+    def _document_chat(self) -> str:
+        """Clear session references before the archive cleanups delete the bound files."""
+
+        chat = uuid.uuid4().hex
+        self.addCleanup(
+            self._upload_sql,
+            f"DELETE FROM session_files WHERE kb_id = 'session:{chat}'; "
+            f"DELETE FROM kb_documents WHERE kb_id = 'session:{chat}'; "
+            f"DELETE FROM kb_registry WHERE kb_id = 'session:{chat}';",
+            role=keptturns.SUPERUSER,
+        )
+        return chat
+
+    def test_document_candidates_exclude_bindings_processing_and_corpus_and_mark_members(self) -> None:
+        root, small, large, inner, leaf = self._binding_archive()
+        _, processing, _ = self._archive_upload()
+        matter = self._binding_tenant()
+        self.assertEqual(self._upload_sql(f"SELECT binding_open('{matter}', '{large}', 'person');"), "pending")
+        file, chat = str(uuid.uuid4()), self._document_chat()
+        self.assertEqual(self._upload_open_file(self._upload_row(leaf)["sha256"], file)["doc_id"], leaf)
+        self.assertEqual(self._upload_sql(
+            f"SELECT state FROM session_bind('{chat}', '{file}', 'person');", role=UPLOAD_ROLE,
+        ), "pending")
+        self._assert_session_files(chat, file, bindings=1)
+        files = sorted(str(uuid.uuid4()) for _ in range(2))
+        digest = self._upload_row(root)["sha256"]
+        for identifier in reversed(files):
+            self.assertEqual(self._upload_open_file(digest, identifier)["doc_id"], root)
+
+        # A ready corpus row would pass the status filter, so only its profile excludes it.
+        corpus = hashlib.sha256(f"Invented corpus {uuid.uuid4()}".encode()).hexdigest()
+        ids = ", ".join(f"'{doc}'" for doc in (root, small, large, inner, leaf, processing, corpus))
+        rows = self._upload_sql(f"""
+            BEGIN;
+            INSERT INTO source_snapshots (source, snapshot_date, base_url, sidecar_sha256, fetched_at, verified_at)
+            VALUES ('{corpus}', current_date, 'https://invented.invalid/', '{corpus}', now(), now());
+            INSERT INTO documents (doc_id, profile, source, source_snapshot, status, attempts, begun_at,
+                                   sha256, canonical_text_sha256, ingested_at)
+            VALUES ('{corpus}', 'caselaw', '{corpus}', current_date, 'ready', 1, now(), '{corpus}', '{corpus}', now());
+            SET LOCAL ROLE {partitiondrops.RETENTION_ROLE};
+            SELECT row_to_json(c) FROM public.document_candidates() AS c WHERE doc_id IN ({ids});
+            ROLLBACK;
+        """, role=keptturns.SUPERUSER)
+        self.assertEqual([json.loads(line) for line in rows.splitlines()], sorted([
+            {"doc_id": root, "status": "ready", "is_member": False, "file_ids": files},
+            {"doc_id": small, "status": "ready", "is_member": True, "file_ids": []},
+            {"doc_id": inner, "status": "ready", "is_member": True, "file_ids": []},
+        ], key=lambda row: str(row["doc_id"])))
+        self._document_refusal(processing, [], "processing")
+        self._document_refusal(large, [], "bound")
+        self._document_refusal(leaf, [file], "bound")
+
+    def test_document_remove_preserves_each_holder_and_releases_the_complete_record_once(self) -> None:
+        child_hash, child, _ = self._archive_upload()
+        digest, doc, job = self._archive_upload()
+        self.addCleanup(self._upload_sql, f"DELETE FROM public.document_home_drops WHERE doc_id = '{doc}';",
+                        role=keptturns.SUPERUSER)
+        files = sorted(str(uuid.uuid4()) for _ in range(2))
+        for file in files:
+            self.assertEqual(self._upload_open_file(digest, file)["doc_id"], doc)
+        self.assertEqual(self._put_member(doc, job, 0, digest=child_hash)["doc_id"], child)
+        self._put_member(doc, job, 1, reason="empty")
+        second_hash = hashlib.sha256(f"Invented additional text {doc}".encode()).hexdigest()
+        self._reserve_upload(doc, job, 3)
+        self._upload_sql(f"""
+            BEGIN;
+            SELECT upload_finish_ready('{doc}', {job}, '{digest}', '{digest}', clock_timestamp());
+            INSERT INTO sections (section_id, doc_id, pipeline, ordinal, section_type, typed_by, char_start, char_end)
+            VALUES ('{doc}', '{doc}', '99.88.77', 0, 'unknown', 'none', 0, 33);
+            INSERT INTO chunks (chunk_id, doc_id, pipeline, ordinal, section_id, section_type,
+                                char_start, char_end, content_hash, token_count)
+            VALUES ('{doc}', '{doc}', '99.88.77', 0, '{doc}', 'unknown', 0, 11, '{digest}', 3),
+                   ('{child}', '{doc}', '99.88.77', 1, '{doc}', 'unknown', 11, 22, '{second_hash}', 3),
+                   ('{second_hash}', '{doc}', '99.88.77', 2, '{doc}', 'unknown', 22, 33, '{digest}', 3);
+            INSERT INTO anchors (anchor_id, doc_id, pipeline, kind, label, char_start, char_end, attrs)
+            VALUES ('{doc}', '{doc}', '99.88.77', 'bates', 'Invented', 0, 11, jsonb_build_object());
+            INSERT INTO document_citations (doc_id, pipeline, ordinal, char_start, char_end,
+                                            cite_type, cite_form, reporter_cite, pattern_id)
+            VALUES ('{doc}', '99.88.77', 0, 0, 11, 'case_cite', 'full', '1 Example 2', 'invented-case');
+            COMMIT;
+        """)
+        self._document_refusal(doc, files[:1], "held")
+
+        _, container, attempt = self._archive_upload()
+        self.assertEqual(self._put_member(container, attempt, 0, digest=digest)["doc_id"], doc)
+        self._document_refusal(doc, files, "member")
+        self._put_member(container, attempt, 0, reason="empty")
+        self._upload_sql(
+            f"UPDATE documents SET superseded_by = '{doc}' WHERE doc_id = '{container}';", role=keptturns.SUPERUSER,
+        )
+        self._document_refusal(doc, files, "superseded")
+        self._upload_sql(
+            f"UPDATE documents SET superseded_by = NULL WHERE doc_id = '{container}';", role=keptturns.SUPERUSER,
+        )
+
+        before = self._document_rows(doc)
+        self.assertTrue(all(before.values()))
+        reserved = self._room_snapshot()["reserved_chunks"]
+        size = before["documents"][0]["room_chunks"]
+        self.assertGreater(size, 0)
+        run_id = str(uuid.uuid4())
+        self.assertEqual(self._sweep_sql(self._document_remove(doc, files, run_id)), "removed")
+        self.assertEqual(self._document_rows(doc), dict.fromkeys(before, []))
+        self.assertEqual(self._room_snapshot()["reserved_chunks"], reserved - size)
+        self.assertEqual(self._upload_row(child)["status"], "processing")
+        owed, = self._document_drops(doc)
+        self.assertEqual(owed["doc_id"], doc)
+        self.assertEqual(owed["content_hashes"], sorted({chunk["content_hash"] for chunk in before["chunks"]}))
+        self.assertIsNotNone(owed["removed_at"])
+        deferred, = self._document_jobs(doc)
+        self._assert_document_defer(deferred, doc, owed["drop_id"])
+        self.assertEqual(self._session_audit(run_id), [{
+            "kind": documentends.REMOVED_KIND, "user_id": None, "chat_id": None, "release": gideon.__version__,
+            "detail": {
+                "doc_id": doc, "gone_file_ids": files, "chunks": len(before["chunks"]),
+                "anchors": len(before["anchors"]), "sections": len(before["sections"]),
+                "member_links": len(before["document_members"]),
+            },
+        }])
+        self._document_refusal(doc, files, "absent")
+
+        # A second removal can contribute no hashes and still owe the first upload's points.
+        first = owed["drop_id"]
+        self.assertEqual(self._drop_hashes(doc, first), owed["content_hashes"])
+        self.assertEqual(self._drop_hashes(child, first), [])
+        self.assertEqual(self._settle_drop(child, first), "absent")
+        self.assertEqual(self._upload_open(digest)["state"], "opened")
+        fresh = self._upload_row(doc)
+        self.assertEqual(self._upload_sql(
+            f"SELECT upload_finish_failed('{doc}', {fresh['job_id']}, 'empty', '{digest}');"
+        ), "t")
+        self.assertEqual(self._document_rows(doc)["chunks"], [])
+        self.assertEqual(self._sweep_sql(self._document_remove(doc, [], str(uuid.uuid4()))), "removed")
+        rewritten, = self._document_drops(doc)
+        second = rewritten["drop_id"]
+        self.assertNotEqual(first, second)
+        self.assertEqual(rewritten["content_hashes"], owed["content_hashes"])
+        self.assertGreaterEqual(rewritten["removed_at"], owed["removed_at"])
+        old, new = self._document_jobs(doc)
+        self.assertEqual(old, deferred)
+        self._assert_document_defer(new, doc, second)
+        self.assertEqual(self._drop_hashes(doc, first), [])
+        self.assertEqual(self._settle_drop(doc, first), "absent")
+        self.assertEqual(self._drop_hashes(doc, second), owed["content_hashes"])
+        # The older task still waits on this document lock, but it cannot finish the replacement's work.
+        self._upload_sql(f"UPDATE procrastinate_jobs SET status = 'failed' WHERE id = {new['id']};")
+        self.assertEqual(self._sweep_sql("SELECT * FROM public.document_drops_ask();"), "0|1")
+        stale, failed, retry = self._document_jobs(doc)
+        self.assertEqual(stale, old)
+        self.assertEqual(failed, {**new, "status": "failed"})
+        self._assert_document_defer(retry, doc, second)
+        self.assertEqual(self._settle_drop(doc, second), "settled")
+        self.assertEqual(self._drop_hashes(doc, second), [])
+        self.assertEqual(self._settle_drop(doc, second), "absent")
+        self.assertEqual(self._document_drops(doc), [])
+
+    def test_document_drops_ask_waits_for_the_current_job_and_reasks_after_it_finishes(self) -> None:
+        digest, doc, attempt = self._archive_upload()
+        self.addCleanup(self._upload_sql, f"DELETE FROM public.document_home_drops WHERE doc_id = '{doc}';",
+                        role=keptturns.SUPERUSER)
+        self.assertEqual(self._upload_sql(f"SELECT upload_finish_failed('{doc}', {attempt}, 'empty', '{digest}');"), "t")
+        self.assertEqual(self._sweep_sql(self._document_remove(doc, [], str(uuid.uuid4()))), "removed")
+        row, = self._document_drops(doc)
+        drop = row["drop_id"]
+        self.assertEqual(row["content_hashes"], [])
+        self.assertEqual(self._drop_hashes(doc, drop), [None])
+        job, = self._document_jobs(doc)
+        self._assert_document_defer(job, doc, drop)
+
+        ask = "SELECT waiting, asked FROM public.document_drops_ask();"
+        self.assertEqual(self._sweep_sql(ask), "1|0")
+        self.assertEqual(self._document_jobs(doc), [job])
+        self._upload_sql(f"UPDATE procrastinate_jobs SET status = 'doing' WHERE id = {job['id']};")
+        self.assertEqual(self._sweep_sql(ask), "1|0")
+        self._upload_sql(f"UPDATE procrastinate_jobs SET status = 'succeeded' WHERE id = {job['id']};")
+        self.assertEqual(self._sweep_sql(ask), "0|1")
+        finished, replacement = self._document_jobs(doc)
+        self.assertEqual(finished, {**job, "status": "succeeded"})
+        self.assertGreater(replacement["id"], job["id"])
+        self._assert_document_defer(replacement, doc, drop)
+        self.assertEqual(self._document_drops(doc), [row])
+        self.assertEqual(self._sweep_sql(ask), "1|0")
+
+        # A drop that met an upload of the same bytes left its row on purpose, so its re-ask is no failure.
+        self._upload_sql(f"UPDATE procrastinate_jobs SET status = 'succeeded' WHERE id = {replacement['id']};")
+        self.assertEqual(self._upload_open(digest)["state"], "opened")
+        self.assertEqual(self._sweep_sql(ask), "1|0")
+        *_, waited = self._document_jobs(doc)
+        self.assertGreater(waited["id"], replacement["id"])
+        self._assert_document_defer(waited, doc, drop)
+        self._upload_sql(f"UPDATE procrastinate_jobs SET status = 'succeeded' WHERE id = {waited['id']};")
+        fresh = self._upload_row(doc)
+        self.assertEqual(self._upload_sql(
+            f"SELECT upload_finish_failed('{doc}', {fresh['job_id']}, 'empty', '{digest}');"
+        ), "t")
+        self.assertEqual(self._sweep_sql(ask), "0|1")
+        self.assertEqual(self._settle_drop(doc, drop), "settled")
+        self.assertEqual(self._sweep_sql(ask), "0|0")
+
+    def test_document_remove_refuses_malformed_arguments_before_writing(self) -> None:
+        file, doc = self._session_upload(f"Invented invalid arguments {uuid.uuid4()}".encode())
+        self.addCleanup(self._remove_archive_document, doc)
+        run_id = str(uuid.uuid4())
+        files = f"ARRAY['{file}']"
+        valid = [f"'{doc}'", files, f"'{run_id}'::uuid", f"'{gideon.__version__}'"]
+        before = self._document_rows(doc)
+        reserved = self._room_snapshot()["reserved_chunks"]
+        for index, invalid in enumerate((
+            ("NULL", f"'{doc[:-1]}'", f"'A{doc[1:]}'", "repeat('g', 64)"),
+            ("NULL", "ARRAY[NULL]::text[]", f"ARRAY['{file}', '{file}']", f"ARRAY[{files}]",
+             f"ARRAY['{file}', 'invented']", f"ARRAY['{file.replace('-4', '-3')}']"),
+            ("NULL", "'invented'::uuid"),
+            ("NULL", "''", "'01.2.3'", "'1.2.3-'", "'1.2.3+invented'"),
+        )):
+            for value in invalid:
+                with self.subTest(argument=index, value=value):
+                    args = valid.copy()
+                    args[index] = value
+                    refused = self._capture_psql(
+                        f"SELECT public.document_remove({', '.join(args)});", role=partitiondrops.RETENTION_ROLE,
+                    )
+                    self.assertNotEqual(refused.returncode, 0)
+                    self.assertIn("22P02" if value == "'invented'::uuid" else "P0001", refused.stderr)
+        self.assertEqual(self._document_rows(doc), before)
+        self.assertEqual(self._document_drops(doc), [])
+        self.assertEqual(self._document_jobs(doc), [])
+        self.assertEqual(self._room_snapshot()["reserved_chunks"], reserved)
+        self.assertEqual(self._session_audit(run_id), [])
+
+    def test_document_foreign_key_lookups_use_their_indexes(self) -> None:
+        key = hashlib.sha256(b"Invented section or document").hexdigest()
+        for table, column in (
+            ("chunks", "section_id"), ("citations", "section_id"),
+            ("sections", "parent_section_id"), ("documents", "superseded_by"),
+        ):
+            with self.subTest(table=table, column=column):
+                plan = self._upload_sql(f"""
+                    BEGIN;
+                    SET LOCAL enable_seqscan = off;
+                    EXPLAIN SELECT 1 FROM public.{table} WHERE {column} = '{key}';
+                    ROLLBACK;
+                """, role=keptturns.SUPERUSER)
+                self.assertIn(f"{table}_{column}_idx", plan)
+                self.assertIn("Index Cond", plan)
+
+    def test_document_functions_limit_each_role_and_the_owed_table_stays_private(self) -> None:
+        doc = hashlib.sha256(b"Invented missing upload").hexdigest()
+        pair = f"'{doc}', '{uuid.uuid4()}'::uuid"
+        retention = (
+            "SELECT * FROM public.document_candidates();",
+            self._document_remove(doc, [], str(uuid.uuid4())),
+            "SELECT * FROM public.document_drops_ask();",
+        )
+        drops = (f"SELECT public.document_drop_read({pair});", f"SELECT public.document_drop_settle({pair});")
+        for spec in stores.ROLE_SPECS:
+            if spec.name == "gideon":
+                continue
+            denied = ["SELECT * FROM public.document_home_drops LIMIT 0;"]
+            if spec.name != partitiondrops.RETENTION_ROLE:
+                denied.extend(retention)
+            if spec.name != worker.WORKER_ROLE:
+                denied.extend(drops)
+            for statement in denied:
+                with self.subTest(role=spec.name, statement=statement):
+                    self._assert_matter_denied(keptturns.SUPERUSER, f"SET ROLE {spec.name};\n{statement}")
+
+    def _race_document_remove(
+        self, doc: str, file: str, action: str, role: str, *, remove_first: bool,
+    ) -> tuple[str, str]:
+        """A waiter on a document row needs the owning transaction to finish before it can proceed."""
+
+        self.addCleanup(self._upload_sql, f"DELETE FROM public.document_home_drops WHERE doc_id = '{doc}'; "
+                        f"DELETE FROM procrastinate_jobs WHERE task_name = '{worker.DROP_HOMES_TASK}' AND lock = '{doc}';",
+                        role=keptturns.SUPERUSER)
+        run_id = str(uuid.uuid4())
+        remove = self._document_remove(doc, [file], run_id)
+        if remove_first:
+            answer, other = self._race_record_calls(
+                remove, partitiondrops.RETENTION_ROLE, action, role, locktype="transactionid",
+            )
+        else:
+            other, answer = self._race_record_calls(
+                action, role, remove, partitiondrops.RETENTION_ROLE, locktype="transactionid",
+            )
+        audit = self._session_audit(run_id)
+        self.assertEqual([row["kind"] for row in audit], [documentends.REMOVED_KIND] if remove_first else [])
+        return answer, other
+
+    def test_document_removal_and_same_bytes_upload_in_both_commit_orders(self) -> None:
+        for remove_first in (True, False):
+            with self.subTest(remove_first=remove_first):
+                file, doc = self._session_upload(f"Invented duplicate upload {uuid.uuid4()}".encode())
+                self.addCleanup(self._remove_archive_document, doc)
+                original = self._upload_row(doc)
+                new_file = str(uuid.uuid4())
+                upload = f"SELECT doc_id, state FROM upload_open_file('{original['sha256']}', 600, '{new_file}');"
+                outcomes = self._race_document_remove(doc, file, upload, UPLOAD_ROLE, remove_first=remove_first)
+                row = self._upload_row(doc)
+                if remove_first:
+                    self.assertEqual(outcomes, ("removed", f"{doc}|opened"))
+                    self.assertEqual(row["status"], "processing")
+                    self.assertIsNone(row["sha256"])
+                    self.assertIsNone(row["canonical_text_sha256"])
+                    self.assertIsNotNone(row["deadline_at"])
+                    self.assertNotEqual(row["job_id"], original["job_id"])
+                    # The drop also waits under this lock, so inspect the replacement upload by its own job id.
+                    fresh, = self._matter_rows(
+                        "SELECT task.lock, task.args, task.status, task.queueing_lock, "
+                        "(task.queue_name, task.task_name, task.priority) IS NOT DISTINCT FROM "
+                        "(source.queue_name, source.task_name, source.priority) AS same_route "
+                        f"FROM procrastinate_jobs AS task JOIN procrastinate_jobs AS source ON source.id = {original['job_id']} "
+                        f"WHERE task.id = {row['job_id']}"
+                    )
+                    self.assertEqual(fresh, {
+                        "lock": doc, "queueing_lock": None, "args": {"doc_id": doc, "sha256": original["sha256"]},
+                        "status": "todo", "same_route": True,
+                    })
+                    expected = [new_file]
+                else:
+                    self.assertEqual(outcomes, ("held", f"{doc}|ready"))
+                    self.assertEqual(row, original)
+                    expected = sorted([file, new_file])
+                self.assertEqual(self._upload_sql(
+                    f"SELECT file_id FROM owui_files WHERE doc_id = '{doc}' ORDER BY file_id;"
+                ).splitlines(), expected)
+
+    def test_document_removal_and_session_bind_in_both_commit_orders(self) -> None:
+        for remove_first in (True, False):
+            with self.subTest(remove_first=remove_first):
+                file, doc = self._session_upload(f"Invented racing turn {uuid.uuid4()}".encode())
+                self.addCleanup(self._remove_archive_document, doc)
+                chat = self._document_chat()
+                # The bind reads the old file before waiting, so the next statement checks its transaction survived.
+                bind = f"""
+                    BEGIN;
+                    SELECT doc_id, state FROM session_bind('{chat}', '{file}', 'person');
+                    SELECT count(*) FROM session_binding_states('{chat}', ARRAY['{doc}']);
+                    COMMIT;
+                """ if remove_first else f"SELECT doc_id, state FROM session_bind('{chat}', '{file}', 'person');"
+                outcomes = self._race_document_remove(doc, file, bind, UPLOAD_ROLE, remove_first=remove_first)
+                self._assert_session_files(chat, file, bindings=int(not remove_first))
+                if remove_first:
+                    self.assertEqual(outcomes, ("removed", "|unrecorded\n0"))
+                    self.assertFalse(any(self._document_rows(doc).values()))
+                else:
+                    self.assertEqual(outcomes, ("bound", f"{doc}|pending"))
+                    self.assertEqual(self._upload_row(doc)["status"], "ready")
+                    self.assertEqual(self._upload_sql(
+                        f"SELECT state FROM kb_documents WHERE kb_id = 'session:{chat}' AND doc_id = '{doc}';"
+                    ), "pending")
+
+    def test_document_removal_and_member_put_in_both_commit_orders(self) -> None:
+        for remove_first in (True, False):
+            with self.subTest(remove_first=remove_first):
+                file, doc = self._session_upload(f"Invented racing member {uuid.uuid4()}".encode())
+                self.addCleanup(self._remove_archive_document, doc)
+                original = self._upload_row(doc)
+                _, container, job = self._archive_upload()
+                put = f"SELECT doc_id, state FROM member_put('{container}', {job}, 0, '{original['sha256']}', NULL, 2);"
+                outcomes = self._race_document_remove(doc, file, put, worker.WORKER_ROLE, remove_first=remove_first)
+                self.assertEqual(self._upload_sql(
+                    f"SELECT member FROM document_members WHERE container = '{container}' AND position = 0;"
+                ), doc)
+                row = self._upload_row(doc)
+                if remove_first:
+                    self.assertEqual(outcomes, ("removed", f"{doc}|opened"))
+                    self.assertEqual(row["status"], "processing")
+                    self.assertEqual(row["deadline_at"], self._upload_row(container)["deadline_at"])
+                    self.assertNotEqual(row["job_id"], original["job_id"])
+                    # The first upload's job still waits under the same lock, so read the fresh row's own.
+                    fresh = json.loads(self._upload_sql(
+                        "SELECT row_to_json(j) FROM (SELECT task.lock, task.args, task.status, "
+                        "(task.queue_name, task.task_name, task.priority) IS NOT DISTINCT FROM "
+                        "(source.queue_name, source.task_name, source.priority) AS same_route "
+                        f"FROM procrastinate_jobs AS task JOIN procrastinate_jobs AS source ON source.id = {job} "
+                        f"WHERE task.id = {row['job_id']}) AS j;",
+                    ))
+                    self.assertEqual(fresh, {
+                        "lock": doc, "args": {"doc_id": doc, "sha256": original["sha256"], "depth": 2},
+                        "status": "todo", "same_route": True,
+                    })
+                    self.assertEqual(self._document_rows(doc)["owui_files"], [])
+                else:
+                    self.assertEqual(outcomes, ("member", f"{doc}|ready"))
+                    self.assertEqual(row, original)
+                    self.assertEqual(self._document_rows(doc)["owui_files"][0]["file_id"], file)
 
     def test_asserted_citations_belong_only_to_the_matter_and_leave_with_it(self) -> None:
         _, matter, _ = self._archive_upload()
@@ -3226,6 +3684,190 @@ class ApplyManifestContract(FrontendContract):
                     removing, pending, "asked", worker.BIND_TASK, indexed, f"{indexed}|t", "0",
                 ])
 
+    def _ready_count_rows(self, setup: str, query: str) -> list[dict[str, Any]]:
+        """Stage the bindings as owner and read them as the turn reader before rolling them back."""
+        output = self._upload_sql(f"""
+            BEGIN;
+            {setup}
+            SET LOCAL ROLE {TURN_READER_ROLE};
+            SELECT row_to_json(r) FROM ({query}) AS r;
+            ROLLBACK;
+        """, role=keptturns.SUPERUSER)
+        return [json.loads(line) for line in output.splitlines()]
+
+    def test_matter_counts_require_a_ready_document_and_an_indexed_binding_of_the_requested_pair(self) -> None:
+        ready, pending, uploading, failed, withdrawn, removing, shared = (
+            hashlib.sha256(f"Fictitious binding {name} {uuid.uuid4()}".encode()).hexdigest()
+            for name in ("ready", "pending", "uploading", "failed", "withdrawn", "removing", "shared")
+        )
+        a, b = "invented-spruce", "invented-larch"
+        chat = f"session:{uuid.uuid4().hex}"
+        setup = f"""
+            INSERT INTO documents (
+                doc_id, profile, status, failure_reason, attempts, begun_at, ingested_at, sha256, canonical_text_sha256
+            )
+            SELECT id, 'matter', status, reason, 1, now(), CASE WHEN status <> 'processing' THEN now() END,
+                   CASE WHEN status = 'ready' THEN id END, CASE WHEN status = 'ready' THEN id END
+            FROM (VALUES
+                ('{ready}', 'ready', NULL), ('{pending}', 'ready', NULL), ('{uploading}', 'processing', NULL),
+                ('{failed}', 'failed', 'nesting'), ('{withdrawn}', 'withdrawn', NULL),
+                ('{removing}', 'ready', NULL), ('{shared}', 'ready', NULL)
+            ) AS fixtures(id, status, reason);
+            INSERT INTO kb_registry (kb_id, profile, retention_class, created_by) VALUES
+                ('{a}', 'matter', 'matter', 'invented'), ('{b}', 'matter', 'matter', 'invented'),
+                ('{chat}', 'matter', 'session', 'invented');
+            INSERT INTO kb_documents (kb_id, doc_id, added_by, state, indexed_at)
+            SELECT kb, doc, 'invented', state, CASE WHEN state = 'indexed' THEN now() END
+            FROM (VALUES
+                ('{a}', '{ready}', 'indexed'), ('{a}', '{pending}', 'pending'), ('{a}', '{uploading}', 'pending'),
+                ('{a}', '{failed}', 'pending'), ('{a}', '{withdrawn}', 'pending'), ('{a}', '{removing}', 'removing'),
+                ('{a}', '{shared}', 'indexed'), ('{b}', '{shared}', 'indexed'), ('{b}', '{ready}', 'pending'),
+                ('{chat}', '{removing}', 'indexed'), ('{chat}', '{failed}', 'pending')
+            ) AS bindings(kb, doc, state);
+        """
+        ids = f"ARRAY['{b}', '{a}', '{chat}', '{a}', 'invented-vacant']"
+        counts = self._ready_count_rows(setup, f"SELECT * FROM matter_document_counts({ids})")
+        self.assertCountEqual(counts, [
+            {"kb_id": a, "ready": 2, "processing": 2, "failed": 2},
+            {"kb_id": b, "ready": 1, "processing": 1, "failed": 0},
+            {"kb_id": "invented-vacant", "ready": 0, "processing": 0, "failed": 0},
+            {"kb_id": None, "ready": 2, "processing": 2, "failed": 2},
+        ])
+        self.assertCountEqual(self._ready_count_rows(setup, f"SELECT * FROM matter_failed_documents({ids}, 2)"), [
+            {"kb_id": key, "doc_id": doc, "name": None, "container": False, "reasons": {reason: 1}}
+            for key in (a, None) for doc, reason in ((failed, "nesting"), (withdrawn, "withdrawn"))
+        ])
+        pairs = self._ready_count_rows(setup, f"""
+            SELECT * FROM matter_whole_documents(
+                ARRAY['{a}', '{a}', '{a}', '{b}', '{a}', '{a}', '{a}', '{a}', '{a}', '{chat}'],
+                ARRAY['{ready}', '{shared}', '{ready}', '{ready}', '{pending}', '{uploading}',
+                      '{failed}', '{withdrawn}', '{removing}', '{removing}']
+            )
+        """)
+        self.assertCountEqual(pairs, [{"kb_id": a, "doc_id": doc} for doc in (ready, shared)])
+        self.assertEqual(self._ready_count_rows(setup, f"""
+            SELECT * FROM matter_whole_documents(ARRAY['{b}'], ARRAY['{shared}'])
+        """), [{"kb_id": b, "doc_id": shared}])
+
+    def test_a_failed_link_reopened_by_upload_stays_in_the_archive_count(self) -> None:
+        digest, member, attempt = self._archive_upload()
+        sha, archive, job = self._archive_upload()
+        self.assertEqual(self._upload_sql(
+            f"SELECT upload_finish_failed('{member}', {attempt}, 'interrupted', '{digest}');",
+        ), "t")
+        self._reserve_upload(archive, job)
+        self._upload_sql(f"SELECT upload_finish_ready('{archive}', {job}, '{sha}', '{sha}', clock_timestamp());")
+        setup = f"""
+            INSERT INTO kb_registry (kb_id, profile, retention_class, created_by)
+            VALUES ('invented-retry', 'matter', 'matter', 'invented');
+            INSERT INTO kb_documents (kb_id, doc_id, added_by, state, indexed_at)
+            VALUES ('invented-retry', '{archive}', 'invented', 'indexed', now());
+            INSERT INTO document_members (container, position, member) VALUES ('{archive}', 0, '{member}');
+        """
+        query = "SELECT * FROM matter_document_counts(ARRAY['invented-retry'])"
+        failures = "SELECT * FROM matter_failed_documents(ARRAY['invented-retry'], 1)"
+        self.assertCountEqual(self._ready_count_rows(setup, query), [
+            {"kb_id": key, "ready": 1, "processing": 0, "failed": 1} for key in ("invented-retry", None)
+        ])
+        self.assertCountEqual(self._ready_count_rows(setup, failures), [
+            {"kb_id": key, "doc_id": archive, "name": None, "container": True, "reasons": {"interrupted": 1}}
+            for key in ("invented-retry", None)
+        ])
+        self.assertEqual(self._upload_open(digest)["state"], "opened")
+        self.assertCountEqual(self._ready_count_rows(setup, query), [
+            {"kb_id": key, "ready": 1, "processing": 1, "failed": 0} for key in ("invented-retry", None)
+        ])
+        self.assertEqual(self._ready_count_rows(setup, failures), [])
+
+    def test_matter_archives_group_links_once_and_apply_the_entry_limit_in_each_matter(self) -> None:
+        first, second = "invented-birch", "invented-elm"
+        file, child, low, high, last, extra = sorted(
+            hashlib.sha256(f"Invented grove {uuid.uuid4()}".encode()).hexdigest() for _ in range(6)
+        )
+        setup = f"""
+            INSERT INTO documents (
+                doc_id, profile, status, failure_reason, attempts, begun_at, ingested_at, sha256, canonical_text_sha256
+            )
+            SELECT doc, 'matter', CASE WHEN failure IS NULL THEN 'ready' ELSE 'failed' END, failure,
+                   1, now(), now(), CASE WHEN failure IS NULL THEN doc END, CASE WHEN failure IS NULL THEN doc END
+            FROM (VALUES ('{file}', NULL), ('{child}', 'empty'), ('{low}', NULL), ('{high}', NULL),
+                         ('{last}', NULL), ('{extra}', 'damaged')) AS uploads(doc, failure);
+            INSERT INTO kb_registry (kb_id, profile, retention_class, created_by)
+            VALUES ('{first}', 'matter', 'matter', 'invented'), ('{second}', 'matter', 'matter', 'invented');
+            INSERT INTO kb_documents (kb_id, doc_id, added_by, state, indexed_at, learned, own)
+            SELECT kb, doc, 'invented', state, CASE WHEN state = 'indexed' THEN now() END, true, true
+            FROM (VALUES ('{first}', '{file}', 'indexed'), ('{first}', '{extra}', 'pending'),
+                         ('{second}', '{low}', 'indexed'), ('{second}', '{high}', 'indexed'),
+                         ('{second}', '{last}', 'indexed')) AS bindings(kb, doc, state);
+            INSERT INTO owui_files (file_id, doc_id, name) VALUES
+                ('{uuid.uuid4()}', '{low}', 'Invented Birch.zip'), ('{uuid.uuid4()}', '{high}', 'Invented Birch.zip'),
+                ('{uuid.uuid4()}', '{last}', 'Invented Alder.zip'), ('{uuid.uuid4()}', '{extra}', 'Invented Elm.txt');
+            INSERT INTO document_members (container, position, member, reason) VALUES
+                ('{low}', 0, '{file}', NULL), ('{high}', 0, '{file}', NULL),
+                ('{low}', 1, '{child}', NULL), ('{high}', 1, '{child}', NULL),
+                ('{low}', 2, NULL, 'nesting'), ('{high}', 2, NULL, 'path'),
+                ('{last}', 0, NULL, 'encrypted'), ('{last}', 1, NULL, 'encrypted');
+        """
+        ids = f"ARRAY['{first}', '{second}']"
+        self.assertCountEqual(self._ready_count_rows(setup, f"SELECT * FROM matter_document_counts({ids})"), [
+            {"kb_id": first, "ready": 1, "processing": 0, "failed": 1},
+            {"kb_id": second, "ready": 3, "processing": 1, "failed": 5},
+            {"kb_id": None, "ready": 4, "processing": 0, "failed": 6},
+        ])
+        self.assertEqual(self._ready_count_rows(setup, f"""
+            SELECT * FROM matter_whole_documents(ARRAY['{first}', '{second}'], ARRAY['{file}', '{file}'])
+        """), [{"kb_id": first, "doc_id": file}])
+
+        def entries(limit: int) -> list[dict[str, Any]]:
+            return self._ready_count_rows(setup, f"SELECT * FROM matter_failed_documents({ids}, {limit})")
+
+        direct = {"doc_id": extra, "name": "Invented Elm.txt", "container": False, "reasons": {"damaged": 1}}
+        leading = {"doc_id": last, "name": "Invented Alder.zip", "container": True, "reasons": {"encrypted": 2}}
+        tied = {"doc_id": low, "name": "Invented Birch.zip", "container": True, "reasons": {"empty": 1, "archive-nesting": 1}}
+        later = {"doc_id": high, "name": "Invented Birch.zip", "container": True, "reasons": {"path": 1}}
+        full = entries(4)
+        self.assertEqual([row for row in full if row["kb_id"] == first], [{"kb_id": first, **direct}])
+        self.assertEqual([row for row in full if row["kb_id"] == second], [
+            {"kb_id": second, **item} for item in (leading, tied, later)
+        ])
+        self.assertEqual([row for row in full if row["kb_id"] is None], [
+            {"kb_id": None, **item} for item in (leading, tied, later, direct)
+        ])
+        tail = {"doc_id": None, "name": None, "container": None}
+        capped = entries(1)
+        self.assertEqual([row for row in capped if row["kb_id"] == first], [{"kb_id": first, **direct}])
+        for key in (second, None):
+            left = {"empty": 1, "archive-nesting": 1, "path": 1}
+            if key is None:
+                left["damaged"] = 1
+            self.assertEqual([row for row in capped if row["kb_id"] == key], [
+                {"kb_id": key, **leading}, {"kb_id": key, **tail, "reasons": left},
+            ])
+
+    def test_matter_document_functions_refuse_invalid_shapes_and_grant_only_the_turn_reader(self) -> None:
+        for signature in ("matter_document_counts(text[])", "matter_failed_documents(text[],integer)",
+                          "matter_whole_documents(text[],text[])"):
+            with self.subTest(signature=signature):
+                grants = self._upload_sql(f"""
+                    SELECT pg_get_userbyid(p.proowner), p.prosecdef, r.rolname
+                    FROM pg_proc AS p CROSS JOIN pg_roles AS r
+                    WHERE p.oid = 'public.{signature}'::regprocedure
+                      AND NOT r.rolsuper AND r.oid <> p.proowner
+                      AND has_function_privilege(r.oid, p.oid, 'EXECUTE');
+                """)
+                self.assertEqual(grants, f"gideon|t|{TURN_READER_ROLE}")
+        for call in (
+            "matter_document_counts(NULL)",
+            "matter_failed_documents(ARRAY['invented-oak'], 0)",
+            "matter_failed_documents(ARRAY['invented-oak'], -1)",
+            "matter_whole_documents(ARRAY['invented-oak'], ARRAY[]::text[])",
+            "matter_whole_documents(ARRAY[]::text[], ARRAY[repeat('a', 64)])",
+        ):
+            with self.subTest(call=call):
+                refused = self._capture_psql(f"SELECT * FROM {call};", role=TURN_READER_ROLE)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn("P0001", refused.stderr)
+
     def test_only_a_learned_matter_reads_the_agreed_name_of_a_shared_document(self) -> None:
         """A manual binding to the same bytes confers no file name, and an unbound base reads no row."""
         digest = hashlib.sha256(b"Fictitious two-matter upload").hexdigest()
@@ -3253,6 +3895,77 @@ class ApplyManifestContract(FrontendContract):
             ), doc_id)
             expected = f"{doc_id}|Invented exhibit.txt" if other_id == file_id else f"{doc_id}|"
             self.assertEqual(self._upload_sql(learned, role="gideon_ro_turn"), expected)
+
+    def test_file_properties_follow_the_ready_job_and_each_live_matter_binding(self) -> None:
+        digest, doc, job = self._new_upload(b"Fictitious shared properties exhibit.")
+        write = f"SELECT upload_file_properties('{doc}', {job}, '2024-02-29', 'Aster Quill');"
+        opinion = hashlib.sha256(f"Fictitious opinion {uuid.uuid4()}".encode()).hexdigest()
+        case = f"""
+            BEGIN;
+            INSERT INTO source_snapshots (source, snapshot_date, base_url, sidecar_sha256, fetched_at, verified_at)
+            VALUES ('{opinion}', current_date, 'https://invented.invalid/', '{opinion}', now(), now());
+            INSERT INTO documents (doc_id, profile, source, source_snapshot, status, attempts, begun_at,
+                                   ingested_at, anchored_at, sha256, canonical_text_sha256)
+            VALUES ('{opinion}', 'caselaw', '{opinion}', current_date, 'ready', 1, now(),
+                    now(), now(), '{opinion}', '{opinion}');
+            SELECT upload_file_properties('{opinion}', {job}, NULL, 'Invented');
+            ROLLBACK;
+        """
+        for statement in (write, case):
+            refused = self._capture_psql(statement, role=worker.WORKER_ROLE)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("P0001", refused.stderr)
+
+        self.assertEqual(self._upload_sql(f"SELECT upload_start('{doc}', {job});"), "run")
+        self._reserve_upload(doc, job)
+        self._upload_sql(
+            f"BEGIN; SELECT upload_finish_ready('{doc}', {job}, '{digest}', '{digest}', clock_timestamp()); "
+            f"SELECT upload_file_properties('{doc}', {job}, NULL, 'Initial Quill'); COMMIT;"
+        )
+        self._upload_sql(write)
+        wrong_job = self._capture_psql(
+            f"SELECT upload_file_properties('{doc}', {job + 1}, NULL, 'Other Quill');", role=worker.WORKER_ROLE,
+        )
+        self.assertNotEqual(wrong_job.returncode, 0)
+        self.assertIn("P0001", wrong_job.stderr)
+        manual, learned = "fixture-properties-manual", "fixture-properties-learned"
+        self.assertEqual(self._upload_sql(
+            f"SELECT binding_open('{manual}', '{doc}', 'invented');"
+            f"SELECT binding_open('{learned}', '{doc}', 'invented', true);"
+        ).splitlines(), [worker.BINDING_STATES[0]] * 2)
+
+        def read(*bases: str) -> str:
+            return self._upload_sql(
+                f"SELECT * FROM matter_document_properties(ARRAY{list(bases)}, ARRAY['{doc}']);",
+                role="gideon_ro_turn",
+            )
+
+        expected = f"{doc}|2024-02-29|Aster Quill"
+        self.assertEqual(read(manual), expected)
+        self.assertEqual(read(manual, learned), expected)
+        self.assertEqual(read("fixture-properties-unbound"), "")
+        self.assertEqual(self._upload_sql(f"SELECT binding_close('{manual}', '{doc}');"), worker.BINDING_STATES[2])
+        self.assertEqual(read(manual), "")
+        self.assertEqual(read(learned), expected)
+
+        for role in ("gideon_ro_turn", "gideon_ro_metrics", "gideon_ro_session", worker.WORKER_ROLE):
+            with self.subTest(role=role):
+                denied = self._capture_psql("SELECT * FROM public.document_properties;", role=role)
+                self.assertNotEqual(denied.returncode, 0)
+                self.assertIn("42501", denied.stderr)
+        for signature, caller in (
+            ("upload_file_properties(text,bigint,date,text)", worker.WORKER_ROLE),
+            ("matter_document_properties(text[],text[])", "gideon_ro_turn"),
+        ):
+            with self.subTest(signature=signature):
+                rows = self._upload_sql(f"""
+                    SELECT pg_get_userbyid(p.proowner), p.prosecdef, r.rolname
+                    FROM pg_proc AS p CROSS JOIN pg_roles AS r
+                    WHERE p.oid = 'public.{signature}'::regprocedure
+                      AND NOT r.rolsuper AND r.oid <> p.proowner
+                      AND has_function_privilege(r.oid, p.oid, 'EXECUTE');
+                """).splitlines()
+                self.assertEqual(rows, [f"gideon|t|{caller}"])
 
     def test_upload_roles_cannot_cross_their_grants_or_defer_another_task(self) -> None:
         sha256, doc_id, job_id = self._new_upload(b"A fictitious permissions manuscript.")
@@ -3685,6 +4398,12 @@ class ApplyManifestContract(FrontendContract):
             f"'{reading}'::jsonb, {matterowners.UNOWNED_MATTER_DAYS})"
         )
 
+    def _matter_audit(self, run_id: str) -> list[dict[str, Any]]:
+        return self._matter_rows(
+            "SELECT kind, user_id, kb_ids, release, detail FROM public.audit_log "
+            f"WHERE run_id = '{run_id}' ORDER BY id"
+        )
+
     def _record_owner(
         self, kb_id: str, owner: str, unowned: bool, *expected: str,
         prior_mark: dict[str, Any] | None = None, cause: str | None = None,
@@ -3696,10 +4415,7 @@ class ApplyManifestContract(FrontendContract):
             self._owner_query(run_id, kb_id, owner, unowned), role=matterowners.OWNERS_ROLE,
         )
         self.assertEqual([row["event"] for row in events], list(expected))
-        audit = self._matter_rows(
-            "SELECT kind, user_id, kb_ids, release, detail FROM public.audit_log "
-            f"WHERE run_id = '{run_id}' ORDER BY id"
-        )
+        audit = self._matter_audit(run_id)
         self.assertEqual(len(audit), len(events))
         for event, row in zip(events, audit, strict=True):
             self.assertEqual(event["kb_id"], kb_id)
@@ -3798,7 +4514,112 @@ class ApplyManifestContract(FrontendContract):
         self.assertIsNotNone(self._matter_state(empty)["unowned_since"])
         self.assertEqual(self._matter_rows(
             f"SELECT * FROM public.unowned_matters WHERE kb_id IN ('{bound}', '{empty}')"
-        ), [{"kb_id": bound, **mark, "binding_count": 1}])
+        ), [{"kb_id": bound, **mark, "binding_count": 1, "held_since": None}])
+
+    @staticmethod
+    def _hold_query(run_id: str, kb_id: str, act: str, asked_by: str | None = None) -> str:
+        asker = "NULL" if asked_by is None else f"'{asked_by}'"
+        return (
+            f"SELECT * FROM public.matter_hold_record('{run_id}', '{gideon.__version__}', "
+            f"'{kb_id}', '{act}', {asker})"
+        )
+
+    def _held_since(self, kb_id: str) -> str | None:
+        row, = self._matter_rows(f"SELECT held_since FROM public.kb_registry WHERE kb_id = '{kb_id}'")
+        since = row["held_since"]
+        assert since is None or isinstance(since, str)
+        return since
+
+    def _record_hold(
+        self, kb_id: str, act: str, expected: str, *, asked_by: str | None = None,
+    ) -> str | None:
+        """Check the decision, the standing hold and all audit rows for one run."""
+
+        run_id = str(uuid.uuid4())
+        rows = self._matter_rows(self._hold_query(run_id, kb_id, act, asked_by), role=matterhold.HOLDS_ROLE)
+        row, = rows
+        self.assertEqual(row["outcome"], expected)
+        since = row["held_since"]
+        if expected in ("set", "already_held", "lifted"):
+            self.assertIsInstance(since, str)
+        else:
+            self.assertIsNone(since)
+        if expected == "no_matter":
+            self.assertEqual(self._matter_rows(f"SELECT * FROM public.kb_registry WHERE kb_id = '{kb_id}'"), [])
+        else:
+            self.assertEqual(self._held_since(kb_id), None if expected == "lifted" else since)
+        audit = self._matter_audit(run_id)
+        if expected in ("set", "lifted"):
+            detail = {"held_since": since}
+            if asked_by is not None:
+                detail["asked_by"] = asked_by
+            self.assertEqual(audit, [{
+                "kind": f"matter_hold_{expected}", "user_id": None, "kb_ids": [kb_id],
+                "release": gideon.__version__, "detail": detail,
+            }])
+        else:
+            self.assertEqual(audit, [])
+        return since
+
+    def test_matter_hold_set_and_lift_write_once_and_share_the_start(self) -> None:
+        for setter, lifter in (("support-37", None), (None, "support-38")):
+            with self.subTest(setter=setter, lifter=lifter):
+                kb_id = self._bound_matter()
+                since = self._record_hold(kb_id, "set", "set", asked_by=setter)
+                self.assertEqual(self._record_hold(kb_id, "set", "already_held"), since)
+                self.assertEqual(self._record_hold(kb_id, "lift", "lifted", asked_by=lifter), since)
+                self.assertIsNone(self._record_hold(kb_id, "lift", "not_held"))
+
+    def test_matter_hold_survives_owner_change_mark_and_both_ends_of_the_mark(self) -> None:
+        for cause in ("restored", "reassigned"):
+            with self.subTest(cause=cause):
+                kb_id = self._bound_matter()
+                self._record_owner(kb_id, "original", False)
+                prior = self._matter_state(kb_id)
+                since = self._record_hold(kb_id, "set", "set")
+                self._record_owner(kb_id, "departed", False, "matter_owner_changed", prior_mark=prior)
+                self.assertEqual(self._held_since(kb_id), since)
+                mark = self._mark_matter(kb_id)
+                self.assertEqual(self._held_since(kb_id), since)
+                if cause == "restored":
+                    self._record_owner(kb_id, "departed", False, "matter_unowned_ended", prior_mark=mark, cause=cause)
+                else:
+                    self._record_owner(
+                        kb_id, "successor", False, "matter_owner_changed", "matter_unowned_ended",
+                        prior_mark=mark, cause=cause,
+                    )
+                self.assertIsNone(self._matter_state(kb_id)["unowned_since"])
+                self.assertEqual(self._held_since(kb_id), since)
+
+    def test_matter_hold_unknown_id_has_no_record_or_audit_row(self) -> None:
+        self._record_hold(uuid.uuid4().hex, "set", "no_matter")
+
+    def test_matter_hold_rejects_session_tenants_and_invalid_askers_without_writing(self) -> None:
+        kb_id = self._bound_matter()
+        session = self._bound_matter(f"session:{kb_id}")
+        for target, asker in ((session, None), (kb_id, "invented free text"), (kb_id, "unknown-1")):
+            with self.subTest(target=target, asker=asker):
+                query = f"SELECT * FROM public.kb_registry WHERE kb_id = '{target}'"
+                before = self._matter_rows(query)
+                self.assertEqual(len(before), 1)
+                run_id = str(uuid.uuid4())
+                refused = self._capture_psql(
+                    self._hold_query(run_id, target, "set", asker) + ";", role=matterhold.HOLDS_ROLE,
+                )
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn("P0001", refused.stderr)
+                self.assertEqual(self._matter_rows(query), before)
+                self.assertEqual(self._matter_audit(run_id), [])
+
+    def test_held_matters_keeps_a_hold_after_the_last_binding_is_removed(self) -> None:
+        kb_id = self._bound_matter()
+        since = self._record_hold(kb_id, "set", "set")
+        self.assertEqual(self._upload_sql(
+            f"DELETE FROM public.kb_documents WHERE kb_id = '{kb_id}' RETURNING kb_id;", role=keptturns.SUPERUSER,
+        ), kb_id)
+        self.assertEqual(self._matter_rows(
+            f"SELECT * FROM public.held_matters WHERE kb_id = '{kb_id}'"
+        ), [{"kb_id": kb_id, "held_since": since}])
 
     def _assert_matter_denied(self, role: str, statement: str) -> None:
         refused = self._capture_psql(statement, role=role)
@@ -3810,11 +4631,25 @@ class ApplyManifestContract(FrontendContract):
         mark = self._mark_matter(kb_id)
         self.assertEqual(self._matter_rows(
             f"SELECT * FROM public.unowned_matters WHERE kb_id = '{kb_id}'", role=role,
-        ), [{"kb_id": kb_id, **mark, "binding_count": 1}])
+        ), [{"kb_id": kb_id, **mark, "binding_count": 1, "held_since": None}])
+        since = self._record_hold(kb_id, "set", "set")
+        self.assertEqual(self._matter_rows(
+            f"SELECT * FROM public.unowned_matters WHERE kb_id = '{kb_id}'", role=role,
+        ), [{"kb_id": kb_id, **mark, "binding_count": 1, "held_since": since}])
+        owned = self._bound_matter()
+        self._record_owner(owned, "present", False)
+        owned_since = self._record_hold(owned, "set", "set")
+        held = f"SELECT * FROM public.held_matters WHERE kb_id IN ('{kb_id}', '{owned}')"
+        self.assertCountEqual(self._matter_rows(held, role=role), [
+            {"kb_id": kb_id, "held_since": since}, {"kb_id": owned, "held_since": owned_since},
+        ])
+        self._record_hold(owned, "lift", "lifted")
+        self.assertEqual(self._matter_rows(held, role=role), [{"kb_id": kb_id, "held_since": since}])
         for table in ("kb_registry", "kb_documents"):
             with self.subTest(table=table):
                 self._assert_matter_denied(role, f"SELECT * FROM public.{table} LIMIT 0;")
         self._assert_matter_denied(role, self._owner_query(str(uuid.uuid4()), kb_id, "present", False) + ";")
+        self._assert_matter_denied(role, self._hold_query(str(uuid.uuid4()), kb_id, "lift") + ";")
 
     def test_metrics_reader_sees_unowned_matters_and_is_refused_the_tables_and_writer(self) -> None:
         self._assert_matter_reader(METRICS_ROLE)
@@ -3823,31 +4658,43 @@ class ApplyManifestContract(FrontendContract):
         self._assert_matter_reader("gideon_ro_session")
 
     def test_matter_writer_is_refused_every_application_table(self) -> None:
-        role = matterowners.OWNERS_ROLE
-        # Include partitions, views and column grants. A failed SELECT * alone
-        # would miss an insert-only role or one granted a single column.
-        tables = self._matter_rows(
-            "SELECT quote_ident(relname) AS name, "
-            "has_table_privilege(oid, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER') "
-            "OR has_any_column_privilege(oid, 'SELECT, INSERT, UPDATE, REFERENCES') AS granted "
-            "FROM pg_catalog.pg_class WHERE relnamespace = 'public'::regnamespace "
-            "AND relkind IN ('r', 'p', 'v', 'm', 'f') ORDER BY relname",
-            role=role,
-        )
-        self.assertLessEqual(
-            {"kb_registry", "kb_documents", "audit_log", "unowned_matters"}, {row["name"] for row in tables},
-        )
-        for table in tables:
-            with self.subTest(table=table["name"]):
-                self._assert_matter_denied(role, f"SELECT * FROM public.{table['name']} LIMIT 0;")
-                self.assertIs(table["granted"], False)
+        for role in (matterowners.OWNERS_ROLE, matterhold.HOLDS_ROLE):
+            # Include partitions, views and column grants. A failed SELECT * alone
+            # would miss an insert-only role or one granted a single column.
+            tables = self._matter_rows(
+                "SELECT quote_ident(relname) AS name, "
+                "has_table_privilege(oid, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER') "
+                "OR has_any_column_privilege(oid, 'SELECT, INSERT, UPDATE, REFERENCES') AS granted "
+                "FROM pg_catalog.pg_class WHERE relnamespace = 'public'::regnamespace "
+                "AND relkind IN ('r', 'p', 'v', 'm', 'f') ORDER BY relname",
+                role=role,
+            )
+            self.assertLessEqual(
+                {"kb_registry", "kb_documents", "audit_log", "unowned_matters", "held_matters"},
+                {row["name"] for row in tables},
+            )
+            for table in tables:
+                with self.subTest(role=role, table=table["name"]):
+                    self._assert_matter_denied(role, f"SELECT * FROM public.{table['name']} LIMIT 0;")
+                    self.assertIs(table["granted"], False)
 
     def test_matter_writer_is_refused_the_operational_partition_drop(self) -> None:
+        for role in (matterowners.OWNERS_ROLE, matterhold.HOLDS_ROLE):
+            with self.subTest(role=role):
+                self._assert_matter_denied(
+                    role,
+                    "SELECT public.operational_partition_drop('audit_log', 'invented_partition', "
+                    f"'{uuid.uuid4()}', '{gideon.__version__}');",
+                )
+
+    def test_hold_writer_cannot_record_owners_and_owners_and_retention_cannot_write_holds(self) -> None:
+        kb_id = self._bound_matter()
         self._assert_matter_denied(
-            matterowners.OWNERS_ROLE,
-            "SELECT public.operational_partition_drop('audit_log', 'invented_partition', "
-            f"'{uuid.uuid4()}', '{gideon.__version__}');",
+            matterhold.HOLDS_ROLE, self._owner_query(str(uuid.uuid4()), kb_id, "present", False) + ";",
         )
+        for role in (matterowners.OWNERS_ROLE, partitiondrops.RETENTION_ROLE):
+            with self.subTest(role=role):
+                self._assert_matter_denied(role, self._hold_query(str(uuid.uuid4()), kb_id, "set") + ";")
 
     def _kept_turns(self) -> list[dict[str, object]]:
         rows = self._capture_psql(

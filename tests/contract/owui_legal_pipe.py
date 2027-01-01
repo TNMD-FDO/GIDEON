@@ -4,7 +4,7 @@ Run with ``python3 -m unittest tests/contract/owui_legal_pipe.py`` on the
 self-hosted runner with Docker and the mirrored images. The shared stack
 lifecycle holds the contract lock through teardown. The stub replays events
 under gates while the test reads each checkpoint from the stored chat.
-The answer fixtures exercise both looks and history across a Valve change.
+The answer fixtures exercise all three looks and history across a Valve change.
 The evaluation identity also runs a turn through its service-group grant.
 It sends the managed turn's new-chat form, and replies into that chat with
 its stored history. The stub records the chat id the frontend assigns.
@@ -39,18 +39,20 @@ from gideon.host.render.owui import (
     SERVICE_GROUP,
 )
 from gideon.host.report import Problem
-from gideon.turn import events, notice
+from gideon.turn import events, matterfacts, notice, prompt, statusline
 from gideon.turn.scope import SearchedCorpus
 from gideon.turn.states import State, TurnFailure
 
 _CHECKPOINT_SECONDS = 5.0
 _POLL_INTERVAL = 0.05
 _LOOK_UPDATE_PATH = f"/api/v1/functions/id/{LEGAL_PIPE_ID}/valves/update"
+_LOOKS = ("inline", "cards", "lean")
 _ANSWER_LOOKS = manifest_contract.ROOT / "tests/fixtures/turn/answer-looks.json"
 _PROMPT = "What does the fictitious record say about the blue hat?"
 _CONTEXT_ERROR = "File Context is enabled on this model — GIDEON refuses to answer over unverified context."
 _FOLLOW_UP = "What else does the fictitious record show?"
-_RETRIEVE = "Searched the fictitious collection · 2 passages"
+_FIXTURE_RETRIEVE = "Searched the fictitious collection · %d passages"
+_RETRIEVE = _FIXTURE_RETRIEVE % 2
 _GENERATE = "Writing the answer from 2 passages"
 _REPAIR = "Verifying 1 sentence against the passages"
 _ANALYSIS = "That may explain the delay."
@@ -104,12 +106,35 @@ class _Turn:
     response: owui.Response
 
 
+_FILE_WORDS = {
+    "pdf": "PDF", "word": "DOCX", "text": "TXT", "powerpoint": "PPTX",
+    "html": "HTML", "excel": "XLSX", "delimited": "CSV",
+}
+
+
+def _matter_notes(payload: Mapping[str, object]) -> str:
+    assert _FILE_WORDS.keys() == matterfacts.FILE_TYPES
+    kind, section, facts = payload["file_type"], payload["section_type"], payload["source_facts"]
+    assert kind is None or isinstance(kind, str)
+    assert isinstance(section, str) and isinstance(facts, list)
+    word = _FILE_WORDS.get(kind) if kind is not None else None
+    words = [word or notice.MATTER_DOCUMENT]
+    part = prompt.UPLOAD_SECTION_LABELS[section].lower()
+    if kind not in ("excel", "delimited"):
+        if section == "body" and word:
+            words.append("text")
+        elif part:
+            words.append(part)
+    words.extend(key.replace("_", " ") for key in matterfacts.SOURCE_FACTS if key in facts)
+    return ", ".join(words)
+
+
 def _fixture_group(case: Mapping[str, object]) -> _Group:
     passages, texts, answer = case["passages"], case["texts"], case["answer"]
     generate = case["generate"]
     assert isinstance(passages, list) and isinstance(texts, list) and isinstance(answer, dict)
     assert isinstance(generate, bool)
-    phases = [events.phase("retrieve", {}, line=f"Searched the fictitious collection · {len(passages)} passages")]
+    phases = [events.phase("retrieve", {}, line=_FIXTURE_RETRIEVE % len(passages))]
     if generate:
         phases.append(events.phase("generate", 1, line="Writing a fictitious answer"))
     return _Group(b"".join((
@@ -433,6 +458,27 @@ class LegalPipeContract(manifest_contract.FrontendContract):
                 turn = self._play(_fixture_group(case))
                 self.assertEqual(turn.assistant.get("sources"), expected_sources)
 
+    def test_every_look_stores_the_opinion_link_only_for_the_passage_with_a_path(self) -> None:
+        cases = json.loads(_ANSWER_LOOKS.with_name("source-escapes.json").read_text(encoding="utf-8"))
+        linked, plain = cases["opinion-link"], cases["opinion-null"]
+        # The page groups sources by chunk id, so give the second passage its own id.
+        second = plain["passage"] | {"number": 2, "chunk_id": "ab" * 32, "name": "Fictitious Source [2]"}
+        group = _Group(
+            events.encode("passage", linked["passage"]) + events.encode("passage", second)
+            + events.phase("retrieve", {}, line=_RETRIEVE)
+            + events.answer("Fictitious answer.", "complete", {}),
+        )
+        for look in _LOOKS:
+            with self.subTest(look=look):
+                self._set_look(look)
+                turn = self._play(group)
+                sources = turn.assistant.get("sources")
+                assert isinstance(sources, list)
+                first_source, second_source = sources
+                self.assertEqual(set(first_source["source"]), {"name"})
+                self.assertEqual(first_source["document"], linked["document"])
+                self.assertEqual(second_source["document"], plain["document"])
+
     def test_treatment_panel_stores_three_documents_under_one_source(self) -> None:
         chunk, name, citation, document, bare_citation, badges = _PASSAGES[0]
         panel: events.TreatmentPanelPayload = {
@@ -482,6 +528,26 @@ class LegalPipeContract(manifest_contract.FrontendContract):
             {"description": _REPAIR, "done": False},
             {"description": _RETRIEVE, "done": True},
         ])
+
+    def test_lean_status_history_ends_with_removals_and_the_count(self) -> None:
+        self._set_look("lean")
+        for name in ("removed-single", "removed-runs"):
+            with self.subTest(case=name):
+                case = self.answer_looks[name]
+                passages, answer = case["passages"], case["answer"]
+                assert isinstance(passages, list) and isinstance(answer, dict)
+                removals, = (part for part in answer["parts"] if part["kind"] == "removals")
+                count = sum(reason["count"] for reason in removals["reasons"])
+                piece = "1 sentence removed" if count == 1 else f"{count} sentences removed"
+                closing = statusline._PIECE_SEPARATOR.join((_FIXTURE_RETRIEVE % len(passages), piece))
+                turn = self._play(_fixture_group(case))
+                self._assert_answer(turn, _fixture_text(case, "lean", "stored"))
+                history = turn.assistant.get("statusHistory")
+                assert isinstance(history, list)
+                self.assertEqual(history[-2:], [
+                    {"description": removals["text"], "done": True},
+                    {"description": closing, "done": True},
+                ])
 
     def test_held_text_preserves_the_placeholder_and_marks_analysis(self) -> None:
         _, held = self._research_turn().checkpoints
@@ -980,7 +1046,7 @@ class LegalPipeContract(manifest_contract.FrontendContract):
         case = self.answer_looks["matter-document"]
         passages = case["passages"]
         assert isinstance(passages, list)
-        body, table, unnamed = passages
+        body = passages[0]
         group = _fixture_group(case)
         for look in ("inline", "cards"):
             with self.subTest(look=look):
@@ -991,10 +1057,8 @@ class LegalPipeContract(manifest_contract.FrontendContract):
                 assert isinstance(sources, list)
                 content = turn.assistant["content"]
                 assert isinstance(content, str)
-                for passage, source, notes in zip(
-                    (body, table, unnamed), sources,
-                    (notice.MATTER_DOCUMENT, f"{notice.MATTER_DOCUMENT}, table", notice.MATTER_DOCUMENT), strict=True,
-                ):
+                for passage, source in zip(passages, sources, strict=True):
+                    notes = _matter_notes(passage["payload"])
                     bare = passage["bare_citation"]
                     self.assertEqual(source["document"][0], f"**Citation**\n\n{bare}\n\n*{notes}*")
                     if look == "cards":
@@ -1006,8 +1070,37 @@ class LegalPipeContract(manifest_contract.FrontendContract):
                     self.assertIn("[1]", first_card)
                     self.assertIn("[2]", first_card)
 
-    def test_stored_answers_match_each_fixture_in_both_looks(self) -> None:
+    def test_matter_facts_reach_the_stored_sources_and_notes_in_both_looks(self) -> None:
+        case = self.answer_looks["matter-facts"]
+        passages = case["passages"]
+        assert isinstance(passages, list)
+        group = _fixture_group(case)
         for look in ("inline", "cards"):
+            with self.subTest(look=look):
+                self._set_look(look)
+                turn = self._play(group)
+                self._assert_answer(turn, _fixture_text(case, look, "stored"))
+                sources = turn.assistant.get("sources")
+                content = turn.assistant["content"]
+                assert isinstance(sources, list) and isinstance(content, str)
+                shown: set[str] = set()
+                for passage, source in zip(passages, sources, strict=True):
+                    payload = passage["payload"]
+                    notes = _matter_notes(payload)
+                    bare = passage["bare_citation"]
+                    block = source["document"][0]
+                    self.assertEqual(block, f"**Citation**\n\n{bare}\n\n*{notes}*")
+                    shown.update(block.split("\n\n")[-1].strip("*").split(", "))
+                    metadata = source["metadata"][1]
+                    for key in ("file_type", "source_facts"):
+                        self.assertEqual(metadata[key], payload[key])
+                    if look == "cards":
+                        self.assertIn(f"| [{passage['number']}] | {bare} | {notes} |", content.splitlines())
+                for fact in matterfacts.SOURCE_FACTS:
+                    self.assertIn(fact.replace("_", " "), shown)
+
+    def test_stored_answers_match_each_fixture_in_both_looks(self) -> None:
+        for look in _LOOKS:
             self._set_look(look)
             for name, case in self.answer_looks.items():
                 with self.subTest(case=name, look=look):
@@ -1042,10 +1135,25 @@ class LegalPipeContract(manifest_contract.FrontendContract):
             with self.subTest(case=name):
                 self._assert_history_after_switch(name, "cards", "inline")
 
+    def test_follow_up_reads_lean_history_after_switching_to_cards_or_inline(self) -> None:
+        for after in ("cards", "inline"):
+            for name in ("cited", "addresses", "labelled-writings"):
+                with self.subTest(case=name, after=after):
+                    self._assert_history_after_switch(name, "lean", after)
+
+    def test_follow_up_reads_cards_or_inline_history_after_switching_to_lean(self) -> None:
+        for before in ("cards", "inline"):
+            for name in ("cited", "addresses", "labelled-writings"):
+                with self.subTest(case=name, before=before):
+                    self._assert_history_after_switch(name, before, "lean")
+
     def test_invalid_look_is_refused_and_the_saved_choice_stays(self) -> None:
-        response = self.client.request("POST", _LOOK_UPDATE_PATH, {"look": "fictitious-look"})
-        self.assertEqual(response.status, 400, response.body)
-        self.assertEqual(self._read_valves(), {"look": "inline"})
+        for look in _LOOKS:
+            with self.subTest(look=look):
+                self._set_look(look)
+                response = self.client.request("POST", _LOOK_UPDATE_PATH, {"look": "fictitious-look"})
+                self.assertEqual(response.status, 400, response.body)
+                self.assertEqual(self._read_valves(), {"look": look})
 
     def _users_group_member(self, name: str) -> tuple[owui.User, owui.Client]:
         models = self.manifest()["models"]
@@ -1064,7 +1172,7 @@ class LegalPipeContract(manifest_contract.FrontendContract):
 
     def test_legal_is_listed_for_a_users_group_member_in_both_looks(self) -> None:
         _, client = self._users_group_member("fictitious-legal-group-member")
-        for look in ("inline", "cards"):
+        for look in _LOOKS:
             with self.subTest(look=look):
                 self._set_look(look)
                 self.assertIn(LEGAL_PIPE_ID, owui.list_live_model_ids(client))
@@ -1176,6 +1284,9 @@ class LegalPipeContract(manifest_contract.FrontendContract):
         self.assertTrue(report.ok, report.problem)
         self.assertEqual(self._read_valves(), {})
         self._assert_manifest_function_state(self.client)
+        case = self.answer_looks["cited"]
+        turn = self._play(_fixture_group(case))
+        self._assert_answer(turn, _fixture_text(case, "lean", "stored"))
 
 
 if __name__ == "__main__":

@@ -122,6 +122,19 @@ class FinalSet(unittest.TestCase):
         self.assertEqual((extended.carried_count, extended.appended_entries), (1, (appended,)))
         self.assertEqual((extended.counts, extended.support_level, extended.floor_dropped), (own.counts, own.support_level, own.floor_dropped))
 
+    def test_cited_case_count_and_seat_preserve_the_own_set(self) -> None:
+        config = config_for(stage_scored=False)
+        pool = (entry("fixture-own", 1, None),)
+        own = choose(pool, documents(pool), config, {}, {}, stage_scored=False)
+        self.assertEqual(own.cited_case_count, 0)
+        appended = replace(pool[0], chunk_id="fixture-cited-case", pool_rank=2, rank=2, cited_case=True)
+        hit = replace(own.hits[0], number=2, chunk_id=appended.chunk_id, pool_rank=2, rank=2, seat="cited_case")
+        extended = replace(own, hits=(*own.hits, hit), cited_case_count=1, appended_entries=(appended,))
+        self.assertEqual(extended.hits[-1].to_wire()["seat"], "cited_case")
+        self.assertEqual((extended.cited_case_count, extended.appended_entries), (1, (appended,)))
+        self.assertEqual(extended.hits[:1], own.hits)
+        self.assertEqual((extended.counts, extended.support_level), (own.counts, own.support_level))
+
     def test_amendment_seats_score_their_own_read_candidates_and_keep_first_pool_ranks(self) -> None:
         config = config_for({
             "pool_cap": 6, "final_k": 1, "final_reserved_controlling": 0, "final_reserved_exact_object": 1,
