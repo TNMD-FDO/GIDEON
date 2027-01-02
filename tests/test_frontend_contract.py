@@ -10,7 +10,7 @@ from pathlib import Path
 from legal_pipe_loader import load_pipe
 from test_turn_frontend import SESSION_ROUTE
 
-from gideon.api import contextwindow, opinion, process
+from gideon.api import contextwindow, opinion, process, searchquery, titlecall
 from gideon.host.render.api import OPINION_INGRESS_PREFIX
 from gideon.host.render.owui import LEGAL_PIPE_TEMPLATE
 from gideon.turn import admission, endpoint, events, frontend, matterstatus
@@ -46,6 +46,29 @@ class FrontendContractDocument(unittest.TestCase):
             with self.subTest(fragment=fragment):
                 self.assertIn(fragment, rule)
         self.assertIn("tests/test_turn_matterstatus.py", change)
+
+    def test_row_7_quotes_the_title_opening_and_both_empty_answers(self) -> None:
+        document = Path(__file__).resolve().parents[1] / "docs" / "frontend-contract.md"
+        row, = (line for line in document.read_text(encoding="utf-8").splitlines() if line.startswith("| 7 |"))
+        self.assertTrue(row.startswith("| 7 | **The task calls** |"))
+        rule = row.split("|")[3]
+        empty_queries = searchquery.completion_text(searchquery.answer_body([], None, "fixture-model", 123))
+        for text in (*titlecall.TITLE_TELL.splitlines(), titlecall.EMPTY_TITLE_TEXT, empty_queries):
+            self.assertIn(f"`{text}`", rule)
+
+    def test_rows_13_and_17_quote_the_pipe_refusals_and_failed_turn(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        pipe = load_pipe(root / "compose/open-webui/functions/legal_pipe.py")
+        lines = (root / "docs/frontend-contract.md").read_text(encoding="utf-8").splitlines()
+        for number, sentences in (
+            (13, (pipe._KB_ERROR, pipe._FILE_ERROR)),
+            (17, (pipe._CONTEXT_ERROR, pipe._FAILED_TURN)),
+        ):
+            with self.subTest(row=number):
+                row, = (line for line in lines if line.startswith(f"| {number} |"))
+                rule = row.split("|")[3]
+                for sentence in sentences:
+                    self.assertIn(f"`{sentence}`", rule)
 
     def test_rows_30_and_31_name_the_kept_turn_readers_and_chat_activity_update(self) -> None:
         document = Path(__file__).resolve().parents[1] / "docs" / "frontend-contract.md"
@@ -109,7 +132,9 @@ class FrontendContractDocument(unittest.TestCase):
         row, = (line for line in document.read_text(encoding="utf-8").splitlines() if line.startswith("| 39 |"))
         self.assertTrue(row.startswith("| 39 | **General at the context window** |"))
         documented = re.findall(r"`([^`]+)`", row.split("|")[3])
-        self.assertEqual(documented, [contextwindow.LEFT_OUT_SENTENCE, contextwindow.REFUSAL_TEXT])
+        self.assertEqual(documented, [
+            contextwindow.NEARING_SENTENCE, contextwindow.LEFT_OUT_SENTENCE, contextwindow.REFUSAL_TEXT,
+        ])
 
     def test_row_48_names_the_opinion_prefix_session_and_sign_in_return(self) -> None:
         document = Path(__file__).resolve().parents[1] / "docs" / "frontend-contract.md"

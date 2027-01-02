@@ -112,6 +112,8 @@ EXCLUDED_PREFIXES = (
     "tools/judgments",  # judgment intake tooling that loads the excluded flagger
     "tools/signoffs",  # the sign-off kit tooling
     "tests/test_judgments_assess.py",  # model assessor kit tests
+    "tests/test_judgments_assessed.py",  # grades frame reader tests
+    "tests/test_judgments_holegrades.py",  # kept hole grading tests
     "tests/test_judgments_candidates.py",  # candidates intake tests
     "tests/test_judgments_cited.py",  # judgment cited pool writer tests
     "tests/test_judgments_followups.py",  # follow-up workbook tests using the frozen flagger

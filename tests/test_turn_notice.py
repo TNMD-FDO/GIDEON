@@ -16,7 +16,7 @@ from gideon.turn import attachments, notice, readycount
 from gideon.turn.hold import CHECKS
 from gideon.turn.notice import LookedForFacts, LookedForItem, OverflowCounts
 from gideon.turn.scope import SearchedCorpus
-from gideon.worker import listing, upload
+from gideon.worker import caselaw, listing, upload
 
 PLAIN = "Asking the question in different words may find passages."
 KEPT = "A question about a source GIDEON does not hold cannot be answered here."
@@ -181,6 +181,17 @@ class TurnNotice(unittest.TestCase):
     def test_unnamed_matter_document_label(self) -> None:
         self.assertEqual(notice.MATTER_DOCUMENT, "Matter document")
         self._assert_notice_constraints(notice.MATTER_DOCUMENT)
+
+    def test_asserted_citation_sentences(self) -> None:
+        for line, expected in (
+            (notice.ASSERTED_NOT_HELD, "GIDEON does not hold this case."),
+            (notice.ASSERTED_SEVERAL_HELD, "GIDEON holds more than one case at this citation and cannot tell which is meant."),
+            (notice.ASSERTED_NO_COORDINATE, "GIDEON cannot tell which case this citation means."),
+            (notice.ASSERTED_UNREAD, "The citations in this document were not read."),
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(line, expected)
+                self._assert_notice_constraints(line)
 
     def _assert_notice_constraints(self, text: str) -> None:
         self.assertNotRegex(text, r"(?i)@|\b(?:contact|call|e-?mail|phone|chat|general|assistant)\b")
@@ -787,6 +798,20 @@ class TurnNotice(unittest.TestCase):
         self.assertNotIn(entries[-1].name, part.text)
         self.assertTrue(part.text.endswith("; and 37 more (25 encrypted, 12 damaged)."))
 
+    def test_every_matter_failure_admitted_by_the_document_record_has_a_count_phrase(self) -> None:
+        # The constraint is shared across profiles. Keep case-law-only reasons
+        # out, but keep reasons that both the opinion and upload writers use.
+        migrations = Path(__file__).resolve().parents[1] / "migrations"
+        checks = re.findall(
+            r"ADD CONSTRAINT documents_failure_reason_check CHECK \(failure_reason IN \(([^)]+)\)\)",
+            " ".join(" ".join(path.read_text(encoding="utf-8").split()) for path in sorted(migrations.glob("*.sql"))),
+        )
+        self.assertTrue(checks)
+        admitted = set(re.findall(r"'([^']+)'", checks[-1]))
+        case_only = caselaw.DOCUMENT_FAILURE_REASONS - upload.ROW_FAILURE_REASONS
+        self.assertEqual(admitted - case_only, upload.ROW_FAILURE_REASONS)
+        self.assertLessEqual(admitted - case_only, notice.MATTER_FAILURE_PHRASES.keys())
+
     def test_document_and_archive_reasons_have_reader_phrases(self) -> None:
         words = notice.MATTER_FAILURE_PHRASES
         self.assertEqual(set(words), upload.ROW_FAILURE_REASONS | MEMBER_REASONS | {"withdrawn", "archive-nesting"})
@@ -826,16 +851,14 @@ class TurnNotice(unittest.TestCase):
         ), (parts[2],))
 
     def test_search_unavailable(self) -> None:
-        self.assertEqual(notice.SEARCH_UNAVAILABLE, "Legal's search is unavailable right now. Try again later.")
+        self.assertEqual(notice.SEARCH_UNAVAILABLE, "Search is unavailable right now. Try again later.")
         self._assert_notice_constraints(notice.SEARCH_UNAVAILABLE)
 
     def test_message_too_long(self) -> None:
         text = notice.message_too_long(4_000)
         self.assertEqual(
             text,
-            "This message is too long for Legal to search. "
-            "Legal searches GIDEON's corpus from a question of up to about 4,000 words. "
-            "To ask about a case, name it or give its citation in your question.",
+            "This message is too long to search. Keep it under about 4,000 words, or name the case.",
         )
         self._assert_notice_constraints(text)
 

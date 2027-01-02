@@ -10,6 +10,14 @@ from .pageclass import Rectangle, area_share
 OCR_RULE: Final = 1
 # E99 starting value: native lines must cover more than half the recognised box.
 OWN_LINE_SHARE: Final = 500
+# E101 provisional: identify the handwriting mark rule on an OCR-read page.
+OCR_MARK_RULE: Final = 1
+# E101 provisional: one low-scored line can flag a margin note.
+OCR_MARK_FAMILY: Final = "lowest"
+# E101 provisional: flag a score strictly below this many thousandths.
+OCR_MARK_CUTOFF: Final = 550
+# E101 provisional: keep enough scores to judge the largest line count in the sweep.
+OCR_MARK_KEEP: Final = 5
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,3 +99,43 @@ def assemble(items: Iterable[Item]) -> list[Item]:
         weighted, _, _ = confidence(line)
         result.append(Item(" ".join(item.text for item in line), box, weighted))
     return result
+
+
+def reduce_scores(scores: Iterable[int | None], keep: int = OCR_MARK_KEEP) -> tuple[int, list[int]]:
+    """Count scored lines and keep the lowest scores in ascending order."""
+    if keep < 0:
+        raise ValueError("keep must be nonnegative")
+    scored = sorted(score for score in scores if score is not None)
+    return len(scored), scored[:keep]
+
+
+def mark(
+    page_confidence: int | None,
+    reduction: tuple[int, Sequence[int]],
+    family: str = OCR_MARK_FAMILY,
+    cutoff: int = OCR_MARK_CUTOFF,
+    line_count: int = 1,
+) -> bool:
+    """Apply a strict cutoff in thousandths to a page with scored lines.
+
+    For lines, keep at least line_count scores to decide every page. With
+    fewer kept, the answer is still false if the page has too few scored
+    lines or a kept score reaches the cutoff. Otherwise the missing scores
+    could change the answer and the rule raises ValueError.
+    """
+    scored, low = reduction
+    if family == "confidence":
+        return scored > 0 and page_confidence is not None and page_confidence < cutoff
+    if family == "lowest":
+        line_count = 1
+    elif family != "lines":
+        raise ValueError(f"unknown OCR mark family: {family}")
+
+    if line_count < 1:
+        raise ValueError("line count must be positive")
+    if scored < line_count:
+        return False
+    under = sum(score < cutoff for score in low)
+    if under == len(low) and line_count > len(low):
+        raise ValueError("too few scores kept to decide the OCR mark")
+    return under >= line_count

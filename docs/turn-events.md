@@ -26,6 +26,7 @@ When retrieval finds no support, the stream goes directly from `retrieve` to `an
 | `writing_label` | String or `null` | The citation's section label for a concurrence, dissent, concurrence-dissent, plurality, syllabus, or headmatter, including the author and the byline's form when shown. A footnote whose recorded parent is one of these sections carries its parent's label without the footnote mark. All other sections carry `null`. |
 | `treatment_panel` | Object or `null` | The panel's `heading` string and `paragraphs` array of strings in display order. |
 | `opinion_path` | String or `null` | The path to the full opinion, relative to the frontend's address. Matter passages carry `null`. Other passages carry `null` unless `chunk_id` consists of exactly 64 lowercase hexadecimal characters. |
+| `asserted_citations` | Object or `null` | The matter document's citation reading and case entries for this passage, or `null` for a listing, case law, or a frozen passage. |
 | `payload` | Object | Retrieval metadata for this passage, including its `doc_id` and `section_type`. Passages from the same case share `case`. Passages from the same writing within that case share `writing` when that writing's label is also the same. A footnote with a labelled parent takes its parent's `writing`. All other footnotes use the value “footnote”. Group passages into sources by `case` and `writing` together. |
 
 When `opinion_path` is a string, it consists of `/o/` followed by the passage's `chunk_id`. The page requires the reader's frontend session. Show the path as one link per source.
@@ -49,6 +50,62 @@ For example, passage 3 from a table in `Inventory.txt` has `name` equal to `Inve
 The `attribution` joins the displayed file name when available, `Matter document`, and the section's label, `Heading`, `Table`, `Caption`, or `Footnote`, with a vertical bar surrounded by spaces. A `body` or `unknown` section adds no label. An unnamed passage therefore starts with `Matter document`. The `badges` array is empty. The fields `risk_state`, `risk_parenthetical`, `writing_label`, `treatment_panel`, and `opinion_path` are all `null`.
 
 Every matter passage carries `file_type`, `source_facts`, `file_created`, and `file_author` in its `payload`. These keys are absent from case-law passages.
+
+### Asserted citations
+
+The top-level `asserted_citations` field describes the cases the matter document cites in this passage. An entry records what the document asserts. It is never a source of the answer and does not affect a case's treatment. A citation that crosses two passages appears on both, with the same pin even when the pin falls outside the displayed text.
+
+A case-law passage, a passage in a frozen turn, and a container listing each carry `null`. Otherwise the value is an object with these fields.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `state` | String | Whether the server read the document's citations. |
+| `document` | String | The displayed file name, including its extension, or `Matter document` when unnamed. |
+| `line` | String or `null` | The sentence for an unread document, otherwise `null`. |
+| `entries` | Array | One entry per distinct reporter coordinate, in order of first appearance. All mentions without a coordinate share one entry. |
+
+#### Citation states
+
+| Word | Meaning |
+|---|---|
+| `read` | The server read the document's citations. An empty array means no case citation overlaps this passage. |
+| `unread` | “The citations in this document were not read.” The array is empty and the presence of citations is unknown. |
+
+#### Citation entries
+
+| Field | Type | Meaning |
+|---|---|---|
+| `reading` | String | How the coordinate matches the corpus pinned for this turn. |
+| `coordinate` | String or `null` | The reporter volume, reporter name, and first page, or `null` when unresolved. |
+| `citation` | String or `null` | The server-rendered citation for a held case, without a pin, treatment, or passage marker. Otherwise `null`. |
+| `opinion` | String or `null` | For a held case, the opinion's document id, never a link. Otherwise `null`. |
+| `line` | String or `null` | The sentence explaining the reading, or `null` for a held case. |
+| `mentions` | Array | Occurrences in document order, each with its own form and pin. |
+
+#### Citation readings
+
+| Word | Meaning |
+|---|---|
+| `held` | Exactly one case matches. This says nothing about whether the document cites it correctly or how it stands. |
+| `not_held` | “GIDEON does not hold this case.” No case in the pinned corpus matches the coordinate. |
+| `unknown` | With a shared coordinate, “GIDEON holds more than one case at this citation and cannot tell which is meant.” With no coordinate, “GIDEON cannot tell which case this citation means.” Neither reading selects an opinion. |
+
+#### Citation mentions
+
+| Field | Type | Meaning |
+|---|---|---|
+| `form` | String | The citation form found in the document. |
+| `pin` | String or `null` | The complete page or page list, including ranges and notes, with whitespace folded. An absent or unfinished pin gives `null`. |
+
+#### Mention forms
+
+| Word | Meaning |
+|---|---|
+| `full` | A full reporter citation. |
+| `short` | A shortened reporter citation. |
+| `id` | A reference to the preceding authority using “Id.” An orphan “Id.” has no coordinate. |
+| `supra` | A reference back to an earlier citation using “supra”. |
+| `reference` | A reference to a case by name. |
 
 ### File types
 
@@ -167,7 +224,7 @@ The terminal answer can include a heading absent from earlier `text` events when
 
 | Field | Type | Meaning |
 |---|---|---|
-| `error` | Object | The error's display `message`, error `type`, machine-readable `code`, and `param`. The `param` is a string or `null`. |
+| `error` | Object | The frontend shows the `message` exactly as sent. Several failure states can share a message. Each state keeps its own machine-readable `code`. The object also carries the error `type` and `param` (a string or `null`). |
 
 ## Answer end words
 
@@ -228,6 +285,8 @@ The entries follow the order of the Removal reasons table below. The server incl
 The server takes a snapshot before it sends the first matter search request. A document counts as ready only if its state was `ready` and its binding to the matter was `indexed` in that snapshot. A document that finishes indexing during the search contributes no passages from that matter to this answer.
 
 The `matter_documents` part covers all named matters together. A document shared by several matters counts once. It counts as ready if it was ready in any of them. The figures exclude chat attachments. A turn using frozen evidence or searching only a chat's files has no `matter_documents` part.
+
+An upload to a matter counts as `processing` while GIDEON reads it and as `failed` if the read fails, even before the frontend adds the file to the matter. A file read in full still counts as `processing` while it awaits the frontend's link because search requires an indexed binding.
 
 The `counts` object holds four non-negative integers.
 
@@ -294,7 +353,7 @@ Each group in the matter's `copies` object counts copies besides the selected ch
 | `end` | Integer | The span's exclusive end in the event's clean text. A citation may sit at this boundary. |
 | `kind` | String | The sentence kind. |
 | `shown` | String | What the span shows. |
-| `details` | Array of integer pairs | Half-open ranges of details supplied by the user, with offsets into the event's text. The array is empty when there are no details to mark. |
+| `details` | Array of integer pairs | Half-open ranges of details supplied by the user, with offsets into the event's text. Each range lies within its sentence's `start` and `end`. The array is empty when there are no details to mark. |
 | `citations` | Array of citation entries | The rendered citations for the span, in order. The array can be empty. |
 | `quotations` | Array of quotation entries | The verified quotations for the span, in order. The array is empty for untagged sentences, placeholders, and removed sentences. |
 | `reason` | String or `null` | A reason word for a removed sentence. The value is `null` for a displayed sentence or a placeholder. |

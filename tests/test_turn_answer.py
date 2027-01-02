@@ -5,6 +5,7 @@ import unittest
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -47,7 +48,7 @@ from gideon.turn.prompt import (
     PromptProvenance,
     legal_messages,
 )
-from gideon.turn.research import RELEASE_UNIT, RESEARCH_CONFIG
+from gideon.turn.research import RELEASE_UNIT, RELEASE_UNITS, RESEARCH_CONFIG
 
 FIXTURES = Path(__file__).with_name("fixtures") / "turn"
 QUOTED_MARKER_STREAM = FIXTURES / "generator-quoted-marker.sse"
@@ -58,6 +59,35 @@ CITATION_HIT = CitationHit(
     reporter_cites=(), docket=None, court_form=None, decided_date=None, section_type="majority",
     footnote_label=None, authority_tier="circuit_published", precedential="published",
 )
+
+
+def forced_end_streams(text: str, reasoning: str) -> Iterable[tuple[str, str, int, str, tuple[str, ...]]]:
+    """Build the openings a forced end of thinking can produce, each at every split of its content.
+
+    Each yields its shape, the reasoning field's name, the split, the content the stream carries, and its payloads.
+    """
+
+    shapes = (
+        ("adjacent", "", text),
+        ("combined", "", text),
+        ("one-character", text[:1], text[1:]),
+        ("whitespace-only", " \t", text),
+        ("paragraph-break", "", "\n\n" + text),
+    )
+    for shape, opening, rest in shapes:
+        content = opening + rest
+        for key in REASONING_KEYS:
+            for split in range(len(content) + 1):
+                cuts = sorted({0, len(opening), split, len(content)})
+                deltas: list[dict[str, object]] = [{"content": content[start:end]} for start, end in pairwise(cuts)]
+                if shape == "combined":
+                    deltas[0][key] = reasoning
+                else:
+                    deltas.insert(0, {key: reasoning})
+                yield shape, key, split, content, tuple(
+                    payload(delta, finish_reason="stop" if index == len(deltas) - 1 else None)
+                    for index, delta in enumerate(deltas)
+                )
 
 
 def mechanics_for(state: guardrail.StreamState, config: Mapping[str, object] = RESEARCH_CONFIG) -> AnswerMechanics:
@@ -886,6 +916,37 @@ class TurnAnswer(unittest.TestCase):
                 for representation in (repr(step), repr(mechanics)):
                     self.assertNotIn(reasoning, representation)
                     self.assertNotIn(text, representation)
+
+    def test_forced_reasoning_end_preserves_the_answer_opening_at_every_split(self) -> None:
+        text = "The fictitious harbor stayed open."
+        # An unfinished invented word with characters distinct from the answer.
+        reasoning = "ζψω"
+        for shape, key, split, content, payloads in forced_end_streams(text, reasoning):
+            for unit in RELEASE_UNITS:
+                with self.subTest(shape=shape, key=key, split=split, unit=unit):
+                    mechanics = mechanics_for(
+                        stream_state(QUESTION, guardrail.EVAL_SOURCE), {**RESEARCH_CONFIG, RELEASE_UNIT: unit},
+                    )
+                    terminal, released = self.consume(mechanics, (*payloads, DONE_EVENT))
+                    self.assertEqual((terminal.outcome, terminal.end), ("finished", "complete"))
+                    self.assert_answer(terminal, released, content, "complete")
+                    first = event_data(released[0], "text")["text"]
+                    final = terminal.answer_event({})
+                    assert final is not None
+                    answer = event_data(final, "answer")
+                    leading = content[:len(content) - len(content.lstrip())]
+                    for shown in (first, answer["text"]):
+                        self.assertEqual(shown.lstrip()[:1], content.lstrip()[:1])
+                        self.assertEqual(shown[:len(shown) - len(shown.lstrip())], leading)
+                    texts = [event_data(event, "text") for event in released]
+                    for event in (*texts, answer):
+                        self.assertTrue(set(reasoning).isdisjoint(json.dumps(event, ensure_ascii=False)))
+                        self.assertTrue(set(REASONING_KEYS).isdisjoint(event))
+                    self.assertEqual(
+                        sum(not char.isspace() for event in texts for char in event["text"]),
+                        sum(not char.isspace() for char in content),
+                    )
+        self.assertEqual(self.trips, [])
 
     def test_finishing_chunk_records_usage_with_optional_reasoning(self) -> None:
         text = "The fictitious harbor stayed open."

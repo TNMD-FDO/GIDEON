@@ -14,8 +14,8 @@ from typing import NamedTuple
 _ANSWER_SECONDS = 10.0
 
 _COPIED = "Answer copied."
-_REFUSED = "The browser could not copy the answer, so click Copy as text again."
-_UNCONFIRMED = "The copy could not be confirmed, so check the paste before trying again."
+_REFUSED = "The answer could not be copied. Click Copy as text again."
+_UNCONFIRMED = "The copy could not be confirmed. Check the paste before trying again."
 _NOTHING_TO_COPY = "There is no answer text to copy."
 
 # The Pipe's stored answer marks.

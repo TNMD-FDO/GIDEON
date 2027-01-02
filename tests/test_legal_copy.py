@@ -280,6 +280,7 @@ class CopyCalls(unittest.IsolatedAsyncioTestCase):
         call.assert_awaited_once()
 
     async def test_browser_unavailability_and_named_errors_emit_the_refusal_toast(self) -> None:
+        self.assertEqual(ACTION._REFUSED, "The answer could not be copied. Click Copy as text again.")
         for answer in ("unavailable", "NotAllowedError"):
             with self.subTest(answer=answer):
                 call = AsyncMock(return_value=answer)
@@ -287,6 +288,7 @@ class CopyCalls(unittest.IsolatedAsyncioTestCase):
                 call.assert_awaited_once()
 
     async def test_error_mappings_and_unknown_acknowledgements_leave_copy_unconfirmed(self) -> None:
+        self.assertEqual(ACTION._UNCONFIRMED, "The copy could not be confirmed. Check the paste before trying again.")
         for answer in ({"error": "Fictitious socket error"}, 7):
             with self.subTest(answer=answer):
                 call = AsyncMock(return_value=answer)

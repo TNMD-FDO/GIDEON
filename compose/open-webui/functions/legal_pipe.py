@@ -5,6 +5,7 @@
 # matter, the four import prefixes rewritten by the loader, and reasoning tags,
 # HTML disclosure elements, and reasoning delta keys.
 import json
+import logging
 import os
 import re
 from collections import Counter
@@ -108,20 +109,27 @@ _LINK_SITE = re.compile(
     re.IGNORECASE | re.ASCII,
 )
 
-_SETTINGS_ERROR = "The research service connection is unavailable."
-_CONTEXT_ERROR = "File Context is enabled on this model — GIDEON refuses to answer over unverified context."
-_USER_ERROR = "The signed-in user could not be identified."
-_FILE_ERROR = "An attached file could not be identified."
-_KB_ERROR = "An attached knowledge base could not be identified."
-_MESSAGE_ERROR = "The turn requires a user message."
-_SIZE_ERROR = "The turn request is too large."
-_CONNECTION_ERROR = "The connection to the research service was interrupted."
-_REFUSAL_ERROR = "The research service refused the request."
-_STREAM_ERROR = "The research service sent an unreadable turn event."
-_INCOMPLETE_ERROR = "The research service ended the turn before sending a result."
+_LOG = logging.getLogger(__name__)
+_FAILED_TURN = "The answer could not be completed. Try again in a minute."
+
+
+class _TransportCause(str):
+    """Only a local transport cause can reach the log, even if a service message has the same words."""
+
+
+_SETTINGS_ERROR = _TransportCause("The research service connection is unavailable.")
+_CONTEXT_ERROR = "No answer can be given while File Context is on. Ask your CSA to turn it off."
+_USER_ERROR = "The sign-in could not be confirmed. Sign in again."
+_FILE_ERROR = "An attached file could not be found. Attach it again."
+_KB_ERROR = "An attached matter could not be found. Attach it again."
+_MESSAGE_ERROR = "No question was sent. Type one and send it."
+_SIZE_ERROR = "This message is too long. Shorten it, or send only the part you want answered."
+_CONNECTION_ERROR = _TransportCause("The connection to the research service was interrupted.")
+_REFUSAL_ERROR = _TransportCause("The research service refused the request.")
+_STREAM_ERROR = _TransportCause("The research service sent an unreadable turn event.")
+_INCOMPLETE_ERROR = _TransportCause("The research service ended the turn before sending a result.")
 
 _Emitter = Callable[[dict[str, Any]], Awaitable[None]]
-_Error = dict[str, dict[str, str]]
 _StreamItem = str | dict[str, Any]
 _SourceKey = tuple[str, str]
 
@@ -172,11 +180,34 @@ class _CheckedSpan(NamedTuple):
 
 
 class _PipeError(Exception):
-    """Carry a message that can be shown in the chat."""
+    """Preserve the transport marker when the turn calls str(error)."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.message = message
+
+    def __str__(self) -> str:
+        return self.message
+
+
+class _Error(dict[str, dict[str, str]]):
+    """Keep the cause outside the keys serialized by the frontend."""
+
+    cause: _TransportCause | None = None
 
 
 def _error(message: str) -> _Error:
-    return {"error": {"detail": message}}
+    if isinstance(message, _TransportCause):
+        result = _Error(error={"detail": _FAILED_TURN})
+        result.cause = message
+        return result
+    return _Error(error={"detail": message})
+
+
+def _report(result: str | _Error) -> str | _Error:
+    if isinstance(result, _Error) and result.cause is not None:
+        _LOG.warning("%s", result.cause)
+    return result
 
 
 def _has_sources(metadata: Mapping[str, object]) -> bool:
@@ -1355,10 +1386,10 @@ class Pipe:
             url, key = _settings()
             content, headers = _request(body, __request__, metadata, __user__, key)
         except _PipeError as error:
-            return _error(str(error))
+            return _report(_error(str(error)))
 
         if not body.get("stream"):
-            return await _turn(url, content, headers, __event_emitter__, streamed=False, look=look)
+            return _report(await _turn(url, content, headers, __event_emitter__, streamed=False, look=look))
 
         async def stream() -> AsyncGenerator[_StreamItem, None]:
             result = await _turn(url, content, headers, __event_emitter__, streamed=True, look=look)
@@ -1366,6 +1397,6 @@ class Pipe:
             if isinstance(result, str) and result.startswith("data:"):
                 yield {"choices": [{"delta": {"content": result}}]}
             else:
-                yield result
+                yield _report(result)
 
         return stream()

@@ -8,7 +8,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import get_args
 
-from gideon.turn import chip, citation, events, kinds, matterfacts, notice
+from gideon.turn import asserted, chip, citation, events, kinds, matterfacts, notice
 from gideon.turn.states import State, TurnFailure
 
 MALFORMED_CLOSING_PARTS: tuple[object, ...] = (
@@ -88,7 +88,8 @@ class TurnEvents(unittest.TestCase):
             b'"badges":["persuasive","unpublished"],"bare_citation":"Fictitious case (dissenting opinion)",'
             b'"writing_label":"(dissenting opinion)",'
             b'"treatment_panel":{"heading":"Fictitious signals","paragraphs":["Fictitious first.","Fictitious second."]},'
-            b'"opinion_path":null,"payload":{"doc_id":"fixture-doc","section_type":"dissent","case":"99001","writing":"dissent:document:fixture-doc"}}\n\n',
+            b'"opinion_path":null,"asserted_citations":null,'
+            b'"payload":{"doc_id":"fixture-doc","section_type":"dissent","case":"99001","writing":"dissent:document:fixture-doc"}}\n\n',
         )
 
     def test_passage_encodes_missing_risk_citation_parts_and_panel(self) -> None:
@@ -98,7 +99,36 @@ class TurnEvents(unittest.TestCase):
             b'event: passage\ndata: {"number":1,"chunk_id":"fixture-chunk","pool_rank":1,'
             b'"name":"Fictitious party","citation":"Fictitious opinion","document":"Fictitious text.",'
             b'"attribution":"","risk_state":null,"risk_parenthetical":null,"badges":[],"bare_citation":"",'
-            b'"writing_label":null,"treatment_panel":null,"opinion_path":null,"payload":{}}\n\n',
+            b'"writing_label":null,"treatment_panel":null,"opinion_path":null,"asserted_citations":null,"payload":{}}\n\n',
+        )
+
+    def test_asserted_words_follow_the_displayed_states_readings_and_forms(self) -> None:
+        self.assertEqual(set(get_args(events.AssertedState)), set(get_args(asserted.State)) - {"listing"})
+        self.assertEqual(set(get_args(events.AssertedReading)), {"held", "not_held", "unknown"})
+        self.assertEqual(get_args(events.AssertedMentionPayload.__annotations__["form"]), get_args(asserted.CiteForm))
+
+    def test_asserted_citations_travel_beside_the_stored_payload(self) -> None:
+        self.assertEqual(
+            events.passage(
+                1, "fixture-chunk", 1, name="Fictitious brief", citation="Fictitious brief [1]",
+                document="Fictitious passage.", payload={"doc_id": "fixture-doc"},
+                asserted_citations={
+                    "state": "read", "document": "Fictitious brief", "line": None,
+                    "entries": [{
+                        "reading": "held", "coordinate": "9 Test 1", "citation": "Fictitious Quay, 9 Test 1",
+                        "opinion": "fixture-opinion", "line": None,
+                        "mentions": [{"form": "full", "pin": "23"}, {"form": "id", "pin": None}],
+                    }],
+                },
+            ),
+            b'event: passage\ndata: {"number":1,"chunk_id":"fixture-chunk","pool_rank":1,'
+            b'"name":"Fictitious brief","citation":"Fictitious brief [1]","document":"Fictitious passage.",'
+            b'"attribution":"","risk_state":null,"risk_parenthetical":null,"badges":[],"bare_citation":"",'
+            b'"writing_label":null,"treatment_panel":null,"opinion_path":null,'
+            b'"asserted_citations":{"state":"read","document":"Fictitious brief","line":null,"entries":['
+            b'{"reading":"held","coordinate":"9 Test 1","citation":"Fictitious Quay, 9 Test 1",'
+            b'"opinion":"fixture-opinion","line":null,"mentions":[{"form":"full","pin":"23"},{"form":"id","pin":null}]}]},'
+            b'"payload":{"doc_id":"fixture-doc"}}\n\n',
         )
 
     def test_retrieve_phase_carries_the_retrieval_reply_and_line(self) -> None:
@@ -288,7 +318,7 @@ class TurnEvents(unittest.TestCase):
     def test_failure_carries_the_fixed_refusal_body(self) -> None:
         self.assertEqual(
             events.failure(TurnFailure(State.GENERATOR_UNAVAILABLE, "generate")),
-            b'event: failure\ndata: {"error":{"message":"The generator is unavailable.",'
+            b'event: failure\ndata: {"error":{"message":"The answer could not be completed. Try again in a minute.",'
             b'"type":"server_error","param":"generate","code":"generator_unavailable"}}\n\n',
         )
 
@@ -299,7 +329,7 @@ class TurnEventsDocument(unittest.TestCase):
         self.tables: dict[tuple[str, ...], list[list[str]]] = {}
         headings: list[str] = []
         for line in document.read_text(encoding="utf-8").splitlines():
-            if heading := re.fullmatch(r"(##|###) (.+)", line):
+            if heading := re.fullmatch(r"(#{2,4}) (.+)", line):
                 headings[len(heading[1]) - 2:] = [heading[2]]
             elif line.startswith("|") and line.endswith("|"):
                 cells = [cell.strip() for cell in line[1:-1].split("|")]
@@ -419,6 +449,16 @@ class TurnEventsDocument(unittest.TestCase):
                             self.assertEqual(part_keys - {"reasons"}, part.keys())
                         else:
                             self.assertEqual(part_keys - {"reasons", "counts", "failed", "failed_more"}, part.keys())
+
+    def test_asserted_tables_match_the_wire_fields_and_words(self) -> None:
+        heading = ("Matter passages", "Asserted citations")
+        self.assertEqual(self.table_keys(*heading), events.AssertedCitationsPayload.__required_keys__)
+        self.assertEqual(self.table_keys(*heading, "Citation entries"), events.AssertedEntryPayload.__required_keys__)
+        self.assertEqual(self.table_keys(*heading, "Citation mentions"), events.AssertedMentionPayload.__required_keys__)
+        self.assertEqual(self.table_keys(*heading, "Citation states"), set(get_args(events.AssertedState)))
+        self.assertEqual(self.table_keys(*heading, "Citation readings"), set(get_args(events.AssertedReading)))
+        forms = events.AssertedMentionPayload.__annotations__["form"]
+        self.assertEqual(self.table_keys(*heading, "Mention forms"), set(get_args(forms)))
 
     def test_document_word_tables_match_the_wire_vocabularies(self) -> None:
         self.assertEqual(self.table_keys("Matter passages", "File types"), matterfacts.FILE_TYPES)

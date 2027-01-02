@@ -18,6 +18,10 @@ SentenceShown = Literal["sentence", "placeholder", "removed"]
 CitationForm = Literal["full", "short"]
 PinciteWord = Literal["found", "unavailable", "none"]
 
+# exempt: the wire vocabulary for a document's asserted case citations.
+AssertedState = Literal["read", "unread"]
+AssertedReading = Literal["held", "not_held", "unknown"]
+
 # exempt: the wire vocabulary for closing parts.
 ClosingPartKind = Literal[
     "refusal", "thin_support", "cut_short", "removals", "attachments", "matter_documents", "reach", "statutes", "footer",
@@ -83,6 +87,27 @@ def closing_part_payload(part: ClosingPart) -> ClosingPartPayload:
 class TreatmentPanelPayload(TypedDict):
     heading: str
     paragraphs: list[str]
+
+
+class AssertedMentionPayload(TypedDict):
+    form: Literal["full", "short", "id", "supra", "reference"]
+    pin: str | None
+
+
+class AssertedEntryPayload(TypedDict):
+    reading: AssertedReading
+    coordinate: str | None
+    citation: str | None
+    opinion: str | None
+    line: str | None
+    mentions: list[AssertedMentionPayload]
+
+
+class AssertedCitationsPayload(TypedDict):
+    state: AssertedState
+    document: str
+    line: str | None
+    entries: list[AssertedEntryPayload]
 
 
 class _FailureBody(Protocol):
@@ -185,6 +210,7 @@ def passage(
     badges: Sequence[str] = (), bare_citation: str = "",
     writing_label: str | None = None,
     treatment_panel: TreatmentPanelPayload | None = None,
+    asserted_citations: AssertedCitationsPayload | None = None,
 ) -> bytes:
     return encode("passage", {
         "number": number, "chunk_id": chunk_id, "pool_rank": pool_rank,
@@ -193,6 +219,7 @@ def passage(
         "badges": list(badges), "bare_citation": bare_citation, "writing_label": writing_label,
         "treatment_panel": treatment_panel,
         "opinion_path": opinion_path(chunk_id, payload),
+        "asserted_citations": asserted_citations,
         "payload": dict(payload),
     })
 

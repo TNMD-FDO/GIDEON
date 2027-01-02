@@ -103,6 +103,7 @@ class Door(unittest.TestCase):
         )
         for status, error in (
             (HTTPStatus.BAD_GATEWAY, body["error"]),
+            (failure.status, {**body["error"], "message": failure.detail}),
             (failure.status, {**body["error"], "message": TEXT}),
             (failure.status, {**body["error"], "code": State.FRONTEND_UNAVAILABLE.value}),
         ):

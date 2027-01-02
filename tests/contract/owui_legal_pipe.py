@@ -49,7 +49,7 @@ _LOOK_UPDATE_PATH = f"/api/v1/functions/id/{LEGAL_PIPE_ID}/valves/update"
 _LOOKS = ("inline", "cards", "lean")
 _ANSWER_LOOKS = manifest_contract.ROOT / "tests/fixtures/turn/answer-looks.json"
 _PROMPT = "What does the fictitious record say about the blue hat?"
-_CONTEXT_ERROR = "File Context is enabled on this model — GIDEON refuses to answer over unverified context."
+_CONTEXT_ERROR = "No answer can be given while File Context is on. Ask your CSA to turn it off."
 _FOLLOW_UP = "What else does the fictitious record show?"
 _FIXTURE_RETRIEVE = "Searched the fictitious collection · %d passages"
 _RETRIEVE = _FIXTURE_RETRIEVE % 2
@@ -151,6 +151,26 @@ def _fixture_text(case: Mapping[str, object], look: str, field: str) -> str:
     text = rendered[field]
     assert isinstance(text, str)
     return text
+
+
+def _opening_groups(
+    passage: bytes, text: str, span: events.SentencePayload, *, split: bool, drawing: str,
+) -> tuple[_Group, ...]:
+    header = (
+        passage + events.phase("retrieve", {}, line="Searched the fictitious collection · 1 passage")
+        + events.phase("generate", 1, line="Writing a fictitious answer")
+    )
+    terminal = _Group(events.answer(text, "complete", {}, sentences=[span]))
+    if not split:
+        return _Group(header + events.text(text, [span]), "content", drawing), terminal
+    opening: events.SentencePayload = {
+        **span, "end": 1, "citations": [{**citation, "offset": 1} for citation in span["citations"]],
+    }
+    return (
+        _Group(header + events.text(text[:1], [opening]), "content", drawing),
+        _Group(events.text(text[1:])),
+        terminal,
+    )
 
 
 class LegalPipeContract(manifest_contract.FrontendContract):
@@ -587,6 +607,126 @@ class LegalPipeContract(manifest_contract.FrontendContract):
         self.assertNotIn(_CUT_SHORT, content)
         self.assertNotIn(_REMOVALS, content)
 
+    def test_managed_new_chats_keep_the_first_letter_in_content_and_output(self) -> None:
+        text = "The fictitious harbor stayed open."
+        first = text[:1]
+        source = "Fictitious Harbor"
+        citation = f"{source} [1]"
+        chunk = "fictitious-harbor"
+        passage = events.passage(
+            1, chunk, 1, name=citation, citation=citation, document=text,
+            payload=_passage_payload(chunk), bare_citation=source,
+        )
+        span: events.SentencePayload = {
+            "start": 0, "end": len(text), "kind": "source_claim", "shown": "sentence", "details": (),
+            "citations": [{
+                "offset": len(text) - 1, "passage": 1, "before": " ", "text": citation,
+                "form": "full", "bare_text": source, "unpinciteable_line": None,
+                "pages": None, "pincite": "none", "full_bare_text": source,
+            }],
+            "quotations": [], "reason": None,
+        }
+        card_header = f':::source{{subject="{source}"}}\n'
+        opening_prose = {"inline": f"{first} {citation}", "cards": f"{first}[1]"}
+        whole_prose = {"inline": f"{text[:-1]} {citation}.", "cards": f"{text}[1]"}
+        opening_drawings = {"inline": opening_prose["inline"], "cards": f"{card_header}{opening_prose['cards']}\n:::"}
+        whole_drawings = {"inline": whole_prose["inline"], "cards": f"{card_header}{whole_prose['cards']}\n:::"}
+        finished = {
+            "inline": whole_drawings["inline"],
+            "cards": whole_drawings["cards"] + (
+                f"\n\n| Source | Citation | Notes |\n| --- | --- | --- |\n| [1] | {source} | Published |"
+            ),
+        }
+
+        for look in ("inline", "cards"):
+            self._set_look(look)
+            for split in (True, False):
+                with self.subTest(look=look, split=split):
+                    drawing = opening_drawings[look] if split else whole_drawings[look]
+                    prose = opening_prose[look] if split else whole_prose[look]
+                    opening = drawing.index(prose)
+                    groups = _opening_groups(passage, text, span, split=split, drawing=drawing)
+                    ids_before = owuiturn.chat_ids(self.client)
+                    listed_model = owuiturn.require_listed_model(
+                        self.client, LEGAL_PIPE_ID, rendered_dir=self.stack.directory,
+                    )
+                    if isinstance(listed_model, Problem):
+                        self.fail(f"{listed_model.problem} {listed_model.fix}")
+                    user_id, assistant_id = str(uuid4()), str(uuid4())
+                    expected: dict[str, object] = {
+                        "email": self.account.email, "user_id": self.account.id, "chat_id": None,
+                        "message_id": assistant_id, "parent_message_id": None, "kb_ids": None, "file_ids": None,
+                        "history": [], "message": _PROMPT, "form_request": None,
+                    }
+                    name, gates = self._stage_script(groups, expected)
+                    verdict = self.stack.turn_verdicts / f"{name}.json"
+                    try:
+                        with ThreadPoolExecutor(max_workers=1) as worker:
+                            pending = worker.submit(
+                                owuiturn.managed_turn, self.client, listed_model=listed_model, prompt=_PROMPT,
+                                user_id=user_id, assistant_id=assistant_id, timestamp=int(time.time()),
+                            )
+                            try:
+                                # The stub publishes the assigned id before sending any gated text.
+                                deadline = time.monotonic() + _CHECKPOINT_SECONDS
+                                while not verdict.is_file() and time.monotonic() < deadline:
+                                    if pending.done():
+                                        self.fail(f"Managed turn ended before the stub verdict: {pending.result()}")
+                                    time.sleep(_POLL_INTERVAL)
+                                self.assertTrue(verdict.is_file(), "The stub did not write a verdict for this turn.")
+                                verdicts = json.loads(verdict.read_text(encoding="utf-8"))
+                                chat_id, = verdicts["received_chat_id"]
+                                self.assertIsInstance(chat_id, str)
+                                self.assertTrue(chat_id)
+                                self.assertNotIn(chat_id, ids_before)
+                                self.assertEqual(verdicts, {
+                                    "email": True, "user_id": True, "message_id": True,
+                                    "parent_message_id": True, "history": True, "kb_ids": True, "file_ids": True,
+                                    "received_chat_id": [chat_id], "message": True, "form_request": True,
+                                })
+                                for gate, group in zip(gates, groups, strict=True):
+                                    gate.touch()
+                                    if group.checkpoint is not None:
+                                        held = self._checkpoint(chat_id, assistant_id, group.checkpoint, group.expected_value)
+                                        content = held["content"]
+                                        assert isinstance(content, str)
+                                        self.assertEqual(content, drawing)
+                                        self.assertEqual(content[opening:opening + 1], first)
+                                self.assertIsNone(pending.result())
+                            finally:
+                                for gate in gates:
+                                    if not gate.exists():
+                                        gate.touch()
+
+                        found = owuiturn.find_turn_chat(
+                            self.client, ids_before=ids_before, user_id=user_id, assistant_id=assistant_id,
+                        )
+                        self.assertEqual(found.chat_id, chat_id, found.problem)
+                        self.assertIsNone(found.problem)
+                        self.assertEqual(found.candidates, 1)
+                        stored = found.stored
+                        assert stored is not None and stored.assistant is not None and stored.user is not None
+                        self.assertIsNone(stored.problem)
+                        self.assertEqual(stored.user.get("content"), _PROMPT)
+                        self.assertEqual(stored.assistant.get("model"), LEGAL_PIPE_ID)
+                        self._assert_stored_answer(stored.assistant, finished[look])
+                        opening = finished[look].index(whole_prose[look])
+                        content = stored.assistant["content"]
+                        output = stored.assistant["output"]
+                        assert isinstance(content, str) and isinstance(output, list)
+                        item, = output
+                        output_text = "".join(part["text"] for part in item["content"])
+                        self.assertEqual(content[opening:opening + 1], first)
+                        self.assertEqual(output_text[opening:opening + 1], first)
+                    finally:
+                        # Identify our own chat by both message ids even after a refused turn.
+                        own = owuiturn.find_turn_chat(
+                            self.client, ids_before=ids_before, user_id=user_id, assistant_id=assistant_id,
+                        )
+                        if own.chat_id is not None:
+                            self.assertIsNone(owuiturn.delete_chat(self.client, own.chat_id), "Legal contract chat cleanup failed")
+                    self.assertEqual(owuiturn.chat_ids(self.client), ids_before)
+
     def test_caller_headers_and_message_id_match_the_signed_in_admin(self) -> None:
         turn = self._research_turn()
         self.assertEqual(turn.verdicts, dict.fromkeys((
@@ -891,7 +1031,7 @@ class LegalPipeContract(manifest_contract.FrontendContract):
             stored = found.stored
             assert stored is not None and stored.assistant is not None
             self.assertEqual(stored.assistant.get("error"), {
-                "content": {"detail": "An attached knowledge base could not be identified."},
+                "content": {"detail": "An attached matter could not be found. Attach it again."},
             })
             self.assertFalse((self.stack.turn_verdicts / f"{name}.json").exists())
         finally:
@@ -900,7 +1040,7 @@ class LegalPipeContract(manifest_contract.FrontendContract):
     def test_file_without_an_id_stores_the_error_before_calling_the_service(self) -> None:
         _, file = self._composer_upload()
         del file["id"]
-        self._refused_before_the_service([file], "An attached file could not be identified.")
+        self._refused_before_the_service([file], "An attached file could not be found. Attach it again.")
 
     def _check_file_context(self, enabled: bool) -> None:
         # Listing the models refreshes the frontend's per-process chat cache.

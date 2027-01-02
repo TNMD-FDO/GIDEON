@@ -94,6 +94,8 @@ eval/sets/eval-v1/research-qa/signoffs.jsonl export-ignore
 tools/judgments/ export-ignore
 tools/signoffs/ export-ignore
 tests/test_judgments_assess.py export-ignore
+tests/test_judgments_assessed.py export-ignore
+tests/test_judgments_holegrades.py export-ignore
 tests/test_judgments_candidates.py export-ignore
 tests/test_judgments_cited.py export-ignore
 tests/test_judgments_followups.py export-ignore

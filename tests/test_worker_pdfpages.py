@@ -78,7 +78,10 @@ class OCRPages(TestCase):
         self.assertEqual(anchors[0].attrs["layout"], "empty")
         rule = ocrlines.OCR_RULE
         extras: tuple[dict[str, JSONValue], ...] = (
-            {"ocr": "read", "ocr_rule": rule, "ocr_confidence": read.confidence},
+            {
+                "ocr": "read", "ocr_rule": rule, "ocr_confidence": read.confidence,
+                "ocr_mark_rule": ocrlines.OCR_MARK_RULE, "ocr_lines": 1, "ocr_low": [line.score], "ocr_mark": True,
+            },
             {"ocr": "no-text", "ocr_rule": rule},
             {"ocr": "unread", "ocr_rule": rule, "ocr_cause": unread.cause},
             {},
@@ -91,6 +94,35 @@ class OCRPages(TestCase):
         self.assertEqual(dict(counts)["ocr_read"], 1)
         self.assertEqual(dict(counts)["ocr_no_text"], 1)
         self.assertEqual(dict(counts)["ocr_unread"], 1)
+        self.assertEqual(dict(counts)["ocr_marked"], 1)
+
+    def test_low_margin_and_low_lines_throughout_mark_the_page(self) -> None:
+        high = 990
+        low = ocrlines.OCR_MARK_CUTOFF - 1
+        pages = []
+        readings: tuple[list[int | None], ...] = (
+            [high, None, high, high, high, high, low],
+            [low, low, low],
+            [high, high],
+        )
+        for number, scores in enumerate(readings, 1):
+            lines = tuple(pagewire.OCRLine((10, y, 990, y + 10), score) for y, score in enumerate(scores, 1))
+            read = pagewire.OCR("read", None, scores[0], 0, lines)
+            text = "\n".join(f"Fictional line {i}" for i in range(len(lines)))
+            pages.append(pagewire.Page(number, _SCAN, False, text=text, ocr=read))
+        _, _, anchors, counts = pdfpages.build(_wire(*pages), PIPELINES[PIPELINE_VERSION], len)
+        margin, throughout, clean = anchors
+        self.assertEqual(margin.attrs["ocr_lines"], 6)
+        self.assertEqual(margin.attrs["ocr_low"], [low] + [high] * (ocrlines.OCR_MARK_KEEP - 1))
+        self.assertIs(margin.attrs["ocr_mark"], True)
+        self.assertIs(throughout.attrs["ocr_mark"], True)
+        self.assertNotIn("ocr_mark", clean.attrs)
+        self.assertEqual(clean.attrs["ocr_mark_rule"], ocrlines.OCR_MARK_RULE)
+        self.assertEqual(clean.attrs["ocr_lines"], 2)
+        self.assertEqual(clean.attrs["ocr_low"], [high, high])
+        for item in anchors:
+            self.assertNotIn("Fictional", json.dumps(dict(item.attrs)))
+        self.assertEqual(dict(counts)["ocr_marked"], 2)
 
     def test_fallback_marks_only_candidates_and_preserves_the_original_decode(self) -> None:
         """Count a missing pass on scans, stamps and unread pages alone."""
@@ -111,6 +143,7 @@ class OCRPages(TestCase):
                 expected.update(ocr="unread", ocr_rule=ocrlines.OCR_RULE, ocr_cause="reader")
             self.assertEqual(item.attrs, expected)
         self.assertEqual(dict(counts)["ocr_unread"], 3)
+        self.assertEqual(dict(counts)["ocr_marked"], 0)
         self.assertEqual(dict(counts)["ocr_read"], 0)
         self.assertEqual(dict(counts)["ocr_no_text"], 0)
         self.assertEqual(dict(counts)["unread"], 1)
@@ -189,7 +222,7 @@ class PageAnchors(TestCase):
                     ("class_typed", 0), ("class_typed-picture", 2),
                     ("class_scan-text-layer", 0), ("class_scan-no-text-layer", 0),
                     ("class_stamp-only", 0), ("class_blank", 1), ("class_unread", 1),
-                    ("ocr_read", 0), ("ocr_no_text", 0), ("ocr_unread", 0),
+                    ("ocr_read", 0), ("ocr_no_text", 0), ("ocr_unread", 0), ("ocr_marked", 0),
                     ("encrypted", 0), ("repaired", int(repaired)),
                     ("layout_read", 0), ("layout_empty", 0), ("layout_model", 0),
                     ("layout_timeout", 0), ("layout_mismatch", 0), ("layout_file", len(parts)),

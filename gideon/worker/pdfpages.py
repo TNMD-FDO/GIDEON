@@ -66,6 +66,14 @@ def anchor(
         attrs["ocr_rule"] = ocrlines.OCR_RULE
         if ocr.confidence is not None:
             attrs["ocr_confidence"] = ocr.confidence
+        if ocr.state == "read":
+            reduction = ocrlines.reduce_scores(line.score for line in ocr.lines)
+            scored, low = reduction
+            attrs["ocr_mark_rule"] = ocrlines.OCR_MARK_RULE
+            attrs["ocr_lines"] = scored
+            attrs["ocr_low"] = [*low]
+            if ocrlines.mark(ocr.confidence, reduction):
+                attrs["ocr_mark"] = True
         if ocr.state == "unread":
             attrs["ocr_cause"] = ocr.cause
     return PageAnchor("pdf_page", str(page.number), page.char_start, page.char_end, attrs)
@@ -106,6 +114,7 @@ def build(
         ("ocr_read", ocr_counts["read"]),
         ("ocr_no_text", ocr_counts["no-text"]),
         ("ocr_unread", ocr_counts["unread"]),
+        ("ocr_marked", sum("ocr_mark" in item.attrs for item in anchors)),
         ("encrypted", int(header.encrypted)),
         ("repaired", int(header.repaired)),
         *layout_counts,

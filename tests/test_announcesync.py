@@ -416,7 +416,7 @@ class Sync(SyncFixture):
         self.assertRegex(identifier, r"^model-under-test-[a-f0-9]{12}$")
         self.assertEqual(out, f"standing: ok — {BANNER_ID}, {identifier}\nbanners: ok — added: {identifier}\nkeeping: ok — off\n")
         self.assertEqual(model, {"title": None, **banner_row(announcements.Announcement(
-            identifier, "warning", "GIDEON is answering from a model under test.", dismissible=False,
+            identifier, "warning", "Answers are coming from a model under test.", dismissible=False,
         ))})
         self.assertEqual(self.run_sync(install_home=_INSTALL_HOME), (
             0, f"standing: ok — {BANNER_ID}, {identifier}\nbanners: ok — banner list matches\nkeeping: ok — off\n", "",
@@ -456,7 +456,7 @@ class Sync(SyncFixture):
         self.assertEqual((code, err), (0, ""))
         self.assertEqual(out, f"standing: ok — {BANNER_ID}\nbanners: ok — added: {BANNER_ID}; removed: moon-cafe\nkeeping: ok — off\n")
         start, end = announcements.office_time(START, ZONE), announcements.office_time(END, ZONE)
-        text = f"GIDEON will be unavailable for maintenance from {start} until {end}."
+        text = f"This system will be unavailable for maintenance from {start} until {end}."
         banner = announcements.Announcement(BANNER_ID, "info", text, dismissible=True)
         self.assertEqual(self.frontend.banners, [{"title": None, **banner_row(banner)}])
         self.assertEqual(self.frontend.calls, [("GET", BANNERS_ROUTE), ("POST", BANNERS_ROUTE), ("GET", BANNERS_ROUTE)])

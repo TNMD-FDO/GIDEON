@@ -26,7 +26,7 @@ MODEL_NOT_FOUND_ERROR: Final[dict[str, dict[str, object]]] = error_body(
 )
 TEXT_ONLY_STATUS: Final[int] = 400
 TEXT_ONLY_ERROR: Final[dict[str, dict[str, object]]] = error_body(
-    "Only text is supported.",
+    "Only text can be read. Send the message again without the image or file.",
     error_type="invalid_request_error",
     code="unsupported_content",
     param="messages",

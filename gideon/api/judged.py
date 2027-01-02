@@ -7,6 +7,7 @@ from contextlib import suppress
 from typing import Final
 
 from gideon import guardrail
+from gideon.turn import notice
 
 from . import contextwindow, progress, stamp
 from .errors import error_body
@@ -32,7 +33,7 @@ TEXT_KEYS: Final[tuple[str, ...]] = (*REASONING_KEYS, "content")
 CHUNK_OBJECT: Final[str] = "chat.completion.chunk"
 UNJUDGED_ERROR_CODE: Final[str] = "completion_unjudged"
 UNJUDGED_ERROR: Final[dict[str, dict[str, object]]] = error_body(
-    "The completion could not be judged.",
+    notice.FAILED_TURN,
     error_type="server_error",
     code=UNJUDGED_ERROR_CODE,
 )
@@ -91,16 +92,17 @@ def stream_state_from_body(
     )
 
 
-def _history_note(text: str, history_left: bool) -> str:
-    """Separate the Note from preceding text only when there is text."""
+def _history_note(text: str, history_left: bool, nearing: bool = False) -> str:
+    """Draw the left-out Note, else the warning's, separated from any preceding text."""
 
-    if not history_left:
+    if not history_left and not nearing:
         return ""
-    return (stamp.STAMP_SEPARATOR if text else "") + contextwindow.left_out_note()
+    note = contextwindow.left_out_note() if history_left else contextwindow.nearing_note()
+    return (stamp.STAMP_SEPARATOR if text else "") + note
 
 
 def judge_completion(
-    body: bytes, state: guardrail.StreamState, *, history_left: bool = False
+    body: bytes, state: guardrail.StreamState, *, history_left: bool = False, nearing: bool = False
 ) -> tuple[bytes | None, str | None]:
     """Judge and rebuild a complete Chat Completions response body.
 
@@ -109,8 +111,8 @@ def judge_completion(
     judgement itself never logs, since everything it holds is model text.  A
     valid body is compactly re-serialized even when no choice trips, so every
     message passes through the same withholding boundary and an untripped text
-    receives the citation stamp's tail. When the request omitted earlier messages,
-    each text carries the Note before any label or after a refusal.
+    receives the citation stamp's tail. The Note about omitted messages or the
+    warning about nearing the window comes before any label or after a refusal.
     """
 
     try:
@@ -145,10 +147,10 @@ def judge_completion(
                 if isinstance(result, guardrail.Trip):
                     guardrail.record_stream_trip(state, result)
                     refusal = guardrail.refusal_for(result.family)
-                    rebuilt_message["content"] = refusal + _history_note(refusal, history_left)
+                    rebuilt_message["content"] = refusal + _history_note(refusal, history_left, nearing)
                 else:
                     rebuilt_message["content"] = (
-                        content + _history_note(content, history_left) + stamp.tail_for(content)
+                        content + _history_note(content, history_left, nearing) + stamp.tail_for(content)
                     )
             # The choice is rebuilt here as it is on the stream: a `logprobs`
             # or a token id the engine adds beside the message cannot carry
@@ -180,9 +182,9 @@ class StreamMechanics:
 
     The citation label is decided only after the finished answer settles at a
     finish chunk or an unfinished end.  A trip returns through the refusal
-    path before that decision and never reaches the stamp.  When the request's
-    earliest messages were left out, the Note follows the answer or the refusal
-    and precedes any label, which is still decided over the answer alone.  The first reasoning
+    path before that decision and never reaches the stamp. The left-out Note
+    or the warning about nearing the window follows the answer or refusal and
+    precedes any label, which is decided over the answer alone. The first reasoning
     delta under any reasoning name is withheld whole and opens the progress
     line, the seat's one sign of reasoning. Later deltas tick it, and the first
     answer or any end closes it with text built by ``progress``. Nothing leaves
@@ -194,10 +196,12 @@ class StreamMechanics:
         state: guardrail.StreamState,
         *,
         history_left: bool = False,
+        nearing: bool = False,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.state = state
         self._history_left = history_left
+        self._nearing = nearing
         # The exception class of a failure the mechanics caught themselves, for
         # the relay to log: a class name, never a payload's text.
         self.failure: str | None = None
@@ -407,7 +411,7 @@ class StreamMechanics:
         """Decide the label over the settled answer alone so the Note cannot affect it."""
 
         answer = self.state.content.text
-        return _history_note(answer, self._history_left) + stamp.tail_for(answer)
+        return _history_note(answer, self._history_left, self._nearing) + stamp.tail_for(answer)
 
     @staticmethod
     def _envelope(event: Mapping[str, object]) -> dict[str, object]:
@@ -487,7 +491,7 @@ class StreamMechanics:
         answer_released = self.state.content.released > 0
         trip = self.state.trip
         refusal = guardrail.refusal_for(trip.family if trip is not None else None)
-        refusal += _history_note(refusal, self._history_left)
+        refusal += _history_note(refusal, self._history_left, self._nearing)
         if answer_released:
             refusal = guardrail.REFUSAL_SEPARATOR + refusal
         base = self._base(envelope)

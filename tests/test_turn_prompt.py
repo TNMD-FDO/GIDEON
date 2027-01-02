@@ -99,6 +99,20 @@ class InstructionRegistry(unittest.TestCase):
         parts.pop(paragraph)
         self.assertEqual(replace(candidate, id=LEGAL_INSTRUCTION_3.id, system_parts=tuple(parts)), LEGAL_INSTRUCTION_3)
 
+    def test_answer_first_adds_only_one_part_after_sentence_kinds(self) -> None:
+        candidate = prompt.LEGAL_INSTRUCTION_ANSWER_FIRST_1
+        self.assertNotEqual(candidate.id, RELEASE.id)
+        parts = list(candidate.system_parts)
+        paragraph = parts.index(prompt.ANSWER_FIRST_INSTRUCTION)
+        self.assertEqual(paragraph, parts.index(prompt.SENTENCE_KINDS) + 1)
+        self.assertEqual(
+            parts.pop(paragraph),
+            "Your readers are attorneys, investigators, paralegals, and support staff. Answer what was asked first, "
+            "then support it in the order of your reasoning, apply it to their facts when they give some, and say what "
+            "the passages leave open. A conclusion you draw from several passages is analysis, never tagged to one of them.",
+        )
+        self.assertEqual(replace(candidate, id=RELEASE.id, system_parts=tuple(parts)), RELEASE)
+
     def test_registered_versions_have_matching_ids_and_pinned_digests(self) -> None:
         self.assertCountEqual(prompt.INSTRUCTIONS, research.INSTRUCTION_IDS)
         self.assertEqual(prompt.INSTRUCTION_DIGESTS.keys(), prompt.INSTRUCTIONS.keys())
@@ -413,6 +427,19 @@ class LegalPrompt(unittest.TestCase):
                 candidate = legal_system(level, version=prompt.LEGAL_INSTRUCTION_CANNOT_TELL_2)
                 self.assertIn(prompt.CANNOT_TELL_INSTRUCTION, candidate)
                 self.assertNotIn(prompt.CANNOT_TELL_INSTRUCTION, legal_system(level, version=LEGAL_INSTRUCTION_3))
+
+    def test_answer_first_reaches_only_the_candidate_system_and_repair_messages(self) -> None:
+        candidate = prompt.LEGAL_INSTRUCTION_ANSWER_FIRST_1
+        for level in ("ok", "thin"):
+            with self.subTest(level=level):
+                messages = legal_messages(
+                    self.question, self.hits, self.provenance, version=candidate, support_level=level,
+                )
+                self.assertIn(prompt.ANSWER_FIRST_INSTRUCTION, messages[0]["content"])
+                repaired = repair_messages(messages, "Fictitious draft.", (), version=candidate)
+                self.assertEqual(repaired[0], messages[0])
+                for version in (RELEASE, LEGAL_INSTRUCTION_3):
+                    self.assertNotIn(prompt.ANSWER_FIRST_INSTRUCTION, legal_system(level, version=version))
 
     def test_thin_instruction_follows_the_common_system_prefix(self) -> None:
         common = self.recorded[0]["content"]

@@ -1097,8 +1097,9 @@ class HappyPath(unittest.TestCase):
         )
         host = ApplyHost(healthy_commands(), base_files(), lock_holder=holder.to_json())
         before_files = dict(host.files)
+        slept: list[float] = []
 
-        code, out, err = apply(host)
+        code, out, err = apply(host, sleep_calls=slept)
 
         self.assertEqual((code, err), (1, ""))
         self.assertEqual(stages(out), ["preconditions"])
@@ -1108,7 +1109,30 @@ class HappyPath(unittest.TestCase):
         self.assertEqual(argv_calls(host), [VERSION])
         self.assertEqual(host.files, before_files)
         self.assertEqual(host.writes, [])
-        self.assertEqual(host.lock_log, [("take", backuplock.ENGINE_LOCK.path)])
+        # A holder past the bounded wait, as the nightly's hours are, still refuses: polled, then refused.
+        self.assertEqual(sum(slept), backuplock.ENGINE_WAIT_SECONDS)
+        self.assertEqual(set(slept), {backuplock.ENGINE_POLL_SECONDS})
+        self.assertEqual(host.lock_log, [("take", backuplock.ENGINE_LOCK.path)] * (len(slept) + 1))
+
+    def test_apply_waits_out_a_claim_freed_within_the_bound(self) -> None:
+        """An apply started seconds after a sibling converge's take waits it out (hotfix engine-lock-bounded-wait)."""
+        holder = backuplock.Record(
+            "tools.cistack up", os.getpid() + 1, datetime(2026, 9, 3, tzinfo=UTC)
+        )
+        host = ApplyHost(healthy_commands(), base_files(), lock_holder=holder.to_json())
+        slept: list[float] = []
+
+        def release_after_two(_seconds: float) -> None:
+            if len(slept) == 2:
+                host.lock_holder = None
+
+        code, out, err = apply(host, sleep_calls=slept, on_sleep=release_after_two)
+
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn("preconditions: ok — Docker Compose is available; engine lock taken", out)
+        self.assertEqual(slept[:2], [backuplock.ENGINE_POLL_SECONDS] * 2)
+        self.assertEqual(host.lock_log[:3], [("take", backuplock.ENGINE_LOCK.path)] * 3)
+        self.assertEqual(host.lock_log[-1], ("release", backuplock.ENGINE_LOCK.path))
 
     def test_apply_nested_claim_passes_without_releasing(self) -> None:
         holder = backuplock.Record(
@@ -3417,7 +3441,10 @@ class NewStages(unittest.TestCase):
         sync = announcesync.sync
 
         def take_after_manifest(*args: Any, **kwargs: Any) -> backuplock.Outcome:
-            if kwargs["lock"] == backuplock.MATTERS_LOCK and model_lock not in host.locks:
+            if kwargs["lock"] == backuplock.ENGINE_LOCK:
+                # The engine claim's bounded wait comes first, before any manifest read.
+                loaded.assert_not_called()
+            elif kwargs["lock"] == backuplock.MATTERS_LOCK and model_lock not in host.locks:
                 loaded.assert_not_called()
             else:
                 loaded.assert_called_once_with(host, manifest_path)
@@ -3452,7 +3479,7 @@ class NewStages(unittest.TestCase):
 
         self.assertEqual((code, err), (0, ""), out)
         self.assertEqual([call.kwargs["lock"].path for call in waited.call_args_list], [
-            backuplock.MATTERS_LOCK.path, model_lock, backuplock.MATTERS_LOCK.path,
+            backuplock.ENGINE_LOCK.path, backuplock.MATTERS_LOCK.path, model_lock, backuplock.MATTERS_LOCK.path,
             backuplock.ANNOUNCEMENTS_SYNC_LOCK.path,
         ])
         self.assertNotIn(backuplock.MATTERS_LOCK.path, host.locks)
@@ -3571,7 +3598,7 @@ class NewStages(unittest.TestCase):
         command_id = announcements.command_announcement(holder, None, EVENT.at, zone).id
         self.assertIn(f"added banners: {command_id}, {banner_id}", manifest_row)
         start, end = announcements.office_time(START, zone), announcements.office_time(END, zone)
-        text = f"GIDEON will be unavailable for maintenance from {start} until {end}."
+        text = f"This system will be unavailable for maintenance from {start} until {end}."
         self.assertEqual(host.frontend.banners, [{
             "id": banner_id, "type": "info", "content": text, "dismissible": True, "timestamp": BANNER_TIMESTAMP,
         }])

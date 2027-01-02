@@ -6,7 +6,9 @@ Postgres, converges the stores from this checkout, starts Open WebUI, and
 converges the reader and owner change after frontend readiness. The cases
 check the catalog, each role's reach, grant and function repair, and closure
 of login and open sessions. The reader follows a file and chat through their
-lifetime. The caller's outcomes are checked against the stored owner and a
+lifetime. The claims reader follows an upload through extraction and checks
+the uploader's current write access, account and knowledge base at each read.
+The caller's outcomes are checked against the stored owner and a
 transfer against live routes, individual and group grants, and file ownership.
 The lock timer bounds a blocked call. An idle session of either role must release
 a waiting migration. With scripted directory membership, both commands carry
@@ -52,6 +54,7 @@ from gideon.host import (
     keptturns,
     matterreassign,
     owui,
+    owuiclaims,
     owuiowner,
     owuitables,
     owuiturn,
@@ -242,10 +245,15 @@ class ReconcileTablesContract(manifest_contract.FrontendContract):
         return result
 
     def _snapshot(self) -> owuitables.Snapshot:
-        rows = [self._rows(sql, role=stores.OWUI_READER_ROLE) for sql in owuitables.STATEMENTS.values()]
-        snapshot = owuitables.build_snapshot(*rows)
+        knowledge, memberships, files, chats = (
+            self._rows(sql, role=stores.OWUI_READER_ROLE) for sql in owuitables.STATEMENTS.values()
+        )
+        claims = self._rows(owuitables.CLAIMS_STATEMENT, role=stores.OWUI_READER_ROLE)
+        snapshot = owuitables.build_snapshot(knowledge, memberships, files, chats, claims)
         self.assertEqual(snapshot.dropped_rows, dict.fromkeys(owuitables.TABLE_COLUMNS, 0))
         self.assertEqual(snapshot.dangling_memberships, 0)
+        self.assertEqual(snapshot.dropped_claims, 0)
+        self.assertEqual(len(snapshot.claims), len(claims))
         return snapshot
 
     def _assert_grants(self) -> None:
@@ -315,7 +323,7 @@ class ReconcileTablesContract(manifest_contract.FrontendContract):
             "BEGIN READ WRITE;\nSHOW transaction_read_only;\nROLLBACK;\n", role=stores.OWUI_READER_ROLE,
         ), [["off"]])
         # A real chat gives the snapshot a nonempty row without needing the
-        # vector store. All four statements run even when a table is empty.
+        # vector store. The claims statement runs even with no files.
         client = self.admin_session()
         owner, = (user for user in client.users_all() if user.email == BREAK_GLASS.email)
         created = client.request("POST", "/api/v1/chats/new", {"chat": {
@@ -334,7 +342,7 @@ class ReconcileTablesContract(manifest_contract.FrontendContract):
 
         for table, column in (
             ("public.knowledge", "name"), ("public.knowledge_file", "directory_id"),
-            ("public.file", "filename"), ("public.file", "data"), ("public.file", "meta"),
+            ("public.file", "filename"), ("public.file", "data"), ("public.file", "meta"), ("public.file", "hash"),
             ("public.chat", "chat"), ("public.chat", "title"),
         ):
             with self.subTest(table=table, column=column):
@@ -484,7 +492,14 @@ class ReconcileTablesContract(manifest_contract.FrontendContract):
 
     def test_owner_catalog(self) -> None:
         """Check the base columns and the absence of frontend triggers."""
-        tables = {table for table, _, _ in owuiowner.BASE_TABLE_COLUMNS}
+        self._assert_base_columns(owuiowner.BASE_TABLE_COLUMNS)
+        for table in owuiowner.NO_USER_TRIGGERS:
+            self.assertEqual(self._rows(
+                f"SELECT tgname FROM pg_trigger WHERE tgrelid = '{table}'::regclass AND NOT tgisinternal;\n"
+            ), [])
+
+    def _assert_base_columns(self, columns: tuple[tuple[str, str, str], ...]) -> None:
+        tables = {table for table, _, _ in columns}
         names = ", ".join(f"'{table}'" for table in sorted(tables))
         observed = self._rows(
             "SELECT c.table_schema || '.' || c.table_name, c.column_name, c.data_type "
@@ -492,12 +507,8 @@ class ReconcileTablesContract(manifest_contract.FrontendContract):
             "USING (table_catalog, table_schema, table_name) WHERE t.table_type = 'BASE TABLE' "
             f"AND c.table_schema || '.' || c.table_name IN ({names});\n"
         )
-        for column in owuiowner.BASE_TABLE_COLUMNS:
+        for column in columns:
             self.assertIn(list(column), observed)
-        for table in owuiowner.NO_USER_TRIGGERS:
-            self.assertEqual(self._rows(
-                f"SELECT tgname FROM pg_trigger WHERE tgrelid = '{table}'::regclass AND NOT tgisinternal;\n"
-            ), [])
 
     def _assert_owner_state(self) -> None:
         caller, definer = owuiowner.CALLER, owuiowner.DEFINER
@@ -507,39 +518,46 @@ class ReconcileTablesContract(manifest_contract.FrontendContract):
         self._assert_login_refused(self._psql("SELECT 1;\n", role=definer), definer)
         for role, reach in ((caller, owuiowner.CALLER_REACH), (definer, owuiowner.DEFINER_REACH)):
             with self.subTest(role=role):
-                self.assertCountEqual(self._rows(
-                    f"SELECT datname FROM pg_database WHERE has_database_privilege('{role}', oid, 'CONNECT');\n"
-                ), [[database] for database in reach.connect])
-                self.assertCountEqual(self._rows(
-                    "SELECT nspname FROM pg_namespace WHERE nspname !~ '^pg_' AND nspname <> 'information_schema' "
-                    f"AND has_schema_privilege('{role}', oid, 'USAGE');\n"
-                ), [[schema] for schema in reach.schema_usage])
-                self.assertCountEqual(self._rows(
-                    f"SELECT table_name FROM information_schema.table_privileges WHERE grantee = '{role}';\n"
-                ), [[table] for table in reach.tables])
-                self.assertCountEqual(self._rows(
-                    "SELECT format('%I.%I', table_schema, table_name), column_name, privilege_type, is_grantable "
-                    f"FROM information_schema.column_privileges WHERE grantee = '{role}';\n"
-                ), [
-                    [grant.table, column, grant.privilege, "NO"]
-                    for grant in reach.columns for column in grant.columns
-                ])
-                self.assertCountEqual(self._rows(
-                    "SELECT format('%I.%I(%s)', n.nspname, p.proname, oidvectortypes(p.proargtypes)) "
-                    "FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace "
-                    "WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema' "
-                    f"AND has_schema_privilege('{role}', n.oid, 'USAGE') "
-                    f"AND has_function_privilege('{role}', p.oid, 'EXECUTE');\n"
-                ), [[signature] for signature in reach.functions])
+                self._assert_role_reach(role, reach)
+        self._assert_function(owuiowner.SIGNATURE, owuiowner.FUNCTION_PROPERTIES, owuiowner.DEFINITION)
 
-        properties = owuiowner.FUNCTION_PROPERTIES
-        function = f"'{owuiowner.SIGNATURE}'::regprocedure"
+    def _assert_role_reach(self, role: str, reach: owuiowner.RoleReach) -> None:
+        self.assertCountEqual(self._rows(
+            f"SELECT datname FROM pg_database WHERE has_database_privilege('{role}', oid, 'CONNECT');\n"
+        ), [[database] for database in reach.connect])
+        self.assertCountEqual(self._rows(
+            f"SELECT table_name FROM information_schema.table_privileges WHERE grantee = '{role}';\n"
+        ), [[table] for table in reach.tables])
+        self.assertCountEqual(self._rows(
+            "SELECT format('%I.%I', table_schema, table_name), column_name, privilege_type, is_grantable "
+            f"FROM information_schema.column_privileges WHERE grantee = '{role}';\n"
+        ), [
+            [grant.table, column, grant.privilege, "NO"]
+            for grant in reach.columns for column in grant.columns
+        ])
+        self._assert_callable_functions(role, reach.schema_usage, reach.functions)
+
+    def _assert_callable_functions(self, role: str, schemas: frozenset[str], functions: frozenset[str]) -> None:
+        self.assertCountEqual(self._rows(
+            "SELECT nspname FROM pg_namespace WHERE nspname !~ '^pg_' AND nspname <> 'information_schema' "
+            f"AND has_schema_privilege('{role}', oid, 'USAGE');\n"
+        ), [[schema] for schema in schemas])
+        self.assertCountEqual(self._rows(
+            "SELECT format('%I.%I(%s)', n.nspname, p.proname, oidvectortypes(p.proargtypes)) "
+            "FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace "
+            "WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema' "
+            f"AND has_schema_privilege('{role}', n.oid, 'USAGE') "
+            f"AND has_function_privilege('{role}', p.oid, 'EXECUTE');\n"
+        ), [[signature] for signature in functions])
+
+    def _assert_function(self, signature: str, properties: owuiowner.FunctionProperties, definition: str) -> None:
+        function = f"'{signature}'::regprocedure"
         self.assertEqual(self._rows(
             "SELECT pg_get_userbyid(p.proowner), l.lanname, p.prosecdef::text, array_to_json(p.proconfig), p.prosrc "
             f"FROM pg_proc p JOIN pg_language l ON l.oid = p.prolang WHERE p.oid = {function};\n"
         ), [[
             properties.owner, properties.language, str(properties.security_definer).lower(),
-            json.dumps(properties.settings, separators=(",", ":")), owuiowner.DEFINITION.split("$function$")[1],
+            json.dumps(properties.settings, separators=(",", ":")), definition.split("$function$")[1],
         ]])
         acl = self._rows(
             "SELECT a.grantee, pg_get_userbyid(a.grantee), a.is_grantable FROM pg_proc p "
@@ -549,6 +567,30 @@ class ReconcileTablesContract(manifest_contract.FrontendContract):
         self.assertNotIn("0", [oid for oid, _, _ in acl])
         self.assertCountEqual([role for _, role, _ in acl], properties.execute)
         self.assertCountEqual([role for _, role, option in acl if option == "t"], properties.grantable)
+
+    def test_claims_reach_and_function_catalog(self) -> None:
+        """The reader can ask for pairs. Only the no-login definer can read their source columns."""
+        self._assert_base_columns(owuiclaims.BASE_TABLE_COLUMNS)
+        definer = owuiclaims.DEFINER
+        self.assertEqual(self._login_state(definer), [["f"]])
+        self._assert_login_refused(self._psql("SELECT 1;\n", role=definer), definer)
+        self.assertEqual(self._rows(
+            f"SELECT 1 FROM pg_auth_members WHERE '{definer}'::regrole IN (member, roleid);\n"
+        ), [])
+        self._assert_role_reach(definer, owuiclaims.DEFINER_REACH)
+        self._assert_grants()
+        self._assert_callable_functions(
+            stores.OWUI_READER_ROLE, frozenset({"public", owuitables.CLAIMS_SCHEMA}), frozenset({owuitables.CLAIMS_SIGNATURE}),
+        )
+        self._assert_function(owuitables.CLAIMS_SIGNATURE, owuiclaims.FUNCTION_PROPERTIES, owuiclaims.DEFINITION)
+        result = owuiclaims.DEFINITION.split("RETURNS ", 1)[1].splitlines()[0].replace("TABLE (", "TABLE(")
+        self.assertEqual(self._rows(
+            "SELECT pg_get_userbyid(n.nspowner) = current_user, p.provolatile, pg_get_function_result(p.oid) "
+            "FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace "
+            f"WHERE p.oid = '{owuitables.CLAIMS_SIGNATURE}'::regprocedure;\n"
+        ), [["t", owuiclaims.VOLATILITY[0].lower(), result]])
+        self._assert_privilege_refusal(f"SELECT * FROM {owuitables.CLAIMS_SIGNATURE};", role=owuiowner.CALLER)
+        self._snapshot()
 
     def _change_owner(self, knowledge_id: str, previous: str, new: str) -> str:
         sql = keptturns.bind_script(owuiowner.CALL, [knowledge_id, previous, new])
@@ -820,10 +862,8 @@ class ReconcileTablesContract(manifest_contract.FrontendContract):
         self._assert_migration_bound(owuiowner.CALLER, table, call, "RowExclusiveLock")
         self.assertEqual(self._stored_owner(knowledge_id), previous)
 
-    def _upload(self, token: str, knowledge_id: str) -> tuple[str, owuitables.Snapshot]:
-        # The contract stack has the frontend's embedded vector client. Send
-        # the page's knowledge metadata and finish processing in the request,
-        # so the returned file can be checked after the durable link step.
+    def _post_upload(self, token: str, knowledge_id: str, *, background: bool) -> owui.Response:
+        # Send the same form and matter metadata for background and synchronous extraction.
         boundary = "gideon-reconcile-contract-boundary"
         metadata = json.dumps({"knowledge_id": knowledge_id})
         body = (
@@ -832,7 +872,8 @@ class ReconcileTablesContract(manifest_contract.FrontendContract):
             f"Content-Type: text/plain\r\n\r\n{_FILE_CONTENT}\r\n--{boundary}--\r\n"
         ).encode()
         with closing(http.client.HTTPConnection("127.0.0.1", manifest_contract.PORT, timeout=60)) as connection:
-            connection.request("POST", "/api/v1/files/?process_in_background=false", body=body, headers={
+            path = f"/api/v1/files/?process_in_background={str(background).lower()}"
+            connection.request("POST", path, body=body, headers={
                 "Authorization": f"Bearer {token}", "Content-Type": f"multipart/form-data; boundary={boundary}",
             })
             response = connection.getresponse()
@@ -840,7 +881,12 @@ class ReconcileTablesContract(manifest_contract.FrontendContract):
             self.assertEqual(response.status, 200, "File upload was refused.")
         payload = json.loads(raw)
         assert isinstance(payload, dict) and isinstance(payload.get("id"), str)
-        return payload["id"], self._snapshot()
+        return owui.Response(response.status, payload)
+
+    def _upload(self, token: str, knowledge_id: str) -> tuple[str, owuitables.Snapshot]:
+        uploaded = self._post_upload(token, knowledge_id, background=False)
+        assert isinstance(uploaded.body, dict)
+        return uploaded.body["id"], self._snapshot()
 
     def _change_membership(
         self, client: owui.Client, knowledge_id: str, file_id: str, endpoint: str,
@@ -863,6 +909,131 @@ class ReconcileTablesContract(manifest_contract.FrontendContract):
         self.assertEqual(
             {row for row in snapshot.files if row[0] == file_id}, {(file_id, owner_id)} if file_present else set(),
         )
+
+    def _claim_base(self, name: str, grants: list[dict[str, str]]) -> tuple[str, str]:
+        admin = self.admin_session()
+        administrator, = (user for user in admin.users_all() if user.email == BREAK_GLASS.email)
+        self.invented_text.add(name)
+        return self._create_knowledge(admin, name, administrator.id, grants), administrator.id
+
+    def _assert_claim(
+        self, snapshot: owuitables.Snapshot, knowledge_id: str, file_id: str, *, present: bool, status: str,
+    ) -> None:
+        # Check the preconditions as postgres. The reader sees only the two ids.
+        statement = keptturns.bind_script(
+            "SELECT meta -> 'data' ->> 'knowledge_id', data ->> 'status', hash IS NOT NULL "
+            "FROM public.file WHERE id = $1::jsonb->>0",
+            [file_id],
+        )
+        self.assertEqual(self._rows(statement), [[knowledge_id, status, "t" if status == "completed" else "f"]])
+        self.assertEqual(
+            {pair for pair in snapshot.claims if pair[1] == file_id},
+            {(knowledge_id, file_id)} if present else set(),
+        )
+
+    def _failed_upload(self, token: str, knowledge_id: str) -> str:
+        self._clear_process_stub()
+        self.addCleanup(self._clear_process_stub)
+        refusal = "Fictitious paper-moon extraction refusal."
+        self.invented_text.add(refusal)
+        (self.stack.turn_scripts / "process.json").write_text(
+            json.dumps({"status": 422, "body": refusal}), encoding="utf-8",
+        )
+        uploaded = self._post_upload(token, knowledge_id, background=True)
+        data = self._processed_file(manifest_contract.client_factory(token=token), uploaded)
+        self.assertEqual(data["status"], "failed")
+        self.assertIn(refusal, str(data["error"]))
+        assert isinstance(uploaded.body, dict)
+        return uploaded.body["id"]
+
+    def test_claim_from_pending_through_link_and_detach(self) -> None:
+        writer, token = self._owner_account("paper-eclipse")
+        client = manifest_contract.client_factory(token=token)
+        knowledge_id, _ = self._claim_base("Fictitious paper eclipse archive", [
+            {"principal_type": "user", "principal_id": writer.id, "permission": "write"},
+        ])
+
+        # Hold the real background request at the extraction hook until the
+        # reader has observed the pending row. No sleep races the link commit.
+        paused = self.stack.compose("pause", "stub")
+        self.assertEqual(paused.returncode, 0, paused.stderr)
+        try:
+            uploaded = self._post_upload(token, knowledge_id, background=True)
+            assert isinstance(uploaded.body, dict)
+            file_id = uploaded.body["id"]
+            pending = self._snapshot()
+            self._assert_file_state(pending, file_id, writer.id, ())
+            self._assert_claim(pending, knowledge_id, file_id, present=True, status="pending")
+        finally:
+            resumed = self.stack.compose("unpause", "stub")
+            self.assertEqual(resumed.returncode, 0, resumed.stderr)
+
+        # The status route can say completed before the frontend commits knowledge_file.
+        self._wait_for_rows(keptturns.bind_script(
+            "SELECT 1 FROM public.knowledge_file WHERE knowledge_id = $1::jsonb->>0 AND file_id = $1::jsonb->>1",
+            [knowledge_id, file_id],
+        ), manifest_contract.UPLOAD_STATUS_TIMEOUT_SECONDS)
+        self.assertEqual(self._processed_file(client, uploaded)["status"], "completed")
+        linked = self._snapshot()
+        self._assert_file_state(linked, file_id, writer.id, (knowledge_id,))
+        self._assert_claim(linked, knowledge_id, file_id, present=False, status="completed")
+        detached = self._change_membership(client, knowledge_id, file_id, "remove?delete_file=false")
+        self._assert_file_state(detached, file_id, writer.id, ())
+        self._assert_claim(detached, knowledge_id, file_id, present=False, status="completed")
+
+    def test_claim_rechecks_group_write_and_knowledge_existence_after_failure(self) -> None:
+        admin = self.admin_session()
+        uploader, token = self._owner_account("paper-aurora")
+        group_name = "Fictitious paper aurora writers"
+        self.invented_text.add(group_name)
+        group = admin.create_group(group_name, {})
+        knowledge_id, owner_id = self._claim_base("Fictitious paper aurora observations", [
+            {"principal_type": "user", "principal_id": uploader.id, "permission": "read"},
+            {"principal_type": "group", "principal_id": group.id, "permission": "write"},
+        ])
+        client = manifest_contract.client_factory(token=token)
+        self._assert_access(client, knowledge_id, owner_id, writable=False)
+        file_id = self._failed_upload(token, knowledge_id)
+
+        def check(*, present: bool) -> None:
+            snapshot = self._snapshot()
+            self._assert_file_state(snapshot, file_id, uploader.id, ())
+            self._assert_claim(snapshot, knowledge_id, file_id, present=present, status="failed")
+
+        check(present=False)
+        admin.add_group_users(group.id, [uploader.id])
+        self._assert_access(client, knowledge_id, owner_id, writable=True)
+        check(present=True)
+        admin.remove_group_users(group.id, [uploader.id])
+        check(present=False)
+        admin.add_group_users(group.id, [uploader.id])
+        check(present=True)
+        deleted = admin.request("DELETE", f"/api/v1/knowledge/{quote(knowledge_id, safe='')}/delete")
+        self.assertEqual(deleted.status, 200)
+        self.assertIsNone(self._stored_owner(knowledge_id))
+        check(present=False)
+
+    def test_claim_requires_an_active_uploader_even_with_a_standing_write_grant(self) -> None:
+        admin = self.admin_session()
+        uploader, token = self._owner_account("paper-orion")
+        knowledge_id, _ = self._claim_base("Fictitious paper Orion records", [
+            {"principal_type": "user", "principal_id": uploader.id, "permission": "write"},
+        ])
+        file_id = self._failed_upload(token, knowledge_id)
+        grant = keptturns.bind_script(
+            "SELECT id FROM public.access_grant WHERE resource_type = 'knowledge' AND resource_id = $1::jsonb->>0 "
+            "AND principal_type = 'user' AND principal_id = $1::jsonb->>1 AND permission = 'write'",
+            [knowledge_id, uploader.id],
+        )
+        [[grant_id]] = self._rows(grant)
+        self._assert_claim(self._snapshot(), knowledge_id, file_id, present=True, status="failed")
+        for role in ("pending", "user"):
+            with self.subTest(role=role):
+                self.assertEqual(admin.update_role(uploader.id, role).role, role)
+                self.assertEqual(self._rows(grant), [[grant_id]])
+                snapshot = self._snapshot()
+                self._assert_file_state(snapshot, file_id, uploader.id, ())
+                self._assert_claim(snapshot, knowledge_id, file_id, present=role == "user", status="failed")
 
     def test_membership_life(self) -> None:
         admin = self.admin_session()

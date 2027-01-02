@@ -1,4 +1,4 @@
-"""Compare frontend memberships with matter bindings and correct the differences."""
+"""Reconcile frontend memberships with bindings and record unlinked upload claims."""
 
 import logging
 import threading
@@ -64,6 +64,7 @@ OPEN_SQL: Final = "SELECT public.binding_open(%s, %s, %s, %s)"
 CLOSE_SQL: Final = "SELECT public.binding_close(%s, %s, %s)"
 MEMBERS_SQL: Final = "SELECT opened, refused FROM public.binding_members(%s, %s)"
 ASK_SQL: Final = "SELECT public.binding_ask(%s, %s)"
+CLAIMS_SQL: Final = "SELECT kept, unrecorded, removed FROM public.matter_claims_record(%s, %s, %s)"
 CloseGuard = Literal["learned", "removing"]
 CLOSE_GUARDS: Final[tuple[CloseGuard, ...]] = ("learned", "removing")
 # The answer for a guarded close whose row no longer matches its read.
@@ -111,6 +112,7 @@ class ReconcileRecord(Protocol):
     def binding_close(self, kb_id: str, doc_id: str, guard: CloseGuard | None = None) -> str | None: ...
     def binding_members(self, kb_id: str, doc_id: str) -> tuple[int, int] | None: ...
     def binding_ask(self, kb_id: str, doc_id: str) -> str | None: ...
+    def record_claims(self, pairs: Set[tuple[str, str]], complete: bool) -> tuple[int, int, int] | None: ...
     def close(self) -> None: ...
 
 
@@ -138,11 +140,13 @@ class PsycopgFrontendReader:
                     for table in READ_TABLES:
                         cursor.execute(owuitables.STATEMENTS[table], ())
                         rows.append(cursor.fetchall())
+                    cursor.execute(owuitables.CLAIMS_STATEMENT, ())
+                    claims = cursor.fetchall()
                 connection.commit()
             finally:
                 self.close()
             knowledge, memberships, files = rows
-            return owuitables.build_snapshot(knowledge, memberships, files, ())
+            return owuitables.build_snapshot(knowledge, memberships, files, (), claims)
         except Exception as exc:  # noqa: BLE001 - keep frontend rows and driver messages private.
             raise ReconcileFailure("frontend", type(exc).__name__) from None
 
@@ -207,7 +211,7 @@ class PsycopgReconcileRecord(documents.PsycopgDocumentRecord):
                 rows = cursor.fetchall()
             connection.commit()
         except psycopg.errors.RaiseException:
-            # The schema function refused this binding alone; the run goes on.
+            # The schema function refused this correction alone; the run goes on.
             with suppress(psycopg.Error):
                 connection.rollback()
             return None
@@ -249,6 +253,23 @@ class PsycopgReconcileRecord(documents.PsycopgDocumentRecord):
         if answer not in (None, "asked", "waiting", "absent", "indexed", "not-live"):
             raise ReconcileFailure("database")
         return answer
+
+    def record_claims(self, pairs: Set[tuple[str, str]], complete: bool) -> tuple[int, int, int] | None:
+        kb_ids, file_ids = [], []
+        for kb_id, file_id in sorted(pairs):
+            kb_ids.append(kb_id)
+            file_ids.append(file_id)
+        row = self._correct(CLAIMS_SQL, (kb_ids, file_ids, complete))
+        if row is None:
+            return None
+        if len(row) != 3:
+            raise ReconcileFailure("database")
+        kept, unrecorded, removed = row
+        if type(kept) is not int or type(unrecorded) is not int or type(removed) is not int:
+            raise ReconcileFailure("database")
+        if min(kept, unrecorded, removed) < 0:
+            raise ReconcileFailure("database")
+        return kept, unrecorded, removed
 
 
 @dataclass(frozen=True, slots=True)
@@ -695,6 +716,10 @@ def run(
         close(corrections.deletions, "deleted", None)
         open_bindings(corrections.retry_opens, "asked_again")
         close(corrections.retry_closes, "asked_again", removing)
+        complete = corrections.outcome == "complete" and snapshot.dropped_claims == 0
+        claims = record.record_claims(snapshot.claims, complete)
+        if claims is None:
+            counts.refused += 1
     except ReconcileFailure as exc:
         # A lost record connection ends the run, which counts as failed.
         retries.restore({
@@ -706,8 +731,9 @@ def run(
     measures.finish(corrections, counts, snapshot.dropped_rows, member_stuck=member_retries.stuck())
     logger.info(
         "binding reconcile outcome=%s opened=%d removed=%d deleted=%d unmatched=%d "
-        "asked_again=%d room=%d refused=%d dropped=%d live_jobs=%d",
+        "asked_again=%d room=%d refused=%d dropped=%d live_jobs=%d claims=%d",
         corrections.outcome, counts.opened, counts.removed, counts.deleted, corrections.unmatched,
         counts.asked_again, counts.room, counts.refused, corrections.dropped, corrections.live_jobs,
+        claims[0] if claims is not None else 0,
     )
     return counts

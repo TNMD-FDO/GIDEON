@@ -124,18 +124,17 @@ _SUGGEST_NONE_RECOGNIZED: Final = (
 )
 _KEPT_SENTENCE: Final = "A question about a source GIDEON does not hold cannot be answered here."
 _EMPTY_RESULT_OPENING: Final = "Legal found no holding on this in GIDEON's corpus."
-SEARCH_UNAVAILABLE: Final = "Legal's search is unavailable right now. Try again later."
+FAILED_TURN: Final = "The answer could not be completed. Try again in a minute."
+BUSY: Final = "Too many questions are running at once. Try again in a minute."
+SIGN_IN: Final = "The sign-in could not be confirmed. Sign in again."
+SEARCH_UNAVAILABLE: Final = "Search is unavailable right now. Try again later."
 # exempt: a starting bound, the developer's ruling of 2026-12-27; the pinned frontend's longest label is 24 characters.
 FORM_REQUEST_LIMIT: Final = 500
 FORM_REQUEST_TOO_LONG: Final = (
     f"The requested change is too long. Shorten it to {FORM_REQUEST_LIMIT} characters, "
     "or send it as a new message."
 )
-_MESSAGE_TOO_LONG: Final = (
-    "This message is too long for Legal to search. "
-    "Legal searches GIDEON's corpus from a question of up to about {words:,} words. "
-    "To ask about a case, name it or give its citation in your question."
-)
+_MESSAGE_TOO_LONG: Final = "This message is too long to search. Keep it under about {words:,} words, or name the case."
 EXISTENCE_SCOPE: Final = "Not finding a holding here is not evidence that none exists."
 VERIFYING_PLACEHOLDER: Final = "[verifying…]"
 REMOVAL_NOTICE: Final = "[A sentence has been removed. Legal could not confirm it against the passages it found.]"
@@ -170,6 +169,11 @@ MATTER_FAILURE_PHRASES: Final[dict[str, str]] = {
     "unsupported": "stored in a way that is not read",
     "withdrawn": "withdrawn",
 }
+# A matter passage's asserted citations: a case not held, a shared cite, no coordinate, a document never read.
+ASSERTED_NOT_HELD: Final = "GIDEON does not hold this case."
+ASSERTED_SEVERAL_HELD: Final = "GIDEON holds more than one case at this citation and cannot tell which is meant."
+ASSERTED_NO_COORDINATE: Final = "GIDEON cannot tell which case this citation means."
+ASSERTED_UNREAD: Final = "The citations in this document were not read."
 # Follows a full-form citation showing a reporter cite with no computed page.
 UNPINCITEABLE_LINE: Final = "(pincite unavailable — no page data for this text)"
 NOTHING_SURVIVES_NOTICE: Final = (

@@ -1,4 +1,4 @@
-"""Root-only storage for kept answers, their eval sets and panel packets."""
+"""Root-only storage for kept answers, their eval sets, panel packets and gradings."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import re
 import shutil
 import stat
 from collections.abc import Iterator, Set
-from contextlib import contextmanager, suppress
+from contextlib import AbstractContextManager, contextmanager, suppress
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -25,8 +25,16 @@ SET: Final = "set"
 PACKETS: Final = "packets"
 PAGE: Final = "packet.html"
 MANIFEST: Final = "manifest.json"
+GRADINGS: Final = "gradings"
+CORE: Final = "core"
+RECORD: Final = "grading.json"
+HOLES: Final = "holes.jsonl"
+ATTEMPT: Final = "attempt-"
+FINAL: Final = "final"
 STAGING: Final = ".staging-"
 """The prefix of a keep's or a build's unpublished entry, removed by the next close."""
+REMOVED: Final = f"{STAGING}removed-"
+"""A grading renamed aside under its lock, so its removal can finish after a stop."""
 
 _RUN_ID: Final = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
 _DIGEST: Final = evalset.SHA256_PATTERN
@@ -101,6 +109,17 @@ class Home:
             return report.Problem("invalid run id", "Use the run's lowercase UUID.")
         return Run(self, self.path / run_id)
 
+    def gradings(self, *, create: bool = False) -> os.stat_result | report.Problem | None:
+        parent = self.check()
+        if not isinstance(parent, os.stat_result):
+            return parent or (_unsafe("kept home") if create else None)
+        return self._directory(self.path / GRADINGS, "gradings", create=create)
+
+    def grading(self, name: str) -> Grading | report.Problem:
+        if name != CORE and not _DIGEST.fullmatch(name):
+            return report.Problem("invalid grading name", "Use the reserved name or a complete lowercase grading digest.")
+        return Grading(self, self.path / GRADINGS / name)
+
     def find_packet(self, digest: str) -> Path | report.Problem:
         if problem := _digest_problem(digest):
             return problem
@@ -112,6 +131,8 @@ class Home:
             return missing
         try:
             for entry in self.path.iterdir():
+                if entry.name == GRADINGS:
+                    continue
                 run = self.run(entry.name)
                 if isinstance(run, report.Problem):
                     return _unsafe("run")
@@ -129,6 +150,114 @@ class Lock(StrEnum):
     TAKEN = "taken"
     HELD = "held"
     GONE = "gone"
+
+
+@contextmanager
+def _lock(value: Run | Grading, level: str) -> Iterator[Lock | report.Problem]:
+    before = value.check()
+    if not isinstance(before, os.stat_result):
+        yield before or Lock.GONE
+        return
+    try:
+        fd = os.open(value.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        yield Lock.GONE
+        return
+    except OSError:
+        yield _unsafe(level)
+        return
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            opened = os.fstat(fd)
+        except BlockingIOError:
+            yield Lock.HELD
+            return
+        except OSError:
+            yield _unsafe(level)
+            return
+        after = value.check()
+        if not isinstance(after, os.stat_result):
+            yield after or Lock.GONE
+        elif not os.path.samestat(before, opened) or not os.path.samestat(opened, after):
+            yield _unsafe(level)
+        else:
+            yield Lock.TAKEN
+    finally:
+        os.close(fd)
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class Grading:
+    """Paths under the core name or a validated grading digest."""
+
+    home: Home
+    directory: Path
+
+    @property
+    def holes(self) -> Path:
+        return self.directory / HOLES
+
+    @property
+    def final(self) -> Path:
+        return self.directory / FINAL
+
+    def check(self, *, create: bool = False) -> os.stat_result | report.Problem | None:
+        parent = self.home.gradings(create=create)
+        if not isinstance(parent, os.stat_result):
+            return parent
+        return self.home._directory(self.directory, "grading", create=create)
+
+    def create(self) -> report.Problem | None:
+        checked = self.check(create=True)
+        return checked if isinstance(checked, report.Problem) else None
+
+    def lock(self) -> AbstractContextManager[Lock | report.Problem]:
+        return _lock(self, "grading")
+
+    def remove(self) -> report.Problem | None:
+        """Rename the checked tree aside, then remove it, so a stop leaves no half grading."""
+        checked = self.check()
+        if not isinstance(checked, os.stat_result):
+            return checked
+        try:
+            sweep_removed(self.home)
+            self.directory.rename(self._aside)
+            _remove_aside(self._aside)
+        except OSError:
+            return _unsafe("grading")
+        return None
+
+    @property
+    def _aside(self) -> Path:
+        return self.directory.parent / f"{REMOVED}{self.directory.name}"
+
+    def finish_removal(self) -> bool | report.Problem:
+        """Whether a removal a stop interrupted was pending for this name, now finished."""
+        try:
+            return _remove_aside(self._aside)
+        except OSError:
+            return _unsafe("grading")
+
+    def attempts(self) -> list[Path] | report.Problem:
+        """Return private attempt directories in numeric order."""
+        checked = self.check()
+        if not isinstance(checked, os.stat_result):
+            return checked or []
+        attempts: list[tuple[int, Path]] = []
+        try:
+            for path in self.directory.iterdir():
+                if not path.name.startswith(ATTEMPT):
+                    continue
+                number = path.name.removeprefix(ATTEMPT)
+                if not number.isascii() or not number.isdecimal():
+                    return _unsafe("attempt")
+                if not isinstance(self.home._directory(path, "attempt"), os.stat_result):
+                    return _unsafe("attempt")
+                attempts.append((int(number), path))
+        except OSError:
+            return _unsafe("grading")
+        return [path for _, path in sorted(attempts)]
 
 
 @dataclass(frozen=True, slots=True)
@@ -179,39 +308,8 @@ class Run:
         checked = self.check()
         return None if isinstance(checked, os.stat_result) else checked or _unsafe("run")
 
-    @contextmanager
-    def lock(self) -> Iterator[Lock | report.Problem]:
-        before = self.check()
-        if not isinstance(before, os.stat_result):
-            yield before or Lock.GONE
-            return
-        try:
-            fd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        except FileNotFoundError:
-            yield Lock.GONE
-            return
-        except OSError:
-            yield _unsafe("run")
-            return
-        try:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                opened = os.fstat(fd)
-            except BlockingIOError:
-                yield Lock.HELD
-                return
-            except OSError:
-                yield _unsafe("run")
-                return
-            after = self.check()
-            if not isinstance(after, os.stat_result):
-                yield after or Lock.GONE
-            elif not os.path.samestat(before, opened) or not os.path.samestat(opened, after):
-                yield _unsafe("run")
-            else:
-                yield Lock.TAKEN
-        finally:
-            os.close(fd)
+    def lock(self) -> AbstractContextManager[Lock | report.Problem]:
+        return _lock(self, "run")
 
     def set_root(self) -> Path | report.Problem:
         run = self.check()
@@ -327,6 +425,25 @@ class Run:
         except OSError:
             return report.Problem("kept run sweep failed", "Have an administrator check permissions and repeat the close.")
         return Sweep(int(checked is not None), pages, removed, left, staged, others)
+
+
+def _gone_ok(function: object, path: str, error: BaseException) -> None:
+    """Another process's sweep may finish the same renamed tree first."""
+    if not isinstance(error, FileNotFoundError):
+        raise error
+
+
+def _remove_aside(path: Path) -> bool:
+    if not path.is_dir() or path.is_symlink():
+        return False
+    shutil.rmtree(path, onexc=_gone_ok)
+    return True
+
+
+def sweep_removed(home: Home) -> int:
+    """Finish removals a stop interrupted; only a removal renames a grading to these names."""
+    reserved = home.path / GRADINGS
+    return sum(_remove_aside(entry) for entry in reserved.iterdir() if entry.name.startswith(REMOVED))
 
 
 def _remove_staging(directory: Path) -> int:

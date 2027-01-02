@@ -31,6 +31,15 @@ LOCK_TABLE = "/proc/locks"
 MODEL_RECORDS_WAIT_SECONDS = 60
 # exempt: an operational spacing between attempts, not a measured figure.
 MODEL_RECORDS_POLL_SECONDS = 1
+# exempt: an operational upper bound, not a product figure. A box stage that
+# finds the engine lock held waits this long before it refuses, so a stage
+# started seconds after another session's lister read outlasts a sibling
+# converge (at most 59 s over 202 journaled runs from 2026-12-20 to 2027-01-01)
+# or an apply (at most 243 s over 32), while the nightly's hours still refuse.
+# The CI smoke job's 15 minutes, less the longest running smoke's 544 s, caps it.
+ENGINE_WAIT_SECONDS = 300
+# exempt: an operational spacing between attempts, not a measured figure.
+ENGINE_POLL_SECONDS = 5
 
 
 @dataclasses.dataclass(frozen=True, slots=True)

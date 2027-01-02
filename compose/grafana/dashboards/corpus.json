@@ -2549,6 +2549,154 @@
       "type": "timeseries"
     },
     {
+      "id": 25,
+      "description": "The first three tiles count matter documents across the office by current status. The next four count pages of ready PDFs that GIDEON read as plain text without layout. Model means the layout model failed on the page. Timeout means it ran out of time. Mismatch means the layout failed the check against the page text. File means the whole PDF went without layout, so even blank pages count. Pages marked empty are excluded. Files with one counts PDFs with at least one such page. GIDEON searches and quotes these files from their plain text, so table cells may run together. These counts do not trigger a page. Follow docs/runbooks/observability.md §3.",
+      "datasource": {
+        "type": "postgres",
+        "uid": "gideon-rows"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 0
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "ready"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Ready"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "processing"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Processing"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "failed"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Failed"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "model_pages"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Model pages"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "timeout_pages"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Timeout pages"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "mismatch_pages"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Mismatch pages"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "file_pages"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "File pages"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "files_with_one"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Files with one"
+              }
+            ]
+          }
+        ]
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 24,
+        "x": 0,
+        "y": 119
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "postgres",
+            "uid": "gideon-rows"
+          },
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT count(*) FILTER (WHERE status = 'ready') AS ready,\n       count(*) FILTER (WHERE status = 'processing') AS processing,\n       count(*) FILTER (WHERE status = 'failed') AS failed,\n       count(*) FILTER (WHERE layout = 'model') AS model_pages,\n       count(*) FILTER (WHERE layout = 'timeout') AS timeout_pages,\n       count(*) FILTER (WHERE layout = 'mismatch') AS mismatch_pages,\n       count(*) FILTER (WHERE layout = 'file') AS file_pages,\n       count(DISTINCT doc_id) AS files_with_one\nFROM (\n    SELECT status, NULL AS layout, NULL AS doc_id\n    FROM documents\n    WHERE profile = 'matter' AND source IS NULL\n    UNION ALL\n    SELECT NULL, a.attrs ->> 'layout', a.doc_id\n    FROM anchors a\n    JOIN documents d USING (doc_id)\n    WHERE d.profile = 'matter' AND d.source IS NULL AND d.status = 'ready'\n      AND a.kind = 'pdf_page'\n      AND a.attrs ->> 'layout' IN ('model', 'timeout', 'mismatch', 'file')\n) AS counts",
+          "refId": "A"
+        }
+      ],
+      "title": "Matter documents, and pages read without layout",
+      "type": "stat",
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "none",
+        "graphMode": "none",
+        "textMode": "value_and_name",
+        "text": {
+          "titleSize": 14,
+          "valueSize": 28
+        }
+      }
+    },
+    {
       "id": 20,
       "description": "This shows the worker's own heartbeat age and configured job slots. A stale heartbeat can mean the worker stopped; too few slots for sustained waiting work can limit progress. The worker's Overview tile carries its liveness page. Follow docs/runbooks/observability.md §3.",
       "datasource": {
@@ -2582,7 +2730,7 @@
         "h": 4,
         "w": 24,
         "x": 0,
-        "y": 119
+        "y": 123
       },
       "targets": [
         {
@@ -2676,7 +2824,7 @@
         "h": 5,
         "w": 24,
         "x": 0,
-        "y": 123
+        "y": 127
       },
       "targets": [
         {

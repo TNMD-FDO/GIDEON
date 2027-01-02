@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import fcntl
 import os
+import shutil
 import stat
 import tempfile
 import unittest
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 from test_evaluation_set import _case
@@ -31,6 +34,9 @@ class KeptHome(unittest.TestCase):
         run = self.home.run(RUN)
         assert isinstance(run, kepthome.Run)
         self.run_paths = run
+        grading = self.home.grading(DIGEST)
+        assert isinstance(grading, kepthome.Grading)
+        self.grading = grading
 
     def make_run(self) -> None:
         self.assertIsNone(self.home.prepare(self.host, self.checkout))
@@ -68,7 +74,10 @@ class KeptHome(unittest.TestCase):
         self.assertFalse(self.home.path.parent.exists())
 
     def test_names_are_whole_and_refusals_do_not_echo(self) -> None:
-        for word, lookup, level in ((RUN, self.home.run, "run id"), (DIGEST, self.home.find_packet, "packet digest")):
+        for word, lookup, level in (
+            (RUN, self.home.run, "run id"), (DIGEST, self.home.find_packet, "packet digest"),
+            (DIGEST, self.home.grading, "grading"), ("core", self.home.grading, "grading"),
+        ):
             for bad in (word.upper(), word[:-1], word + "\n", "../" + word, word + "/x", "z" + word[1:]):
                 with self.subTest(bad=bad):
                     found = lookup(bad)
@@ -76,20 +85,107 @@ class KeptHome(unittest.TestCase):
                     self.assertIn(level, found.problem)
                     self.assertNotIn(bad, repr(found))
 
+    def test_grading_paths_and_modes(self) -> None:
+        grading = self.grading
+        self.assertIsNone(self.home.gradings())
+        self.assertIsInstance(grading.create(), report.Problem)
+        self.assertFalse(self.home.path.exists())
+        self.assertIsNone(self.home.prepare(self.host, self.checkout))
+        self.assertIsNone(grading.create())
+        self.assertIsNone(grading.create())
+        reserved = self.home.path / "gradings"
+        core = self.home.grading("core")
+        assert isinstance(core, kepthome.Grading)
+        self.assertEqual(core.directory, reserved / "core")
+        self.assertEqual(grading.directory, reserved / DIGEST)
+        self.assertEqual(grading.holes, grading.directory / "holes.jsonl")
+        self.assertEqual(grading.final, grading.directory / "final")
+        for path in (reserved, grading.directory):
+            info = path.lstat()
+            self.assertEqual((info.st_uid, info.st_gid), (self.home.uid, self.home.gid))
+            self.assertEqual(stat.S_IMODE(info.st_mode), 0o700)
+        grading.holes.touch()
+        grading.final.mkdir(mode=0o700)
+        attempts = [grading.directory / f"attempt-{number}" for number in (2, 10)]
+        for path in reversed(attempts):
+            path.mkdir(mode=0o700)
+        self.assertEqual(grading.attempts(), attempts)
+        attempts[0].chmod(0o750)
+        self.assertIsInstance(grading.attempts(), report.Problem)
+
+    def test_grading_removal_never_follows_links(self) -> None:
+        self.assertIsNone(self.home.prepare(self.host, self.checkout))
+        grading = self.grading
+        self.assertIsNone(grading.create())
+        outside = self.root / "invented"
+        outside.mkdir(mode=0o700)
+        sentinel = outside / "private"
+        sentinel.write_bytes(b"invented private data")
+        grading.directory.rmdir()
+        grading.directory.symlink_to(outside)
+        self.assertIsInstance(grading.remove(), report.Problem)
+        self.assertTrue(grading.directory.is_symlink())
+        grading.directory.unlink()
+        self.assertIsNone(grading.create())
+        grading.final.mkdir(mode=0o700)
+        (grading.final / "nested").symlink_to(outside)
+        grading.holes.symlink_to(sentinel)
+        with grading.lock() as lock:
+            self.assertEqual(lock, kepthome.Lock.TAKEN)
+            self.assertIsNone(grading.remove())
+        self.assertFalse(grading.directory.exists())
+        self.assertEqual(sentinel.read_bytes(), b"invented private data")
+
+    def test_a_removal_another_sweep_finished_first_still_succeeds(self) -> None:
+        self.assertIsNone(self.home.prepare(self.host, self.checkout))
+        self.assertIsNone(self.grading.create())
+        (self.grading.directory / "journal.jsonl").write_text("x")
+        rmtree = shutil.rmtree
+
+        def swept_first(path: Path, **kwargs: Any) -> None:
+            rmtree(path)
+            rmtree(path, **kwargs)
+
+        with patch.object(shutil, "rmtree", side_effect=swept_first):
+            self.assertIsNone(self.grading.remove())
+        self.assertEqual(list((self.home.path / "gradings").iterdir()), [])
+        self.assertIs(self.grading.finish_removal(), False)
+
+    def test_grading_lock(self) -> None:
+        grading = self.grading
+        with grading.lock() as absent:
+            self.assertEqual(absent, kepthome.Lock.GONE)
+        self.assertIsNone(self.home.prepare(self.host, self.checkout))
+        self.assertIsNone(grading.create())
+        with grading.lock() as first:
+            self.assertEqual(first, kepthome.Lock.TAKEN)
+            with grading.lock() as second:
+                self.assertEqual(second, kepthome.Lock.HELD)
+        with grading.lock() as released:
+            self.assertEqual(released, kepthome.Lock.TAKEN)
+
     def test_checks_at_every_level(self) -> None:
         self.make_run()
         run = self.run_paths
         packet = self.packet(DIGEST)
+        self.assertIsNone(self.grading.create())
         version = run.set_copy / "eval-v99"
         run.set_copy.mkdir(mode=0o700)
         version.mkdir(mode=0o700)
         for path, level in (
             (self.home.path.parent, "state home"), (self.home.path, "kept home"),
+            (self.grading.directory.parent, "gradings"), (self.grading.directory, "grading"),
             (run.directory, "run"), (run.set_copy, "set"), (version, "versioned set"),
             (run.packets, "packets"), (packet, "packet"),
         ):
             with self.subTest(level=level):
-                check = run.set_root if path in (version, run.set_copy) else run.packet_directories
+                check: Callable[[], object]
+                if level in ("gradings", "grading"):
+                    check = self.grading.create
+                elif path in (version, run.set_copy):
+                    check = run.set_root
+                else:
+                    check = run.packet_directories
                 mode = stat.S_IMODE(path.lstat().st_mode)
                 for flag in (0o040, 0o004, stat.S_ISGID):
                     path.chmod(mode ^ flag)
@@ -212,6 +308,16 @@ class KeptHome(unittest.TestCase):
 
         with patch.object(fcntl, "flock", replace), run.lock() as result:
             self.assertIsInstance(result, report.Problem)
+
+    def test_packet_lookup_skips_only_gradings(self) -> None:
+        self.make_run()
+        self.assertIsNone(self.grading.create())
+        packet = self.packet(DIGEST)
+        self.assertEqual(self.home.find_packet(DIGEST), packet)
+        (self.home.path / "gradings-extra").mkdir(mode=0o700)
+        problem = self.home.find_packet("c" * 64)
+        assert isinstance(problem, report.Problem)
+        self.assertIn("run", problem.problem)
 
     def test_packet_lookup_across_runs(self) -> None:
         self.make_run()

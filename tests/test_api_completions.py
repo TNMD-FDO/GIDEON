@@ -21,7 +21,7 @@ import httpx
 from starlette.types import Message, Scope
 
 from gideon import guardrail
-from gideon.api import contextwindow, judged, progress, searchturn, stamp
+from gideon.api import contextwindow, judged, progress, searchturn, stamp, titlecall
 from gideon.api.app import create_app
 from gideon.api.priority import EVAL_PRIORITY
 from gideon.api.relay import UPSTREAM_ERROR
@@ -735,8 +735,10 @@ class ApiCompletions(unittest.TestCase):
         return connect
 
     def window_request(
-        self, body: bytes, replies: Sequence[tuple[str, httpx.Response]]
+        self, body: bytes, replies: Sequence[tuple[str, httpx.Response | httpx.RequestError]]
     ) -> ASGIResponse:
+        """Serve the expected engine calls in order and check each response closes."""
+
         pending = iter(replies)
         previous: httpx.Response | None = None
 
@@ -746,6 +748,8 @@ class ApiCompletions(unittest.TestCase):
                 self.assertTrue(previous.is_closed)
             path, reply = next(pending)
             self.assertEqual(request.url.path, path)
+            if isinstance(reply, httpx.RequestError):
+                raise reply
             previous = reply
             return reply
 
@@ -763,6 +767,82 @@ class ApiCompletions(unittest.TestCase):
             "model": MODEL_ID,
             "messages": [{"role": "user", "content": "private fixture " + "x" * contextwindow.UNCOUNTED_FLOOR_BYTES}],
         }).encode()
+
+    def title_body(self, *, long: bool = False) -> bytes:
+        call = json.loads(self.long_body())
+        message = call["messages"][0]
+        text = message["content"] if long else "private fixture"
+        message["content"] = titlecall.TITLE_TELL + "\nUSER: " + text
+        call["stream"] = False
+        return json.dumps(call).encode()
+
+    def assert_empty_title(self, response: ASGIResponse) -> None:
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers[b"content-type"], b"application/json")
+        self.assertEqual(json.loads(response.body)["choices"][0]["message"]["content"], titlecall.EMPTY_TITLE_TEXT)
+
+    def test_title_errors_keep_the_ordinary_warnings_and_answer_an_empty_object(self) -> None:
+        completion = "/v1/chat/completions"
+        refusal = {"error": {"param": "input_text", "message": "private fixture"}}
+        cases: tuple[tuple[str, list[tuple[str, httpx.Response]], list[str]], ...] = (
+            ("past window", [("/tokenize", httpx.Response(400, json=refusal))], [contextwindow.REFUSED_LOG_TEXT]),
+            ("failed count", [("/tokenize", httpx.Response(500))], ["upstream count failed: 500"]),
+            ("unreadable", [(completion, httpx.Response(
+                200, stream=FixtureStream(b"", httpx.ReadTimeout("private fixture"))
+            ))], ["upstream completion failed: ReadTimeout"]),
+            ("counted refusal", [
+                ("/tokenize", httpx.Response(200, json={"count": 10, "max_model_len": 50_000})),
+                (completion, httpx.Response(400, json=refusal)),
+            ], [contextwindow.REFUSED_LOG_TEXT]),
+            ("retried refusal", [
+                (completion, httpx.Response(400, json=refusal)),
+                ("/tokenize", httpx.Response(200, json={"count": 10, "max_model_len": 50_000})),
+                (completion, httpx.Response(400, json=refusal)),
+            ], [contextwindow.REFUSED_LOG_TEXT]),
+            ("other status", [(completion, httpx.Response(503, content=b"private fixture"))], []),
+            ("unjudged", [(completion, httpx.Response(200, content=whole_completion([
+                {"message": {"content": 7}},
+            ])))], ["completion unjudged: TypeError"]),
+        )
+        for name, replies, warnings in cases:
+            body = self.title_body(long=replies[0][0] == "/tokenize")
+            with self.subTest(end=name), self.assertLogs("gideon.api", "INFO") as logs:
+                response = self.window_request(body, replies)
+            self.assertEqual([r.getMessage() for r in logs.records if r.levelno >= logging.WARNING], warnings)
+            for line in logs.output:
+                self.assertNotIn("private fixture", line)
+                self.assertNotIn(titlecall.TITLE_TELL, line)
+            self.assert_empty_title(response)
+
+    def test_title_engine_unreachable_keeps_only_the_exception_class(self) -> None:
+        def engine(request: httpx.Request) -> httpx.Response:
+            self.assertEqual(request.url.path, "/v1/chat/completions")
+            raise httpx.ConnectError("private fixture", request=request)
+
+        with self.assertLogs("gideon.api", "WARNING") as logs:
+            response = self.request(
+                httpx.MockTransport(engine), body=self.title_body(), headers={"Authorization": f"Bearer {API_KEY}"},
+            )
+        self.assertEqual([r.getMessage() for r in logs.records], ["upstream completion request failed: ConnectError"])
+        self.assert_empty_title(response)
+
+    def test_judged_title_is_stamped_on_first_send_and_after_one_window_retry(self) -> None:
+        answer = "The invented reporter is 17 F.3d 204."
+        completion = whole_completion([{"message": {"role": "assistant", "content": answer}}])
+        for retry in (False, True):
+            replies = []
+            if retry:
+                replies.extend([
+                    ("/v1/chat/completions", httpx.Response(400, json={"error": {"param": "input_tokens"}})),
+                    ("/tokenize", httpx.Response(200, json={"count": 10, "max_model_len": 50_000})),
+                ])
+            replies.append(("/v1/chat/completions", httpx.Response(200, content=completion)))
+            with self.subTest(retry=retry), self.assertNoLogs("gideon.api", "WARNING"):
+                response = self.window_request(self.title_body(), replies)
+            self.assertEqual(response.status_code, 200)
+            parsed = json.loads(response.body)
+            self.assertEqual(parsed["id"], json.loads(completion)["id"])
+            self.assertEqual(parsed["choices"][0]["message"]["content"], answer + stamp.STAMP_TAIL)
 
     def test_small_and_known_window_requests_skip_tokenization(self) -> None:
         for body, window in ((_WHOLE_TRIP_REQUEST_BODY, None), (self.long_body(), 500_000)):
@@ -792,7 +872,7 @@ class ApiCompletions(unittest.TestCase):
                 self.assertEqual(message["reasoning"], thought)
                 self.assertNotIn("reasoning_content", message)
                 return httpx.Response(200, json={
-                    "count": contextwindow.budget(window), "max_model_len": window,
+                    "count": contextwindow.warn_threshold(contextwindow.budget(window)), "max_model_len": window,
                 })
             self.assertEqual(message["reasoning_content"], thought)
             return httpx.Response(200, content=whole_completion([_TRIP_CHOICE]))
@@ -835,6 +915,39 @@ class ApiCompletions(unittest.TestCase):
             self.assertEqual([record.getMessage() for record in logs.records], [
                 f"upstream count failed: {reply.status_code}",
             ])
+
+    def test_failed_count_sends_only_a_body_proven_to_fit_by_its_bytes(self) -> None:
+        window = 100_000
+        body = self.long_body()
+        completion = whole_completion([{"message": {"content": "Fixture answer."}}])
+        for known, fits in ((window, True), (50_000, False), (None, False)):
+            replies = [("/tokenize", httpx.Response(503, content=b"private fixture"))]
+            if fits:
+                replies.append(("/v1/chat/completions", httpx.Response(200, content=completion)))
+            with (
+                self.subTest(window=known),
+                patch.object(EngineClient, "window", known),
+                self.assertLogs("gideon.api", "WARNING") as logs,
+            ):
+                response = self.window_request(body, replies)
+            self.assertEqual([r.getMessage() for r in logs.records], ["upstream count failed: 503"])
+            if fits:
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.body, completion)
+            else:
+                self.assertEqual(response.status_code, 502)
+                self.assertEqual(json.loads(response.body), UPSTREAM_ERROR)
+
+    def test_failed_count_after_a_window_refusal_cannot_fall_back_again(self) -> None:
+        with patch.object(EngineClient, "window", 100_000), self.assertLogs("gideon.api", "WARNING") as logs:
+            response = self.window_request(self.long_body(), [
+                ("/tokenize", httpx.Response(503)),
+                ("/v1/chat/completions", httpx.Response(400, json={"error": {"param": "input_tokens"}})),
+                ("/tokenize", httpx.Response(503)),
+            ])
+        self.assertEqual(response.status_code, 502)
+        self.assertEqual(json.loads(response.body), UPSTREAM_ERROR)
+        self.assertEqual([r.getMessage() for r in logs.records], ["upstream count failed: 503"] * 2)
 
     def test_uncounted_window_error_forces_one_count_and_one_more_completion(self) -> None:
         completion = b'{"id":"fixture-whole","choices":[]}'
@@ -948,6 +1061,56 @@ class ApiCompletions(unittest.TestCase):
         self.assertEqual(completed, answer is not None)
         return response
 
+    def test_whole_warning_starts_one_token_past_the_threshold_before_the_label(self) -> None:
+        window = 100_000
+        threshold = contextwindow.warn_threshold(contextwindow.budget(window))
+        answer = "The invented reporter is 17 F.3d 204."
+        completion = whole_completion([{"message": {"content": answer}}])
+
+        def complete(count: int) -> bytes:
+            response = self.window_request(self.long_body(), [
+                ("/tokenize", httpx.Response(200, json={"count": count, "max_model_len": window})),
+                ("/v1/chat/completions", httpx.Response(200, content=completion)),
+            ])
+            self.assertEqual(response.status_code, 200)
+            return response.body
+
+        with patch.object(EngineClient, "window", window):
+            with self.assertNoLogs("gideon.api", "WARNING"):
+                stamped = whole_completion([{"message": {"content": answer + stamp.STAMP_TAIL}}])
+                self.assertEqual(complete(threshold - 1), stamped)
+                self.assertEqual(complete(threshold), stamped)
+            with self.assertLogs("gideon.api", "WARNING") as logs:
+                warned = answer + stamp.STAMP_SEPARATOR + contextwindow.nearing_note() + stamp.STAMP_TAIL
+                self.assertEqual(complete(threshold + 1), whole_completion([{"message": {"content": warned}}]))
+            self.assertEqual([r.getMessage() for r in logs.records], [contextwindow.NEARING_LOG_TEXT])
+
+    def test_whole_warning_follows_a_refusal(self) -> None:
+        rows: list[tuple[str, str, str, str, str | None]] = []
+        written = threading.Event()
+        with trip_driver(self.recording_connect(rows, written)), self.assertLogs("gideon.api", "WARNING") as logs:
+            response = self.fit_request(_WHOLE_TRIP_REQUEST_BODY, [(0, 0)], answer=whole_completion([_TRIP_CHOICE]))
+            self.assertTrue(written.wait(_ASGI_WAIT_SECONDS))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            json.loads(response.body)["choices"][0]["message"]["content"],
+            guardrail.DEADLINE_FAMILY.refusal + stamp.STAMP_SEPARATOR + contextwindow.nearing_note(),
+        )
+        self.assertEqual([r.getMessage() for r in logs.records], [contextwindow.NEARING_LOG_TEXT])
+
+    def test_nearing_fit_logs_even_when_completion_is_unreachable(self) -> None:
+        window = 50_000
+        with self.assertLogs("gideon.api", "WARNING") as logs:
+            response = self.window_request(self.long_body(), [
+                ("/tokenize", httpx.Response(200, json={"count": contextwindow.budget(window), "max_model_len": window})),
+                ("/v1/chat/completions", httpx.ConnectError("private fixture")),
+            ])
+        self.assertEqual(response.status_code, 502)
+        self.assertEqual(json.loads(response.body), UPSTREAM_ERROR)
+        self.assertEqual([r.getMessage() for r in logs.records], [
+            contextwindow.NEARING_LOG_TEXT, "upstream completion request failed: ConnectError",
+        ])
+
     def test_fitted_stream_closes_with_the_history_note_before_the_citation_label(self) -> None:
         body = json.loads(self.history_body(1))
         body["stream"] = True
@@ -957,17 +1120,26 @@ class ApiCompletions(unittest.TestCase):
             + _chunk_event({}, finish_reason="stop")
             + b"data: [DONE]\n\n"
         )
-        response = self.fit_request(json.dumps(body).encode(), [(0, 1), (2, 0)], answer=stream)
-        self.assertEqual(response.status_code, 200)
-        events = [_parse_event(event) for event in response.body.split(b"\n\n") if event]
-        self.assertEqual(events[-1], DONE_EVENT)
-        self.assertEqual(
-            "".join(_event_content(event) for event in events),
-            answer + stamp.STAMP_SEPARATOR + contextwindow.left_out_note() + stamp.STAMP_TAIL,
+        cases = (
+            ([(0, 0)], contextwindow.nearing_note(), contextwindow.NEARING_LOG_TEXT),
+            ([(0, 1), (2, 0)], contextwindow.left_out_note(), contextwindow.HISTORY_LEFT_LOG_TEXT),
         )
+        for counts, note, sentence in cases:
+            with self.subTest(counts=counts), self.assertLogs("gideon.api", "WARNING") as logs:
+                response = self.fit_request(json.dumps(body).encode(), counts, answer=stream)
+                self.assertEqual(response.status_code, 200)
+                events = [_parse_event(event) for event in response.body.split(b"\n\n") if event]
+                self.assertEqual(events[-1], DONE_EVENT)
+                self.assertEqual(
+                    "".join(_event_content(event) for event in events),
+                    answer + stamp.STAMP_SEPARATOR + note + stamp.STAMP_TAIL,
+                )
+                self.assertEqual([r.getMessage() for r in logs.records], [sentence])
 
     def test_first_cut_then_exchange_or_ceiling_half_sends_the_recounted_messages(self) -> None:
         body = self.history_body(4)
+        answer = "A fictitious answer."
+        completion = whole_completion([{"message": {"content": answer}}])
         cases: tuple[list[tuple[int, int | httpx.Response]], ...] = (
             [(0, 1), (2, 0)],
             [(0, 1), (2, 1), (4, -1)],
@@ -975,8 +1147,12 @@ class ApiCompletions(unittest.TestCase):
         )
         for counts in cases:
             with self.subTest(counts=counts), self.assertLogs("gideon.api", "WARNING") as logs:
-                response = self.fit_request(body, counts, answer=whole_completion([]))
+                response = self.fit_request(body, counts, answer=completion)
             self.assertEqual(response.status_code, 200)
+            self.assertEqual(
+                json.loads(response.body)["choices"][0]["message"]["content"],
+                answer + stamp.STAMP_SEPARATOR + contextwindow.left_out_note(),
+            )
             self.assertEqual([r.getMessage() for r in logs.records], [contextwindow.HISTORY_LEFT_LOG_TEXT])
 
     def test_last_count_decides_with_only_the_instruction_and_turn(self) -> None:
@@ -1052,6 +1228,69 @@ class ApiCompletions(unittest.TestCase):
                 self.assert_query_answer(response, [])
                 self.assertEqual(rows, [(None, None, guardrail.USER_SOURCE)])
                 self.assertNotIn(contextwindow.REFUSED_LOG_TEXT, [r.getMessage() for r in captured.records])
+
+    def test_query_engine_errors_and_window_retry_keep_one_row_and_no_message_text_in_logs(self) -> None:
+        message = "Where is Fictitious Ferry?"
+        query = "Fictitious Ferry"
+        completion = "/v1/chat/completions"
+        refusal = {"error": {"param": "input_tokens", "message": message}}
+        answer = whole_completion([{"message": {"role": "assistant", "content": json.dumps({"queries": [query]})}}])
+        cases: tuple[tuple[str, list[tuple[str, httpx.Response]], list[str]], ...] = (
+            ("counted refusal", [
+                ("/tokenize", httpx.Response(200, json={"count": 10, "max_model_len": 50_000})),
+                (completion, httpx.Response(400, json=refusal)),
+            ], []),
+            ("uncounted retry", [
+                (completion, httpx.Response(400, json=refusal)),
+                ("/tokenize", httpx.Response(200, json={"count": 10, "max_model_len": 50_000})),
+                (completion, httpx.Response(200, content=answer)),
+            ], [query]),
+            ("other status", [(completion, httpx.Response(503, content=answer))], []),
+        )
+        for name, replies, expected in cases:
+            rows: list[tuple[str | None, str | None, str]] = []
+            written = threading.Event()
+            text = message
+            if replies[0][0] == "/tokenize":
+                text += " " + "x" * contextwindow.UNCOUNTED_FLOOR_BYTES
+            prompt = _query_prompt(text)
+            body = json.dumps({"model": MODEL_ID, "messages": [{"role": "user", "content": prompt}]}).encode()
+            with self.subTest(end=name), capture_logs() as captured, trip_driver(
+                self.recording_connect([], written, rows)
+            ):
+                response = self.window_request(body, replies)
+                self.assertTrue(written.wait(_ASGI_WAIT_SECONDS))
+                self.assert_query_answer(response, expected)
+                self.assertEqual(rows, [(None, None, guardrail.USER_SOURCE)])
+                for record in captured.records:
+                    line = logging.Formatter().format(record)
+                    self.assertNotIn(contextwindow.REFUSED_LOG_TEXT, line)
+                    for private in (querytemplate.OPENING, message, query, "private fixture"):
+                        self.assertNotIn(private, line)
+
+    def test_ordinary_turn_and_streamed_title_opening_keep_the_window_refusal(self) -> None:
+        for opening in ("Ordinary fixture turn", titlecall.TITLE_TELL):
+            call = json.loads(self.long_body())
+            call["messages"][0]["content"] = opening + "\n" + call["messages"][0]["content"]
+            if opening == titlecall.TITLE_TELL:
+                call["stream"] = True
+            with self.subTest(opening=opening), self.assertLogs("gideon.api", "WARNING") as logs:
+                response = self.window_request(json.dumps(call).encode(), [
+                    ("/tokenize", httpx.Response(400, json={"error": {"param": "input_text"}})),
+                ])
+            self.assert_window_refused(response, logs.records)
+
+    def test_streamed_title_opening_keeps_other_engine_errors_whole(self) -> None:
+        call = json.loads(self.title_body())
+        call["stream"] = True
+        error = b'{"error":"fictitious engine failure"}'
+        media = "application/problem+json"
+        response = self.window_request(json.dumps(call).encode(), [
+            ("/v1/chat/completions", httpx.Response(503, content=error, headers={"content-type": media})),
+        ])
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.headers[b"content-type"], media.encode())
+        self.assertEqual(response.body, error)
 
     def test_trip_row_has_branch_family_pattern_and_source_on_both_paths(self) -> None:
         headers = {
@@ -1400,7 +1639,10 @@ class ApiCompletions(unittest.TestCase):
             return {"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}
 
         checked = whole_completion([choice([query, dropped])])
-        # The gates stay shut because a query call must close an event stream before reading it.
+        # Only the successful stream must close unread. An error body can signal a window refusal.
+        error_stream = GatedStream(_STREAM_EVENTS)
+        for index in range(len(_STREAM_EVENTS)):
+            error_stream.release(index)
         cases: tuple[tuple[str, FixtureStream | GatedStream | None, list[str]], ...] = (
             ("mixed", FixtureStream(checked), [query]),
             ("none pass", FixtureStream(whole_completion([choice([dropped])])), []),
@@ -1411,7 +1653,7 @@ class ApiCompletions(unittest.TestCase):
             ("non-200", FixtureStream(checked), []),
             ("read failure", FixtureStream(checked, httpx.ReadError(dropped)), []),
             ("event stream", GatedStream(_STREAM_EVENTS), []),
-            ("error event stream", GatedStream(_STREAM_EVENTS), []),
+            ("error event stream", error_stream, []),
             ("missing frame", None, []),
         )
         for case, stream, expected in cases:

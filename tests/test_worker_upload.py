@@ -2868,7 +2868,7 @@ class UploadJob(unittest.TestCase):
         self.assertEqual(last["cause"], "load")
         self.assertNotIn("ocr", last)
         self.assertIn("pages=3 unread=1 ", log)
-        self.assertIn("ocr_read=1 ocr_no_text=0 ocr_unread=0 ", log)
+        self.assertIn("ocr_read=1 ocr_no_text=0 ocr_unread=0 ocr_marked=0 ", log)
         self.assertNotIn("ocr_fallback=", log)
         self.assertNotIn(str(score), log)
 
@@ -2887,7 +2887,7 @@ class UploadJob(unittest.TestCase):
                 self.assertEqual(self.pdf_readers(), ["detect", "pdf", "ocr", "layout", "pdf-properties"])
                 anchor, = self.pdf_attrs(record)
                 self.assertEqual(anchor["ocr"], "read")
-                self.assertIn("ocr_read=1 ocr_no_text=0 ocr_unread=0 ", log)
+                self.assertIn("ocr_read=1 ocr_no_text=0 ocr_unread=0 ocr_marked=0 ", log)
 
     def test_page_refusals_other_than_empty_and_damaged_stop_before_ocr(self) -> None:
         """Refuse a closed or bounded document before the optional passes."""
@@ -2944,7 +2944,7 @@ class UploadJob(unittest.TestCase):
                     self.assertEqual(typed["layout"], "read")
                     self.assertEqual(broken["cause"], "decode")
                     self.assertEqual((broken["ocr"], broken["ocr_cause"]), ("unread", reason))
-                    self.assertIn("ocr_read=0 ocr_no_text=0 ocr_unread=1 ", log)
+                    self.assertIn("ocr_read=0 ocr_no_text=0 ocr_unread=1 ocr_marked=0 ", log)
 
     def test_ocr_fallback_survives_layout_wire_retry(self) -> None:
         """Rebuild plain text with the same OCR cause after refusing layout."""
@@ -3198,7 +3198,7 @@ class UploadJob(unittest.TestCase):
         self.assertIn(
             "anchors=2 pages=2 unread=0 class_typed=1 class_typed-picture=0 "
             "class_scan-text-layer=0 class_scan-no-text-layer=0 class_stamp-only=0 "
-            "class_blank=1 class_unread=0 ocr_read=0 ocr_no_text=0 ocr_unread=0 encrypted=1 repaired=0 "
+            "class_blank=1 class_unread=0 ocr_read=0 ocr_no_text=0 ocr_unread=0 ocr_marked=0 encrypted=1 repaired=0 "
             "layout_read=1 layout_empty=1 layout_model=0 layout_timeout=0 layout_mismatch=0 layout_file=0 "
             "tables=1 rows=1 tables_cells=0 tables_kept_empty=0 tables_kept_unplaced=0 "
             "tables_kept_unsplit=0 tables_kept_mismatch=0 embedded=0 home_seconds=0.000 seconds=", log,

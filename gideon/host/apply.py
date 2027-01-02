@@ -1726,6 +1726,9 @@ def run_apply(
         io,
         command=report.command_name("apply"),
         now=now if now is not None else datetime.now(UTC),
+        wait_seconds=backuplock.ENGINE_WAIT_SECONDS,
+        poll_seconds=backuplock.ENGINE_POLL_SECONDS,
+        sleep=sleep,
     )
     if lock_claim.refusal is not None:
         print_stage(lock_claim.refusal)

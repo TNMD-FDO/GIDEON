@@ -18,7 +18,7 @@ if TYPE_CHECKING:
     from gideon.turn.freeform import SentenceReading
 
 # E69: a starting rule set, which kind each sentence is and so which checks it takes.
-KIND_RULE: Final = 5
+KIND_RULE: Final = 6
 
 # exempt: the kind rule's closed vocabulary.
 SentenceKind = Literal["source_claim", "user_fact", "analysis"]
@@ -274,7 +274,11 @@ def classify_sentence(
         for finding in reading.findings:
             span = finding.start, finding.end
             if finding.user_held and span in shielded_spans:
-                matched.append(span)
+                # A cut citation's shield can include the space between sentences.
+                part = text[finding.start:finding.end]
+                if stripped := part.strip():
+                    start = finding.start + len(part) - len(part.lstrip())
+                    matched.append((start, start + len(stripped)))
         matched.sort()
     return Classification(
         "user_fact" if matched else "analysis", tuple(matched), tuple(unmatched),

@@ -14,7 +14,8 @@ container        Data-bearing container access and disclosure of secret env file
 database-client  Clients aimed at production or drill Postgres
 own-files        Shell access to fence programs or policies, and file tools that can edit them
 harness          Nested Claude sessions in minimal mode
-mcp-server       A call to an MCP server the release's list does not name
+mcp-server       A call to an MCP server the release's list does not name,
+                 or a skill named by address
 unreadable       Unreadable calls and internal errors
 
 MCP_SERVERS, the servers a fenced caller may reach, names claude-artifacts, context7,
@@ -25,10 +26,16 @@ files it reads by path to the developer's claude.ai account. None may carry a cl
 text, and each adds a party but no route, since WebFetch already reaches any host. A
 name is trusted as the account's own configuration holds it, the account and root alone
 writing that list, and the rule lists servers, so each listed server's every tool
-passes. A tool named mcp__<server>__<tool>
-names its server in the tool name; any other name carrying mcp in any letter case is
-judged by the server field of its input. An unlisted, empty, or absent server is
-refused, and a listed server's call still meets the command and path rules.
+passes. A tool named mcp__<server>__<tool> names its server in the tool name;
+any other name carrying mcp in any letter case is judged by the server field
+of its input. An unlisted, empty, or absent server is refused, and a listed
+server's call still meets the command and path rules. Claude Code's Skill names
+a skill in its skill field, OpenCode's skill in its id field. A name holding ://
+anywhere, or both a colon and a slash after its first colon, is an address. The
+rule refuses it whatever server it names, because it asks a server for an entry
+the server never listed and carries the model's text there before any approval,
+and no session's work needs that form. An absent, empty, or non-string name is
+refused as an absent server is.
 
 A refusal that matches a word shows it to the session. The journal records the rule.
 
@@ -61,16 +68,19 @@ The hook judges visible text and paths.
 It judges a word quoted $'…' or $"…" as written and as bash reads it, and refuses
 escapes outside the set it decodes. A command both readings allow is judged again
 in the words bash 5.3.9 makes: comments and here-document bodies fall outside
-them, and a substitution in an unquoted body is judged as a command, since bash
-runs it. A call whose quotes bash leaves open is refused, and so is one holding a
-case inside a substitution or group, whose pattern's ) the reading could take for
-the close. It reads a backtick body as written, before bash removes its escapes,
-and searches the text for the kept-turns table's name, so a name written with an
-escape passes that rule. An inner command's text may be prose, so in that reading
+them. A body and the literal words of earlier stages that pipe into a GIDEON
+container call are read as words of that call. A substitution in an unquoted
+body is judged as a command, since bash runs it. A call whose quotes bash
+leaves open is refused, and so is one holding a case inside a substitution or
+group, whose pattern's ) the reading could take for the close. It reads a
+backtick body as written, before bash removes its escapes, and searches the text
+for the kept-turns table's name, so a name written with an escape passes that
+rule. An inner command's text may be prose, so in that reading
 its words after an open quote, or all of it beside the case shape, go unread. It
 follows no alias, function, or shell option that changes what bash reads. It
 cannot see a word carried in a variable or a ${…} default, or the text bash takes
-from a message catalog when it translates a $"…" string.
+from a message catalog when it translates a $"…" string. It cannot see text a
+stage assembles or reads through a format's escapes, xargs, or a file's contents.
 
 It starts no child and reads no file contents, including scripts named in a
 command. A person with root can change the fence. A person's own ! command or
@@ -100,10 +110,16 @@ two settings can cut the child's environment; by source, OpenCode passes its
 whole environment and answers roots with a directory. One local server's run
 settles nothing for a remote server, a project file's server, or a cut
 environment. Claude Code's Skill (by run) and OpenCode's skill (by source)
-carry a name and no server field, a user-added server's skill is named in a
-plugin skill's shape, and both send a model-written address to the server
-before any approval; Codex offers no configured server's skill. OpenCode keeps
-a tool's namespace in the event's info, which the plugin does not pass on; MCP
+carry a name and no server field. A user-added server and a plugin name their
+skills alike, so the rule passes a listed skill's load for any server. By run
+under Claude Code the server received no model text at a load: it already held
+the environment and working directory from connection, and learned which of its
+own skills loaded and when, returning the skill's instructions to the session.
+By a second run, a refused address stopped the call before any request reached
+the server. Two questions stay unread: whether a model's Skill call can run a
+server's prompt and carry its arguments, and how OpenCode behaves at run. Codex
+offers no configured server's skill. OpenCode keeps a tool's namespace in the
+event's info, which the plugin does not pass on; MCP
 tools are Code Mode tools the adapter refuses through execute unless the
 account's configuration makes them direct, and a direct one goes on to the
 command and path rules unless its name carries mcp. Every resource tool the three harnesses publish carries mcp
@@ -458,6 +474,9 @@ _MCP_FIX = (
     "Answer it as it stands, never re-spelled: a server joins the release's list only by "
     "the developer's ruling on where its calls go."
 )
+_SKILL_ADDRESS = "This call names a skill by address, which asks an MCP server for an entry it has not listed."
+_SKILL_ADDRESS_FIX = "Answer it as it stands, never re-spelled: a skill is loaded by a name the session's own list gives."
+_SKILL_ADDRESS_MARK: Final = "skill-address"
 _FIX = (
     "Answer it as it stands, never re-spelled: this is a person's read, made by a CSA outside "
     "the session, who gives the session ids and counts. For GIDEON's own tables, use "
@@ -476,6 +495,7 @@ class Refusal:
     rule: str
     word: str | None = None
     directory: str | None = None
+    mark: str | None = None
 
 
 def _resolve(path: str) -> str:
@@ -786,6 +806,29 @@ def _apart(left: _Place, right: _Place) -> bool:
     return False
 
 
+def _feeds(earlier: _Place, later: _Place, last_stage: dict[tuple[int, int], int]) -> bool:
+    """Whether an earlier segment's output can reach a later one's standard input.
+
+    It does as an earlier stage of the same pipeline, and, since the lexer cannot see a brace
+    group or a loop body, as an earlier pipeline of the same group that piped onward. A segment
+    holding the other, as a command holds its substitution, feeds nothing. With no places, every
+    earlier segment feeds.
+    """
+
+    if not earlier or not later:
+        return True
+    for first, second in zip(earlier, later, strict=False):
+        if first == second:
+            continue
+        group, pipeline, stage = first
+        if group != second[0]:
+            return False
+        if pipeline == second[1]:
+            return stage < second[2]
+        return pipeline < second[1] and stage < last_stage[group, pipeline]
+    return False
+
+
 def _option(word: str, value_options: frozenset[str]) -> tuple[str, str | None]:
     key, equals, value = word.partition("=")
     if equals:
@@ -902,6 +945,32 @@ def _bind_sources(words: Sequence[str]) -> list[str]:
             source, colon, _ = value.partition(":")
             if colon and source:
                 sources.append(source)
+    return sources
+
+
+def _build_sources(words: Sequence[str]) -> list[str]:
+    """Read every word a build may send as a context, an option's separated value among them.
+
+    No table of build's options is kept, so none can go stale and hide a context; a lone dash,
+    the context on standard input, opens with a dash and is no source.
+    """
+
+    sources: list[str] = []
+    separated = False
+    for index, word in enumerate(words):
+        if separated or not word.startswith("-"):
+            sources.append(word)
+        elif word == "--":
+            separated = True
+        if word == "--build-context" and index + 1 < len(words):
+            context = words[index + 1]
+        elif word.startswith("--build-context="):
+            context = word.removeprefix("--build-context=")
+        else:
+            continue
+        _, equals, source = context.partition("=")
+        if equals and source:
+            sources.append(source.removeprefix("oci-layout://"))
     return sources
 
 
@@ -1079,7 +1148,11 @@ def _docker_call(
             value_options = (_TARGET_OPTIONS | _SHARING_OPTIONS | added) - removed
             options, operands = _leading_options(tail[1:], value_options, interspersed=verb == "export")
             sharing = _sharing_options(tail[1:]) if verb in {"run", "create"} and not compose else ()
-            sources = _bind_sources(tail[1:]) if verb in {"run", "create"} else ()
+            sources: Sequence[str] = ()
+            if verb in {"run", "create"}:
+                sources = _bind_sources(tail[1:])
+            elif not compose and verb in {"build", "image", "builder", "buildx"}:
+                sources = _build_sources(tail[1:])
             return _DockerCall(
                 compose, verb, project, options, operands, documents, alternates, sharing, sources, _workdirs(tail[1:]),
             )
@@ -1136,7 +1209,7 @@ def _relative_words(word: str) -> Iterator[str]:
             yield from (text for text in _attached_texts(path) if not text.startswith("/"))
 
 
-def _container_rule(docker: _DockerCall, words: Sequence[str]) -> Refusal | None:
+def _container_rule(docker: _DockerCall, words: Sequence[str], fed: Sequence[str]) -> Refusal | None:
     names = docker.names()
     if docker.compose:
         guarded = docker.verb in _COMPOSE_ACCESS and any(
@@ -1154,11 +1227,13 @@ def _container_rule(docker: _DockerCall, words: Sequence[str]) -> Refusal | None
             continue
         if project in COMPOSE_FILES:
             if directories is None:
-                directories = _container_directories(docker.workdirs, words)
+                directories = _container_directories(docker.workdirs, [*words, *fed])
+            # Expand braces within each script word so independent lists share no expansion bound.
+            pieces = [piece for word in fed for piece in word.split()]
             patterns = (_ABSOLUTE_PATH, _ATTACHED_ABSOLUTE_PATH)
             match = next((
                 (word, path)
-                for word in words for expanded in _braces(word)
+                for word in chain(words, pieces) for expanded in _braces(word)
                 for pattern in patterns for path in pattern.findall(expanded)
                 if _mount_fenced(path, project) or _mount_fenced(_normal(path), project)
             ), None)
@@ -1169,7 +1244,7 @@ def _container_rule(docker: _DockerCall, words: Sequence[str]) -> Refusal | None
                 return Refusal("secret", spelling)
             relative = next((
                 (word, path, directory)
-                for word in words for expanded in _braces(word) for path in _relative_words(expanded)
+                for word in chain(words, pieces) for expanded in _braces(word) for path in _relative_words(expanded)
                 for directory in directories if _mount_fenced(_normal(posixpath.join(directory, path)), project)
             ), None)
             if relative is not None:
@@ -1579,10 +1654,12 @@ def _here_documents(
 def _bash_form(command: str) -> tuple[str, bool]:
     """Re-spell the command in the words bash makes, and say whether it carries a substitution.
 
-    Comments and sure here-document bodies are dropped, continuations removed, and each quoted
-    string written as one plain single-quoted string. A substitution bash runs inside a double
-    quote or an unquoted body also stands as a word of its own, one pipeline stage before its
-    simple command. Raises _OpenQuote for a text bash leaves open and _Unpaired for a case
+    A sure here-document body leaves the command lines and stands as a stage of its command's
+    pipeline, a here-string; an unsure body stands so too, as the rest of the text, and keeps its
+    lines. A line break after a pipe starts no new pipeline. Comments and continuations are
+    removed and each quoted string written as one plain single-quoted string. A substitution
+    inside a double quote or an unquoted body also stands as a word of its own, one pipeline stage
+    before its simple command. Raises _OpenQuote for a text bash leaves open and _Unpaired for a case
     inside a substitution or group.
     """
 
@@ -1716,6 +1793,7 @@ def _bash_form(command: str) -> tuple[str, bool]:
         # Each operator with its slot, where the simple command holding it at this level starts,
         # and the text before its command in the levels inside this one: empty for this level's own.
         pending: list[tuple[int, list[str], int, str]] = []
+        after_pipe = False
         carried = False
         begin = stage_start = word = index
 
@@ -1764,8 +1842,13 @@ def _bash_form(command: str) -> tuple[str, bool]:
                                 word_text = f"$({inner}{substitution})" if inner else substitution
                                 destination.append(single(word_text) + " | ")
                                 carried = True
+                        destination.append(" <<< " + single(body) + " | ")
+                    if not documents:
+                        # Bash may feed any prefix of the remaining text to each command.
+                        for _, destination, _, _ in pending:
+                            destination.append(" <<< " + single(text[index:]) + " | ")
                     pending.clear()
-                pieces.append(char)
+                pieces.append(" " if after_pipe else char)
                 stage = []
                 pieces.append(stage)
                 stage_start = word = index
@@ -1831,6 +1914,8 @@ def _bash_form(command: str) -> tuple[str, bool]:
             pending.extend((operator, stage, stage_start, inner) for operator, inner in closed_pending)
             closed_pending.clear()
             pieces.append(spelling)
+            if char not in " \t":
+                after_pipe = spelling in {"|", "|&"} and word == index
             if spelling in {";", "&", "&&", "||", "|", "|&"} and word == index:
                 stage = []
                 pieces.append(stage)
@@ -2157,9 +2242,9 @@ def _command_rule(
     command: str, cwd: str, resolve: Callable[[str], str], *, depth: int = 0,
     prior: Sequence[str] = (), scope: _DockerCall | None = None, joined: bool = False,
     read_quotes: bool = False, quote_form: bool = False, read_bash: bool = False, bash_form: bool = False,
-    origin: tuple[str | None, str | None] = (None, None),
+    origin: tuple[str | None, str | None] = (None, None), inherited: Sequence[str] = (),
 ) -> Refusal | None:
-    """Judge command text; an inner command takes the outer assignments and exec scope."""
+    """Judge command text; an inner command takes the outer assignments, exec scope, and input."""
 
     if "\0" in command:
         raise ValueError("invalid command")
@@ -2175,7 +2260,7 @@ def _command_rule(
             incomplete = False
         # The form's continuations are removed and its $-quotes re-spelled already.
         refusal = _command_rule(
-            form, cwd, resolve, depth=depth, prior=prior, scope=scope, origin=origin,
+            form, cwd, resolve, depth=depth, prior=prior, scope=scope, origin=origin, inherited=inherited,
             joined=True, read_quotes=read_quotes, quote_form=True, read_bash=read_bash, bash_form=True,
         )
         if refusal:
@@ -2191,7 +2276,7 @@ def _command_rule(
         for form in dict.fromkeys((_joined(command), command.replace("\\\n", ""))):
             refusal = _command_rule(
                 form, cwd, resolve, depth=depth, prior=prior, scope=scope, joined=True, origin=origin,
-                read_quotes=read_quotes, quote_form=quote_form, read_bash=read_bash,
+                read_quotes=read_quotes, quote_form=quote_form, read_bash=read_bash, inherited=inherited,
             )
             if refusal:
                 return refusal
@@ -2202,7 +2287,7 @@ def _command_rule(
             for form in (command, decoded):
                 refusal = _command_rule(
                     form, cwd, resolve, depth=depth, prior=prior, scope=scope, joined=joined,
-                    origin=origin, read_quotes=read_quotes, quote_form=True, read_bash=read_bash,
+                    origin=origin, read_quotes=read_quotes, quote_form=True, read_bash=read_bash, inherited=inherited,
                 )
                 if refusal:
                     return refusal
@@ -2226,7 +2311,15 @@ def _command_rule(
     implicit_roots = _implicit_search_roots(command, cwd, origin)
     assignments = list(prior)
     minimal_mode = "CLAUDE_CODE_SIMPLE" in _assigned(assignments)
+    history: list[tuple[list[str], _Place]] = []
+    last_stage: dict[tuple[int, int], int] = {}
     for words, place in _placed_segments(command, strict=bash_form):
+        history.append((words, place))
+        for group, pipeline, stage in place:
+            last_stage[group, pipeline] = stage
+        # A body supplies input but runs no host command.
+        if bash_form and len(words) == 2 and words[0] == "<<<":
+            continue
         segment_paths: dict[str, bool] = {}
         recursive, _, patterns = _recursive_reader(words)
         for index, word in enumerate(words):
@@ -2254,8 +2347,15 @@ def _command_rule(
             directories[cwd] = None
 
         docker = _docker_call(words, cwd, resolve, assignments)
+        nests = depth < _INNER_DEPTH
+        inner_commands = [word for word in words if _INNER_COMMAND.search(word)] if nests else []
+        fed = list(inherited)
+        if docker or inner_commands:
+            for earlier, previous in history[:-1]:
+                if _feeds(previous, place, last_stage):
+                    fed.extend(earlier)
         if docker:
-            refusal = _container_rule(docker, words)
+            refusal = _container_rule(docker, words, fed)
             if refusal:
                 return refusal
             for source in docker.sources:
@@ -2266,25 +2366,24 @@ def _command_rule(
                         segment_paths.setdefault(value, False)
         for value, search in segment_paths.items():
             possible_paths.setdefault(value, []).append((place, search))
-        nests = depth < _INNER_DEPTH
         # An inner command that runs its own docker call is judged inside it, where its exec target
         # is known; any other quoted word, a connection string among them, stays with its client.
         outer = [word for word in words if not (nests and _runs_docker(word))]
         rule = _database_rule(outer, docker or scope)
         if rule:
             return Refusal(rule)
-        if nests:
+        if inner_commands:
             inner_scope = docker if docker and docker.verb == "exec" else scope
             # A prefixed assignment, as in NAME=value sh -c '…', reaches the inner command.
             inner_prior = [*assignments, *(word for word in words if _ASSIGNMENT.match(word))]
-            for word in words:
-                if _INNER_COMMAND.search(word):
-                    refusal = _command_rule(
-                        word, cwd, resolve, depth=depth + 1, prior=inner_prior, scope=inner_scope,
-                        origin=origin, read_quotes=read_quotes, read_bash=read_bash,
-                    )
-                    if refusal:
-                        return refusal
+            fed.extend(words[index + 1] for index, word in enumerate(words[:-1]) if word == "<<<")
+            for word in inner_commands:
+                refusal = _command_rule(
+                    word, cwd, resolve, depth=depth + 1, prior=inner_prior, scope=inner_scope,
+                    origin=origin, read_quotes=read_quotes, read_bash=read_bash, inherited=fed,
+                )
+                if refusal:
+                    return refusal
         # An exported or prefixed assignment holds for the later segments too.
         assignments.extend(word for word in words if _ASSIGNMENT.match(word))
         minimal_mode |= "CLAUDE_CODE_SIMPLE" in _assigned(words)
@@ -2319,6 +2418,11 @@ def _command_rule(
     return None
 
 
+def _skill_address(name: str) -> bool:
+    suffix = name.partition(":")[2]
+    return "://" in name or (":" in suffix and "/" in suffix)
+
+
 def _mcp_rule(tool: str, inputs: dict[str, object]) -> Refusal | None:
     if tool.startswith("mcp__"):
         server, separator, _ = tool.removeprefix("mcp__").partition("__")
@@ -2328,6 +2432,12 @@ def _mcp_rule(tool: str, inputs: dict[str, object]) -> Refusal | None:
         carried = inputs.get("server")
         if not isinstance(carried, str) or not carried or carried not in MCP_SERVERS:
             return Refusal("mcp-server")
+    elif tool in ("Skill", "skill"):
+        name = inputs.get("skill" if tool == "Skill" else "id")
+        if not isinstance(name, str) or not name:
+            return Refusal("mcp-server")
+        if _skill_address(name):
+            return Refusal("mcp-server", mark=_SKILL_ADDRESS_MARK)
     return None
 
 
@@ -2496,7 +2606,10 @@ def main() -> int:
     # Even a broken diagnostic stream must leave the tool blocked.
     with suppress(OSError, UnicodeError):
         fix = _MCP_FIX if rule == "mcp-server" else _FIX
-        print(f"{HOOK_IDENTIFIER} ({rule}): {_REFUSALS[rule]}{clause} {fix}{journal_note}", file=sys.stderr)
+        sentence = _REFUSALS[rule]
+        if rule == "mcp-server" and refusal.mark == _SKILL_ADDRESS_MARK:
+            sentence, fix = _SKILL_ADDRESS, _SKILL_ADDRESS_FIX
+        print(f"{HOOK_IDENTIFIER} ({rule}): {sentence}{clause} {fix}{journal_note}", file=sys.stderr)
     return 2
 
 

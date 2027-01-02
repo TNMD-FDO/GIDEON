@@ -42,6 +42,8 @@ def _json_object(raw: bytes | str | None) -> dict[str, object]:
 
 
 def _first_user_text(call: dict[str, object]) -> str | None:
+    """Read the first user message's string or its first text part."""
+
     messages = call.get("messages")
     if not isinstance(messages, list):
         return None
@@ -75,12 +77,22 @@ def framed_message(body: bytes) -> str | None:
     return None
 
 
-def is_query_call(body: bytes) -> bool:
-    """A streamed turn can paste the opening, so only whole replies take the query check."""
+def whole_call_text(body: bytes) -> str | None:
+    """Return the first user text of a whole completion, read once for both task openings.
+
+    A streamed turn can paste either opening, so only whole replies are read.
+    """
 
     call = _json_object(body)
-    text = _first_user_text(call)
-    return call.get("stream") is not True and text is not None and text.startswith(querytemplate.OPENING)
+    return _first_user_text(call) if call.get("stream") is not True else None
+
+
+def is_query_text(text: str | None) -> bool:
+    return text is not None and text.startswith(querytemplate.OPENING)
+
+
+def is_query_call(body: bytes) -> bool:
+    return is_query_text(whole_call_text(body))
 
 
 def words(text: str) -> tuple[str, ...]:
@@ -130,9 +142,27 @@ def completion_text(body: bytes) -> str:
     return content if isinstance(content, str) else ""
 
 
+def own_completion(content: str, model_id: str, created: int, *, completion_id: str) -> bytes:
+    """Build a single stopped completion when the service supplies the answer."""
+
+    body = {
+        "id": completion_id,
+        "object": "chat.completion",
+        "created": created,
+        "model": model_id,
+        "choices": [{
+            "message": {"role": "assistant", "content": content},
+            "index": 0,
+            "finish_reason": "stop",
+        }],
+    }
+    return json.dumps(body, separators=(",", ":")).encode("utf-8")
+
+
 def answer_body(kept: Sequence[str], judged: bytes | None, model_id: str, created: int) -> bytes:
     """Give the frontend one checked list even when the engine supplied no usable completion."""
 
+    content = json.dumps({"queries": list(kept)}, separators=(",", ":"))
     body = _json_object(judged)
     choices = body.get("choices")
     if (
@@ -141,16 +171,10 @@ def answer_body(kept: Sequence[str], judged: bytes | None, model_id: str, create
     ):
         choice = choices[0]
     else:
-        body = {
-            "id": "chatcmpl-gideon-queries",
-            "object": "chat.completion",
-            "created": created,
-            "model": model_id,
-        }
-        choice = {"message": {}}
+        return own_completion(content, model_id, created, completion_id="chatcmpl-gideon-queries")
     choice["index"] = 0
     choice["finish_reason"] = "stop"
     choice["message"]["role"] = "assistant"
-    choice["message"]["content"] = json.dumps({"queries": list(kept)}, separators=(",", ":"))
+    choice["message"]["content"] = content
     body["choices"] = [choice]
     return json.dumps(body, separators=(",", ":")).encode("utf-8")

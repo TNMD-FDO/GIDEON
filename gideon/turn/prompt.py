@@ -34,6 +34,11 @@ SENTENCE_KINDS: Final = (
     "Analysis is your own reasoning and names no case, citation, quotation, or figure, except a figure the user "
     "gave. Write no label or mark of a sentence's kind."
 )
+ANSWER_FIRST_INSTRUCTION: Final = (
+    "Your readers are attorneys, investigators, paralegals, and support staff. Answer what was asked first, "
+    "then support it in the order of your reasoning, apply it to their facts when they give some, and say what "
+    "the passages leave open. A conclusion you draw from several passages is analysis, never tagged to one of them."
+)
 TREATMENT_INSTRUCTION: Final = (
     "A passage's heading may end with a treatment signal for its case, and the citation shown to the reader carries "
     "it. State how a case has been treated only by quoting, word for word, a passage whose own text states that "
@@ -372,9 +377,20 @@ LEGAL_INSTRUCTION_CANNOT_TELL_2: Final = replace(
         *LEGAL_INSTRUCTION_3.system_parts[_AFTER_TREATMENT:],
     ),
 )
+_AFTER_SENTENCE_KINDS: Final = LEGAL_INSTRUCTION_CANNOT_TELL_2.system_parts.index(SENTENCE_KINDS) + 1
+LEGAL_INSTRUCTION_ANSWER_FIRST_1: Final = replace(
+    LEGAL_INSTRUCTION_CANNOT_TELL_2,
+    id="legal-instruction-answer-first@1",
+    system_parts=(
+        *LEGAL_INSTRUCTION_CANNOT_TELL_2.system_parts[:_AFTER_SENTENCE_KINDS],
+        ANSWER_FIRST_INSTRUCTION,
+        *LEGAL_INSTRUCTION_CANNOT_TELL_2.system_parts[_AFTER_SENTENCE_KINDS:],
+    ),
+)
 INSTRUCTIONS: Final[Mapping[str, Instruction]] = MappingProxyType({
     LEGAL_INSTRUCTION_3.id: LEGAL_INSTRUCTION_3,
     LEGAL_INSTRUCTION_CANNOT_TELL_2.id: LEGAL_INSTRUCTION_CANNOT_TELL_2,
+    LEGAL_INSTRUCTION_ANSWER_FIRST_1.id: LEGAL_INSTRUCTION_ANSWER_FIRST_1,
 })
 
 
@@ -399,6 +415,7 @@ def instruction_digest(version: Instruction) -> str:
 
 # Changed or added text takes a new id and a new pinned digest.
 INSTRUCTION_DIGESTS: Final[Mapping[str, str]] = MappingProxyType({
+    "legal-instruction-answer-first@1": "fc5cd6d5f6d54210e4bf1878681bfbe0408a3f62beca6306cb70e302c67f6e73",
     "legal-instruction-cannot-tell@2": "afbe92905ee25b93c007f6cbe53060225663a14f47aa9dd520a809d7a0aac090",
     "legal-instruction@3": "f2b3730cc0de7ef4d53d861b86d9b975989cd60a34148ab89578c951ee634e74",
 })

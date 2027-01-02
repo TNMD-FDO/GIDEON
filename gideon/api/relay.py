@@ -14,8 +14,9 @@ from starlette.responses import JSONResponse, Response
 from starlette.types import Receive, Scope, Send
 
 from gideon import guardrail
+from gideon.turn import notice
 
-from . import contextwindow, judged, searchquery, searchturn
+from . import contextwindow, judged, searchquery, searchturn, titlecall
 from .errors import error_body
 from .instruction import instruct_completion_body
 from .model import (
@@ -33,7 +34,7 @@ from .upstream import EngineClient
 
 _RELAY_LOG = logging.getLogger("gideon.api.relay")
 UPSTREAM_ERROR = error_body(
-    "The upstream engine is unavailable.",
+    notice.FAILED_TURN,
     error_type="server_error",
     code="upstream_unavailable",
 )
@@ -81,17 +82,20 @@ class _Fit:
     history_left: bool
     counted: bool
     end: Literal["send", "refused", "unavailable"]
+    nearing: bool = False
 
 
 class CompletionRelay:
     """Relay one judged completion response as a stream or after reading it in full.
 
-    A whole completion whose first user message opens with the search query
-    template gets the checked queries alone, or an empty list wherever there
-    is no checked query. This keeps the frontend from searching raw text.
+    For whole completions, the first user message's opening identifies the
+    search query and title tasks. The relay returns only checked queries
+    and answers title errors with an empty object to keep the frontend from
+    using the whole message as a search or title.
 
     Model admission and then text admission precede the search-query task
-    call's row, instruction, fit, and judging. The judged state reads the fitted
+    call's row, instruction, fit, and judging. The fit decides whether to warn
+    before earlier messages leave the window. The judged state reads the fitted
     body before its model is addressed to the engine, keeping the trip's branch
     on General's id while both see the same messages. After addressing, the
     engine client sets the request's priority from the caller's identity.
@@ -118,11 +122,16 @@ class CompletionRelay:
             measured = await engine.count(contextwindow.count_body(candidate, self._settings.engine_model))
             if not measured.over:
                 if measured.count is None or measured.window is None:
+                    if attempt == 1 and not force_count and contextwindow.fits_budget(instructed, engine.window):
+                        return _Fit(instructed, history_left=False, counted=False, end="send")
                     return _Fit(candidate, history_left, counted=True, end="unavailable")
                 limit = contextwindow.budget(measured.window)
                 if measured.count <= limit:
                     if history_left:
                         _RELAY_LOG.warning(contextwindow.HISTORY_LEFT_LOG_TEXT)
+                    elif measured.count > contextwindow.warn_threshold(limit):
+                        _RELAY_LOG.warning(contextwindow.NEARING_LOG_TEXT)
+                        return _Fit(candidate, history_left=False, counted=True, end="send", nearing=True)
                     return _Fit(candidate, history_left, counted=True, end="send")
 
             if attempt == contextwindow.MAX_COUNTS:
@@ -152,12 +161,6 @@ class CompletionRelay:
             return
         content_type = request.headers.get("content-type")
 
-        async def refuse() -> None:
-            _RELAY_LOG.warning(contextwindow.REFUSED_LOG_TEXT)
-            await JSONResponse(contextwindow.REFUSAL_ERROR, status_code=contextwindow.REFUSAL_STATUS)(
-                scope, receive, send
-            )
-
         async def work() -> None:
             if not admits_model(body, self._settings.model_id):
                 await JSONResponse(
@@ -176,7 +179,29 @@ class CompletionRelay:
             user_id = judged.id_for_header(request.headers.getlist(self._settings.user_header))
             if searchturn.is_search_query_call(body):
                 searchturn.record_search_turn(user_id, chat_id, source)
-            query_call = searchquery.is_query_call(body)
+            task_text = searchquery.whole_call_text(body)
+            query_call = searchquery.is_query_text(task_text)
+            title_call = titlecall.is_title_text(task_text)
+
+            async def told_answer() -> bool:
+                # A task call the service cannot serve gets an empty result, never an error.
+                if query_call:
+                    await self._answer_queries([], None, scope, receive, send)
+                    return True
+                if title_call:
+                    await self._answer_title(scope, receive, send)
+                    return True
+                return False
+
+            async def refuse() -> None:
+                if not query_call:
+                    # A query call is never refused, so only other bodies log the refusal.
+                    _RELAY_LOG.warning(contextwindow.REFUSED_LOG_TEXT)
+                if not await told_answer():
+                    await JSONResponse(contextwindow.REFUSAL_ERROR, status_code=contextwindow.REFUSAL_STATUS)(
+                        scope, receive, send
+                    )
+
             query_message = searchquery.framed_message(body) if query_call else None
             if query_call and query_message is None:
                 await self._answer_queries([], None, scope, receive, send)
@@ -186,34 +211,31 @@ class CompletionRelay:
             force_count = False
             while True:
                 fit = await self._fit(instructed, engine, force_count=force_count)
-                if fit.end != "send" and query_call:
-                    # A query call is never refused: no checked query is the empty list.
-                    await self._answer_queries([], None, scope, receive, send)
-                    return
                 if fit.end == "refused":
                     await refuse()
                     return
                 if fit.end == "unavailable":
-                    await JSONResponse(UPSTREAM_ERROR, status_code=502)(scope, receive, send)
+                    if not await told_answer():
+                        await JSONResponse(UPSTREAM_ERROR, status_code=502)(scope, receive, send)
                     return
                 state = judged.stream_state_from_body(fit.body, source, chat_id)
                 addressed = address_completion_body(fit.body, self._settings.engine_model)
                 upstream = await engine.completion(addressed, content_type)
                 if upstream is None:
-                    if query_call:
-                        await self._answer_queries([], None, scope, receive, send)
-                        return
-                    await JSONResponse(UPSTREAM_ERROR, status_code=502)(scope, receive, send)
+                    if not await told_answer():
+                        await JSONResponse(UPSTREAM_ERROR, status_code=502)(scope, receive, send)
                     return
 
                 try:
                     upstream_type = upstream.headers.get("content-type")
-                    if query_call and (upstream.status_code != 200 or is_event_stream(upstream_type)):
-                        # The window refusal among them: the query call takes no retry.
+                    if query_call and upstream.status_code == 200 and is_event_stream(upstream_type):
+                        # A stream supplies no whole query list. Error bodies may permit a window retry.
                         await self._answer_queries([], None, scope, receive, send)
                         return
                     if upstream.status_code == 200 and is_event_stream(upstream_type):
-                        await self._stream(upstream, upstream_type, state, send, history_left=fit.history_left)
+                        await self._stream(
+                            upstream, upstream_type, state, send, history_left=fit.history_left, nearing=fit.nearing
+                        )
                         return
                     try:
                         content = await upstream.aread()
@@ -221,23 +243,19 @@ class CompletionRelay:
                         _RELAY_LOG.warning(
                             "upstream completion failed: %s", type(exc).__name__
                         )
-                        if query_call:
-                            await self._answer_queries([], None, scope, receive, send)
-                            return
-                        await JSONResponse(UPSTREAM_ERROR, status_code=502)(scope, receive, send)
+                        if not await told_answer():
+                            await JSONResponse(UPSTREAM_ERROR, status_code=502)(scope, receive, send)
                         return
                     if upstream.status_code == 200:
                         judged_content, failure = judged.judge_completion(
-                            content, state, history_left=fit.history_left
+                            content, state, history_left=fit.history_left, nearing=fit.nearing
                         )
                         if failure is not None or judged_content is None:
                             _RELAY_LOG.warning("completion unjudged: %s", failure)
-                            if query_call:
-                                await self._answer_queries([], None, scope, receive, send)
-                                return
-                            await JSONResponse(
-                                judged.UNJUDGED_ERROR, status_code=502
-                            )(scope, receive, send)
+                            if not await told_answer():
+                                await JSONResponse(
+                                    judged.UNJUDGED_ERROR, status_code=502
+                                )(scope, receive, send)
                             return
                         if query_message is not None:
                             kept = []
@@ -255,6 +273,8 @@ class CompletionRelay:
                         # A stale or unknown window permits one retry with an exact count.
                         force_count = True
                         continue
+                    elif await told_answer():
+                        return
                     headers = {} if upstream_type is None else {"content-type": upstream_type}
                     await Response(
                         content=content,
@@ -268,6 +288,12 @@ class CompletionRelay:
         if await run_with_disconnect(work, receive):
             # The work was cancelled where it stood; nothing further is sent.
             return
+
+    async def _answer_title(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """Send an empty title object so the frontend shortens the message for display."""
+
+        body = titlecall.answer_body(self._settings.model_id, int(time.time()))
+        await Response(content=body, media_type="application/json")(scope, receive, send)
 
     async def _answer_queries(
         self,
@@ -290,6 +316,7 @@ class CompletionRelay:
         send: Send,
         *,
         history_left: bool,
+        nearing: bool,
     ) -> None:
         """Judge and send an event-stream response one event at a time."""
 
@@ -302,7 +329,7 @@ class CompletionRelay:
             }
         )
         reassembler = EventReassembler()
-        mechanics = judged.StreamMechanics(state, history_left=history_left)
+        mechanics = judged.StreamMechanics(state, history_left=history_left, nearing=nearing)
         try:
             async for chunk in upstream.aiter_raw():
                 # The reassembler's overrun and any failure of the mechanics

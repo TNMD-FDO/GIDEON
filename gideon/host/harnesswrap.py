@@ -107,6 +107,16 @@ VERBS: Final = {
         },
         slash_flags=frozenset({"--judge"}),
     ),
+    "judgments-holes": Verb(
+        "tools.judgments.holegrades", Path("tools/judgments/holegrades.py"), (),
+        switches=frozenset({"--force"}),
+        valued_flags={
+            "--run": _RUN_ID,
+            "--prior": re.compile(rf"\A(?:core|{_DIGEST.pattern})\Z"),
+            "--seed": _COUNT,
+        },
+        repeatable_flags=frozenset({"--run"}),
+    ),
     "panel-packets": Verb(
         "tools.panel.packets", Path("tools/panel/packets.py"), ("--home",),
         switches=frozenset({"--claims", "--rehearsal"}),

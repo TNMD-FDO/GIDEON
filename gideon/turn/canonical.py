@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
 from types import MappingProxyType
-from typing import Final, Protocol
+from typing import Final, Protocol, cast, get_args
 
 import anyio
 from psycopg import AsyncConnection, AsyncCursor, DataError, Error
@@ -16,6 +16,7 @@ from gideon.api.settings import RecordCoordinates
 from gideon.host.cas import get
 from gideon.host.report import Problem
 from gideon.host.sysio import PathLike, ReadBytesHost, RealHost
+from gideon.turn import asserted
 from gideon.turn.citation import CanonicalSpan, PageFacts, PageRow
 from gideon.turn.generation import Connect
 from gideon.turn.matterfacts import (
@@ -68,6 +69,11 @@ JOIN public.anchors AS a ON a.doc_id = c.doc_id AND a.pipeline = c.pipeline AND 
     AND a.char_start < c.char_end AND a.char_end > c.char_start
 WHERE c.chunk_id = ANY(%s)
 """
+# Recheck the grants before reading any pins from the stored documents.
+_ASSERTED_SQL: Final = (
+    "SELECT chunk_id, state, ordinal, char_start, char_end, cite_form, reporter_cite "
+    "FROM public.matter_asserted_citations(%s, %s) ORDER BY chunk_id, ordinal"
+)
 _REPORTER_PAGES_JOIN: Final = (
     "JOIN public.anchors AS a ON a.doc_id = c.doc_id AND a.pipeline = c.pipeline AND a.kind = 'reporter_page' "
 )
@@ -97,6 +103,16 @@ class CanonicalEvidence:
     page_facts: Mapping[str, PageFacts]
     names: Mapping[str, str] = field(repr=False)
     matter_facts: Mapping[str, MatterFacts] = field(repr=False)
+    asserted: Mapping[str, asserted.AssertedPassage] = field(default_factory=lambda: MappingProxyType({}), repr=False)
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _Assertion:
+    ordinal: int
+    start: int
+    end: int
+    form: asserted.CiteForm
+    coordinate: str | None
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -224,6 +240,52 @@ def _matter_facts(
         raise TurnFailure(State.RECORD_REPLY_INVALID, "canonical") from None
 
 
+def _valid_coordinate(value: str) -> bool:
+    return bool(value) and not any(ord(c) < 32 or 127 <= ord(c) <= 159 or c in "\u2028\u2029" for c in value)
+
+
+def _assertions(
+    rows: Sequence[tuple[object, ...]], chunks: Mapping[str, _Chunk],
+) -> tuple[dict[str, asserted.State], dict[str, set[int]], dict[str, dict[int, _Assertion]]]:
+    states: dict[str, asserted.State] = {}
+    ordinals: dict[str, set[int]] = {}
+    by_document: dict[str, dict[int, _Assertion]] = defaultdict(dict)
+    for row in rows:
+        if not isinstance(row, tuple) or len(row) != 7:
+            raise TurnFailure(State.RECORD_REPLY_INVALID, "canonical")
+        chunk_id, state, ordinal, start, end, form, coordinate = row
+        if not (
+            isinstance(chunk_id, str) and (chunk := chunks.get(chunk_id)) is not None
+            and isinstance(state, str) and state in get_args(asserted.State)
+        ):
+            raise TurnFailure(State.RECORD_REPLY_INVALID, "canonical")
+        if states.setdefault(chunk.doc_id, cast(asserted.State, state)) != state:
+            raise TurnFailure(State.RECORD_REPLY_INVALID, "canonical")
+        if all(value is None for value in row[2:]):
+            if chunk_id in ordinals:
+                raise TurnFailure(State.RECORD_REPLY_INVALID, "canonical")
+            ordinals[chunk_id] = set()
+            continue
+        if not (
+            state == "read" and type(ordinal) is int and ordinal >= 0
+            and type(start) is int and type(end) is int and 0 <= start < end
+            and start < chunk.char_end and chunk.char_start < end
+            and isinstance(form, str) and form in get_args(asserted.CiteForm)
+            and (coordinate is None or isinstance(coordinate, str) and _valid_coordinate(coordinate))
+        ):
+            raise TurnFailure(State.RECORD_REPLY_INVALID, "canonical")
+        # A straddling citation has one stored span and one pin across all its chunks.
+        citation = _Assertion(ordinal, start, end, cast(asserted.CiteForm, form), coordinate)
+        if by_document[chunk.doc_id].setdefault(ordinal, citation) != citation:
+            raise TurnFailure(State.RECORD_REPLY_INVALID, "canonical")
+        if chunk_id in ordinals and (not ordinals[chunk_id] or ordinal in ordinals[chunk_id]):
+            raise TurnFailure(State.RECORD_REPLY_INVALID, "canonical")
+        ordinals.setdefault(chunk_id, set()).add(ordinal)
+    if ordinals.keys() != chunks.keys():
+        raise TurnFailure(State.RECORD_UNAVAILABLE, "canonical")
+    return states, ordinals, by_document
+
+
 def _page_rows(rows: Sequence[tuple[object, ...]], chunks: Mapping[str, _Chunk]) -> dict[str, list[PageRow]]:
     pages: dict[str, list[PageRow]] = defaultdict(list)
     for row in rows:
@@ -271,12 +333,14 @@ async def _fetch_rows(
 
 async def _read_spans(
     chunks: Mapping[str, _Chunk], cas_root: Path, read_object: _ReadObject,
-) -> Mapping[str, CanonicalSpan]:
+    rows: Mapping[str, Mapping[int, _Assertion]] | None = None,
+) -> tuple[Mapping[str, CanonicalSpan], dict[tuple[str, int], asserted.AssertedRow]]:
     host = RealHost()
     by_document: dict[str, list[str]] = defaultdict(list)
     for chunk_id, chunk in chunks.items():
         by_document[chunk.doc_id].append(chunk_id)
     read: dict[str, CanonicalSpan] = {}
+    citations: dict[tuple[str, int], asserted.AssertedRow] = {}
     # One document's text is held at a time, so a turn's memory follows its largest document.
     for doc_id, chunk_ids in by_document.items():
         stored_hash = chunks[chunk_ids[0]].canonical_hash
@@ -297,8 +361,17 @@ async def _read_spans(
             if sha256(text.encode("utf-8")).hexdigest() != chunk.content_hash:
                 raise TurnFailure(State.RECORD_REPLY_INVALID, "canonical")
             read[chunk_id] = CanonicalSpan(chunk_id, doc_id, start, end, text)
+        if rows is not None:
+            for row in rows.get(doc_id, {}).values():
+                if row.end > len(document):
+                    raise TurnFailure(State.RECORD_REPLY_INVALID, "canonical")
+                limit = row.end + asserted.PIN_WINDOW
+                pin = asserted.read_pin(
+                    row.form, document[row.start:row.end], document[row.end:limit], document_end=limit >= len(document),
+                )
+                citations[doc_id, row.ordinal] = asserted.AssertedRow(row.ordinal, row.form, row.coordinate, pin)
         del document
-    return MappingProxyType({chunk_id: read[chunk_id] for chunk_id in chunks})
+    return MappingProxyType({chunk_id: read[chunk_id] for chunk_id in chunks}), citations
 
 
 async def read_canonical(
@@ -324,6 +397,9 @@ async def read_canonical(
         params = (list(requested),)
         names: dict[str, str] = {}
         matter_facts: dict[str, MatterFacts] = {}
+        states: dict[str, asserted.State] = {}
+        ordinals: dict[str, set[int]] = {}
+        rows = None
         async with connection.cursor() as cursor:
             await cursor.execute(_CHUNKS_SQL, params)
             chunks = _chunks(await _fetch_rows(cursor), requested)
@@ -339,6 +415,8 @@ async def read_canonical(
                 properties = _properties(await _fetch_rows(cursor), doc_ids)
                 await cursor.execute(_MATTER_ANCHORS_SQL, params)
                 matter_facts = _matter_facts(await _fetch_rows(cursor), chunks, types, properties)
+                await cursor.execute(_ASSERTED_SQL, (list(kb_ids), list(requested)))
+                states, ordinals, rows = _assertions(await _fetch_rows(cursor), chunks)
                 page_facts = dict.fromkeys(chunks, PageFacts((), 0, None))
             else:
                 await cursor.execute(_PAGE_ROWS_SQL, params)
@@ -354,9 +432,16 @@ async def read_canonical(
                         PageFacts((), 0, None) if document is None
                         else PageFacts(tuple(pages.get(chunk_id, ())), *document)
                     )
-        spans = await _read_spans(chunks, cas_root, read_object)
+        spans, citations = await _read_spans(chunks, cas_root, read_object, rows)
+        passages = {
+            key: asserted.AssertedPassage(
+                states[chunks[key].doc_id], tuple(citations[chunks[key].doc_id, ordinal] for ordinal in sorted(numbers)),
+            )
+            for key, numbers in ordinals.items()
+        }
         return CanonicalEvidence(
             spans, MappingProxyType(page_facts), MappingProxyType(names), MappingProxyType(matter_facts),
+            MappingProxyType(passages),
         )
 
     task = asyncio.create_task(read_record_and_store())

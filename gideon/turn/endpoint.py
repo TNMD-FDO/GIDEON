@@ -33,6 +33,7 @@ from gideon.api.upstream import EngineClient
 from gideon.extraction import ExactObject
 from gideon.turn import (
     amendment,
+    asserted,
     attachments,
     auditlog,
     carry,
@@ -81,7 +82,13 @@ from gideon.turn.answer import (
 )
 from gideon.turn.caller import CallerRefusal, Floor, admit_caller
 from gideon.turn.canonical import read_bound_documents, read_canonical
-from gideon.turn.citation import CitationHit, RiskSignal, matter_name, render_risk
+from gideon.turn.citation import (
+    CitationHit,
+    RiskSignal,
+    build_citation_parts,
+    matter_name,
+    render_risk,
+)
 from gideon.turn.config import RetrievalConfig
 from gideon.turn.embedder import (
     EmbeddingSpace,
@@ -99,6 +106,7 @@ from gideon.turn.generation import (
     read_generation,
 )
 from gideon.turn.generator import GeneratorSampling, request_body, sampling_for
+from gideon.turn.heldcases import read_held_cases
 from gideon.turn.history import ASSISTANT_ROLE, USER_ROLE, HistoryCounts, HistoryEntry
 from gideon.turn.hold import ParagraphHold
 from gideon.turn.kinds import read_user_details
@@ -214,6 +222,7 @@ class _AnswerEvidence:
     passages: tuple[passages.Passage | MatterPassage, ...]
     treatment_panels: tuple[panel.Panel | None, ...]
     matter_facts: Mapping[str, MatterFacts] = field(default_factory=dict)
+    asserted: Mapping[str, events.AssertedCitationsPayload | None] = field(default_factory=dict, repr=False)
 
 
 async def _cancel_pending(*tasks: asyncio.Task[Any]) -> None:
@@ -264,17 +273,17 @@ async def _generator_sampling(engine: EngineClient, served_name: str, set_id: st
 
 def _log_failure(failure: TurnFailure, generation_id: str | None) -> None:
     _LOG.warning(
-        "state=%s word=%s generation=%s%s", failure.state, failure.word or "-",
+        "state=%s word=%s generation=%s%s detail=%s", failure.state, failure.word or "-",
         generation_id if generation_id is not None else "-",
-        f" cause={failure.cause}" if failure.cause is not None else "",
+        f" cause={failure.cause}" if failure.cause is not None else "", failure.detail,
     )
 
 
 def _internal_failure(error: Exception, generation_id: str | None) -> TurnFailure:
     failure = TurnFailure(State.INTERNAL_ERROR)
     _LOG.error(
-        "state=%s word=- generation=%s exception=%s", failure.state,
-        generation_id if generation_id is not None else "-", type(error).__name__,
+        "state=%s word=- generation=%s exception=%s detail=%s", failure.state,
+        generation_id if generation_id is not None else "-", type(error).__name__, failure.detail,
     )
     return failure
 
@@ -349,6 +358,7 @@ class TurnEndpoint:
         self._bind = attachments.bind if connect is None else partial(attachments.bind, connect=connect)
         self._read_cases = citedcases.read_cases if connect is None else partial(citedcases.read_cases, connect=connect)
         self._read_opinions = read_opinions if connect is None else partial(read_opinions, connect=connect)
+        self._read_held_cases = read_held_cases if connect is None else partial(read_held_cases, connect=connect)
         self._read_treatment = risk.read_treatment if connect is None else partial(risk.read_treatment, connect=connect)
         self._read_bound_documents = read_bound_documents if connect is None else partial(read_bound_documents, connect=connect)
         self._read_canonical = read_canonical if connect is None else partial(read_canonical, connect=connect)
@@ -1691,6 +1701,49 @@ class TurnEndpoint:
         )
         return panel.build_panel(panel.PanelInputs(facts.state, facts.citing_count, signals, findings), case_law_date)
 
+    async def _asserted_matches(
+        self, generation: PinnedGeneration, coordinates: Sequence[str], turn_log: TurnLog,
+    ) -> dict[str, tuple[asserted.HeldCase, ...]]:
+        """Render only unambiguous matches, independently of the answer's treatment evidence."""
+
+        started = self._clock()
+        try:
+            courts, dates = self._court_file.pinned_corpus(generation.lockfiles)
+            binding = risk.TreatmentBinding(generation.gen_id, frozenset(courts), frozenset(dates))
+            record = self._settings.corpus_record
+            held = await self._read_held_cases(record, binding, coordinates)
+            doc_ids = list(dict.fromkeys(cases[0][1] for cases in held.matches.values() if len(cases) == 1))
+            leads: dict[str, str] = {}
+            if doc_ids:
+                try:
+                    evidence = await self._read_opinions(record, doc_ids, (), pipeline=generation.pipeline)
+                except TurnFailure as failure:
+                    raise TurnFailure(
+                        failure.state, "asserted", bound_words=failure.bound_words, cause=failure.cause,
+                    ) from None
+                for doc_id in doc_ids:
+                    header = evidence.headers[doc_id]
+                    case = evidence.cases[doc_id]
+                    # Only the lead is shown. An asserted case has no passage or marker of its own.
+                    hit = CitationHit(
+                        number=0, chunk_id="", doc_id=doc_id, case_name=case.case_name,
+                        reporter_cites=case.reporter_cites, docket=header.docket,
+                        court_form=self._court_file.find_citation_form(header.court_id), decided_date=header.decided_date,
+                        section_type="majority", footnote_label=None, en_banc=header.en_banc,
+                        authority_tier=authority_tier(TURN_COLLECTION, header.court_id, case.precedential, self._jurisdiction),
+                        precedential=case.precedential, case_key=case.case_key, family_names=case.family_names,
+                    )
+                    leads[doc_id] = build_citation_parts(hit).lead
+            # For a shared coordinate only the count survives the builder.
+            return {
+                coordinate: tuple(
+                    asserted.HeldCase(doc_id, leads[doc_id] if len(cases) == 1 else "") for _, doc_id in cases
+                )
+                for coordinate, cases in held.matches.items()
+            }
+        finally:
+            turn_log.timings_ms["asserted"] = (self._clock() - started) * 1000
+
     async def _read_answer_evidence(
         self, generation: PinnedGeneration, retrieval: _Retrieval, turn_log: TurnLog, *, case_law_date: str,
         kb_ids: tuple[str, ...],
@@ -1748,6 +1801,15 @@ class TurnEndpoint:
         finally:
             turn_log.timings_ms["canonical"] = (self._clock() - canonical_started) * 1000
 
+        matches: dict[str, tuple[asserted.HeldCase, ...]] = {}
+        assertions: dict[str, events.AssertedCitationsPayload | None] = {}
+        if matter is not None:
+            coordinates = dict.fromkeys(
+                row.coordinate for passage in matter.asserted.values() for row in passage.rows if row.coordinate is not None
+            )
+            if coordinates:
+                matches = await self._asserted_matches(generation, list(coordinates), turn_log)
+
         hits = []
         prompt_hits = []
         citation_hits = []
@@ -1757,6 +1819,11 @@ class TurnEndpoint:
                 assert matter is not None
                 name = matter.names.get(hit.doc_id)
                 shown = matter_name(name) if name is not None else None
+                assertions[hit.chunk_id] = asserted.build_asserted(
+                    matter.asserted[hit.chunk_id], shown or notice.MATTER_DOCUMENT, matches,
+                    not_held=notice.ASSERTED_NOT_HELD, several_held=notice.ASSERTED_SEVERAL_HELD,
+                    no_coordinate=notice.ASSERTED_NO_COORDINATE, unread=notice.ASSERTED_UNREAD,
+                )
                 hits.append(hit)
                 treatment_panels.append(None)
                 prompt_hits.append(prompt.EvidenceHit(
@@ -1815,6 +1882,7 @@ class TurnEndpoint:
         return final_set, _AnswerEvidence(
             tuple(prompt_hits), tuple(citation_hits), retrieval.selected, tuple(treatment_panels),
             matter_facts=matter.matter_facts if matter is not None else {},
+            asserted=assertions,
         )
 
     def _frozen_answer_evidence(
@@ -1932,6 +2000,7 @@ class TurnEndpoint:
                 retrieve_line=retrieve_line, generate_line=generate_line, overflow=overflow,
                 attachment=attachment, matter_documents=matter_documents,
                 question_objects=question_objects, citation_hits=evidence.citation_hits,
+                asserted_citations=evidence.asserted,
             )
 
         return work
@@ -1950,6 +2019,7 @@ class TurnEndpoint:
         overflow: notice.OverflowCounts,
         attachment: notice.ClosingPart | None, matter_documents: notice.ClosingPart | None,
         question_objects: tuple[objects.TurnObject, ...], citation_hits: tuple[CitationHit, ...],
+        asserted_citations: Mapping[str, events.AssertedCitationsPayload | None],
     ) -> None:
         async def send_event(event: bytes) -> None:
             await send({"type": "http.response.body", "body": event, "more_body": True})
@@ -1995,6 +2065,7 @@ class TurnEndpoint:
                     badges=source.badge_keys, bare_citation=source.bare_citation,
                     writing_label=source.writing_label,
                     treatment_panel=treatment_panel,
+                    asserted_citations=asserted_citations.get(hit.chunk_id),
                 ))
                 turn_log.sent_count = hit.number
             await send_event(events.phase("retrieve", retrieval_detail, line=retrieve_line))

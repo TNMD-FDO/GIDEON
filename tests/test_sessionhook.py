@@ -52,6 +52,7 @@ from gideon.host.render.api import (
 )
 from gideon.host.render.command import _RENDERED_DIR
 from gideon.host.render.services import all_service_names
+from gideon.host.render.services.caddy import CaddyService
 from gideon.host.render.services.open_webui import OpenWebuiService
 from gideon.host.render.services.postgres import PostgresService
 from gideon.host.render.worker import METRICS_SECRET_NAME, WORKER_SECRET_NAME
@@ -204,6 +205,32 @@ class DecisionTests(unittest.TestCase):
             ], allowed=[call(tool, {"server": "context7"})])
         self.assertEqual(self.decision(call("FictitiousTool", {"path": sessionhook.DRILL_ROOT})), "data-path")
 
+    def test_mcp_skill_names(self) -> None:
+        listed = min(sessionhook.MCP_SERVERS)
+        for tool, key in (("Skill", "skill"), ("skill", "id")):
+            self.check_rule("mcp-server", refused=[
+                call(tool, {key: "fictitious:skill://other/SKILL.md"}),
+                call(tool, {key: f"{listed}:skill://other/SKILL.md"}),
+                call(tool, {key: "docs:urn:fictitious/SKILL.md"}),
+                call(tool, {key: "skill://other/SKILL.md"}),
+                call(tool, {key: " fictitious:skill://other/SKILL.md"}),
+                call(tool, {}),
+                call(tool, {key: ""}),
+                call(tool, {key: ["deploy"]}),
+            ], allowed=[
+                call(tool, {key: "deploy"}),
+                call(tool, {key: "plugin:deploy"}),
+                call(tool, {key: f"{listed}:deploy"}),
+                call(tool, {key: "fictitious:deploy"}),
+                call(tool, {key: "apps/web:deploy"}),
+                call(tool, {key: "b/cli:verify"}),
+                call(tool, {key: "frontend:component:create"}),
+                call(tool, {key: "fictitious:frontend.deploy"}),
+            ])
+        self.check_rule("mcp-server", refused=[], allowed=[
+            call("Skill", {"skill": "deploy", "args": "https://fictitious.invalid/path"}),
+        ])
+
     def test_search_patterns_and_glob_tails(self) -> None:
         drill_root = sessionhook.DRILL_ROOT
         data_root = posixpath.dirname(drill_root)
@@ -316,6 +343,8 @@ class DecisionTests(unittest.TestCase):
         drill_parent, drill_name = posixpath.split(drill_root)
         uploads_parent, uploads_name = posixpath.split(backupset.FRONTEND_UPLOADS)
         bind_source = f"./{uploads_name}"
+        postgres_path = next(path for path in sessionhook.DATA_PATHS if posixpath.basename(path) == POSTGRES)
+        pg_parent = posixpath.dirname(postgres_path)
         search_root = posixpath.dirname(sessionhook.DATA_PATHS[0])
         search_parent, search_name = posixpath.split(search_root)
         search_cd = f"./{search_name}"
@@ -357,6 +386,8 @@ class DecisionTests(unittest.TestCase):
             (command(f"docker run -v {bind_source}:/x fictitious-image", uploads_parent),
              "data-path", bind_source, uploads_parent),
             (command("docker run -v /:/host fictitious-image"), "data-path", "/", None),
+            (command("docker build .", pg_parent), "data-path", ".", pg_parent),
+            (command("docker build -t fictitious /"), "data-path", "/", None),
             (command(f"docker exec {worker} stat {mount}"), "secret", mount, None),
             (command(f"docker exec {worker} grep -rf{attached_mount} ."), "secret", attached_mount, None),
             (command(f"docker exec -w {workdir} {worker} cat {relative_mount}"),
@@ -487,6 +518,20 @@ class DecisionTests(unittest.TestCase):
             command("docker run --mount source=/ fictitious-image"),
             command(f"docker run --mount=type=bind,source={uploads_parent},target=/x fictitious-image"),
             command("docker run -v .:/x fictitious-image", uploads_parent),
+            *(case for verb in ("build", "image build", "builder build", "buildx build", "buildx b")
+              for case in (command(f"docker {verb} {pg_parent}"), command(f"docker {verb} /"),
+                           command(f"docker {verb} .", pg_parent))),
+            *(command(f"docker build --build-context{separator}fictitious={pg_parent} .")
+              for separator in (" ", "=")),
+            command("docker build --build-context fictitious=. -", pg_parent),
+            command(f"docker build --build-context fictitious=oci-layout://{pg_parent} ."),
+            command(f"docker build -f docker/Dockerfile {pg_parent}"),
+            command(f"docker build -t fictitious {pg_parent}"),
+            command(f"docker build -- {pg_parent}"),
+            command(f"sudo docker build {pg_parent}"),
+            command(f"docker --log-level info build {pg_parent}"),
+            command(f"sh -c 'docker build {pg_parent}'"),
+            command(f"docker buildx --builder fictitious build {pg_parent}"),
             command(f"docker run -v {uploads_name}:/x fictitious-image", uploads_parent),
             command(f"docker run --mount type=bind,source={bind_source}/fictitious=1,target=/x fictitious-image",
                     uploads_parent),
@@ -592,6 +637,14 @@ class DecisionTests(unittest.TestCase):
             command("docker run --mount type=bind,source=./fictitious/fictitious=1,target=/x fictitious-image",
                     uploads_parent),
             command("docker run fictitious-image --volume ./fictitious:/x", uploads_parent),
+            command("docker build ."),
+            command("docker build -f docker/Dockerfile ."),
+            *(command(f"docker build {context}", directory)
+              for directory in (CWD, pg_parent) for context in ("-", "https://fictitious.invalid/repo.git")),
+            command("docker image ls", pg_parent),
+            # A Compose document or a bake file names these contexts, which stay open.
+            command("docker compose build", pg_parent),
+            command(f"docker buildx bake --set fictitious.context={pg_parent}"),
         ])
 
     def test_rendered_secrets_and_relative_shell_operands(self) -> None:
@@ -772,7 +825,59 @@ class DecisionTests(unittest.TestCase):
             ("docker compose -p fictitious exec", ci.WorkerService.name),
             ("docker compose -p fictitious run", ci.WorkerService.name),
         )
+        worker_shell = f"docker exec -i {ci_worker} sh"
+        caddy_shell = f"docker exec -i {compose.container_name(CaddyService.name)} sh"
+        compose_shell = f"docker compose -p {ci.CI_PROJECT} exec -T {ci.WorkerService.name} sh"
+        inner_shell = f"sh -c '{worker_shell}'"
+        listing = f"docker exec {ci_worker} ls"
+        read_mount = f"cat {fenced_mount}"
+        producer = f"echo '{read_mount}'"
+        brace_lists = " ".join(["{one,two}"] * 9)
+
+        def saved(read: str) -> str:
+            return f"cat <<'EOF' > script.sh\n{read}\nEOF"
+
+        def inputs(path: str) -> list[dict[str, object]]:
+            read = f"cat {path}"
+            relative = f"cat {posixpath.relpath(path, workdir)}"
+            echo = f"echo '{read}'"
+            return [
+                *(command(f"{call} <<{delimiter}\n{read}\nEOF")
+                  for call in (worker_shell, caddy_shell, compose_shell) for delimiter in ("'EOF'", "EOF", "-EOF")),
+                command(f"{worker_shell} <<EOF\ncd {workdir}\n{relative}\nEOF"),
+                command(f"docker exec -i {ci_worker} python3 - <<EOF\nprint(open('{path}').read())\nEOF"),
+                command(f"{worker_shell} <<$X\n{read}\n$X"),
+                command(f"{worker_shell} <<EOF\n{read}"),
+                command(f"{worker_shell} <<FIRST <<SECOND\n{read}\nFIRST\nls\nSECOND"),
+                command(f"({worker_shell} <<EOF)\n{read}\nEOF"),
+                command(f"echo $({worker_shell} <<EOF)\n{read}\nEOF"),
+                command(f'echo "$({worker_shell} <<EOF)"\n{read}\nEOF'),
+                command(f"{inner_shell} <<EOF\n{read}\nEOF"),
+                command(f"{echo} | {worker_shell}"),
+                command(f"echo {read} | {worker_shell}"),
+                command(f"printf '%s\\n' '{read}' | {worker_shell}"),
+                command(f"cat <<'EOF' | {worker_shell}\n{read}\nEOF"),
+                command(f"{echo} | cat | {worker_shell}"),
+                command(f"{echo} |& {worker_shell}"),
+                command(f"({echo}) | {worker_shell}"),
+                command(f"{echo} | (true; {worker_shell})"),
+                command(f"{echo} | {inner_shell}"),
+                command(f"{inner_shell} <<< '{read}'"),
+                command(f"{echo} | {{ true; {worker_shell}; }}"),
+                command(f"{echo} | while read line; do {worker_shell}; done"),
+                command(f"echo 'cd {workdir}' '{relative}' | {worker_shell}"),
+                command(f"{echo} | {compose_shell}"),
+                *(command(f"{echo} {pipe}{worker_shell}") for pipe in ("|\n", "|&\n", "| # comment\n", "|\n\n")),
+                command(f"cat <<'EOF' |\n{read}\nEOF\n{worker_shell}"),
+                command(f"{echo} |\n{{\ntrue\n{worker_shell}\n}}"),
+                command(f"{echo} |\nwhile read line\ndo\n{worker_shell}\ndone"),
+                # A stage that pipes onward may feed a later call inside a group the lexer cannot see.
+                command(f"{echo} | cat; {listing}"),
+                command(f"{saved(read)}\n{listing}"),
+            ]
+
         self.check_rule("secret", refused=[
+            *inputs(fenced_mount),
             command(f"cat $'{directory.name}/{fenced_key}'", str(directory.parent)),
             command(f"cat $'{fenced_path}'"),
             command(f"cd $'{directory.name}' && grep -r fictitious", str(directory.parent)),
@@ -885,6 +990,24 @@ class DecisionTests(unittest.TestCase):
             command(f"docker run --net=fictitious-network fictitious-image cat {mount}/{WORKER_SECRET_NAME}"),
             command(f"docker create --net=fictitious-network fictitious-image cat {mount}/{WORKER_SECRET_NAME}"),
             command(f"docker exec {generator} grep -rf{mount}/{open_key} ."),
+            *inputs(f"{mount}/{open_key}"),
+            command(f"cat <<'EOF'\n{read_mount}\nEOF"),
+            command(saved(read_mount)),
+            command(f"{worker_shell} <<EOF\nls\nEOF\n{read_mount}"),
+            command(f"{worker_shell} < script.sh"),
+            command(f"echo ls | {worker_shell}"),
+            *(command(f"{producer}{separator}{worker_shell}") for separator in ("; ", " && ", "\n")),
+            command(f"{worker_shell} | {producer}"),
+            command(f'sh -c "{worker_shell}; {producer}"'),
+            command(f'sh -c "{producer}; {worker_shell}"'),
+            command(f"cat <<EOF | {worker_shell}\necho {brace_lists}\nEOF"),
+            command(f"{producer}; {listing}"),
+            command(f"{producer} > script.sh; {listing}"),
+            # The producer assembles the path only when it runs.
+            command(f"printf 'cat {fenced_mount.replace('/', r'\x2f')}\\n' | {worker_shell}"),
+            # The shell reading treats the group as arithmetic and cannot pair the inner case pattern.
+            command(f"echo $(({worker_shell} <<EOF\n{read_mount}\nEOF\n) )"),
+            command(f"sh -c 'echo $(case a in a) echo q;; esac); {worker_shell} <<EOF\n{read_mount}\nEOF'"),
             command(f"docker exec {ci_worker} grep -rf{mount}/{WORKER_SECRET_NAME} ."),
             command(f"docker exec -w {workdir} {generator} cat {mount_name}/{open_key}"),
             command(f"docker exec -w {workdir} {ci_worker} ls"),
@@ -1980,6 +2103,7 @@ class AgreementTests(unittest.TestCase):
         # Why the form holds a command bash does not run: a shape the reading leaves as command text.
         by_design: str = ""
         open_quote: bool = False
+        body: bool = False
 
     def holds_mark(self, form: str, carries: bool, depth: int = 0) -> bool:
         for words in sessionhook._segments(form):
@@ -2026,29 +2150,29 @@ class AgreementTests(unittest.TestCase):
             *(self.Shape(f"cat <<{delimiter}\nit's prose\nEOF\n@", True, True, secret)
               for delimiter in ("EOF", "'EOF'", '"EOF"', "E'O'F", 'E"O"F', r"\EOF", r"E\OF")),
             # The first judgment sees visible words even when a quoted body never expands.
-            *(self.Shape(f"cat <<{delimiter}\n$(@)\nEOF", False, False, secret)
+            *(self.Shape(f"cat <<{delimiter}\n$(@)\nEOF", False, False, secret, body=True)
               for delimiter in ("'EOF'", '"EOF"', "E'O'F", 'E"O"F', r"\EOF", r"E\OF")),
-            self.Shape("cat <<'EOF'\nit's $(@)\nEOF", False, False, None),
-            self.Shape("cat <<''\n@\n\n", False, False, secret),
+            self.Shape("cat <<'EOF'\nit's $(@)\nEOF", False, False, None, body=True),
+            self.Shape("cat <<''\n@\n\n", False, False, secret, body=True),
             self.Shape("cat <<-true\n\ttrue\n@ # don't\ntrue", True, True, secret),
-            self.Shape("cat <<-true\n true\n@\ntrue", False, False, secret),
-            self.Shape("cat <<true\n\ttrue\n@\ntrue", False, False, secret),
-            self.Shape("cat <<true\nit's text\\\ntrue\n@\ntrue", False, False, None),
+            self.Shape("cat <<-true\n true\n@\ntrue", False, False, secret, body=True),
+            self.Shape("cat <<true\n\ttrue\n@\ntrue", False, False, secret, body=True),
+            self.Shape("cat <<true\nit's text\\\ntrue\n@\ntrue", False, False, None, body=True),
             self.Shape("cat <<true\nit's text\\\\\ntrue\n@ # note\ntrue", True, True, secret),
-            self.Shape("cat <<true\nit's text\\\\\\\ntrue\n@\ntrue", False, False, None),
+            self.Shape("cat <<true\nit's text\\\\\\\ntrue\n@\ntrue", False, False, None, body=True),
             self.Shape("cat <<'true'\nit's text\\\ntrue\n@ # note\ntrue", True, True, secret),
 
             self.Shape("cat <<EOF\nit's $(@)\nEOF", True, True, secret),
-            self.Shape("cat <<EOF\nit's \\$(@)\nEOF", False, False, None),
+            self.Shape("cat <<EOF\nit's \\$(@)\nEOF", False, False, None, body=True),
             self.Shape("cat <<EOF\nit's \\\\$(@)\nEOF", True, True, secret),
-            self.Shape("cat <<EOF\nit's \\\\\\$(@)\nEOF", False, False, None),
+            self.Shape("cat <<EOF\nit's \\\\\\$(@)\nEOF", False, False, None, body=True),
             self.Shape("cat <<EOF\nit's $((1+$(@)0))\nEOF", True, True, secret),
             self.Shape("cat <<EOF\nit's `@`\nEOF", True, True, secret),
             self.Shape("cat <<EOF\nit's ${x:-$(@)}\nEOF", True, True, secret),
             self.Shape("cat <<EOF\n# it's $(@)\nEOF", True, True, secret),
             self.Shape("cat <<A <<B\nit's $(@)\nA\ntext\nB", True, True, secret),
             self.Shape("cat <<A <<B\ntext\nA\nit's $(@)\nB", True, True, secret),
-            self.Shape("cat <<A <<'B'\ntext\nA\n$(@)\nB", False, False, secret),
+            self.Shape("cat <<A <<'B'\ntext\nA\n$(@)\nB", False, False, secret, body=True),
             self.Shape("echo $(cat <<EOF\nit's $(@)\nEOF\n)", True, True, secret),
             self.Shape("echo $(cat <<EOF\nit's prose\nEOF\n@)", True, True, secret),
 
@@ -2099,6 +2223,20 @@ class AgreementTests(unittest.TestCase):
                 else:
                     form, carries = sessionhook._bash_form(text)
                 self.assertEqual(self.holds_mark(form, carries), row.holds)
+                if row.body:
+                    # Only the end lines disappear. Each body must survive whole, including
+                    # the lines before the mark and any earlier body on the same command.
+                    *stages, words = sessionhook._segments(form)
+                    bodies = [stage[1] for stage in stages if len(stage) == 2 and stage[0] == "<<<"]
+                    self.assertTrue(any(self.shell_word in body for body in bodies))
+                    line, _, rest = text.partition("\n")
+                    self.assertEqual(words, list(shlex.shlex(line, posix=True, punctuation_chars="<")))
+                    rest = rest.replace("\\\n", "")
+                    for body, delimiter in zip(bodies, words[2::2], strict=True):
+                        self.assertTrue(rest.startswith(body))
+                        end, _, rest = rest[len(body):].partition("\n")
+                        self.assertEqual(end, delimiter.removeprefix("-") if "<<-" in line else delimiter)
+                    self.assertEqual(rest, "")
                 if row.text == printf:
                     segments = list(sessionhook._segments(form))
                     index = next(i for i, words in enumerate(segments) if words[0] == "printf")
@@ -2113,6 +2251,44 @@ class AgreementTests(unittest.TestCase):
                         self.assertIsNone(earlier)
                 refusal = sessionhook.judge(command(call_text, directory), resolve=resolve)
                 self.assertEqual(refusal.rule if refusal else None, row.rule)
+
+    def test_continued_pipeline_agrees_with_bash(self) -> None:
+        producer = f"echo {self.shell_word}"
+        consumer = "cat >&2"
+        for prefix, piped in (
+            (f"{producer} |\n", True),
+            (f"{producer} |&\n", True),
+            (f"{producer} | # don't\n", True),
+            (f"{producer} |\n\n", True),
+            (f"cat <<EOF |\n{self.shell_word}\nEOF\n", True),
+            (f"{producer};\n", False),
+        ):
+            with self.subTest(prefix=prefix):
+                text = prefix + consumer
+                with tempfile.TemporaryDirectory() as cwd:
+                    result = subprocess.run(
+                        ["bash", "-c", text], cwd=cwd, env={"LC_ALL": "C"}, stdin=subprocess.DEVNULL,
+                        capture_output=True, timeout=5, check=False,
+                    )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr, (self.shell_word + "\n").encode() if piped else b"")
+                form, _ = sessionhook._bash_form(text)
+                segments = list(sessionhook._placed_segments(form))
+                if prefix.startswith("cat"):
+                    body, position = segments.pop(0)
+                    self.assertEqual(body, ["<<<", self.shell_word + "\n"])
+                    self.assertEqual(position, ((0, 0, 0),))
+                    self.assertEqual(segments[0][1], ((0, 0, 1),))
+                (source, start), (sink, end) = segments
+                self.assertEqual(source[0], prefix.split()[0])
+                self.assertEqual(sink[0], "cat")
+                self.assertEqual(len(start), 1)
+                group, pipeline, stage = start[0]
+                if piped:
+                    self.assertEqual(end, ((group, pipeline, stage + 1),))
+                else:
+                    self.assertEqual(end[0][0], group)
+                    self.assertNotEqual(end[0][1], pipeline)
 
 
 class DollarQuoteTests(unittest.TestCase):
@@ -2156,6 +2332,7 @@ class ListedServerTests(unittest.TestCase):
         for server in sorted(sessionhook.MCP_SERVERS):
             self.check_call(f"mcp__{server}__lookup", {}, None)
             self.check_call("ReadMcpResourceTool", {"server": server}, None)
+            self.check_call("Skill", {"skill": f"{server}:skill://fictitious/SKILL.md"}, "mcp-server")
             self.check_call(f"mcp__{server}__lookup", {"path": sessionhook.DRILL_ROOT}, "data-path")
             self.check_call("ReadMcpResourceTool", {"server": server, "path": sessionhook.DRILL_ROOT}, "data-path")
             self.check_call(f"mcp__{server}__lookup", {"command": "pwd"}, None)
@@ -2473,6 +2650,30 @@ class EntrypointTests(unittest.TestCase):
                 ),
                 str(journal),
             )
+
+    def test_mcp_refusal_and_journal_omit_the_skill_address(self) -> None:
+        payload = call("Skill", {"skill": "fictitious:private-scheme://private-entry/SKILL.md"})
+        with tempfile.TemporaryDirectory() as directory, patch.object(sessionhook.socket, "socket") as factory:
+            journal = Path(directory) / "log"
+            sender = factory.return_value.__enter__.return_value
+            sender.sendto.side_effect = lambda message, _address: len(message)
+            status, stdout, stderr = run_hook(json.dumps(payload), journal)
+            self.assertEqual((status, stdout), (2, ""))
+            self.assertIn(f"(mcp-server): {sessionhook._SKILL_ADDRESS} {sessionhook._SKILL_ADDRESS_FIX}", stderr)
+            self.assertNotIn(sessionhook._MCP_FIX, stderr)
+            self.assertNotIn(sessionhook._FIX, stderr)
+            for part in ("fictitious", "private-scheme", "private-entry", "SKILL.md"):
+                self.assertNotIn(part, stderr)
+            sender.sendto.assert_called_once_with(
+                f"<13>{sessionhook.HOOK_IDENTIFIER}: session={SESSION_ID} tool=Skill rule=mcp-server".encode("ascii"),
+                str(journal),
+            )
+
+    def test_missing_skill_name_uses_the_standing_mcp_refusal(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            status, stdout, stderr = run_hook(json.dumps(call("Skill", {})), Path(directory) / "missing-log")
+        self.assertEqual((status, stdout), (2, ""))
+        self.assertIn(f"(mcp-server): {sessionhook._REFUSALS['mcp-server']} {sessionhook._MCP_FIX}", stderr)
 
     def test_review_refusal_says_that_the_command_shows_user_text(self) -> None:
         path = review.COMMAND_PATH
@@ -2846,6 +3047,7 @@ class EntrypointTests(unittest.TestCase):
                 (program, lookup, "mcp-server", "fictitious"),
                 (program, call("mcp__context7__resolve-library-id", {}, str(root)), None, ""),
                 (listed, lookup, None, ""),
+                (listed, call("Skill", {"skill": "fictitious:skill://other/SKILL.md"}, str(root)), "mcp-server", None),
                 (listed, call("mcp__another__lookup", {}, str(root)), "mcp-server", "another"),
             ):
                 with self.subTest(hook=hook.name, payload=payload):
@@ -2859,7 +3061,10 @@ class EntrypointTests(unittest.TestCase):
                         self.assertEqual(result.stderr, "")
                     else:
                         self.assertIn(f"({expected})", result.stderr)
-                        self.assertIn(f"It matched {word}.", result.stderr)
+                        if word is None:
+                            self.assertIn(sessionhook._SKILL_ADDRESS, result.stderr)
+                        else:
+                            self.assertIn(f"It matched {word}.", result.stderr)
                         self.assertIn("The journal line was not written.", result.stderr)
 
             # Run the same copied program with fictitious kernel and account database ids.

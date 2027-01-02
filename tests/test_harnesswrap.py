@@ -56,6 +56,11 @@ FORMS = {
         ("gideon", "eval", "cross-judge", "--run", RUN_ID, "--judge", "Example-org/Model_2.0",
          "--self-agreement", "sampled", "--seed", "1234567890", "--rehearsal", "--force", "--close"), False,
     ),
+    "judgments-holes": (
+        ("--run", RUN_ID, "--run", OTHER_ID, "--prior", DIGEST, "--seed", "0", "--force"),
+        ("tools.judgments.holegrades", "--run", RUN_ID, "--run", OTHER_ID, "--prior", DIGEST, "--seed", "0", "--force"),
+        False,
+    ),
     "panel-packets": (
         ("--run", RUN_ID, "--first-packet", DIGEST, "--reader", "CHU-attorney-42", "--random", "7",
          "--enriched", "2", "--seed", "0", "--claims", "--rehearsal"),
@@ -304,6 +309,7 @@ class HarnessWrapper(unittest.TestCase):
     def test_optional_stdin_and_permitted_valued_words(self) -> None:
         generation = "caselaw__corpus-2030-01-02__fictional"
         for verb, words, expected, passes in (
+            ("judgments-holes", ("--run", RUN_ID, "--prior", "core"), (), False),
             ("eval-pair", ("--run", RUN_ID, "--against", OTHER_ID),
              ("eval", "pair", "--run", RUN_ID, "--against", OTHER_ID), False),
             ("eval-run", ("--slice", "judgments", "--instruction", RELEASE_INSTRUCTION), (), False),
@@ -385,7 +391,7 @@ class HarnessWrapper(unittest.TestCase):
                 self.refuse(verb, (f"{words[0]}={words[1]}", *words[2:]))
                 self.refuse(verb, (*words, *words[:2]))
                 self.refuse(verb, (*words, "fictional"))
-            for verb in ("eval-cross-judge", "panel-packets"):
+            for verb in ("eval-cross-judge", "judgments-holes", "panel-packets"):
                 for value in (RUN_ID.upper(), "part/" + RUN_ID, RUN_ID[:-1]):
                     self.refuse(verb, ("--run", value), absent=value)
             for value in ("owner", "owner/name/extra", "/name", "owner/", "../name", "owner/..", "owner/name\n"):
@@ -396,10 +402,24 @@ class HarnessWrapper(unittest.TestCase):
             for verb, flag in (("panel-packets", "--first-packet"), ("panel-intake", "--packet")):
                 for value in (DIGEST.upper(), DIGEST[:-1], DIGEST + "a"):
                     self.refuse(verb, (flag, value))
-            for verb, flag in (("eval-cross-judge", "--seed"), ("panel-packets", "--seed"),
+            for verb, flag in (("eval-cross-judge", "--seed"), ("judgments-holes", "--seed"), ("panel-packets", "--seed"),
                                ("panel-packets", "--random"), ("panel-packets", "--enriched")):
                 for value in ("12345678901", "١٢", "1x"):
                     self.refuse(verb, (flag, value))
+            copy.assert_not_called()
+
+    def test_grading_refuses_person_forms_and_bad_words_before_opening_the_copy(self) -> None:
+        words = FORMS["judgments-holes"][0]
+        with patch.object(harnesswrap, "_linked_tree") as copy:
+            for extra in (
+                ("--out", "fictional"), ("--holes-only",), ("--enter-core", "fictional"), ("--remove", "core"),
+                ("--prior", "core"), ("--seed", "1"), (f"--run={RUN_ID}",),
+            ):
+                with self.subTest(extra=extra):
+                    self.refuse("judgments-holes", (*words, *extra))
+            for prior in ("CORE", "corex", "xcore", DIGEST.upper(), DIGEST[:-1], DIGEST + "a", DIGEST + "\n"):
+                with self.subTest(prior=prior):
+                    self.refuse("judgments-holes", ("--run", RUN_ID, "--prior", prior))
             copy.assert_not_called()
 
     def test_copy_refusals_and_exec_failure(self) -> None:

@@ -215,19 +215,24 @@ class OpinionRoute(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.content, opinionpage.not_found_page().encode())
 
     async def test_all_read_refusals_keep_diagnostics_out_of_the_page_and_log(self) -> None:
-        for state in ("invalid", "timeout", "unavailable"):
-            with self.subTest(state=state):
-                self.connect.side_effect = opinionread.OpinionReadFailure(state)
+        for failure, status, page in (
+            (opinionread.OpinionReadFailure("invalid"), 500, opinionpage.not_shown_page),
+            (opinionread.OpinionReadFailure("timeout"), 503, opinionpage.unavailable_page),
+            (opinionread.OpinionReadFailure("unavailable"), 503, opinionpage.unavailable_page),
+            (RuntimeError(_TEXT), 500, opinionpage.not_shown_page),
+        ):
+            with self.subTest(failure=failure):
+                self.connect.side_effect = failure
                 with self.assertLogs("gideon.api.opinion", level="WARNING") as captured:
-                    response = await self.request(_PAGE, 503)
-                self.assertEqual(response.text, opinionpage.unavailable_page())
-                self.assertEqual([row.getMessage() for row in captured.records], ["OpinionReadFailure"])
+                    response = await self.request(_PAGE, status)
+                self.assertEqual(response.text, page())
+                self.assertEqual([row.getMessage() for row in captured.records], [type(failure).__name__])
         self.connect.side_effect = OperationalError(_TEXT)
         with self.assertLogs("gideon.api.opinion", level="WARNING") as captured:
             await self.request(_PAGE, 503, method="HEAD")
         self.assertNotIn(_TEXT, repr(captured.output))
+        self.assertEqual([row.getMessage() for row in captured.records], ["OpinionReadFailure"])
         self.connect.side_effect = RuntimeError(_TEXT)
         with self.assertLogs("gideon.api.opinion", level="WARNING") as captured:
-            response = await self.request(_PAGE, 503)
-        self.assertEqual(response.text, opinionpage.unavailable_page())
+            await self.request(_PAGE, 500, method="HEAD")
         self.assertEqual([row.getMessage() for row in captured.records], ["RuntimeError"])

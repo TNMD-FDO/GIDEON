@@ -133,6 +133,14 @@ from gideon.worker import corpuscheck
 from tools.cistack import cli, program
 from tools.cistack import run as cistack_run
 
+
+def setUpModule() -> None:
+    # A held engine lock is polled for its bounded wait; these tests spend it at once.
+    patcher = patch.object(cistack_run, "_lock_sleep")
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
+
+
 ROOT = Path(__file__).resolve().parents[1]
 SITE_PATH = Path("/etc/gideon/site.yaml")
 PRODUCTION_RENDERED = Path("/etc/gideon/rendered")
@@ -2331,7 +2339,9 @@ class LockedRun(unittest.TestCase):
             "converge", "document", "containers", "mounts", "body", "document", "containers", "mounts", "release-lock",
         ])
         self.assertTrue(all(held for _, held in host.engine_lock_reads))
-        self.assertEqual(host.lock_events, [("take", self.lock), ("take", self.lock), ("release", self.lock)])
+        # The competing up polls the held lock for the whole bounded wait before it refuses.
+        competing = 1 + round(cistack_run.backuplock.ENGINE_WAIT_SECONDS / cistack_run.backuplock.ENGINE_POLL_SECONDS)
+        self.assertEqual(host.lock_events, [("take", self.lock)] * (1 + competing) + [("release", self.lock)])
         self.assertNotIn(self.lock, host.locks)
         self.assertIn("the engine lock is held by tools.cistack turns", output)
         row = f"mount: ok — the sibling mounts {'/'.join(self.checkout.parts[-2:])}"
@@ -2359,6 +2369,49 @@ class LockedRun(unittest.TestCase):
         body.assert_not_called()
         self.assertEqual(host.commands, [])
         self.assertEqual(host.writes, [])
+        self.assertEqual(host.locks[self.lock], holder.to_json())
+
+    def test_a_held_engine_lock_is_waited_out_within_the_bound(self) -> None:
+        """A converge started seconds after a sibling's take waits it out (hotfix engine-lock-bounded-wait)."""
+        host = HarnessHost()
+        holder = cistack_run.backuplock.Record("tools.cistack smoke", os.getpid() + 1, datetime(2030, 1, 2, tzinfo=UTC))
+        host.locks[self.lock] = holder.to_json()
+        take = host.take_lock
+
+        def freed_after_two(path: PathLike, record: str) -> str | None:
+            if len(host.lock_events) == 2:
+                host.locks.pop(os.fspath(path))
+            return take(path, record)
+
+        with (
+            patch.object(host, "take_lock", side_effect=freed_after_two),
+            patch.object(cistack_run, "_lock_sleep") as slept,
+        ):
+            claim, row = cistack_run._engine_lock(host, "tools.cistack up")
+        self.assertTrue(row.ok, row)
+        self.assertEqual(row.detail, "engine lock taken")
+        poll = cistack_run.backuplock.ENGINE_POLL_SECONDS
+        self.assertEqual([call.args for call in slept.call_args_list], [(poll,), (poll,)])
+        record = cistack_run.backuplock.parse(host.locks[self.lock])
+        assert record is not None
+        self.assertEqual(record.command, "tools.cistack up")
+        cistack_run._release_engine_lock(host, claim)
+        self.assertNotIn(self.lock, host.locks)
+
+    def test_a_long_holder_still_refuses_after_the_bound(self) -> None:
+        """The nightly's hours outlast the wait, so the stage refuses as before, the holder untouched."""
+        host = HarnessHost()
+        holder = cistack_run.backuplock.Record("gideon eval run", os.getpid() + 1, datetime(2030, 1, 2, tzinfo=UTC))
+        host.locks[self.lock] = holder.to_json()
+        with patch.object(cistack_run, "_lock_sleep") as slept:
+            claim, row = cistack_run._engine_lock(host, "tools.cistack up")
+        self.assertFalse(row.ok)
+        self.assertIn("gideon eval run", row.detail)
+        self.assertIn(f"ps -p {holder.pid}", row.fix)
+        self.assertEqual(
+            sum(call.args[0] for call in slept.call_args_list), cistack_run.backuplock.ENGINE_WAIT_SECONDS,
+        )
+        cistack_run._release_engine_lock(host, claim)
         self.assertEqual(host.locks[self.lock], holder.to_json())
 
     def test_backup_network_and_job_refusals(self) -> None:

@@ -1,4 +1,4 @@
-"""Only the upload writer and its migration may name the asserted citation table."""
+"""Only the upload writer and the table and tenant-checked reader migrations may name the table."""
 
 import tempfile
 import unittest
@@ -7,6 +7,7 @@ from pathlib import Path
 ALLOWED = frozenset({
     "gideon/worker/assertions.py",
     "migrations/0089_document_citations.sql",
+    "migrations/0109_matter_asserted_citations.sql",
 })
 
 

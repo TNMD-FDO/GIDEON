@@ -2,7 +2,7 @@
 
 import tempfile
 import unittest
-from collections.abc import Sequence
+from collections.abc import Sequence, Set
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -32,10 +32,12 @@ MEMBER = replace(IMPORTED, own=False)
 
 def snapshot(
     *memberships: tuple[str, str, str, int], tenants: tuple[str, ...] = (KB,),
+    claims: tuple[tuple[str, str], ...] = (),
 ) -> owuitables.Snapshot:
+    files = {row[1] for row in memberships} | {file_id for _, file_id in claims}
     return owuitables.build_snapshot(
         [(tenant, OWNER, 1) for tenant in tenants], memberships,
-        [(file_id, OWNER) for file_id in {row[1] for row in memberships}], [],
+        [(file_id, OWNER) for file_id in files], [], claims,
     )
 
 
@@ -46,7 +48,8 @@ class FrontendConnection(_CapturedConnection):
         self.results: dict[str, list[tuple[object, ...]]] = {
             owuitables.STATEMENTS["public.knowledge"]: [(KB, OWNER, 1)],
             owuitables.STATEMENTS["public.knowledge_file"]: [MEMBERSHIP],
-            owuitables.STATEMENTS["public.file"]: [(FILE, OWNER)],
+            owuitables.STATEMENTS["public.file"]: [(FILE, OWNER), (OTHER_FILE, OWNER)],
+            owuitables.CLAIMS_STATEMENT: [(KB, OTHER_FILE)],
         }
 
     def fetchall(self) -> list[tuple[object, ...]]:
@@ -78,7 +81,7 @@ class FrontendAdapter(unittest.TestCase):
         self.addCleanup(self.reader.close)
 
     def test_one_read_only_snapshot_commits_before_close_and_skips_chat(self) -> None:
-        self.assertEqual(self.reader.read(), snapshot(MEMBERSHIP))
+        self.assertEqual(self.reader.read(), snapshot(MEMBERSHIP, claims=((KB, OTHER_FILE),)))
         self.connect.assert_called_once_with(
             **settings.reader_connection_kwargs(self.configuration),
             connect_timeout=reconcile.CONNECT_TIMEOUT, autocommit=False,
@@ -89,8 +92,19 @@ class FrontendAdapter(unittest.TestCase):
             (owuitables.STATEMENTS["public.knowledge"], ()),
             (owuitables.STATEMENTS["public.knowledge_file"], ()),
             (owuitables.STATEMENTS["public.file"], ()),
+            (owuitables.CLAIMS_STATEMENT, ()),
         ])
         self.assertEqual(self.connection.events, ["commit", "close"])
+
+    def test_failed_claim_query_discards_the_three_table_reads(self) -> None:
+        with patch.object(self.connection, "fetchall", side_effect=[
+            [], [], [], psycopg.OperationalError("private claim detail"),
+        ]), self.assertRaises(reconcile.ReconcileFailure) as caught:
+            self.reader.read()
+        self.assertEqual(self.connection.statements[-1], (owuitables.CLAIMS_STATEMENT, ()))
+        self.assertEqual(self.connection.events, ["close"])
+        self.assertEqual((caught.exception.reason, caught.exception.error), ("frontend", "OperationalError"))
+        self.assertNotIn("private", repr(caught.exception))
 
     def test_read_failures_expose_only_the_class_and_release_the_connection(self) -> None:
         for point in ("connect", "execute", "commit", "close"):
@@ -217,13 +231,41 @@ class RecordAdapter(unittest.TestCase):
                 self.assertEqual(self.connection.statements[-1], (reconcile.CLOSE_SQL, (KB, DOC, None)))
                 self.assertEqual(self.connection.commits, len(self.connection.statements))
 
+    def test_claims_keep_pairs_aligned_and_commit_empty_reads_too(self) -> None:
+        pairs = {(KB, OTHER_FILE), ("fictional-second", FILE)}
+        self.connection.rows = [(1, 1, 2)]
+        self.assertEqual(self.record.record_claims(pairs, False), (1, 1, 2))
+        statement, (tenants, files, complete) = self.connection.statements[0]
+        self.assertEqual(statement, reconcile.CLAIMS_SQL)
+        self.assertIn("SELECT kept, unrecorded, removed FROM public.matter_claims_record(", statement)
+        expected = sorted(pairs)
+        self.assertEqual(tenants, [kb_id for kb_id, _ in expected])
+        self.assertEqual(files, [file_id for _, file_id in expected])
+        self.assertIs(complete, False)
+        self.connection.rows = [(0, 0, 1)]
+        self.assertEqual(self.record.record_claims(set(), True), (0, 0, 1))
+        self.assertEqual(self.connection.statements[1], (statement, ([], [], True)))
+        self.assertEqual(self.connection.commits, 2)
+
+    def test_invalid_claim_counts_fail_the_run(self) -> None:
+        malformed: tuple[list[tuple[object, ...]], ...] = (
+            [], [(0, 0)], [(0, 0, 0, 0)], [(0, 0, 0), (0, 0, 0)],
+            [(-1, 0, 0)], [(0, -1, 0)], [(0, 0, -1)], [(True, 0, 0)], [(0, "0", 0)], [(0, 0, None)],
+        )
+        for rows in malformed:
+            with self.subTest(rows=rows), self.assertRaises(reconcile.ReconcileFailure) as caught:
+                self.connection.rows = rows
+                self.record.record_claims(set(), True)
+            self.assertEqual(caught.exception.reason, "database")
+
     def test_refusal_rolls_back_only_its_own_correction(self) -> None:
         with patch.object(self.connection, "execute", side_effect=psycopg.errors.RaiseException("private detail")):
             self.assertIsNone(self.record.binding_open(KB, DOC, ADDER, True))
             self.assertIsNone(self.record.binding_close(KB, DOC))
             self.assertIsNone(self.record.binding_members(KB, DOC))
             self.assertIsNone(self.record.binding_ask(KB, DOC))
-        self.assertEqual(self.connection.rollbacks, 4)
+            self.assertIsNone(self.record.record_claims({(KB, FILE)}, True))
+        self.assertEqual(self.connection.rollbacks, 5)
         self.connection.rows = [(PENDING,)]
         self.assertEqual(self.record.binding_open(KB, OTHER_DOC, ADDER, True), PENDING)
         self.assertEqual(self.connection.commits, 1)
@@ -232,7 +274,7 @@ class RecordAdapter(unittest.TestCase):
         self.connection.fail_execute = True
         for correct in (lambda: self.record.binding_open(KB, DOC, ADDER, True),
                         lambda: self.record.binding_close(KB, DOC), lambda: self.record.binding_members(KB, DOC),
-                        lambda: self.record.binding_ask(KB, DOC)):
+                        lambda: self.record.binding_ask(KB, DOC), lambda: self.record.record_claims(set(), True)):
             with self.subTest(correct=correct), self.assertRaises(reconcile.ReconcileFailure) as caught:
                 correct()
             self.assertEqual((caught.exception.reason, caught.exception.error), ("database", "OperationalError"))
@@ -259,6 +301,15 @@ class RecordAdapter(unittest.TestCase):
 
 
 class Planning(unittest.TestCase):
+    def test_a_claim_neither_opens_a_binding_nor_keeps_one_alive(self) -> None:
+        frontend = snapshot(claims=((KB, FILE),))
+        for bindings in ((), (LEARNED,)):
+            with self.subTest(bindings=bindings):
+                self.assertEqual(
+                    reconcile.plan(frontend, bindings, DOCUMENTS, set()),
+                    reconcile.plan(snapshot(), bindings, DOCUMENTS, set()),
+                )
+
     def test_membership_and_knowledge_base_changes(self) -> None:
         wanted = snapshot(MEMBERSHIP)
         empty = snapshot()
@@ -451,6 +502,7 @@ class FakeRecord:
         self.rows = list(rows)
         self.reads: list[str] = []
         self.writes: list[tuple[object, ...]] = []
+        self.claim_calls: list[tuple[Set[tuple[str, str]], bool]] = []
         self.files: dict[str, str] = {}
         self.answers: dict[str, str | None] = {}
         self.owed: list[tuple[str, str]] = []
@@ -496,6 +548,11 @@ class FakeRecord:
     def binding_close(self, kb_id: str, doc_id: str, guard: reconcile.CloseGuard | None = None) -> str | None:
         self.writes.append(("close", kb_id, doc_id))
         return self.answers.get(doc_id, REMOVING)
+
+    def record_claims(self, pairs: Set[tuple[str, str]], complete: bool) -> tuple[int, int, int] | None:
+        self.claim_calls.append((pairs, complete))
+        kept = sum(file_id in self.files for _, file_id in pairs)
+        return kept, len(pairs) - kept, 0
 
     def close(self) -> None:
         pass
@@ -846,6 +903,61 @@ class Run(unittest.TestCase):
         reconcile.reset_measures()
         self.addCleanup(reconcile.reset_measures)
 
+    def test_claims_follow_corrections_once_and_only_the_kept_count_is_logged(self) -> None:
+        record = FakeRecord()
+        record.files = {FILE: DOC}
+        claims = ((KB, OTHER_FILE), ("fictional-second", FILE))
+        frontend = snapshot(MEMBERSHIP, tenants=(KB, claims[1][0]), claims=claims)
+
+        def write(pairs: Set[tuple[str, str]], complete: bool) -> tuple[int, int, int] | None:
+            self.assertEqual(record.writes, [("open", KB, DOC, ADDER, True)])
+            return FakeRecord.record_claims(record, pairs, complete)
+
+        with patch.object(record, "record_claims", side_effect=write), \
+                self.assertLogs(reconcile.logger, level="INFO") as captured:
+            counts = reconcile.run(FakeReader(record, frontend), record)
+        self.assertEqual(record.claim_calls, [(frontend.claims, True)])
+        self.assertEqual(counts, reconcile.Counts(opened=1))
+        self.assertIn("claims=1", captured.output[-1])
+        self.assertNotIn("fictional-", str(captured.output))
+
+    def test_empty_complete_read_still_records_absence(self) -> None:
+        record = FakeRecord()
+        reconcile.run(FakeReader(record, snapshot()), record)
+        self.assertEqual(record.claim_calls, [(frozenset(), True)])
+
+    def test_table_or_claim_drops_keep_valid_pairs_without_establishing_absence(self) -> None:
+        frontend = snapshot(claims=((KB, FILE),))
+        for partial in (
+            replace(frontend, dropped_claims=1),
+            *(replace(frontend, dropped_rows={table: 1}) for table in reconcile.READ_TABLES),
+        ):
+            with self.subTest(partial=partial):
+                record = FakeRecord()
+                reconcile.run(FakeReader(record, partial), record)
+                self.assertEqual(record.claim_calls, [(frontend.claims, False)])
+
+    def test_claim_refusal_counts_one_correction_and_preserves_the_binding(self) -> None:
+        record = FakeRecord()
+        record.files = DOCUMENTS
+        with patch.object(record, "record_claims", return_value=None), \
+                self.assertLogs(reconcile.logger, level="INFO") as logs:
+            counts = reconcile.run(FakeReader(record, snapshot(MEMBERSHIP)), record)
+        self.assertEqual(counts, reconcile.Counts(opened=1, refused=1))
+        self.assertIn("claims=0", logs.output[-1])
+        self.assertEqual(reconcile.read_measures().runs["complete", ""], 1)
+
+    def test_claim_database_failure_after_corrections_fails_the_run(self) -> None:
+        record = FakeRecord()
+        record.files = DOCUMENTS
+        with patch.object(record, "record_claims", side_effect=reconcile.ReconcileFailure("database")), \
+                self.assertRaises(reconcile.ReconcileFailure) as caught:
+            reconcile.run(FakeReader(record, snapshot(MEMBERSHIP)), record)
+        self.assertEqual(caught.exception.reason, "database")
+        figures = reconcile.read_measures()
+        self.assertEqual(figures.last["opened"], 1)
+        self.assertEqual((figures.runs["failed", "database"], figures.runs["complete", ""]), (1, 0))
+
     def test_retries_follow_both_kinds_of_close_and_count_apart(self) -> None:
         gone = "fictional-deleted"
         removed = "c" * 64
@@ -941,6 +1053,7 @@ class Run(unittest.TestCase):
         self.assertEqual(caught.exception.reason, "frontend")
         self.assertEqual(record.writes, [("members", KB, OTHER_DOC)])
         self.assertEqual(record.reads, ["owed", "pending", "sessions", "bindings", "frontend"])
+        self.assertEqual(record.claim_calls, [])
         self.assertEqual([row.getMessage() for row in captured.records], [
             "binding members owed=1 opened=3 room=2 asked_again=0 refused=0",
         ])

@@ -152,6 +152,11 @@ class OpenCodeTranslationTests(unittest.TestCase):
             with self.subTest(tool=tool, path=path):
                 payload = sessionadapter.translate("opencode", opencode_message(tool, {"path": path}))
                 self.assertEqual(sessionhook.decide(payload, resolve=test_sessionhook.resolve), expected)
+        server = min(sessionhook.MCP_SERVERS)
+        for skill_id, expected in ((f"{server}:skill://fictitious/SKILL.md", "mcp-server"), (f"{server}:deploy", None)):
+            with self.subTest(skill_id=skill_id):
+                payload = sessionadapter.translate("opencode", opencode_message("skill", {"id": skill_id}))
+                self.assertEqual(sessionhook.decide(payload, resolve=test_sessionhook.resolve), expected)
 
     def test_shell_workdir(self) -> None:
         fields = {"command": "stat fictitious-file", "persistent": False, "source_path": "fictitious-source"}
@@ -225,6 +230,7 @@ class OpenCodeTranslationTests(unittest.TestCase):
 
     def test_passthrough_tools(self) -> None:
         for tool, inputs in (
+            ("skill", {"id": "fictitious:frontend.deploy"}),
             ("webfetch", {"url": "https://example.test/fictitious", "format": "text"}),
             ("fictitious_mcp_tool", {"path": "fictitious-file", "argument": ["fictitious", 1]}),
         ):
@@ -431,6 +437,10 @@ class PathTests(unittest.TestCase):
         self.assert_outcome(result, "block", "codex")
         self.assertTrue(result.stderr.startswith(f"{sessionhook.HOOK_IDENTIFIER} (mcp-server):".encode("ascii")))
         self.assertIn(b"It matched fictitious.", result.stderr)
+        message = opencode_message("skill", {"id": "fictitious:skill://other/SKILL.md"}, str(self.root))
+        result = run_adapter(self.program, json.dumps(message).encode("utf-8"), "opencode")
+        self.assert_outcome(result, "block", "opencode")
+        self.assertIn(f"(mcp-server): {sessionhook._SKILL_ADDRESS}".encode("ascii"), result.stderr)
 
     def test_real_hook_passes_another_account(self) -> None:
         copy_program(test_sessionhook.SOURCE, self.hook, {

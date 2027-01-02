@@ -106,7 +106,10 @@ class OpinionEndpoint:
                 response = await self._response(Request(scope, receive))
             except Exception as error:  # noqa: BLE001 - even unexpected failures can carry session or document text.
                 _LOG.warning("%s", type(error).__name__)
-                response = HTMLResponse(opinionpage.unavailable_page(), status_code=503)
+                if isinstance(error, opinionread.OpinionReadFailure) and error.state in ("unavailable", "timeout"):
+                    response = HTMLResponse(opinionpage.unavailable_page(), status_code=503)
+                else:
+                    response = HTMLResponse(opinionpage.not_shown_page(), status_code=500)
             response.headers.update(opinionpage.HEADERS)
             if scope["method"] == "HEAD":
                 response.body = b""

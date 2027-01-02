@@ -101,7 +101,7 @@ files:
     owners:
       - "grafana"
   "grafana/dashboards/corpus.json":
-    sha256: "41722a4e46ab00567cf485c753a3f5458a445b6bfe5d57cdc690e289169a7ef8"
+    sha256: "0d30298da8baa9d92d7f0f1e630d8b0b9a770b42e809f880f6717b4f75c2447e"
     mode: "0644"
     owners:
       - "grafana"
@@ -136,7 +136,7 @@ files:
     owners:
       - "open-webui"
   "open-webui/manifest.yaml":
-    sha256: "d72fcb8b385e109f691eea28d464c9e14619a3759dbf72b53943dedcedf0df3b"
+    sha256: "388e63a9e18c33a25a55b0a9ba695d35ad6cf153d860676c3fb5babb9f09e66c"
     mode: "0644"
     owners: []
   "gideon-api/instruction.txt":

@@ -26,6 +26,11 @@ class HistoryCuts(unittest.TestCase):
         ))
         self.assertEqual(contextwindow.NOTE_OPEN, "> [!NOTE]")
         self.assertEqual(contextwindow.left_out_note(), "> [!NOTE]\n> " + contextwindow.LEFT_OUT_SENTENCE)
+        self.assertEqual(contextwindow.NEARING_SENTENCE, (
+            "This chat is nearing the length GIDEON can read whole. Its earliest messages will soon be "
+            "left out of its answers, so restate what still matters or start a new chat."
+        ))
+        self.assertEqual(contextwindow.nearing_note(), "> [!NOTE]\n> " + contextwindow.NEARING_SENTENCE)
 
     def test_droppable_protects_only_the_leading_system_and_last_message(self) -> None:
         for roles, expected in (
@@ -110,10 +115,7 @@ class ContextWindow(unittest.TestCase):
     def test_refusal_and_log_sentences(self) -> None:
         self.assertEqual(contextwindow.KIND, "request_too_long")
         self.assertEqual(contextwindow.REFUSAL_STATUS, 413)
-        self.assertEqual(contextwindow.REFUSAL_TEXT, (
-            "This message is too long for GIDEON to read whole. "
-            "Shorten it, or send only the part you want answered, and ask again."
-        ))
+        self.assertEqual(contextwindow.REFUSAL_TEXT, "This message is too long. Shorten it, or send only the part you want answered.")
         self.assertEqual(contextwindow.REFUSAL_ERROR, {"error": {
             "message": contextwindow.REFUSAL_TEXT,
             "type": "invalid_request_error",
@@ -122,16 +124,28 @@ class ContextWindow(unittest.TestCase):
         }})
         self.assertEqual(contextwindow.REFUSED_LOG_TEXT, "Request refused because it exceeds the context window.")
         self.assertEqual(contextwindow.HISTORY_LEFT_LOG_TEXT, "Earlier messages were left out to fit the context window.")
+        self.assertEqual(contextwindow.NEARING_LOG_TEXT, "The request passed the warning share of the context window.")
+
+    def test_warn_threshold_rounds_down(self) -> None:
+        self.assertEqual(contextwindow.warn_threshold(100), 75)
+        self.assertEqual(contextwindow.warn_threshold(101), 75)
 
     def test_gate_includes_the_last_byte(self) -> None:
         floor = contextwindow.UNCOUNTED_FLOOR_BYTES
         self.assertTrue(contextwindow.fits_uncounted(b"x" * floor, None))
         self.assertFalse(contextwindow.fits_uncounted(b"x" * (floor + 1), None))
+        window = 10_000 + contextwindow.REPLY_ROOM_TOKENS + contextwindow.COUNT_MARGIN_TOKENS
+        body = b"x" * (contextwindow.warn_threshold(contextwindow.budget(window)) - contextwindow.BYTE_MARGIN)
+        self.assertTrue(contextwindow.fits_uncounted(body, window))
+        self.assertFalse(contextwindow.fits_uncounted(body + b"x", window))
+
+    def test_fits_budget_requires_a_known_window_and_includes_the_last_byte(self) -> None:
         body = b"fixture"
         window = (len(body) + contextwindow.BYTE_MARGIN + contextwindow.REPLY_ROOM_TOKENS
                   + contextwindow.COUNT_MARGIN_TOKENS)
-        self.assertTrue(contextwindow.fits_uncounted(body, window))
-        self.assertFalse(contextwindow.fits_uncounted(body + b"x", window))
+        self.assertFalse(contextwindow.fits_budget(body, None))
+        self.assertTrue(contextwindow.fits_budget(body, window))
+        self.assertFalse(contextwindow.fits_budget(body + b"x", window))
 
     def test_floor_fits_every_generator(self) -> None:
         loaded = load_models_lock(ROOT / "models.lock")
@@ -146,7 +160,7 @@ class ContextWindow(unittest.TestCase):
         self.assertTrue(windows)
         self.assertLessEqual(
             contextwindow.UNCOUNTED_FLOOR_BYTES + contextwindow.BYTE_MARGIN,
-            min(windows) - contextwindow.REPLY_ROOM_TOKENS - contextwindow.COUNT_MARGIN_TOKENS,
+            contextwindow.warn_threshold(contextwindow.budget(min(windows))),
         )
 
     def test_count_addresses_the_completion_and_renames_message_reasoning(self) -> None:

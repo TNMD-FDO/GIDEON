@@ -1,4 +1,8 @@
-"""Provision the standalone session fence and its managed harness documents."""
+"""Provision the standalone session fence and its managed harness documents.
+
+Claude Code's document also cuts a stdio MCP server's environment to the
+harness's allowlist and the server's own configured variables.
+"""
 
 import json
 import stat
@@ -36,7 +40,12 @@ ADAPTER_WITHDRAWALS: Final = (
     (sessionhook.PLUGIN_FILE, None),
     (sessionhook.ADAPTER_PROGRAM, None),
 )
+# The allowlist rides the hook's drop-in because a stdio server starts before any
+# call the hook can judge. The broader scrub stays unset: it also reaches every
+# Bash command and hook.
+_MCP_ALLOWLIST_ENV: Final = "CLAUDE_CODE_MCP_ALLOWLIST_ENV"
 _DROP_IN: Final = json.dumps({
+    "env": {_MCP_ALLOWLIST_ENV: "1"},
     "hooks": {
         "PreToolUse": [{
             "matcher": "*",

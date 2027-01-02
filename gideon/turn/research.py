@@ -27,7 +27,7 @@ type ReleaseUnit = Literal["paragraph", "sentence"]
 RELEASE_UNITS: Final[tuple[ReleaseUnit, ReleaseUnit]] = ("paragraph", "sentence")
 SAMPLING_IDS: Final = ("card-thinking@1", "card-instruct@1", "card-instruct-no-penalty@1")
 
-INSTRUCTION_IDS: Final = ("legal-instruction@3", "legal-instruction-cannot-tell@2")
+INSTRUCTION_IDS: Final = ("legal-instruction@3", "legal-instruction-cannot-tell@2", "legal-instruction-answer-first@1")
 INSTRUCTION_PATTERN: Final = re.compile(r"legal-instruction(?:-[a-z0-9]+){0,4}@[1-9][0-9]{0,2}")
 
 RESEARCH_CONFIG: Final[Mapping[str, object]] = MappingProxyType({

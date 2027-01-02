@@ -26,6 +26,7 @@ FILE_SOURCE_PARENTS = tuple(sorted({
 SHARED_TURN_SOURCES = (
     "gideon/turn/__init__.py", "gideon/turn/instruction.py", "gideon/turn/config.py", "gideon/turn/configread.py",
     "gideon/turn/amendment.py",
+    "gideon/turn/asserted.py",
     "gideon/turn/casenames.py",
     "gideon/turn/matterquery.py",
     "gideon/turn/fusion.py", "gideon/turn/tier.py", "gideon/turn/states.py", "gideon/host/index/serving.py",

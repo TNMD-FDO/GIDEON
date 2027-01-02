@@ -7,22 +7,26 @@ from typing import Final, Literal
 from .errors import error_body
 
 KIND: Final = "request_too_long"
-REFUSAL_TEXT: Final = (
-    "This message is too long for GIDEON to read whole. "
-    "Shorten it, or send only the part you want answered, and ask again."
-)
+REFUSAL_TEXT: Final = "This message is too long. Shorten it, or send only the part you want answered."
 # exempt: HTTP status for a request that exceeds the service's size limit.
 REFUSAL_STATUS: Final = 413
 REFUSAL_ERROR: Final = error_body(REFUSAL_TEXT, error_type="invalid_request_error", code=KIND)
 REFUSED_LOG_TEXT: Final = "Request refused because it exceeds the context window."
 HISTORY_LEFT_LOG_TEXT: Final = "Earlier messages were left out to fit the context window."
+NEARING_LOG_TEXT: Final = "The request passed the warning share of the context window."
 LEFT_OUT_SENTENCE: Final = (
     "This chat is too long for GIDEON to read whole. Its earliest messages were left out of this answer."
+)
+NEARING_SENTENCE: Final = (
+    "This chat is nearing the length GIDEON can read whole. Its earliest messages will soon be left out "
+    "of its answers, so restate what still matters or start a new chat."
 )
 NOTE_OPEN: Final = "> [!NOTE]"
 
 # E96: reserve the E30 answer bound plus room for reasoning.
 REPLY_ROOM_TOKENS: Final = 24_576
+# E102: warn past this share of the room available for the request.
+WARN_SHARE_PERCENT: Final = 75
 # exempt: the count can omit the template's thinking tokens.
 COUNT_MARGIN_TOKENS: Final = 64
 # exempt: the generation prompt adds tokens beyond the request bytes.
@@ -33,10 +37,22 @@ MAX_COUNTS: Final = 4
 UNCOUNTED_FLOOR_BYTES: Final = 64 * 1024
 
 
-def left_out_note() -> str:
+def _note(sentence: str) -> str:
     """Quote the notice as one line in a Note block."""
 
-    return f"{NOTE_OPEN}\n> {LEFT_OUT_SENTENCE}"
+    return f"{NOTE_OPEN}\n> {sentence}"
+
+
+def left_out_note() -> str:
+    """The Note a turn that left earlier messages out carries."""
+
+    return _note(LEFT_OUT_SENTENCE)
+
+
+def nearing_note() -> str:
+    """The Note a turn nearing the window carries before anything is left out."""
+
+    return _note(NEARING_SENTENCE)
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -163,12 +179,24 @@ def budget(window: int) -> int:
     return window - REPLY_ROOM_TOKENS - COUNT_MARGIN_TOKENS
 
 
+def warn_threshold(room: int) -> int:
+    """Return the last token count that needs no warning."""
+
+    return room * WARN_SHARE_PERCENT // 100
+
+
 def fits_uncounted(body: bytes, window: int | None) -> bool:
-    """Use byte length as an upper bound on tokens until a count is needed."""
+    """Pass only bodies that can be neither over budget nor nearing the window."""
 
     if window is None:
         return len(body) <= UNCOUNTED_FLOOR_BYTES
-    return len(body) + BYTE_MARGIN <= budget(window)
+    return len(body) + BYTE_MARGIN <= warn_threshold(budget(window))
+
+
+def fits_budget(body: bytes, window: int | None) -> bool:
+    """Whether the bytes prove the request fits even if counting fails."""
+
+    return window is not None and len(body) + BYTE_MARGIN <= budget(window)
 
 
 def count_body(body: bytes, engine_model: str) -> bytes:

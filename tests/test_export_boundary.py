@@ -62,6 +62,10 @@ TEXT_PREFIX_TOLERATED: dict[str, tuple[str, str]] = {
         ".claude",
         "the sibling wrapper accepts only a worktree under the agent harness's worktrees directory",
     ),
+    "gideon/host/harnesswrap.py": (
+        "tools/judgments",
+        "the build box's grading verb checks its entry point in the install home's copy at each call",
+    ),
 }
 _TEXT_ROOTS = (Path("gideon"), Path("compose"), Path("config"), Path("tools"))
 _TEXT_FILES = (Path(".github/workflows/ci.yml"), Path("README.md"))

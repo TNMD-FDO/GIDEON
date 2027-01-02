@@ -362,15 +362,25 @@ def _preconditions(
     )
 
 
+def _lock_sleep(seconds: float) -> None:
+    """Sleep between engine lock attempts; tests replace this seam."""
+
+    time.sleep(seconds)
+
+
 def _engine_lock(
     io: LockingHost, command: str
 ) -> tuple[backuplock.Outcome | None, StageResult]:
     try:
-        outcome = backuplock.take(
+        # A held lock is polled for the bounded wait, then refused as before.
+        outcome = backuplock.take_with_wait(
             io,
             command=command,
             now=datetime.now(UTC),
             lock=backuplock.ENGINE_LOCK,
+            wait_seconds=backuplock.ENGINE_WAIT_SECONDS,
+            poll_seconds=backuplock.ENGINE_POLL_SECONDS,
+            sleep=_lock_sleep,
         )
     except OSError as exc:
         return None, StageResult(

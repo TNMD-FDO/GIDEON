@@ -1261,6 +1261,28 @@ class FreeCitationHold(unittest.TestCase):
             hold.SentenceSpan(0, len(draft), "user_fact", "sentence", ((start, start + len(self.reporter)),)),
         ))
 
+    def test_a_user_statute_cut_across_sentences_marks_both_fragments_at_every_stream_split(self) -> None:
+        """The two detail ranges stay inside their sentence spans, as the stream contract requires."""
+        cite = "Tenn. Code Ann. § 79-42-900"
+        question = f"Does {cite} apply to the fictitious harbor?"
+        draft = f"The fictitious rule cites {cite}."
+
+        def finder(text: str) -> tuple[FoundCitation, ...]:
+            return (finding_at(text, cite, "full", kind="law"),) if cite in text else ()
+
+        start = draft.index(cite)
+        cut = start + len("Tenn.")
+        second = draft.index("Code")
+        end = start + len(cite)
+        for split in range(len(draft) + 1):
+            with self.subTest(split=split):
+                _, (release,) = self.finish_draft((draft[:split], draft[split:]), finder=finder, question=question)
+                self.assertEqual(release.text, draft)
+                self.assertEqual(release.sentences, (
+                    hold.SentenceSpan(0, cut, "user_fact", "sentence", ((start, cut),)),
+                    hold.SentenceSpan(second, len(draft), "user_fact", "sentence", ((second, end),)),
+                ))
+
     def test_an_analysis_sentence_held_for_a_citation_reaches_repair_with_its_detail_failure(self) -> None:
         draft = "The fictitious lantern rule took 14 days [3]."
         paragraph_hold, _ = self.finish_draft((draft,))

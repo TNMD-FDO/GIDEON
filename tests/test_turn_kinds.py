@@ -77,6 +77,21 @@ class KindRule(unittest.TestCase):
         self.assertEqual(result.matched_spans, ((len(prefix), len(prefix + figure)),))
         self.assertEqual(result.unmatched_details, ())
 
+    def test_a_user_held_citation_fragment_keeps_its_shield_but_trims_its_detail(self) -> None:
+        """Only the displayed detail skips the fragment's surrounding whitespace."""
+        fragment = "Code Ann. § 79-42-900"
+        text = f" {fragment}\t"
+        shield = (0, len(text))
+        finding = Finding("other_cite", *shield, user_held=True, passes=True, cut=True)
+        reading = SentenceReading((finding,), (shield,), cut_citation=True)
+        user = read_user_details(f"Does Tenn. {fragment} apply?")
+
+        result = classify_sentence((TextPiece(text),), False, user, (), reading=reading)
+
+        self.assertEqual(result.kind, "user_fact")
+        self.assertEqual(result.matched_spans, ((1, 1 + len(fragment)),))
+        self.assertEqual(reading.shielded_spans, (shield,))
+
     def test_unmatched_details_keep_each_span_and_canonical_reading_without_text_in_repr(self) -> None:
         question = "I waited 14 days."
         caption = "Fictitious Quay v. Watch"

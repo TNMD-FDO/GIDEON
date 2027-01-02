@@ -205,11 +205,11 @@ class OfficeTime(unittest.TestCase):
         [ahead] = window_announcements(window, window.recorded_at, zone)
         [under_way] = window_announcements(window, start, zone)
         self.assertEqual(
-            ahead.text, "GIDEON will be unavailable for maintenance from Sunday, March 9 at 1:30 AM "
+            ahead.text, "This system will be unavailable for maintenance from Sunday, March 9 at 1:30 AM "
             "until Sunday, March 9 at 3:30 AM.",
         )
         self.assertEqual(
-            under_way.text, "GIDEON is under maintenance and may be unavailable until Sunday, March 9 at 3:30 AM.",
+            under_way.text, "This system is under maintenance and may be unavailable until Sunday, March 9 at 3:30 AM.",
         )
 
     def test_empty_note_is_the_whole_sentence(self) -> None:
@@ -296,13 +296,13 @@ class Standing(unittest.TestCase):
         holder = command_holder(host)
         self.assertEqual(standing(host, RENDERED, holder=holder, now=start - timedelta(seconds=1), timezone=UTC, kept_turns="off"), (
             Announcement(
-                f"window-{KEY}-ahead", "info", "GIDEON will be unavailable for maintenance from "
+                f"window-{KEY}-ahead", "info", "This system will be unavailable for maintenance from "
                 "Friday, July 3 at 12:00 AM until Friday, July 3 at 12:00 PM.", dismissible=True,
             ),
         ))
         self.assertEqual(standing(host, RENDERED, holder=holder, now=start, timezone=UTC, kept_turns="off"), (
             Announcement(
-                f"window-{KEY}-under-way", "warning", "GIDEON is under maintenance and may be unavailable "
+                f"window-{KEY}-under-way", "warning", "This system is under maintenance and may be unavailable "
                 "until Friday, July 3 at 12:00 PM.", dismissible=False,
             ),
         ))
@@ -359,10 +359,10 @@ class Standing(unittest.TestCase):
         assert isinstance(ahead, tuple) and isinstance(under_way, tuple)
         command_ahead, window_ahead = ahead
         [command_under_way] = under_way
-        self.assertEqual(command_ahead.text, "GIDEON is unavailable right now.")
+        self.assertEqual(command_ahead.text, "This system is unavailable right now.")
         self.assertEqual(window_announcements(window, EVENT.at, zone), (window_ahead,))
         self.assertEqual(command_under_way.text, (
-            f"GIDEON is unavailable right now, and maintenance may continue until {office_time(END, zone)}."
+            f"This system is unavailable right now, and maintenance may continue until {office_time(END, zone)}."
         ))
         self.assertEqual(command_under_way.id, command_ahead.id)
         for notice in (command_ahead, command_under_way):
@@ -417,7 +417,7 @@ class Standing(unittest.TestCase):
                 [notice] = result
                 self.assertRegex(notice.id, r"^model-under-test-[a-f0-9]{12}$")
                 self.assertEqual(notice, Announcement(
-                    notice.id, "warning", "GIDEON is answering from a model under test.", dismissible=False,
+                    notice.id, "warning", "Answers are coming from a model under test.", dismissible=False,
                 ))
                 self.assertNotIn(notice.id, ids)
                 ids.add(notice.id)
@@ -429,9 +429,9 @@ class Standing(unittest.TestCase):
         zone = ZoneInfo("America/Denver")
         identifier = None
         for now, current_window, text in (
-            (EVENT.at, window, "GIDEON is answering from a model under test."),
-            (START, window, f"GIDEON is answering from a model under test until {office_time(END, zone)}."),
-            (END, None, "GIDEON is answering from a model under test."),
+            (EVENT.at, window, "Answers are coming from a model under test."),
+            (START, window, f"Answers are coming from a model under test until {office_time(END, zone)}."),
+            (END, None, "Answers are coming from a model under test."),
         ):
             with self.subTest(now=now):
                 result = standing(host, RENDERED, holder=holder, now=now, timezone=zone, kept_turns="off", install_home=_INSTALL_HOME)

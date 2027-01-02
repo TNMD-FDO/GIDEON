@@ -54,7 +54,7 @@ class WrapperSpec:
         "journal-starts", "nightly-rows", "containers", "log-counts", "nightly-stop", "nightly-start",
         "rendered",
         "engine-verify", "eval-pair", "eval-reference", "eval-run", "eval-cross-judge", "panel-packets", "panel-intake",
-        "turns", "boards", "turns-browser",
+        "judgments-holes", "turns", "boards", "turns-browser",
         "acceptance",
     ]
     passes_stdin: bool
@@ -117,6 +117,7 @@ WRAPPERS: Final = (
     WrapperSpec("gideon-dev-eval-run", "run production evaluation slices", ("eval", "run"), "eval-run", True),
     WrapperSpec("gideon-dev-eval-cross-judge", "grade or close a kept evaluation run", ("eval", "cross-judge"),
                 "eval-cross-judge", False),
+    WrapperSpec("gideon-dev-judgments-holes", "grade recorded judgments runs' top-ten holes", (), "judgments-holes", False),
     WrapperSpec("gideon-dev-panel-packets", "build a panel packet from a kept run", (), "panel-packets", False),
     WrapperSpec("gideon-dev-panel-intake", "read panel grades or verdicts from standard input", (), "panel-intake", True),
     WrapperSpec("gideon-dev-turns", "run production turn cases", (), "turns", True),
@@ -154,6 +155,7 @@ _PROGRAMS: Final = {
     "eval-reference": _Program((harnesswrap,), "main", "eval-reference", "harness"),
     "eval-run": _Program((harnesswrap,), "main", "eval-run", "harness"),
     "eval-cross-judge": _Program((harnesswrap,), "main", "eval-cross-judge", "harness"),
+    "judgments-holes": _Program((harnesswrap,), "main", "judgments-holes", "harness"),
     "panel-packets": _Program((harnesswrap,), "main", "panel-packets", "harness"),
     "panel-intake": _Program((harnesswrap,), "main", "panel-intake", "harness"),
     "turns": _Program((harnesswrap,), "main", "turns", "harness"),

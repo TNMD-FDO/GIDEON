@@ -32,6 +32,161 @@ def sample_failure(state: State) -> TurnFailure:
 
 
 class TurnStates(unittest.TestCase):
+    def test_every_state_keeps_its_code_status_and_diagnostic_detail(self) -> None:
+        failed_turn = "The answer could not be completed. Try again in a minute."
+        busy = "Too many questions are running at once. Try again in a minute."
+        sign_in = "The sign-in could not be confirmed. Sign in again."
+        form_too_long = (
+            f"The requested change is too long. Shorten it to {notice.FORM_REQUEST_LIMIT} characters, "
+            "or send it as a new message."
+        )
+        expected = {
+            "invalid_request": (
+                HTTPStatus.BAD_REQUEST, "This request could not be read. Start a new chat.",
+                "The turn request is invalid.",
+            ),
+            "form_request_too_long": (
+                HTTPStatus.BAD_REQUEST, form_too_long, form_too_long,
+            ),
+            "eval_only_field": (
+                HTTPStatus.FORBIDDEN, "This field is reserved for evaluation.",
+                "This field is reserved for evaluation.",
+            ),
+            "caller_not_admitted": (
+                HTTPStatus.FORBIDDEN, sign_in,
+                "The caller is not admitted to this turn.",
+            ),
+            "session_not_verified": (
+                HTTPStatus.UNAUTHORIZED, sign_in,
+                "The session could not be verified.",
+            ),
+            "frontend_unavailable": (
+                HTTPStatus.SERVICE_UNAVAILABLE, failed_turn,
+                "The frontend is unavailable.",
+            ),
+            "kb_access_denied": (
+                HTTPStatus.FORBIDDEN, "Access to a matter attached to this chat is denied. Ask your CSA.",
+                "Knowledge-base access was denied.",
+            ),
+            "override_not_allowed": (
+                HTTPStatus.BAD_REQUEST, "The override is not allowed.",
+                "The override is not allowed.",
+            ),
+            "override_invalid": (
+                HTTPStatus.BAD_REQUEST, "The override value is invalid.",
+                "The override value is invalid.",
+            ),
+            "stage_not_built": (
+                HTTPStatus.NOT_IMPLEMENTED, "The requested turn stage is unavailable.",
+                "The requested turn stage is unavailable.",
+            ),
+            "no_live_generation": (
+                HTTPStatus.SERVICE_UNAVAILABLE, "Search is unavailable right now. Try again later.",
+                "Legal's search is unavailable right now. Try again later.",
+            ),
+            "ambiguous_generation": (
+                HTTPStatus.SERVICE_UNAVAILABLE, failed_turn,
+                "The collection has multiple live generations.",
+            ),
+            "generation_not_readable": (
+                HTTPStatus.CONFLICT, "The named generation cannot be read.",
+                "The named generation cannot be read.",
+            ),
+            "record_unavailable": (
+                HTTPStatus.SERVICE_UNAVAILABLE, failed_turn,
+                "The generation record is unavailable.",
+            ),
+            "record_reply_invalid": (
+                HTTPStatus.BAD_GATEWAY, failed_turn,
+                "The record returned an invalid reply.",
+            ),
+            "lockfile_outside_release": (
+                HTTPStatus.SERVICE_UNAVAILABLE, failed_turn,
+                "The generation's corpus lockfile is outside the release.",
+            ),
+            "extraction_unavailable": (
+                HTTPStatus.SERVICE_UNAVAILABLE, failed_turn,
+                "Exact-object extraction is unavailable.",
+            ),
+            "extraction_failed": (
+                HTTPStatus.INTERNAL_SERVER_ERROR, failed_turn,
+                "Exact-object extraction failed.",
+            ),
+            "embedder_unavailable": (
+                HTTPStatus.SERVICE_UNAVAILABLE, failed_turn,
+                "The embedder is unavailable.",
+            ),
+            "embedder_outside_space": (
+                HTTPStatus.SERVICE_UNAVAILABLE, failed_turn,
+                "The embedder is outside the retrieval space.",
+            ),
+            "message_outside_window": (
+                HTTPStatus.BAD_REQUEST, "This message is too long to search. Keep it under about 3,210 words, or name the case.",
+                "The message exceeds the embedder window.",
+            ),
+            "store_unavailable": (
+                HTTPStatus.SERVICE_UNAVAILABLE, failed_turn,
+                "The retrieval store is unavailable.",
+            ),
+            "store_reply_invalid": (
+                HTTPStatus.BAD_GATEWAY, failed_turn,
+                "The retrieval store returned an invalid reply.",
+            ),
+            "retrieval_timeout": (
+                HTTPStatus.GATEWAY_TIMEOUT, busy,
+                "The retrieval deadline expired.",
+            ),
+            "reranker_unavailable": (
+                HTTPStatus.SERVICE_UNAVAILABLE, failed_turn,
+                "The reranker is unavailable.",
+            ),
+            "reranker_reply_invalid": (
+                HTTPStatus.BAD_GATEWAY, failed_turn,
+                "The reranker returned an invalid reply.",
+            ),
+            "rerank_queue_timeout": (
+                HTTPStatus.SERVICE_UNAVAILABLE, busy,
+                "The rerank queue deadline expired.",
+            ),
+            "pair_outside_window": (
+                HTTPStatus.BAD_REQUEST, "This message is too long to search. Keep it under about 5,432 words, or name the case.",
+                "The pair exceeds the reranker window.",
+            ),
+            "generator_unavailable": (
+                HTTPStatus.SERVICE_UNAVAILABLE, failed_turn,
+                "The generator is unavailable.",
+            ),
+            "generator_outside_release": (
+                HTTPStatus.SERVICE_UNAVAILABLE, failed_turn,
+                "The generator is outside the release.",
+            ),
+            "generator_reply_invalid": (
+                HTTPStatus.BAD_GATEWAY, failed_turn,
+                "The generator returned an invalid reply.",
+            ),
+            "generation_empty": (
+                HTTPStatus.BAD_GATEWAY, failed_turn,
+                "The generator returned no answer text.",
+            ),
+            "internal_error": (
+                HTTPStatus.INTERNAL_SERVER_ERROR, failed_turn,
+                "The turn could not be completed.",
+            ),
+        }
+        self.assertEqual(set(expected), {state.value for state in State})
+        for state in State:
+            with self.subTest(state=state):
+                status, message, detail = expected[state.value]
+                failure = sample_failure(state)
+                self.assertEqual(failure.status, status)
+                self.assertEqual(failure.detail, detail)
+                self.assertEqual(failure.to_body(), {"error": {
+                    "code": state.value,
+                    "message": message,
+                    "param": failure.word,
+                    "type": "invalid_request_error" if status < HTTPStatus.INTERNAL_SERVER_ERROR else "server_error",
+                }})
+
     def test_file_request_and_attachment_stage_keep_their_failure_words(self) -> None:
         self.assertEqual(TurnFailure(State.INVALID_REQUEST, "file_ids").to_body()["error"]["param"], "file_ids")
         self.assertEqual(TurnFailure(State.RECORD_UNAVAILABLE, "attachments").word, "attachments")

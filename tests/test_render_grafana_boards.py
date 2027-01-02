@@ -27,7 +27,7 @@ from gideon.evaluation import bound, guardrails_slice, panel_record
 from gideon.evaluation.evalset import SHAPE_REGISTRY, TIER_2_CATEGORY
 from gideon.evaluation.turns import classify
 from gideon.evaluation.window import QUIET_WINDOW_END_HOUR
-from gideon.host.index import generations, matters
+from gideon.host.index import generations, inventory, matters
 from gideon.host.index.treatment import BY_SOURCE_KEYS, DISTRIBUTION_KEYS, RISK_STATES
 from gideon.host.models import load_models_lock
 from gideon.host.render import ARTIFACTS, VerbatimArtifact, render_all
@@ -70,11 +70,13 @@ from gideon.host.render.worker import (
 )
 from gideon.host.retention import RETENTION_DAYS
 from gideon.host.site import FIELD_REGISTRY
+from gideon.host.tablesread import READABLE_TABLES
 from gideon.improvement import tally
 from gideon.improvement.triggers import load_trigger_registry, render_errors
 from gideon.turn import measures
 from gideon.worker.dupes import BOILERPLATE_OPINIONS, DUPES_COUNT_KEYS
 from gideon.worker.metrics import KNOWN_QUEUES
+from gideon.worker.pdflayout import LAYOUT_STATES
 from tools.boards.page import GRID_CELL_HEIGHT, GRID_CELL_MARGIN, VIEWPORT_WIDTH
 
 # The pinned Grafana's table panel and dashboard grid, read from its source;
@@ -2157,10 +2159,78 @@ class CorpusBoard(unittest.TestCase):
                 ("Worker jobs waiting", 18),
                 ("Worker jobs running", 19),
                 ("Upload deadline hits", 24),
+                ("Matter documents, and pages read without layout", 25),
                 ("Worker heartbeat and slots", 20),
                 ("User retrieval: build hours and other hours", 23),
             ],
         )
+
+    def test_matter_documents_and_pages_read_without_layout_show_current_counts(self) -> None:
+        board = json.loads(GrafanaCorpusArtifact.emit(inputs()))
+        panels = {panel["title"]: panel for panel in board["panels"]}
+        panel = panels["Matter documents, and pages read without layout"]
+        heartbeat = panels["Worker heartbeat and slots"]
+        charts = panels["Upload deadline hits"]["gridPos"]
+        self.assertEqual(panel["gridPos"], {"h": 4, "w": GRID_COLUMNS, "x": 0, "y": charts["y"] + charts["h"]})
+        self.assertEqual(heartbeat["gridPos"]["y"], panel["gridPos"]["y"] + panel["gridPos"]["h"])
+        self.assertEqual(panel["type"], "stat")
+        self.assertEqual(panel["options"], heartbeat["options"])
+        self.assertEqual((panel["options"]["colorMode"], panel["options"]["graphMode"]), ("none", "none"))
+        # No figure is coloured: no threshold, mapping, or colour anywhere on the card.
+        self.assertNotRegex(json.dumps(panel), r'"(?:thresholds|mappings|color|fixedColor)"')
+        self.assertEqual(panel["fieldConfig"]["defaults"], {"unit": "none", "decimals": 0})
+        self.assertEqual(panel["datasource"], {"type": "postgres", "uid": "gideon-rows"})
+        [target] = panel["targets"]
+        self.assertEqual(target["datasource"], panel["datasource"])
+        self.assertEqual(target["format"], "table")
+        self.assertTrue(target["rawQuery"])
+
+        sql = " ".join(target["rawSql"].split())
+        # Counts alone, the record as it stands: no content word, no time macro, one row on any record.
+        self.assertNotRegex(sql, r"(?i)\b(?:text|caption|cites|slice|content)\b|AT TIME ZONE|GROUP BY|\$")
+        statuses = [status for status in inventory.STATUS_ORDER if status != "withdrawn"]
+        states = [state for state in LAYOUT_STATES if state not in {"read", "empty"}]
+        columns = outer_select_columns(sql)
+        self.assertEqual(columns, [*statuses, *(f"{state}_pages" for state in states), "files_with_one"])
+        self.assertFalse([column for column in columns if column == "id" or column.endswith("_id")])
+        outer, parts = sql.split(" FROM (", 1)
+        for status in statuses:
+            self.assertIn(f"count(*) FILTER (WHERE status = '{status}') AS {status}", outer)
+        for state in states:
+            self.assertIn(f"count(*) FILTER (WHERE layout = '{state}') AS {state}_pages", outer)
+        self.assertIn("count(DISTINCT doc_id) AS files_with_one", outer)
+        self.assertEqual(outer.count("count("), len(columns))
+
+        documents, pages = parts.split(" UNION ALL ")
+        sources = set(re.findall(r"(?i)\b(?:FROM|JOIN)\s+(\w+)", parts))
+        self.assertEqual(sources, {"documents", "anchors"})
+        self.assertLessEqual(sources, set(READABLE_TABLES))
+        self.assertIn("FROM documents WHERE profile = 'matter' AND source IS NULL", documents)
+        self.assertIn("FROM anchors a JOIN documents d USING (doc_id)", pages)
+        self.assertIn("WHERE d.profile = 'matter' AND d.source IS NULL AND d.status = 'ready'", pages)
+        self.assertIn("a.kind = 'pdf_page'", pages)
+        [counted] = re.findall(r"a\.attrs ->> 'layout' IN \(([^)]+)\)", pages)
+        self.assertEqual(re.findall(r"'(\w+)'", counted), states)
+        self.assertNotRegex(sql, r"'(?:read|empty)'")
+
+        names = column_overrides(panel)
+        self.assertEqual(list(names), columns)
+        self.assertEqual(len(names), len(panel["fieldConfig"]["overrides"]))
+        tiles = stat_tiles(panel["gridPos"]["w"], panel["gridPos"]["h"], len(columns))
+        self.assertEqual((tiles["cols"], tiles["rows"]), (len(columns), 1))
+        room = title_room(tiles["width"], tiles["height"])
+        for column, properties in names.items():
+            with self.subTest(column=column):
+                self.assertEqual(set(properties), {"displayName"})
+                self.assertRegex(properties["displayName"], r"^[A-Z][a-z ]+$")
+                self.assertLessEqual(len(properties["displayName"]) * TITLE_CHAR_WIDTH_BOUND, room)
+
+        description = panel["description"]
+        for state in states:
+            with self.subTest(state=state):
+                self.assertIn(state, description.lower())
+        self.assertIn("Pages marked empty are excluded.", description)
+        self.assertIn("docs/runbooks/observability.md §3", description)
 
     def test_m21_classifies_user_retrieval_slots_by_clock_hour(self) -> None:
         board = json.loads(GrafanaCorpusArtifact.emit(inputs()))
@@ -2203,7 +2273,7 @@ class CorpusBoard(unittest.TestCase):
         heartbeat, panel = board["panels"][-2:]
         self.assertEqual(heartbeat["id"], 20)
         self.assertEqual(panel["type"], "stat")
-        self.assertEqual(panel["gridPos"], {"h": 5, "w": 24, "x": 0, "y": 123})
+        self.assertEqual(panel["gridPos"], {"h": 5, "w": 24, "x": 0, "y": 127})
         self.assertEqual(panel["options"], heartbeat["options"])
         self.assertEqual(panel["fieldConfig"]["defaults"], {"unit": "none", "decimals": 0})
         self.assertEqual(column_overrides(panel), {
@@ -2224,7 +2294,8 @@ class CorpusBoard(unittest.TestCase):
         board = json.loads(GrafanaCorpusArtifact.emit(inputs()))
         panels = [
             panel for panel in board["panels"]
-            if panel["datasource"]["uid"] == "gideon-rows" and panel["title"] != "Upload deadline hits"
+            if panel["datasource"]["uid"] == "gideon-rows"
+            and panel["title"] not in {"Upload deadline hits", "Matter documents, and pages read without layout"}
         ]
         self.assertEqual(len(panels), 10)
         exact_sources = {

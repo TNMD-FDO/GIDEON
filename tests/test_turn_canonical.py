@@ -22,7 +22,7 @@ from gideon.api.settings import RecordCoordinates
 from gideon.host.cas import get, object_path
 from gideon.host.report import Problem
 from gideon.host.sysio import PathLike, ReadBytesHost, RealHost
-from gideon.turn import canonical
+from gideon.turn import asserted, canonical
 from gideon.turn.canonical import read_bound_documents, read_canonical
 from gideon.turn.citation import CanonicalSpan, PageFacts, PageRow, render_citation
 from gideon.turn.matterfacts import AUTHOR_LIMIT, FILE_TYPES, MatterFacts
@@ -61,6 +61,12 @@ NAMES_QUERY = "SELECT doc_id, name FROM public.matter_document_names(%s, %s)"
 PROPERTIES_QUERY = "SELECT doc_id, created, author FROM public.matter_document_properties(%s, %s)"
 FILE_TYPES_QUERY = "SELECT doc_id, file_type FROM public.documents WHERE profile = 'matter' AND doc_id = ANY(%s)"
 
+# The asserted read repeats the grant check for each asked chunk.
+ASSERTED_QUERY = (
+    "SELECT chunk_id, state, ordinal, char_start, char_end, cite_form, reporter_cite "
+    "FROM public.matter_asserted_citations(%s, %s) ORDER BY chunk_id, ordinal"
+)
+
 type CanonicalRow = tuple[str, str, int, int, str, str, str]
 
 
@@ -81,10 +87,14 @@ class TurnCanonical(unittest.IsolatedAsyncioTestCase):
         self.rows: dict[str, Sequence[tuple[object, ...]]] = {
             CHUNKS_QUERY: [self.row], PAGE_ROWS_QUERY: (), DOCUMENT_PAGES_QUERY: (),
         }
+        # The matter form's properties and asserted statements, read when a test sets no rows of its own.
+        self.matter_defaults: dict[str, Sequence[tuple[object, ...]]] = {
+            PROPERTIES_QUERY: (), ASSERTED_QUERY: [(self.hit.chunk_id, "unread", None, None, None, None, None)],
+        }
         self.cursor.execute.side_effect = self.execute
 
     async def execute(self, query: str, _: tuple[list[str]]) -> None:
-        self.cursor.fetchall.return_value = self.rows[query]
+        self.cursor.fetchall.return_value = self.rows[query] if query in self.rows else self.matter_defaults[query]
 
     def store(self, data: bytes) -> str:
         name = sha256(data).hexdigest()
@@ -154,6 +164,7 @@ class TurnCanonical(unittest.IsolatedAsyncioTestCase):
             another_pipeline[0]: PageFacts((PageRow(*nonnumeric[1:4]),), *other_document[2:]),
         })
         self.assertEqual(result.matter_facts, {})
+        self.assertEqual(result.asserted, {})
         for label in (str(first_document[3]), first_page[1], next_page[1], nonnumeric[1]):
             self.assertNotIn(label, repr(result))
         self.assertCountEqual([name for name, _, _, _ in reads], [self.doc_hash, other_hash])
@@ -187,6 +198,11 @@ class TurnCanonical(unittest.IsolatedAsyncioTestCase):
         ]
         grants = ("fixture-west", "fixture-east")
         requested = (*self.request, second[:2], other[:2])
+        self.rows[ASSERTED_QUERY] = [
+            (second[0], "read", None, None, None, None, None),
+            (other[0], "listing", None, None, None, None, None),
+            (self.hit.chunk_id, "read", None, None, None, None, None),
+        ]
         result = await read_canonical(self.record, requested, self.cas_root, kb_ids=grants, connect=self.connect)
         self.connect.assert_awaited_once()
         self.assertEqual(self.cursor.execute.await_args_list, [
@@ -195,6 +211,7 @@ class TurnCanonical(unittest.IsolatedAsyncioTestCase):
             call(FILE_TYPES_QUERY, (sorted({doc for _, doc in requested}),)),
             call(PROPERTIES_QUERY, (list(grants), sorted({doc for _, doc in requested}))),
             call(canonical._MATTER_ANCHORS_SQL, ([chunk for chunk, _ in requested],)),
+            call(ASSERTED_QUERY, (list(grants), [chunk for chunk, _ in requested])),
         ])
         self.connection.close.assert_awaited_once()
         self.assertEqual(result.names, {self.hit.doc_id: _DIAGNOSTIC})
@@ -205,6 +222,12 @@ class TurnCanonical(unittest.IsolatedAsyncioTestCase):
             other[0]: MatterFacts(None, ()),
         })
         self.assertNotIn("matter_facts", repr(result))
+        self.assertNotIn("asserted", repr(result))
+        self.assertEqual(result.asserted, {
+            self.hit.chunk_id: asserted.AssertedPassage("read", ()),
+            second[0]: asserted.AssertedPassage("read", ()),
+            other[0]: asserted.AssertedPassage("listing", ()),
+        })
         self.assertEqual(result.spans[second[0]].text, _SECOND_TEXT)
         for private in (_DIAGNOSTIC, _FIRST_TEXT, _SECOND_TEXT, _OTHER_TEXT, created, author):
             self.assertNotIn(private, repr(result))
@@ -271,6 +294,7 @@ class TurnCanonical(unittest.IsolatedAsyncioTestCase):
         chunk, doc, start, end = self.row[:4]
         self.rows[NAMES_QUERY] = [(doc, None)]
         self.rows[PROPERTIES_QUERY] = []
+        self.rows[ASSERTED_QUERY] = [(chunk, "unread", None, None, None, None, None)]
         for word in (*FILE_TYPES, None):
             with self.subTest(word=word):
                 self.rows[FILE_TYPES_QUERY] = [(doc, word)]
@@ -281,6 +305,103 @@ class TurnCanonical(unittest.IsolatedAsyncioTestCase):
                     self.record, self.request, self.cas_root, kb_ids=("fixture-west",), connect=self.connect,
                 )
                 self.assertEqual(result.matter_facts, {chunk: MatterFacts(word, () if word else ("scanned_text",))})
+                self.assertEqual(result.asserted, {chunk: asserted.AssertedPassage("unread", ())})
+
+    async def test_straddling_case_and_pins_beyond_the_chunks_share_one_document_read(self) -> None:
+        cite = "9 Test 1"
+        document = f"⚖ {cite}, 23–24 & n.2. Id. at 26"
+        name = self.store(document.encode())
+        doc = self.hit.doc_id
+        first = self.chunk_row("fixture-first", doc, document, "⚖ 9 Test", name)
+        second = self.chunk_row("fixture-next", doc, document, " 1, 23–24 & n.2. Id.", name)
+        self.rows[CHUNKS_QUERY] = [first, second]
+        self.rows[NAMES_QUERY] = [(doc, None)]
+        self.rows[FILE_TYPES_QUERY] = [(doc, None)]
+        self.rows[canonical._MATTER_ANCHORS_SQL] = []
+        start = document.index(cite)
+        full = (0, start, start + len(cite), "full", cite)
+        self.rows[ASSERTED_QUERY] = [
+            (first[0], "read", *full), (second[0], "read", *full),
+            (second[0], "read", 1, document.index("Id."), second[3], "id", None),
+        ]
+        reader = Mock(wraps=get)
+        result = await read_canonical(
+            self.record, [first[:2], second[:2]], self.cas_root, kb_ids=("fixture-west",),
+            connect=self.connect, read_object=reader,
+        )
+        reader.assert_called_once()
+        shared = asserted.AssertedRow(0, "full", cite, "23–24 & n.2")
+        self.assertEqual(result.asserted, {
+            first[0]: asserted.AssertedPassage("read", (shared,)),
+            second[0]: asserted.AssertedPassage("read", (shared, asserted.AssertedRow(1, "id", None, "26"))),
+        })
+
+    async def test_pin_window_stops_at_the_document_or_refuses_a_cut_number(self) -> None:
+        chunk, doc = self.request[0]
+        self.rows[NAMES_QUERY] = [(doc, None)]
+        self.rows[FILE_TYPES_QUERY] = [(doc, None)]
+        self.rows[canonical._MATTER_ANCHORS_SQL] = []
+        text = "Id."
+        self.rows[ASSERTED_QUERY] = [(chunk, "read", 0, 0, len(text), "id", None)]
+        for suffix, expected in (("", "23"), ("4", None)):
+            with self.subTest(suffix=suffix):
+                document = text + " at 23".rjust(asserted.PIN_WINDOW) + suffix
+                self.rows[CHUNKS_QUERY] = [self.chunk_row(chunk, doc, document, text, self.store(document.encode()))]
+                result = await read_canonical(
+                    self.record, self.request, self.cas_root, kb_ids=("fixture-west",), connect=self.connect,
+                )
+                self.assertEqual(result.asserted[chunk].rows[0].pin, expected)
+
+    async def test_invalid_asserted_rows_and_lost_grants_refuse_before_the_store(self) -> None:
+        chunk, doc, start, end = self.row[:4]
+        second = self.chunk_row("fixture-second", doc, _DOCUMENT_TEXT, _SECOND_TEXT, self.doc_hash)
+        self.rows[CHUNKS_QUERY] = [self.row, second]
+        self.rows[NAMES_QUERY] = [(doc, None)]
+        self.rows[FILE_TYPES_QUERY] = [(doc, None)]
+        self.rows[canonical._MATTER_ANCHORS_SQL] = []
+        valid = (chunk, "read", 0, start, end, "full", "9 Test 1")
+        empty = (second[0], "read", None, None, None, None, None)
+        defects: list[tuple[object, ...]] = [
+            valid[:-1], (*valid, None), (None, *valid[1:]), ("fixture-extra", *valid[1:]),
+            (chunk, [], *valid[2:]), (chunk, _DIAGNOSTIC, *valid[2:]),
+            (chunk, "unread", *valid[2:]), (chunk, "listing", *valid[2:]),
+            (chunk, "read", 0, 0, start, "id", None), (chunk, "read", 0, end, end + 1, "id", None),
+            (chunk, "read", 0, start, start, "id", None), (chunk, "read", 0, -1, end, "id", None),
+            (chunk, "read", None, None, None, None, _DIAGNOSTIC),
+        ]
+        bad_columns: tuple[tuple[int, tuple[object, ...]], ...] = (
+            (2, (None, -1, True)), (3, (None, False)), (4, (None, True)), (5, (None, [], _DIAGNOSTIC)),
+            (6, (1, "", "9\x00Test", "9\nTest", "9\x7fTest", "9\x85Test", "9\u2028Test", "9\u2029Test")),
+        )
+        for index, values in bad_columns:
+            for value in values:
+                defects.append((*valid[:index], value, *valid[index + 1:]))
+        replies: list[tuple[tuple[object, ...], ...]] = [(bad, empty) for bad in defects]
+        replies.extend([
+            (valid, (second[0], "unread", *empty[2:])), (valid, valid, empty),
+            (valid, (chunk, *empty[1:]), empty), ((chunk, *empty[1:]), valid, empty),
+        ])
+        for rows in [*replies, (valid,)]:
+            with self.subTest(rows=rows):
+                self.rows[ASSERTED_QUERY] = rows
+                reader = Mock()
+                with self.assertRaises(TurnFailure) as caught:
+                    await read_canonical(
+                        self.record, [*self.request, second[:2]], self.cas_root, kb_ids=("fixture-west",),
+                        connect=self.connect, read_object=reader,
+                    )
+                self.assert_refusal(caught.exception, State.RECORD_UNAVAILABLE if len(rows) == 1 else State.RECORD_REPLY_INVALID)
+                reader.assert_not_called()
+
+    async def test_citation_past_the_stored_document_is_invalid(self) -> None:
+        chunk, doc, start = self.row[:3]
+        self.rows[NAMES_QUERY] = [(doc, None)]
+        self.rows[FILE_TYPES_QUERY] = [(doc, None)]
+        self.rows[canonical._MATTER_ANCHORS_SQL] = []
+        self.rows[ASSERTED_QUERY] = [(chunk, "read", 0, start, len(_DOCUMENT_TEXT) + 1, "id", None)]
+        with self.assertRaises(TurnFailure) as caught:
+            await read_canonical(self.record, self.request, self.cas_root, kb_ids=("fixture-west",), connect=self.connect)
+        self.assert_refusal(caught.exception, State.RECORD_REPLY_INVALID)
 
     async def test_each_file_value_can_stand_alone_without_a_name(self) -> None:
         chunk, doc = self.request[0]

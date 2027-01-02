@@ -15,12 +15,12 @@ from gideon.host.windowrecord import Window
 LEVELS: Final = ("info", "warning", "error", "success")
 # An id is printed in rows and refusals, so it is held to this grammar.
 ID_PATTERN: Final = re.compile(r"[a-z0-9-]+")
-_WINDOW_AHEAD: Final = "GIDEON will be unavailable for maintenance from {start} until {end}."
-_WINDOW_UNDER_WAY: Final = "GIDEON is under maintenance and may be unavailable until {end}."
-_COMMAND_UNAVAILABLE: Final = "GIDEON is unavailable right now."
-_COMMAND_WITH_END: Final = "GIDEON is unavailable right now, and maintenance may continue until {end}."
-_MODEL_UNDER_TEST: Final = "GIDEON is answering from a model under test."
-_MODEL_UNDER_TEST_WITH_END: Final = "GIDEON is answering from a model under test until {end}."
+_WINDOW_AHEAD: Final = "This system will be unavailable for maintenance from {start} until {end}."
+_WINDOW_UNDER_WAY: Final = "This system is under maintenance and may be unavailable until {end}."
+_COMMAND_UNAVAILABLE: Final = "This system is unavailable right now."
+_COMMAND_WITH_END: Final = "This system is unavailable right now, and maintenance may continue until {end}."
+_MODEL_UNDER_TEST: Final = "Answers are coming from a model under test."
+_MODEL_UNDER_TEST_WITH_END: Final = "Answers are coming from a model under test until {end}."
 _KEPT_TURNS: Final = (
     "Rating a Legal answer keeps a copy of the answer and the conversation before it, "
     "without your name, "

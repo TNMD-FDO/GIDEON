@@ -47,7 +47,8 @@ class State(StrEnum):
 
 StageWord = Literal[
     "admission", "record", "extraction", "embedding", "later_copies", "fusion", "rerank", "retrieve", "passages", "opinions",
-    "citation_prior", "amendment_search", "cited_cases", "carry", "treatment", "canonical", "citations", "generate",
+    "citation_prior", "amendment_search", "cited_cases", "carry", "treatment", "canonical", "asserted", "citations",
+    "generate",
     "attachments", "ready_count",
 ]
 LegWord = Literal["dense", "lexical", "objects", "controlling", "matter_dense", "matter_lexical", "matter_copies"]
@@ -70,40 +71,62 @@ type FailureWord = StageWord | LegWord | ReasonWord | RequestWord
 
 _WORDS: Final = frozenset((*get_args(StageWord), *get_args(LegWord), *get_args(ReasonWord), *get_args(RequestWord)))
 CREDENTIAL_EMPTY: Final = "credential_empty"
-_ERRORS: Final[dict[State, tuple[HTTPStatus, str | None]]] = {
-    State.INVALID_REQUEST: (HTTPStatus.BAD_REQUEST, "The turn request is invalid."),
-    State.FORM_REQUEST_TOO_LONG: (HTTPStatus.BAD_REQUEST, notice.FORM_REQUEST_TOO_LONG),
-    State.EVAL_ONLY_FIELD: (HTTPStatus.FORBIDDEN, "This field is reserved for evaluation."),
-    State.CALLER_NOT_ADMITTED: (HTTPStatus.FORBIDDEN, "The caller is not admitted to this turn."),
-    State.SESSION_NOT_VERIFIED: (HTTPStatus.UNAUTHORIZED, "The session could not be verified."),
-    State.FRONTEND_UNAVAILABLE: (HTTPStatus.SERVICE_UNAVAILABLE, "The frontend is unavailable."),
-    State.KB_ACCESS_DENIED: (HTTPStatus.FORBIDDEN, "Knowledge-base access was denied."),
-    State.OVERRIDE_NOT_ALLOWED: (HTTPStatus.BAD_REQUEST, "The override is not allowed."),
-    State.OVERRIDE_INVALID: (HTTPStatus.BAD_REQUEST, "The override value is invalid."),
-    State.STAGE_NOT_BUILT: (HTTPStatus.NOT_IMPLEMENTED, "The requested turn stage is unavailable."),
-    State.NO_LIVE_GENERATION: (HTTPStatus.SERVICE_UNAVAILABLE, notice.SEARCH_UNAVAILABLE),
-    State.AMBIGUOUS_GENERATION: (HTTPStatus.SERVICE_UNAVAILABLE, "The collection has multiple live generations."),
-    State.GENERATION_NOT_READABLE: (HTTPStatus.CONFLICT, "The named generation cannot be read."),
-    State.RECORD_UNAVAILABLE: (HTTPStatus.SERVICE_UNAVAILABLE, "The generation record is unavailable."),
-    State.RECORD_REPLY_INVALID: (HTTPStatus.BAD_GATEWAY, "The record returned an invalid reply."),
-    State.LOCKFILE_OUTSIDE_RELEASE: (HTTPStatus.SERVICE_UNAVAILABLE, "The generation's corpus lockfile is outside the release."),
-    State.EXTRACTION_UNAVAILABLE: (HTTPStatus.SERVICE_UNAVAILABLE, "Exact-object extraction is unavailable."),
-    State.EXTRACTION_FAILED: (HTTPStatus.INTERNAL_SERVER_ERROR, "Exact-object extraction failed."),
-    State.EMBEDDER_UNAVAILABLE: (HTTPStatus.SERVICE_UNAVAILABLE, "The embedder is unavailable."),
-    State.EMBEDDER_OUTSIDE_SPACE: (HTTPStatus.SERVICE_UNAVAILABLE, "The embedder is outside the retrieval space."),
-    State.MESSAGE_OUTSIDE_WINDOW: (HTTPStatus.BAD_REQUEST, None),
-    State.STORE_UNAVAILABLE: (HTTPStatus.SERVICE_UNAVAILABLE, "The retrieval store is unavailable."),
-    State.STORE_REPLY_INVALID: (HTTPStatus.BAD_GATEWAY, "The retrieval store returned an invalid reply."),
-    State.RETRIEVAL_TIMEOUT: (HTTPStatus.GATEWAY_TIMEOUT, "The retrieval deadline expired."),
-    State.RERANKER_UNAVAILABLE: (HTTPStatus.SERVICE_UNAVAILABLE, "The reranker is unavailable."),
-    State.RERANKER_REPLY_INVALID: (HTTPStatus.BAD_GATEWAY, "The reranker returned an invalid reply."),
-    State.RERANK_QUEUE_TIMEOUT: (HTTPStatus.SERVICE_UNAVAILABLE, "The rerank queue deadline expired."),
-    State.PAIR_OUTSIDE_WINDOW: (HTTPStatus.BAD_REQUEST, None),
-    State.GENERATOR_UNAVAILABLE: (HTTPStatus.SERVICE_UNAVAILABLE, "The generator is unavailable."),
-    State.GENERATOR_OUTSIDE_RELEASE: (HTTPStatus.SERVICE_UNAVAILABLE, "The generator is outside the release."),
-    State.GENERATOR_REPLY_INVALID: (HTTPStatus.BAD_GATEWAY, "The generator returned an invalid reply."),
-    State.GENERATION_EMPTY: (HTTPStatus.BAD_GATEWAY, "The generator returned no answer text."),
-    State.INTERNAL_ERROR: (HTTPStatus.INTERNAL_SERVER_ERROR, "The turn could not be completed."),
+_ERRORS: Final[dict[State, tuple[HTTPStatus, str | None, str]]] = {
+    State.INVALID_REQUEST: (
+        HTTPStatus.BAD_REQUEST, "This request could not be read. Start a new chat.", "The turn request is invalid.",
+    ),
+    State.FORM_REQUEST_TOO_LONG: (HTTPStatus.BAD_REQUEST, notice.FORM_REQUEST_TOO_LONG, notice.FORM_REQUEST_TOO_LONG),
+    State.EVAL_ONLY_FIELD: (
+        HTTPStatus.FORBIDDEN, "This field is reserved for evaluation.", "This field is reserved for evaluation.",
+    ),
+    State.CALLER_NOT_ADMITTED: (HTTPStatus.FORBIDDEN, notice.SIGN_IN, "The caller is not admitted to this turn."),
+    State.SESSION_NOT_VERIFIED: (HTTPStatus.UNAUTHORIZED, notice.SIGN_IN, "The session could not be verified."),
+    State.FRONTEND_UNAVAILABLE: (HTTPStatus.SERVICE_UNAVAILABLE, notice.FAILED_TURN, "The frontend is unavailable."),
+    State.KB_ACCESS_DENIED: (
+        HTTPStatus.FORBIDDEN, "Access to a matter attached to this chat is denied. Ask your CSA.", "Knowledge-base access was denied.",
+    ),
+    State.OVERRIDE_NOT_ALLOWED: (HTTPStatus.BAD_REQUEST, "The override is not allowed.", "The override is not allowed."),
+    State.OVERRIDE_INVALID: (HTTPStatus.BAD_REQUEST, "The override value is invalid.", "The override value is invalid."),
+    State.STAGE_NOT_BUILT: (
+        HTTPStatus.NOT_IMPLEMENTED, "The requested turn stage is unavailable.", "The requested turn stage is unavailable.",
+    ),
+    State.NO_LIVE_GENERATION: (
+        HTTPStatus.SERVICE_UNAVAILABLE, notice.SEARCH_UNAVAILABLE, "Legal's search is unavailable right now. Try again later.",
+    ),
+    State.AMBIGUOUS_GENERATION: (
+        HTTPStatus.SERVICE_UNAVAILABLE, notice.FAILED_TURN, "The collection has multiple live generations.",
+    ),
+    State.GENERATION_NOT_READABLE: (
+        HTTPStatus.CONFLICT, "The named generation cannot be read.", "The named generation cannot be read.",
+    ),
+    State.RECORD_UNAVAILABLE: (HTTPStatus.SERVICE_UNAVAILABLE, notice.FAILED_TURN, "The generation record is unavailable."),
+    State.RECORD_REPLY_INVALID: (HTTPStatus.BAD_GATEWAY, notice.FAILED_TURN, "The record returned an invalid reply."),
+    State.LOCKFILE_OUTSIDE_RELEASE: (
+        HTTPStatus.SERVICE_UNAVAILABLE, notice.FAILED_TURN, "The generation's corpus lockfile is outside the release.",
+    ),
+    State.EXTRACTION_UNAVAILABLE: (
+        HTTPStatus.SERVICE_UNAVAILABLE, notice.FAILED_TURN, "Exact-object extraction is unavailable.",
+    ),
+    State.EXTRACTION_FAILED: (HTTPStatus.INTERNAL_SERVER_ERROR, notice.FAILED_TURN, "Exact-object extraction failed."),
+    State.EMBEDDER_UNAVAILABLE: (HTTPStatus.SERVICE_UNAVAILABLE, notice.FAILED_TURN, "The embedder is unavailable."),
+    State.EMBEDDER_OUTSIDE_SPACE: (
+        HTTPStatus.SERVICE_UNAVAILABLE, notice.FAILED_TURN, "The embedder is outside the retrieval space.",
+    ),
+    State.MESSAGE_OUTSIDE_WINDOW: (HTTPStatus.BAD_REQUEST, None, "The message exceeds the embedder window."),
+    State.STORE_UNAVAILABLE: (HTTPStatus.SERVICE_UNAVAILABLE, notice.FAILED_TURN, "The retrieval store is unavailable."),
+    State.STORE_REPLY_INVALID: (HTTPStatus.BAD_GATEWAY, notice.FAILED_TURN, "The retrieval store returned an invalid reply."),
+    State.RETRIEVAL_TIMEOUT: (HTTPStatus.GATEWAY_TIMEOUT, notice.BUSY, "The retrieval deadline expired."),
+    State.RERANKER_UNAVAILABLE: (HTTPStatus.SERVICE_UNAVAILABLE, notice.FAILED_TURN, "The reranker is unavailable."),
+    State.RERANKER_REPLY_INVALID: (HTTPStatus.BAD_GATEWAY, notice.FAILED_TURN, "The reranker returned an invalid reply."),
+    State.RERANK_QUEUE_TIMEOUT: (HTTPStatus.SERVICE_UNAVAILABLE, notice.BUSY, "The rerank queue deadline expired."),
+    State.PAIR_OUTSIDE_WINDOW: (HTTPStatus.BAD_REQUEST, None, "The pair exceeds the reranker window."),
+    State.GENERATOR_UNAVAILABLE: (HTTPStatus.SERVICE_UNAVAILABLE, notice.FAILED_TURN, "The generator is unavailable."),
+    State.GENERATOR_OUTSIDE_RELEASE: (
+        HTTPStatus.SERVICE_UNAVAILABLE, notice.FAILED_TURN, "The generator is outside the release.",
+    ),
+    State.GENERATOR_REPLY_INVALID: (HTTPStatus.BAD_GATEWAY, notice.FAILED_TURN, "The generator returned an invalid reply."),
+    State.GENERATION_EMPTY: (HTTPStatus.BAD_GATEWAY, notice.FAILED_TURN, "The generator returned no answer text."),
+    State.INTERNAL_ERROR: (HTTPStatus.INTERNAL_SERVER_ERROR, notice.FAILED_TURN, "The turn could not be completed."),
 }
 
 
@@ -114,7 +137,7 @@ class TurnFailure(Exception):
         self, state: State, word: FailureWord | None = None, *, bound_words: int | None = None,
         cause: str | None = None,
     ) -> None:
-        _, message = _ERRORS[state]
+        _, message, _ = _ERRORS[state]
         if message is None:
             if bound_words is None:
                 raise ValueError(f"{state.value} requires bound_words")
@@ -135,6 +158,11 @@ class TurnFailure(Exception):
     @property
     def status(self) -> HTTPStatus:
         return _ERRORS[self.state][0]
+
+    @property
+    def detail(self) -> str:
+        """The state's fixed diagnostic sentence, written to the failure's log line and never sent."""
+        return _ERRORS[self.state][2]
 
     def to_body(self) -> dict[str, dict[str, object]]:
         status = self.status

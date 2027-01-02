@@ -148,10 +148,11 @@ class WrapperTests(unittest.TestCase):
             "print(json.dumps(dict(args=sys.argv[1:], cwd=os.getcwd(), env=dict(os.environ), "
             "stdin=sys.stdin.read(), bytecode=sys.dont_write_bytecode, user_site=site.ENABLE_USER_SITE)))\n"
         )
-        (self.copy / "tools/panel").mkdir(parents=True)
-        (self.copy / "tools/panel/__init__.py").write_text("")
-        for entry in ("packets.py", "intake.py"):
-            shutil.copyfile(self.copy / "gideon/__main__.py", self.copy / "tools/panel" / entry)
+        for package, entry in (("panel", "packets.py"), ("panel", "intake.py"), ("judgments", "holegrades.py")):
+            directory = self.copy / "tools" / package
+            directory.mkdir(parents=True, exist_ok=True)
+            (directory / "__init__.py").touch()
+            shutil.copyfile(self.copy / "gideon/__main__.py", directory / entry)
         (self.copy / "tools/turns").mkdir(parents=True)
         (self.copy / "tools/__init__.py").write_text("")
         (self.copy / "tools/turns/__init__.py").write_text("")
@@ -364,6 +365,13 @@ class WrapperTests(unittest.TestCase):
                 self.assertTrue(document["bytecode"])
                 self.assertFalse(document["user_site"])
                 self.assertFalse(self.planted.exists())
+
+    def test_grading_wrapper_refuses_a_copy_without_the_grading_module(self) -> None:
+        spec = self.specs["judgments-holes"]
+        (self.copy / "tools/judgments/holegrades.py").unlink()
+        result = self.invoke(spec, *self.valid[spec.grammar])
+        self.assert_refused(spec, result, "the whole release copy")
+        self.assertIn("host provision --only dev-wrappers", result.stderr)
 
     def test_home_wrapper_refusals_precede_every_tool(self) -> None:
         for verb in ("eval-cross-judge", "panel-packets", "panel-intake"):

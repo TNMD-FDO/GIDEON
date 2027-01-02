@@ -207,6 +207,7 @@ from gideon.host.steps.services import (
 from gideon.host.steps.session import (
     _DROP_IN,
     _HOOK_TIMEOUT,
+    _MCP_ALLOWLIST_ENV,
     _PROOF_CALLS,
     _PROOF_SERVER,
     MANAGED_MARKER,
@@ -7777,6 +7778,52 @@ class SessionHookStepTests(unittest.TestCase):
             },
         )
 
+    def test_drop_in_limits_the_stdio_mcp_environment_and_keeps_the_hook(self) -> None:
+        document = json.loads(_DROP_IN)
+        self.assertEqual(document["env"], {"CLAUDE_CODE_MCP_ALLOWLIST_ENV": "1"})
+        self.assertNotIn("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", _DROP_IN)
+        self.assertEqual(document["hooks"], {
+            "PreToolUse": [{
+                "matcher": "*",
+                "hooks": [{
+                    "type": "command",
+                    "command": self.PROGRAM,
+                    "args": [],
+                    "onFailure": "block",
+                    "timeout": _HOOK_TIMEOUT,
+                }],
+            }],
+        })
+
+    def test_drop_in_environment_drift_repairs_only_the_settings_and_proves(self) -> None:
+        step = SessionHookStep()
+        for case, env in (
+            ("missing", None),
+            ("disabled", {_MCP_ALLOWLIST_ENV: "0"}),
+            ("scrub", {_MCP_ALLOWLIST_ENV: "1", "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": "1"}),
+        ):
+            with self.subTest(case=case):
+                host = self.installed_host()
+                document = json.loads(_DROP_IN)
+                if env is None:
+                    del document["env"]
+                else:
+                    document["env"] = env
+                host.files[self.SETTINGS] = json.dumps(document, indent=2) + "\n"
+                ctx = context(host, no_site=True)
+                result = step.check(ctx)
+                self.assertEqual(result.disposition, Disposition.DRIFT)
+                self.assertIn(self.SETTINGS, result.detail)
+                self.assertEqual(result.fix, f"Repair {self.SETTINGS}, then re-run provision.")
+                self.assertFalse(host.runs)
+                step.apply(ctx)
+                self.assertEqual(host.write_modes, [(self.SETTINGS, self.MODES[self.SETTINGS])])
+                self.assertEqual(host.files[self.SETTINGS], _DROP_IN)
+                self.assertEqual([call for op, call in host.calls if op == "run"],
+                                 [(proof, False) for proof in self.PROOFS])
+                self.assertEqual(step.check(ctx).disposition, Disposition.CONVERGED)
+                self.assertIsNone(step.apply(ctx))
+
     def test_converged_check_reads_the_directories_programs_then_settings_and_proves(self) -> None:
         step = SessionHookStep()
         host = self.installed_host()
@@ -8022,6 +8069,7 @@ class SessionHookStepTests(unittest.TestCase):
         self.assertEqual(host.write_modes, list(self.MODES.items()))
         drop_in = host.files[self.SETTINGS]
         self.assertEqual(json.loads(drop_in), {
+            "env": {"CLAUDE_CODE_MCP_ALLOWLIST_ENV": "1"},
             "hooks": {
                 "PreToolUse": [{
                     "matcher": "*",
@@ -11007,9 +11055,10 @@ class DevWrappersStepTests(unittest.TestCase):
                          {"tables-read", "window-show", "logs", "locks", "ci-up", "ci-smoke", "ci-down", "ci-turns", "ci-eval-run", "ci-sample-build", "ci-program", "status",
                           "apply", "render-diff", "host-provision", "upgrade",
                           "journal-starts", "nightly-rows", "containers", "log-counts", "nightly-stop", "nightly-start",
-                          "rendered", "engine-verify", "eval-pair", "eval-reference", "eval-run", "eval-cross-judge", "panel-packets", "panel-intake", "turns",
+                          "rendered", "engine-verify", "eval-pair", "eval-reference", "eval-run", "eval-cross-judge",
+                          "judgments-holes", "panel-packets", "panel-intake", "turns",
                           "boards", "turns-browser", "acceptance"})
-        self.assertEqual(len(wrappers.WRAPPERS), 34)
+        self.assertEqual(len(wrappers.WRAPPERS), 35)
         host = DevWrapperHost()
         self.assertEqual(self.check(host).disposition, Disposition.DRIFT)
         announcement = self.apply(host)

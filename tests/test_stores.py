@@ -26,6 +26,7 @@ from gideon.host import (
     keptturns,
     matterimport,
     models,
+    owuiclaims,
     owuiowner,
     owuitables,
     report,
@@ -45,6 +46,7 @@ from gideon.host.stores import (
     OWUI_READER_STATEMENT_TIMEOUT_SECONDS,
     OWUI_READER_TRANSACTION_TIMEOUT_SECONDS,
     ROLE_SPECS,
+    _claims_revoke_sql,
     _owner_revoke_sql,
     close_owui_owner_change,
     converge,
@@ -220,6 +222,8 @@ MIGRATIONS = {
     f"{ROOT}/migrations/0106_matter_ready_counts.sql": (ROOT / "migrations/0106_matter_ready_counts.sql").read_text(),
     f"{ROOT}/migrations/0107_document_removal.sql": (ROOT / "migrations/0107_document_removal.sql").read_text(),
     f"{ROOT}/migrations/0108_document_properties.sql": (ROOT / "migrations/0108_document_properties.sql").read_text(),
+    f"{ROOT}/migrations/0109_matter_asserted_citations.sql": (ROOT / "migrations/0109_matter_asserted_citations.sql").read_text(),
+    f"{ROOT}/migrations/0110_matter_claims.sql": (ROOT / "migrations/0110_matter_claims.sql").read_text(),
     f"{ROOT}/migrations/README.md": "not a migration",
 }
 
@@ -254,6 +258,8 @@ CONNECT_GRANT = (
     "gideon_ro_sibling, gideon_ro_grafana, gideon_retention, gideon_owners, gideon_holds, gideon_import;\n"
 )
 OWNER_ROLES = (owuiowner.CALLER, owuiowner.DEFINER)
+FENCED_ROLES = (owuiclaims.DEFINER, *OWNER_ROLES)
+CLAIMS_RESET = f"ALTER ROLE {owuiclaims.DEFINER} PASSWORD NULL VALID UNTIL '{_PASSWORDLESS_VALID_UNTIL}';\n"
 OWNER_RESETS = [
     f"ALTER ROLE {role} PASSWORD NULL VALID UNTIL '{_PASSWORDLESS_VALID_UNTIL}';\n" for role in OWNER_ROLES
 ]
@@ -368,11 +374,11 @@ class FreshServer:
         return ok(command)
 
 
-def owner_closures(host: FakeHost) -> list[tuple[tuple[str, ...], str]]:
-    """Check the owner grant revocation followed by both session fences."""
+def frontend_closures(host: FakeHost) -> list[tuple[tuple[str, ...], str]]:
+    """Check the owner grant revocation followed by each session fence."""
     statements = [sql for _, sql in host.calls if sql and "pg_terminate_backend" in sql]
     result = [(psql("postgres", "openwebui", *STATEMENT), _owner_revoke_sql())]
-    for role, sql in zip(OWNER_ROLES, statements, strict=True):
+    for role, sql in zip(FENCED_ROLES, statements, strict=True):
         assert sql.count(f"usename = '{role}'") == 2
         assert "AS MATERIALIZED" in sql
         assert sql.endswith("AND pid <> pg_catalog.pg_backend_pid();\n")
@@ -385,7 +391,7 @@ class DatabaseAccess(unittest.TestCase):
     def test_every_role_owns_or_connects_to_exactly_one_database(self) -> None:
         self.assertCountEqual(
             [role for database in DATABASE_SPECS for role in (database.owner, *database.connect_roles)],
-            [role.name for role in ROLE_SPECS if role.name != owuiowner.DEFINER],
+            [role.name for role in ROLE_SPECS if role.name not in (owuiowner.DEFINER, owuiclaims.DEFINER)],
         )
 
     def test_every_temporary_role_can_connect_to_its_database(self) -> None:
@@ -397,9 +403,9 @@ class DatabaseAccess(unittest.TestCase):
         reader, = (spec for spec in ROLE_SPECS if spec.name == OWUI_READER_ROLE)
         self.assertEqual(reader.secret_name, "postgres_gideon_ro_owui_password")
         self.assertEqual(reader.memberships, ())
-        self.assertEqual([spec.name for spec in ROLE_SPECS if spec.no_login], [*OWNER_ROLES, OWUI_READER_ROLE])
+        self.assertEqual([spec.name for spec in ROLE_SPECS if spec.no_login], [*FENCED_ROLES, OWUI_READER_ROLE])
         for spec in ROLE_SPECS:
-            if spec.name in OWNER_ROLES:
+            if spec.name in FENCED_ROLES:
                 self.assertIsNone(spec.secret_name)
                 self.assertEqual(spec.memberships, ())
         frontend, = (spec for spec in DATABASE_SPECS if spec.name == "openwebui")
@@ -432,7 +438,8 @@ class Converge(unittest.TestCase):
             (
                 "openwebui", "gideon", "gideon_audit", "gideon_ro_metrics", "gideon_eval",
                 "gideon_worker", "gideon_ro_turn", "gideon_ro_session", "gideon_keeper", "gideon_upload",
-                "gideon_ro_sibling", "gideon_ro_grafana", "gideon_retention", "gideon_owners", "gideon_holds",
+                "gideon_ro_sibling", "gideon_ro_grafana", owuiclaims.DEFINER,
+                "gideon_retention", "gideon_owners", "gideon_holds",
                 "gideon_import", *OWNER_ROLES, OWUI_READER_ROLE,
             ),
         )
@@ -541,6 +548,8 @@ class Converge(unittest.TestCase):
                 "0106_matter_ready_counts",
                 "0107_document_removal",
                 "0108_document_properties",
+                "0109_matter_asserted_citations",
+                "0110_matter_claims",
             ),
         )
 
@@ -561,12 +570,16 @@ class Converge(unittest.TestCase):
         self.assertIn("\\set pw 'gid''eon-pw'\n", gideon_sql)
         self.assertIn("CREATE ROLE gideon LOGIN PASSWORD :'pw';", gideon_sql)
         self.assertEqual(
-            role_statements[-9],
+            role_statements[-10],
             (admin_statement, "\\set pw 'fixture-sibling-reader-pw'\nCREATE ROLE gideon_ro_sibling LOGIN PASSWORD :'pw';\n"),
         )
         self.assertEqual(
-            role_statements[-8],
+            role_statements[-9],
             (admin_statement, "\\set pw 'fixture-grafana-reader-pw'\nCREATE ROLE gideon_ro_grafana LOGIN PASSWORD :'pw';\n"),
+        )
+        self.assertEqual(
+            role_statements[-8],
+            (admin_statement, f"CREATE ROLE {owuiclaims.DEFINER} NOLOGIN VALID UNTIL '{_PASSWORDLESS_VALID_UNTIL}';\n"),
         )
         self.assertEqual(
             role_statements[-7],
@@ -612,6 +625,7 @@ class Converge(unittest.TestCase):
         self.assertEqual(host.calls[last_role + 1:migration_setup], [
             (admin_statement, "GRANT pg_monitor TO gideon_ro_metrics;\n"),
             (admin_statement, SESSION_PASSWORD_RESET),
+            (admin_statement, CLAIMS_RESET),
             (admin_statement, RETENTION_PASSWORD_RESET),
             (admin_statement, OWNERS_PASSWORD_RESET),
             (admin_statement, HOLDS_PASSWORD_RESET),
@@ -620,7 +634,7 @@ class Converge(unittest.TestCase):
             (psql("postgres", "postgres", *QUERY), "SELECT datname FROM pg_database ORDER BY datname;\n"),
             (admin_statement, "CREATE DATABASE openwebui OWNER openwebui;\n"),
             (admin_statement, "CREATE DATABASE gideon OWNER gideon;\n"),
-            *owner_closures(host),
+            *frontend_closures(host),
             (psql("postgres", "openwebui", *STATEMENT), OWUI_LARGE_OBJECT_FENCE),
             (admin_statement, OWUI_CONNECT_GRANT),
             (admin_statement, CONNECT_GRANT),
@@ -698,13 +712,14 @@ class Converge(unittest.TestCase):
             (admin_query, "SELECT rolname FROM pg_roles ORDER BY rolname;\n"),
             (admin_statement, "GRANT pg_monitor TO gideon_ro_metrics;\n"),
             (admin_statement, SESSION_PASSWORD_RESET),
+            (admin_statement, CLAIMS_RESET),
             (admin_statement, RETENTION_PASSWORD_RESET),
             (admin_statement, OWNERS_PASSWORD_RESET),
             (admin_statement, HOLDS_PASSWORD_RESET),
             (admin_statement, IMPORT_PASSWORD_RESET),
             *((admin_statement, sql) for sql in OWNER_RESETS),
             (admin_query, "SELECT datname FROM pg_database ORDER BY datname;\n"),
-            *owner_closures(host),
+            *frontend_closures(host),
             (psql("postgres", "openwebui", *STATEMENT), OWUI_LARGE_OBJECT_FENCE),
             (admin_statement, OWUI_CONNECT_GRANT),
             (admin_statement, CONNECT_GRANT),
@@ -722,7 +737,8 @@ class Converge(unittest.TestCase):
         server.roles.extend((
             "gideon", "gideon_ro_metrics", "gideon_eval", "gideon_worker", "gideon_ro_turn",
             "gideon_ro_session", "gideon_keeper", "gideon_upload", "gideon_ro_sibling", "gideon_ro_grafana",
-            "gideon_retention", "gideon_owners", "gideon_holds", "gideon_import", *OWNER_ROLES, OWUI_READER_ROLE,
+            owuiclaims.DEFINER, "gideon_retention", "gideon_owners", "gideon_holds", "gideon_import",
+            *OWNER_ROLES, OWUI_READER_ROLE,
         ))
         host = FakeHost(server, {**SECRETS, **MIGRATIONS})
         report = converge(host, RENDERED, root=ROOT)
@@ -730,8 +746,8 @@ class Converge(unittest.TestCase):
         self.assertEqual(report.created_roles, ("openwebui", "gideon_audit"))
         self.assertEqual(
             [sql for _, sql in host.calls if sql and sql.startswith("ALTER ROLE")],
-            [SESSION_PASSWORD_RESET, RETENTION_PASSWORD_RESET, OWNERS_PASSWORD_RESET, HOLDS_PASSWORD_RESET,
-             IMPORT_PASSWORD_RESET, *OWNER_RESETS, *(f"ALTER ROLE {role} NOLOGIN;\n" for role in OWNER_ROLES)],
+            [SESSION_PASSWORD_RESET, CLAIMS_RESET, RETENTION_PASSWORD_RESET, OWNERS_PASSWORD_RESET, HOLDS_PASSWORD_RESET,
+             IMPORT_PASSWORD_RESET, *OWNER_RESETS, *(f"ALTER ROLE {role} NOLOGIN;\n" for role in FENCED_ROLES)],
         )
 
     def test_passwordless_role_and_database_access_failures_stop_before_migrations(self) -> None:
@@ -997,6 +1013,8 @@ class Converge(unittest.TestCase):
                 "0106_matter_ready_counts",
                 "0107_document_removal",
                 "0108_document_properties",
+                "0109_matter_asserted_citations",
+                "0110_matter_claims",
             ),
         )
 
@@ -1032,6 +1050,8 @@ class OwuiReaderConvergence(unittest.TestCase):
         self.assertNotIn("invented diagnostic text", result.problem)
 
     def assert_login_taken_and_sessions_ended(self, host: FakeHost, *, login_tried: bool = False) -> None:
+        # A member of the claims definer keeps file.meta unless the fence goes before the login.
+        self.assertEqual(host.calls[-3], (psql("postgres", "openwebui", *STATEMENT), _claims_revoke_sql()))
         (disable_argv, disable_sql), (end_argv, end_sql) = host.calls[-2:]
         self.assertEqual((disable_argv, disable_sql), (psql("postgres", "openwebui", *STATEMENT), self.NOLOGIN))
         self.assertEqual(end_argv, psql("postgres", "openwebui", "-tA", *STATEMENT))
@@ -1041,13 +1061,13 @@ class OwuiReaderConvergence(unittest.TestCase):
         self.assertEqual(logins, int(login_tried))
 
     def test_catalog_grants_read_only_readback_and_login_in_order(self) -> None:
-        host = frontend_host("", "", "", "", "")
+        host = frontend_host(*([""] * 8))
         result = converge_owui_reader(host, RENDERED)
         self.assertEqual(result, "frontend reader grants are current")
         query = psql("postgres", "openwebui", "-tA", *STATEMENT)
         statement = psql("postgres", "openwebui", *STATEMENT)
-        self.assertEqual([argv for argv, _ in host.calls], [query, statement, statement, query, statement])
-        catalog, grants, settings, privileges, login = (sql or "" for _, sql in host.calls)
+        self.assertEqual([argv for argv, _ in host.calls], [query, statement, statement, *([query] * 4), statement])
+        catalog, grants, settings, privileges, functions, definer, function, login = (sql or "" for _, sql in host.calls)
 
         # The expected catalog and privilege list, as well as the GRANTs,
         # come from the same column definitions the reader's statements use.
@@ -1064,7 +1084,31 @@ class OwuiReaderConvergence(unittest.TestCase):
                 self.assertIn(expected, privileges)
             names = ", ".join(column.name for column in columns)
             expected_grants.append(f"GRANT SELECT ({names}) ON TABLE {table} TO {OWUI_READER_ROLE};")
-        self.assertEqual(grants.splitlines(), [*expected_grants, "COMMIT;"])
+        for table, name, kind in owuiclaims.BASE_TABLE_COLUMNS:
+            expected = f"('{table}', '{name}', '{kind}')"
+            self.assertIn(expected, catalog)
+            if not any(item.name == name for item in owuitables.TABLE_COLUMNS.get(table, ())):
+                self.assertNotIn(expected, privileges)
+        schema = owuitables.CLAIMS_SCHEMA
+        roles = f"{owuiclaims.DEFINER}, {OWUI_READER_ROLE}"
+        self.assertEqual(grants.splitlines(), [
+            *expected_grants,
+            *_claims_revoke_sql().splitlines(),
+            f"CREATE SCHEMA IF NOT EXISTS {schema} AUTHORIZATION postgres;",
+            f"REVOKE ALL ON SCHEMA {schema} FROM PUBLIC, {roles};",
+            f"REVOKE ALL ON ALL TABLES IN SCHEMA {schema} FROM {roles};",
+            f"REVOKE ALL ON ALL SEQUENCES IN SCHEMA {schema} FROM {roles};",
+            f"REVOKE ALL ON ALL ROUTINES IN SCHEMA {schema} FROM {roles};",
+            f"REVOKE ALL ON ALL TABLES IN SCHEMA public FROM {owuiclaims.DEFINER};",
+            f"REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM {owuiclaims.DEFINER};",
+            f"REVOKE ALL ON ALL ROUTINES IN SCHEMA public FROM {owuiclaims.DEFINER};",
+            f"REVOKE ALL ON SCHEMA public FROM {owuiclaims.DEFINER};",
+            f"REVOKE CREATE, TEMPORARY ON DATABASE openwebui FROM {owuiclaims.DEFINER};",
+            f"GRANT USAGE ON SCHEMA public TO {owuiclaims.DEFINER};",
+            *owuiclaims.GRANT_SQL.splitlines(), *owuiclaims.DEFINITION.splitlines(),
+            f"GRANT EXECUTE ON FUNCTION {owuitables.CLAIMS_SIGNATURE} TO {owuiclaims.DEFINER};",
+            "COMMIT;",
+        ])
         self.assertIn("information_schema.columns", catalog)
         self.assertIn("t.table_type = 'BASE TABLE'", catalog)
         self.assertIn("c.data_type = e.data_type", catalog)
@@ -1093,17 +1137,44 @@ class OwuiReaderConvergence(unittest.TestCase):
         )
         for constructor in _LARGE_OBJECT_CONSTRUCTORS:
             self.assertIn(f"('{constructor}')", privileges)
+        self.assertIn("('usage', 'public')", functions)
+        self.assertIn(f"('usage', '{schema}')", functions)
+        self.assertIn(f"('function', '{owuitables.CLAIMS_SIGNATURE}')", functions)
+        self.assertIn("nspname !~ '^pg_' AND nspname <> 'information_schema'", functions)
+        self.assertIn(f"has_schema_privilege('{OWUI_READER_ROLE}', oid, 'USAGE')", functions)
+        self.assertIn(f"has_function_privilege('{OWUI_READER_ROLE}', p.oid, 'EXECUTE')", functions)
+        self.assertIn("oidvectortypes(p.proargtypes)", functions)
+        self.assertEqual(functions.count("EXCEPT"), 2)
+        self.assertIn(f"rolname = '{owuiclaims.DEFINER}'", definer)
+        self.assertIn("('login', 'false')", definer)
+        self.assertIn("('usage', 'public')", definer)
+        self.assertNotIn(owuitables.CLAIMS_SIGNATURE, definer)
+        for grant in owuiclaims.DEFINER_REACH.columns:
+            for name in grant.columns:
+                self.assertIn(f"('{grant.privilege}', '{grant.table}.{name}')", definer)
+        self.assertIn("pg_auth_members", definer)
+        self.assertEqual(definer.count("EXCEPT"), 2)
+        self.assertIn(f"to_regprocedure('{owuitables.CLAIMS_SIGNATURE}')", function)
+        properties = owuiclaims.FUNCTION_PROPERTIES
+        for value in (properties.owner, properties.language, *properties.settings, *properties.execute):
+            self.assertIn(f"'{value}'", function)
+        self.assertIn(f"f.prosecdef = {properties.security_definer}", function)
+        self.assertIn(f"f.provolatile = '{owuiclaims.VOLATILITY[0].lower()}'", function)
+        self.assertIn("pg_get_userbyid(n.nspowner) = 'postgres'", function)
+        self.assertIn("aclexplode(", function)
+        self.assertIn("is_grantable", function)
         self.assertEqual(login, f"ALTER ROLE {OWUI_READER_ROLE} LOGIN;\n")
 
     def test_catalog_refusal_changes_only_login(self) -> None:
         table, columns = next(iter(owuitables.TABLE_COLUMNS.items()))
-        for column in (columns[0].name, columns[-1].name, *owuitables.SOFT_DELETE_MARKERS):
-            name = f"{table}.{column}"
+        names = [f"{table}.{column}" for column in (columns[0].name, columns[-1].name, *owuitables.SOFT_DELETE_MARKERS)]
+        names.extend(f"{source}.{column}" for source, column, _ in owuiclaims.BASE_TABLE_COLUMNS)
+        for name in names:
             with self.subTest(name=name):
-                host = frontend_host(f"{name}\n", "", "0")
+                host = frontend_host(f"{name}\n", "", "", "0")
                 result = converge_owui_reader(host, RENDERED)
                 self.assert_refusal(result, name)
-                self.assertEqual(len(host.calls), 3)
+                self.assertEqual(len(host.calls), 4)
                 self.assert_login_taken_and_sessions_ended(host)
                 self.assertNotIn("GRANT", host.calls[0][1] or "")
 
@@ -1113,30 +1184,44 @@ class OwuiReaderConvergence(unittest.TestCase):
             "schema public", "database openwebui", "pg_catalog.lo_create(oid)",
         ):
             with self.subTest(name=name):
-                host = frontend_host("", "", "", f"{name}\n", "", "0")
+                host = frontend_host("", "", "", f"{name}\n", "", "", "0")
                 result = converge_owui_reader(host, RENDERED)
                 self.assert_refusal(result, name)
-                self.assertEqual(len(host.calls), 6)
+                self.assertEqual(len(host.calls), 7)
+                self.assert_login_taken_and_sessions_ended(host)
+
+    def test_each_claim_readback_difference_closes_the_reader(self) -> None:
+        for step, (label, difference) in enumerate((
+            ("reader functions and schemas", "function|fixture.extra()"),
+            ("claims definer privileges", "member|fixture_member"),
+            ("claims function properties", "function grant option"),
+        ), start=4):
+            with self.subTest(label=label):
+                host = frontend_host(*([""] * step), difference, "", "", "0")
+                result = converge_owui_reader(host, RENDERED)
+                self.assert_refusal(result, f"{label} differ at {difference}")
+                self.assertEqual(len(host.calls), step + 4)
                 self.assert_login_taken_and_sessions_ended(host)
 
     def test_every_failed_call_refuses_and_disables_login_without_diagnostics(self) -> None:
         for step, action in enumerate((
             "frontend catalog query", "converge frontend reader grants", "set frontend reader defaults",
-            "frontend privilege query", "enable frontend reader login",
+            "frontend privilege query", "frontend reader function query", "frontend claims definer privileges",
+            "frontend claims function query", "enable frontend reader login",
         )):
             for failure in (1, 127, OSError("invented diagnostic text"), subprocess.SubprocessError("invented diagnostic text")):
                 with self.subTest(step=step, failure=type(failure).__name__):
-                    host = frontend_host(*([""] * step), failure, "", "0")
+                    host = frontend_host(*([""] * step), failure, "", "", "0")
                     result = converge_owui_reader(host, RENDERED)
                     self.assert_refusal(result, action, service="postgres")
-                    self.assertEqual(len(host.calls), step + 3)
-                    self.assert_login_taken_and_sessions_ended(host, login_tried=step == 4)
+                    self.assertEqual(len(host.calls), step + 4)
+                    self.assert_login_taken_and_sessions_ended(host, login_tried=step == 7)
 
     def test_failed_login_removal_still_ends_sessions_and_is_reported(self) -> None:
-        host = frontend_host(1, 127, "0")
+        host = frontend_host(1, "", 127, "0")
         result = converge_owui_reader(host, RENDERED)
         self.assert_refusal(result, "disable frontend reader login failed: exit 127", service="postgres")
-        self.assertEqual(len(host.calls), 3)
+        self.assertEqual(len(host.calls), 4)
         self.assert_login_taken_and_sessions_ended(host)
 
     def test_a_session_left_open_or_an_unread_end_is_reported(self) -> None:
@@ -1144,7 +1229,7 @@ class OwuiReaderConvergence(unittest.TestCase):
             ("1", "a frontend reader session did not end"), (2, "end frontend reader sessions failed: exit 2"),
         ):
             with self.subTest(answer=answer):
-                host = frontend_host("public.chat.id\n", "", answer)
+                host = frontend_host("public.chat.id\n", "", "", answer)
                 result = converge_owui_reader(host, RENDERED)
                 self.assertIsInstance(result, report.Problem)
                 assert isinstance(result, report.Problem)
@@ -1159,13 +1244,32 @@ class OwuiReaderConvergence(unittest.TestCase):
     def test_a_session_that_left_on_its_own_is_not_reported(self) -> None:
         # The terminate call answers false for a session already gone; only
         # the fresh count of survivors decides.
-        host = frontend_host("public.chat.id\n", "", "1\n0")
+        host = frontend_host("public.chat.id\n", "", "", "1\n0")
         result = converge_owui_reader(host, RENDERED)
         self.assert_refusal(result, "public.chat.id")
         self.assertNotIn("did not end", result.problem if isinstance(result, report.Problem) else "")
         (_, end_sql) = host.calls[-1]
         self.assertIn("count(pg_catalog.pg_terminate_backend(pid, ", end_sql or "")
         self.assertEqual((end_sql or "").count("FROM pg_catalog.pg_stat_activity"), 2)
+
+    def test_claims_fence_revokes_function_grants_and_memberships_of_both_roles(self) -> None:
+        fence = _claims_revoke_sql()
+        self.assertIn(f"pg_catalog.to_regprocedure('{owuitables.CLAIMS_SIGNATURE}')", fence)
+        self.assertIn(f"IN ('{owuiclaims.DEFINER}', '{OWUI_READER_ROLE}')", fence)
+        self.assertIn("'REVOKE ALL ON FUNCTION %s FROM %s CASCADE'", fence)
+        self.assertIn("'REVOKE %I FROM %I GRANTED BY %I CASCADE'", fence)
+        self.assertNotIn(owuiowner.SIGNATURE, fence)
+
+    def test_a_failed_claims_fence_still_closes_the_reader_and_is_reported(self) -> None:
+        host = frontend_host("public.chat.id\n", 3, "", "0")
+        result = converge_owui_reader(host, RENDERED)
+        assert isinstance(result, report.Problem)
+        self.assertIn("public.chat.id", result.problem)
+        self.assertIn("revoke frontend claims grants failed: exit 3", result.problem)
+        self.assertNotIn("invented", result.problem)
+        self.assertEqual(result.fix, f"{logs_fix(RENDERED, 'open-webui')}; {logs_fix(RENDERED, 'postgres')}")
+        self.assertEqual(len(host.calls), 4)
+        self.assert_login_taken_and_sessions_ended(host)
 
 
 class OwuiOwnerConvergence(unittest.TestCase):
@@ -1242,6 +1346,8 @@ class OwuiOwnerConvergence(unittest.TestCase):
         self.assertNotIn(owuiowner.SIGNATURE, definer)
         self.assertNotIn("WITH GRANT OPTION', 'public.", caller)
         properties = owuiowner.FUNCTION_PROPERTIES
+        self.assertIn(f"to_regprocedure('{owuiowner.SIGNATURE}')", function)
+        self.assertNotIn("provolatile", function)
         for value in (properties.owner, properties.language, *properties.settings, *properties.execute, *properties.grantable):
             self.assertIn(f"'{value}'", function)
         self.assertIn(f"f.prosecdef = {properties.security_definer}", function)
@@ -1310,7 +1416,7 @@ class OwuiOwnerConvergence(unittest.TestCase):
                 self.assertEqual(len(host.calls), len(replies))
 
     def test_stores_refuses_before_grants_and_migrations_if_a_session_survives(self) -> None:
-        for role in OWNER_ROLES:
+        for role in FENCED_ROLES:
             with self.subTest(role=role):
                 server = FreshServer()
 
@@ -5787,6 +5893,132 @@ class Migration0106(unittest.TestCase):
         self.assertIn("b.state = 'indexed' AND d.status = 'ready'", sql)
 
 
+class Migration0110(unittest.TestCase):
+    def setUp(self) -> None:
+        self.sql = Migration0064._sql(MIGRATIONS[f"{ROOT}/migrations/0110_matter_claims.sql"])
+        self.writer, self.counts, self.failures = re.split(
+            r"(?=CREATE OR REPLACE FUNCTION public\.matter_(?:document_counts|failed_documents)\()", self.sql,
+        )
+
+    def test_claims_follow_file_deletion_and_can_precede_a_binding(self) -> None:
+        self.assertIn(
+            "CREATE TABLE IF NOT EXISTS kb_claims ( kb_id text NOT NULL CHECK (kb_id NOT LIKE 'session:%'), "
+            "file_id text NOT NULL REFERENCES public.owui_files(file_id) ON DELETE CASCADE, "
+            "seen_at timestamptz NOT NULL DEFAULT clock_timestamp(), missed boolean NOT NULL DEFAULT false, "
+            "PRIMARY KEY (kb_id, file_id) );", self.sql,
+        )
+        self.assertIn("ALTER TABLE kb_claims OWNER TO gideon;", self.sql)
+        self.assertIn("REVOKE ALL ON TABLE public.kb_claims FROM PUBLIC;", self.sql)
+        self.assertNotRegex(self.writer, r"\b(kb_registry|kb_documents|documents|search_room|binding_open|procrastinate_jobs)\b")
+        self.assertNotRegex(self.sql, r"\bDROP\b|\bADD (?:COLUMN|CONSTRAINT)\b")
+
+    def test_only_the_worker_can_call_the_writer_and_no_role_gets_the_table(self) -> None:
+        self.assertIn(
+            "CREATE OR REPLACE FUNCTION public.matter_claims_record(p_kb_ids text[], p_file_ids text[], p_complete boolean) "
+            "RETURNS TABLE (kept bigint, unrecorded bigint, removed bigint) "
+            "LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $function$", self.sql,
+        )
+        signature = "public.matter_claims_record(text[], text[], boolean)"
+        self.assertIn(f"ALTER FUNCTION {signature} OWNER TO gideon;", self.sql)
+        self.assertIn(f"REVOKE ALL ON FUNCTION {signature} FROM PUBLIC;", self.sql)
+        self.assertEqual(re.findall(r"GRANT [^;]+;", self.writer), [
+            f"GRANT EXECUTE ON FUNCTION {signature} TO {worker.WORKER_ROLE};",
+        ])
+
+    def test_replace_only_the_two_count_readers_under_their_existing_contracts(self) -> None:
+        previous = Migration0064._sql(MIGRATIONS[f"{ROOT}/migrations/0106_matter_ready_counts.sql"])
+        readers = self.counts + self.failures
+        headers = r"CREATE OR REPLACE FUNCTION .*?AS \$function\$"
+        permissions = r"(?:ALTER FUNCTION|REVOKE ALL ON FUNCTION|GRANT) [^;]+;"
+        for pattern in (headers, permissions):
+            expected = [row for row in re.findall(pattern, previous) if "matter_whole_documents(" not in row]
+            self.assertTrue(expected)
+            self.assertEqual(re.findall(pattern, readers), expected)
+        self.assertNotIn("matter_whole_documents(", self.sql)
+        self.assertNotIn("matter_document_names(", self.sql)
+
+    def test_claims_are_direct_matter_items_in_the_asked_groups_only(self) -> None:
+        for sql in (self.counts, self.failures):
+            with self.subTest(function=sql.split("(", 1)[0]):
+                self.assertIn("SELECT DISTINCT k.id FROM unnest(p_kb_ids) AS k(id) WHERE k.id NOT LIKE 'session:%'", sql)
+                self.assertIn("WHERE b.state <> 'removing'", sql)
+                self.assertIn(
+                    "FROM asked AS a JOIN public.kb_claims AS c ON c.kb_id = a.id "
+                    "JOIN public.owui_files AS o ON o.file_id = c.file_id "
+                    "JOIN public.documents AS d ON d.doc_id = o.doc_id AND d.profile = 'matter'", sql,
+                )
+                self.assertNotIn("c.missed", sql)
+                self.assertIn("FROM bound AS b JOIN public.document_members AS m ON m.container = b.doc_id", sql)
+        self.assertIn("SELECT c.kb_id, o.doc_id, NULL::integer, false, d.status IN ('failed', 'withdrawn')", self.counts)
+        self.assertIn("b.state = 'indexed' AND b.status = 'ready' AS whole", self.counts)
+        self.assertIn("bool_or(i.whole) AS whole, bool_or(i.lost) AS lost", self.counts)
+        self.assertIn("GROUP BY GROUPING SETS ((i.kb_id, i.doc_id, i.refusal), (i.doc_id, i.refusal))", self.counts)
+        self.assertIn("count(*) FILTER (WHERE NOT i.whole AND NOT i.lost)", self.counts)
+        self.assertIn(
+            "SELECT c.kb_id, o.doc_id, o.doc_id, NULL::integer, false, true, "
+            "CASE WHEN d.status = 'withdrawn' THEN 'withdrawn' ELSE d.failure_reason END", self.failures,
+        )
+        self.assertIn("WHERE d.status IN ('failed', 'withdrawn') UNION ALL", self.failures)
+        self.assertIn("CASE WHEN m.reason = 'nesting' THEN 'archive-nesting' ELSE m.reason END", self.failures)
+        self.assertIn("SELECT DISTINCT ON (g.id, f.item, f.refusal)", self.failures)
+        self.assertIn("ORDER BY g.id, f.item, f.refusal, f.archive, g.label, f.entry", self.failures)
+        self.assertIn("CASE WHEN r.place <= p_limit THEN r.entry END", self.failures)
+        self.assertIn("jsonb_object_agg(t.reason, t.amount)", self.failures)
+
+    def test_failure_labels_require_the_same_agreement_as_matter_document_names(self) -> None:
+        previous = Migration0064._sql(MIGRATIONS[f"{ROOT}/migrations/0085_owui_file_names.sql"])
+        names = previous.split("FUNCTION public.matter_document_names(", 1)[1]
+
+        def agreement(sql: str, access: str) -> tuple[str, str]:
+            condition = sql.split("CASE WHEN ", 1)[1].split(access, 1)[0]
+            files = sql.split("CROSS JOIN LATERAL ( ", 1)[1].split(" ) AS f", 1)[0]
+            return condition, files
+
+        labels = self.failures.split("), labels AS (", 1)[1].split("), named AS (", 1)[0]
+        self.assertEqual(agreement(labels, " AND d.learned"), agreement(names, " AND EXISTS ("))
+        self.assertIn("AND d.learned THEN f.name END", labels)
+        self.assertIn("SELECT x.entry AS doc_id, bool_or(x.learned) AS learned FROM failures AS x GROUP BY x.entry", labels)
+        self.assertIn("CASE WHEN f.learned THEN n.name END AS local_name, n.name AS shared_name", self.failures)
+        self.assertIn("VALUES (f.kb_id, f.local_name), (NULL::text, f.shared_name)", self.failures)
+
+    def test_every_refusal_precedes_the_first_write(self) -> None:
+        upload = MIGRATIONS[f"{ROOT}/migrations/0085_owui_file_names.sql"]
+        file_pattern = upload.split("p_file_id !~ '", 1)[1].split("'", 1)[0]
+        checks = self.sql.split("INSERT INTO", 1)[0]
+        self.assertIn(
+            "IF p_kb_ids IS NULL OR p_file_ids IS NULL OR p_complete IS NULL "
+            "OR cardinality(p_kb_ids) <> cardinality(p_file_ids) THEN RAISE EXCEPTION", checks,
+        )
+        self.assertIn(
+            f"FROM unnest(p_kb_ids) AS k(kb_id) WHERE k.kb_id IS NULL OR k.kb_id !~ '^{worker.TENANT_PATTERN}$' "
+            "OR k.kb_id LIKE 'session:%' ) THEN RAISE EXCEPTION", checks,
+        )
+        self.assertIn(
+            f"FROM unnest(p_file_ids) AS f(file_id) WHERE f.file_id IS NULL OR f.file_id !~ '{file_pattern}' "
+            ") THEN RAISE EXCEPTION", checks,
+        )
+
+    def test_returning_pairs_clear_the_mark_before_complete_reads_age_absent_pairs(self) -> None:
+        self.assertIn("SELECT DISTINCT kb_id, file_id FROM unnest(p_kb_ids, p_file_ids)", self.sql)
+        self.assertIn("JOIN public.owui_files AS f ON f.file_id = p.file_id FOR KEY SHARE OF f", self.sql)
+        self.assertIn(
+            "INSERT INTO public.kb_claims AS c (kb_id, file_id) SELECT kb_id, file_id FROM recorded "
+            "ON CONFLICT (kb_id, file_id) DO UPDATE SET missed = false WHERE c.missed", self.sql,
+        )
+        self.assertIn(
+            "SELECT count(*), (SELECT count(*) FROM pairs) - count(*) INTO kept, unrecorded FROM recorded;", self.sql,
+        )
+        before, complete = self.sql.split("removed := 0; IF p_complete THEN ")
+        self.assertNotIn("DELETE FROM", before)
+        self.assertNotIn("SET missed = true", before)
+        self.assertIn(
+            "DELETE FROM public.kb_claims WHERE missed; GET DIAGNOSTICS removed = ROW_COUNT; "
+            "UPDATE public.kb_claims AS c SET missed = true WHERE NOT EXISTS ( "
+            "SELECT 1 FROM unnest(p_kb_ids, p_file_ids) AS input(kb_id, file_id) "
+            "WHERE input.kb_id = c.kb_id AND input.file_id = c.file_id ); END IF; RETURN NEXT;", complete,
+        )
+
+
 class Migration0107(unittest.TestCase):
     """The worker sees owed hashes only through the functions guarded by the drop id."""
 
@@ -5839,4 +6071,49 @@ class Migration0107(unittest.TestCase):
         self.assertIn(
             "IF coalesce(cardinality(v_jobs), 0) <> cardinality(v_retry) OR array_position(v_jobs, NULL) IS NOT NULL",
             sql,
+        )
+
+
+class Migration0109(unittest.TestCase):
+    def setUp(self) -> None:
+        text = MIGRATIONS[f"{ROOT}/migrations/0109_matter_asserted_citations.sql"]
+        self.sql = Migration0064._sql(text)
+
+    def test_reporter_overlap_has_a_replayable_index(self) -> None:
+        self.assertIn(
+            "CREATE INDEX IF NOT EXISTS opinions_reporter_cites_idx ON public.opinions USING gin (reporter_cites);",
+            self.sql,
+        )
+
+    def test_only_the_turn_reader_can_execute_the_definer(self) -> None:
+        self.assertIn(
+            "CREATE OR REPLACE FUNCTION public.matter_asserted_citations(p_kb_ids text[], p_chunk_ids text[]) "
+            "RETURNS TABLE ( chunk_id text, state text, ordinal integer, char_start integer, char_end integer, "
+            "cite_form text, reporter_cite text ) LANGUAGE sql STABLE SECURITY DEFINER "
+            "SET search_path = pg_catalog, public, pg_temp AS $function$",
+            self.sql,
+        )
+        signature = "public.matter_asserted_citations(text[], text[])"
+        self.assertIn(f"ALTER FUNCTION {signature} OWNER TO gideon;", self.sql)
+        self.assertIn(f"REVOKE ALL ON FUNCTION {signature} FROM PUBLIC;", self.sql)
+        self.assertEqual(re.findall(r"GRANT [^;]+;", self.sql), [
+            f"GRANT EXECUTE ON FUNCTION {signature} TO gideon_ro_turn;",
+        ])
+
+    def test_only_granted_matter_chunks_return_a_state(self) -> None:
+        self.assertIn("WHERE d.profile = 'matter' AND c.chunk_id = ANY(p_chunk_ids) AND EXISTS ( "
+                      "SELECT 1 FROM public.kb_documents AS b WHERE b.doc_id = d.doc_id "
+                      "AND b.kb_id = ANY(p_kb_ids) AND b.state <> 'removing' )", self.sql)
+        self.assertIn("CASE WHEN d.citations_parsed_at IS NOT NULL THEN 'read' "
+                      "WHEN d.manifest_sha256 IS NOT NULL THEN 'listing' ELSE 'unread' END", self.sql)
+
+    def test_case_and_orphan_id_overlap_is_bounded_on_both_sides(self) -> None:
+        self.assertIn(
+            "LEFT JOIN public.document_citations AS a ON a.doc_id = c.doc_id AND a.pipeline = c.pipeline "
+            "AND a.char_start >= COALESCE(( SELECT prior.char_start FROM public.document_citations AS prior "
+            "WHERE prior.doc_id = c.doc_id AND prior.pipeline = c.pipeline AND prior.char_start <= c.char_start "
+            "ORDER BY prior.char_start DESC LIMIT 1 ), c.char_start) "
+            "AND a.char_start < c.char_end AND a.char_end > c.char_start "
+            "AND (a.cite_type = 'case_cite' OR (a.cite_type = 'unknown' AND a.cite_form = 'id'))",
+            self.sql,
         )

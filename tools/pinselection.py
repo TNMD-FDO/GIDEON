@@ -102,6 +102,7 @@ EXCLUDED = {
     "test_index_build": "The module reads a pin file as one input of a command test.",
     "test_index_coveragestage": "The module reads a pin file as one input of a command test.",
     "test_index_matters": "The module reads a pin file as one input of the ensure's tests.",
+    "test_judgments_holegrades": "The module names its fake host's host.locked and reads a fictitious pin file alone.",
     "test_judgments_pool": "The module reads a pin file as one input of a command test.",
     "test_judgments_slice": "The module reads a pin file as one input of a command test.",
     "test_longcontext_kit": "The module names its fake host's host.locks and reads no pin file.",

@@ -1,4 +1,15 @@
-"""Hold the Legal Pipe to the frontend loader and the research turn's wire format."""
+"""Hold the Legal Pipe to the frontend loader and the research turn's wire format.
+
+The groups: the Pipe's source rules, `look` Valve, and service couplings. The
+fail-closed reader, recorded turns byte-equal under `inline`, and each
+`answer-looks.json` case and `answer-drawings.json` stream in all three looks.
+The lean status lines, their separator `statusline.py`'s, and the history's
+names restored by the name-only form. The opinion link after the address
+escape, and its refusals. Matter notes by type, part, and fact. A forced end
+of thinking's stream shapes through the mechanics and the service's encoders
+into the Pipe in every look, streamed and not, and the one-event paragraph
+shape of 2026-12-03.
+"""
 
 import ast
 import asyncio
@@ -17,9 +28,16 @@ from typing import Any, Literal, cast, get_args
 from unittest.mock import patch
 
 import httpx
+import pytest
 import test_turn_hold
 from legal_pipe_loader import load_pipe
-from test_turn_answer import CITATION_HIT, event_data, payload
+from test_turn_answer import (
+    CITATION_HIT,
+    event_data,
+    forced_end_streams,
+    mechanics_for,
+    payload,
+)
 from test_turn_chip import recorded_names
 from test_turn_endpoint import replay_recorded_turns
 from test_turn_events import MALFORMED_CLOSING_PARTS
@@ -311,6 +329,13 @@ class Request(unittest.TestCase):
                 stored = drawing + "\n\n" + "\n".join(header + first_row + rows)
                 attribution = first if first_row else f"{label} [1][2]"
                 self.assertEqual(PIPE._strip_history(stored), f"Fictitious claim. {attribution} {other}\n")
+
+    def test_nearing_note_matches_the_legal_note_alert(self) -> None:
+        self.assertEqual(contextwindow.NOTE_OPEN, PIPE._ALERT_OPEN % PIPE._NOTE)
+        self.assertEqual(
+            contextwindow.nearing_note(),
+            PIPE._alert(PIPE._NOTE, contextwindow.NEARING_SENTENCE),
+        )
 
     def test_inline_history_changes_only_exact_underline_tags(self) -> None:
         text = (
@@ -1076,6 +1101,43 @@ class Calls(unittest.IsolatedAsyncioTestCase):
                 return [item async for item in result]
             return result
 
+    async def test_transport_failures_show_one_sentence_and_log_only_the_cause_once(self) -> None:
+        cases: tuple[tuple[str, int, tuple[bytes | BaseException, ...]], ...] = (
+            (PIPE._SETTINGS_ERROR, 200, ()),
+            (PIPE._CONNECTION_ERROR, 200, (httpx.ReadTimeout("Fictitious private detail"),)),
+            (PIPE._REFUSAL_ERROR, 503, (b"Fictitious proxy reply",)),
+            (PIPE._STREAM_ERROR, 200, (b"event: fictitious\ndata: {}\n\n",)),
+            (PIPE._INCOMPLETE_ERROR, 200, (events.text("Fictitious partial answer."),)),
+        )
+        expected = error(notice.FAILED_TURN)
+        for streamed in (True, False):
+            for cause, status_code, chunks in cases:
+                settings = {} if cause == PIPE._SETTINGS_ERROR else ENVIRONMENT
+                with (
+                    self.subTest(cause=cause, streamed=streamed),
+                    patch.dict(os.environ, settings, clear=True),
+                    self.assertLogs(PIPE._LOG, level="DEBUG") as logged,
+                ):
+                    result = await self.invoke(*chunks, status_code=status_code, streamed=streamed)
+                    # Settings fail before the generator opens.
+                    self.assertEqual(result, [expected] if streamed and cause != PIPE._SETTINGS_ERROR else expected)
+                self.assertEqual(logged.output, [f"WARNING:{PIPE.__name__}:{cause}"])
+
+    async def test_answers_and_service_messages_write_no_pipe_line(self) -> None:
+        answer = "Fictitious answer."
+        # A service may use the very same words as a local cause.
+        message = PIPE._STREAM_ERROR
+        body = {"error": {"message": message}}
+        for streamed in (True, False):
+            for frame, code, expected in (
+                (events.answer(answer, "complete", {}), 200, answer),
+                (events.encode("failure", body), 200, error(message)),
+                (json.dumps(body).encode(), 503, error(message)),
+            ):
+                with self.subTest(streamed=streamed, code=code), self.assertNoLogs(PIPE._LOG, level="DEBUG"):
+                    result = await self.invoke(frame, status_code=code, streamed=streamed)
+                    self.assertEqual(result, [expected] if streamed else expected)
+
     async def test_mapping_sends_two_sources_three_phases_text_and_the_full_answer(self) -> None:
         name_a, name_b = "Fictitious Party A [1]", "Fictitious Party B [2]"
         cite_a, cite_b = "Fictitious Opinion A [1]", "Fictitious Opinion B [2]"
@@ -1176,9 +1238,36 @@ class Calls(unittest.IsolatedAsyncioTestCase):
                         result = await self.invoke(
                             frame, AssertionError("Invalid opinion path must stop the read."), look=look, streamed=streamed,
                         )
-                        expected = error(PIPE._STREAM_ERROR)
+                        expected = error(notice.FAILED_TURN)
                         self.assertEqual(result, [expected] if streamed else expected)
                         self.assertEqual(self.emitted, [])
+
+    async def test_asserted_citations_leave_the_matter_source_event_unchanged(self) -> None:
+        passage = CARDS_PASSAGE | {
+            "name": "Brief [1]", "citation": "Brief.txt [matter] [1]", "bare_citation": "Brief.txt [matter]",
+            "document": "Fictitious brief.", "badges": [],
+            "payload": {
+                "doc_id": "fixture-brief", "authority_tier": "matter", "section_type": "body",
+                "case": "fixture-brief", "writing": "document", "file_type": "text", "source_facts": [],
+            },
+        }
+        asserted: events.AssertedCitationsPayload = {
+            "state": "read", "document": "Brief.txt", "line": None,
+            "entries": [{
+                "reading": "held", "coordinate": "9 Test 1", "citation": "Fictitious Quay, 9 Test 1",
+                "opinion": "fixture-opinion", "line": None, "mentions": [{"form": "full", "pin": "23"}],
+            }],
+        }
+        answer = events.answer("Fictitious answer.", "complete", {})
+        for look in LOOKS:
+            with self.subTest(look=look):
+                self.emitted.clear()
+                await self.invoke(events.encode("passage", passage), answer, look=look)
+                baseline, = self.emitted
+                self.assertEqual(baseline["type"], "source")
+                self.emitted.clear()
+                await self.invoke(events.encode("passage", passage | {"asserted_citations": asserted}), answer, look=look)
+                self.assertEqual(self.emitted, [baseline])
 
     async def test_matter_requires_an_upload_section_in_both_looks(self) -> None:
         invalid: tuple[dict[str, object], ...] = ({}, {"section_type": "majority"}, {"section_type": []})
@@ -1192,7 +1281,7 @@ class Calls(unittest.IsolatedAsyncioTestCase):
                     frame = events.encode("passage", CARDS_PASSAGE | {"payload": metadata})
                     self.assertEqual(await self.invoke(
                         frame, AssertionError("Malformed section must stop the read."), look=look,
-                    ), [error(PIPE._STREAM_ERROR)])
+                    ), [error(notice.FAILED_TURN)])
                     self.assertEqual(self.emitted, [])
 
     async def test_matter_requires_valid_file_type_and_source_facts_in_both_looks(self) -> None:
@@ -1214,7 +1303,7 @@ class Calls(unittest.IsolatedAsyncioTestCase):
                 frame = events.encode("passage", CARDS_PASSAGE | {"payload": metadata | fields})
                 self.assertEqual(await self.invoke(
                     frame, AssertionError("Malformed matter fields must stop the read."), look=look,
-                ), [error(PIPE._STREAM_ERROR)])
+                ), [error(notice.FAILED_TURN)])
                 self.assertEqual(self.emitted, [])
 
     async def test_absent_or_null_panel_gives_two_documents_with_treatment_in_the_notes(self) -> None:
@@ -1352,7 +1441,7 @@ class Calls(unittest.IsolatedAsyncioTestCase):
             with self.subTest(look=look):
                 self.assertEqual(await self.invoke(
                     frame, AssertionError("An empty citation must stop the read."), look=look,
-                ), [error(PIPE._STREAM_ERROR)])
+                ), [error(notice.FAILED_TURN)])
                 self.assertEqual(self.emitted, [])
                 self.assertTrue(self.stream.closed)
 
@@ -1375,7 +1464,7 @@ class Calls(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await self.invoke(
                     events.encode("passage", passage | {"treatment_panel": panel}),
                     AssertionError("Malformed treatment must stop the read."),
-                ), [error(PIPE._STREAM_ERROR)])
+                ), [error(notice.FAILED_TURN)])
                 self.assertEqual(self.emitted, [])
                 self.assertTrue(self.stream.closed)
 
@@ -1403,7 +1492,7 @@ class Calls(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(await self.invoke(
                         events.encode("passage", base | fields),
                         AssertionError("Malformed risk must stop the read."), look=look,
-                    ), [error(PIPE._STREAM_ERROR)])
+                    ), [error(notice.FAILED_TURN)])
                     self.assertEqual(self.emitted, [])
                     self.assertTrue(self.stream.closed)
 
@@ -1645,7 +1734,7 @@ class Calls(unittest.IsolatedAsyncioTestCase):
                             self.assertTrue(self.stream.closed)
                         else:
                             self.assertEqual(await self.invoke(frame, AssertionError("Bad label must stop the read."), look=look),
-                                             [error(PIPE._STREAM_ERROR)])
+                                             [error(notice.FAILED_TURN)])
                             self.assertEqual(self.emitted, [])
                             self.assertTrue(self.stream.closed)
 
@@ -1676,7 +1765,7 @@ class Calls(unittest.IsolatedAsyncioTestCase):
                         else:
                             self.assertEqual(await self.invoke(
                                 frame, AssertionError("Malformed passage must stop the read."), look=look,
-                            ), [error(PIPE._STREAM_ERROR)])
+                            ), [error(notice.FAILED_TURN)])
                             self.assertEqual(self.emitted, [])
                         self.assertTrue(self.stream.closed)
 
@@ -1690,7 +1779,7 @@ class Calls(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await self.invoke(
                     events.encode("passage", passage),
                     AssertionError("Malformed source fields must stop the read."), look="cards",
-                ), [error(PIPE._STREAM_ERROR)])
+                ), [error(notice.FAILED_TURN)])
                 self.assertEqual(self.emitted, [])
                 self.assertTrue(self.stream.closed)
 
@@ -1720,7 +1809,7 @@ class Calls(unittest.IsolatedAsyncioTestCase):
                     self.emitted.clear()
                     self.assertEqual(await self.invoke(
                         passage, frame, AssertionError("Malformed citation must stop the read."), look="cards",
-                    ), [error(PIPE._STREAM_ERROR)])
+                    ), [error(notice.FAILED_TURN)])
                     self.assertEqual([item["type"] for item in self.emitted], ["source"])
                     self.assertTrue(self.stream.closed)
 
@@ -1845,7 +1934,7 @@ class Calls(unittest.IsolatedAsyncioTestCase):
             for kind, frames in by_event.items():
                 for look, streamed in product(LOOKS, (True, False)):
                     with self.subTest(case=case, kind=kind, streamed=streamed, look=look):
-                        expected = error(PIPE._STREAM_ERROR)
+                        expected = error(notice.FAILED_TURN)
                         self.assertEqual(
                             await self.invoke(*frames, streamed=streamed, look=look), [expected] if streamed else expected,
                         )
@@ -1871,7 +1960,7 @@ class Calls(unittest.IsolatedAsyncioTestCase):
                 frame = events.encode("text", text | {"sentences": spans})
                 self.assertEqual(await self.invoke(
                     *passages, frame, AssertionError("Malformed coordinates must stop the read."), look="cards",
-                ), [error(PIPE._STREAM_ERROR)])
+                ), [error(notice.FAILED_TURN)])
                 self.assertEqual([event["type"] for event in self.emitted], ["source"] * len(passages))
                 self.assertTrue(self.stream.closed)
 
@@ -2409,6 +2498,127 @@ class Calls(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(counts["sentence"], counts["paragraph"])
         self.assertEqual(answers["sentence"], answers["paragraph"])
 
+    def mechanics_frames(self, payloads: Iterable[str], unit: str) -> tuple[tuple[bytes, ...], bytes]:
+        mechanics = mechanics_for(
+            stream_state(QUESTION, guardrail.EVAL_SOURCE),
+            {**research.RESEARCH_CONFIG, research.RELEASE_UNIT: unit},
+        )
+        with patch.object(guardrail.writer, "dispatch_trip_row") as trip:
+            steps = [mechanics.process(item) for item in payloads]
+            trip.assert_not_called()
+        terminal = steps[-1]
+        self.assertEqual((terminal.outcome, terminal.end), ("finished", "complete"))
+        self.assertIsNone(mechanics.failure)
+        final = terminal.answer_event({})
+        assert final is not None
+        return tuple(event.event for step in steps for event in step.events), final
+
+    def cited_answer_header(self) -> tuple[bytes, ...]:
+        hit = CITATION_HIT
+        parts = build_citation_parts(hit)
+        passage = CARDS_PASSAGE | {
+            "number": hit.number, "chunk_id": hit.chunk_id, "name": f"{hit.case_name} [{hit.number}]",
+            "citation": parts.whole, "bare_citation": parts.bare, "badges": list(parts.badges),
+        }
+        return (
+            events.encode("passage", passage),
+            events.phase("generate", 1, line="Writing a fictitious answer"),
+        )
+
+    async def whole_answer_reference(
+        self, header: tuple[bytes, ...], released: tuple[bytes, ...], final: bytes,
+        expected_text: str, first_sentence: str,
+    ) -> dict[str, tuple[list[str], str, str, int]]:
+        answer = event_data(final, "answer")
+        self.assertEqual(answer["text"], expected_text)
+        first_span = answer["sentences"][0]
+        self.assertEqual(expected_text[first_span["start"]:first_span["end"]], first_sentence)
+        references: dict[str, tuple[list[str], str, str, int]] = {}
+        for look in LOOKS:
+            rendered_first = first_sentence
+            if look == "inline":
+                rendered_first = events.compose_inline(expected_text[:first_span["end"]], [first_span]).lstrip()
+            offset = 0
+            drawings = []
+            stored = None
+            for event in released:
+                offset += len(event_data(event, "text")["text"])
+                # Send each cumulative prefix as a single event with whole-answer offsets.
+                prefix = {
+                    "text": expected_text[:offset],
+                    "sentences": [span for span in answer["sentences"] if span["end"] <= offset],
+                }
+                self.emitted.clear()
+                stored, = await self.invoke(*header, events.encode("text", prefix), final, look=look)
+                drawing, = self.drawings()
+                if offset >= first_span["end"]:
+                    self.assertIn(rendered_first, drawing)
+                drawings.append(drawing)
+            self.assertEqual(offset, len(expected_text))
+            assert isinstance(stored, str)
+            self.assertIn(rendered_first, stored)
+            references[look] = (drawings, stored, rendered_first, stored.index(rendered_first))
+        return references
+
+    async def assert_drawn_answer(
+        self, frames: tuple[bytes, ...], references: dict[str, tuple[list[str], str, str, int]],
+    ) -> None:
+        for look, streamed in product(LOOKS, (True, False)):
+            with self.subTest(look=look, streamed=streamed):
+                drawings, expected, first, opening = references[look]
+                self.emitted.clear()
+                result = await self.invoke(*frames, look=look, streamed=streamed)
+                if streamed:
+                    self.assertEqual(result, [expected])
+                    stored, = result
+                    self.assertEqual(self.drawings(), drawings)
+                else:
+                    self.assertEqual(result, expected)
+                    stored = result
+                    self.assertEqual(self.drawings(), [])
+                self.assertEqual(stored[opening:opening + len(first)], first)
+                self.assertNotIn("message", [event["type"] for event in self.emitted])
+
+    @pytest.mark.slow
+    async def test_forced_reasoning_end_preserves_whole_drawings_in_both_looks(self) -> None:
+        first = "Fictitious quay opened."
+        second = "Fictitious pier closed."
+        tag = f"[SRC:{CITATION_HIT.number}]"
+        text = f"{first[:-1]} {tag}.\n\n{second[:-1]} {tag}."
+        header = self.cited_answer_header()
+        whole = {}
+        for shape, key, split, content, payloads in forced_end_streams(text, "ζψω"):
+            for unit in research.RELEASE_UNITS:
+                with self.subTest(shape=shape, key=key, split=split, unit=unit):
+                    if (content, unit) not in whole:
+                        released, final = self.mechanics_frames((payload({"content": content}, finish_reason="stop"),), unit)
+                        references = await self.whole_answer_reference(
+                            header, released, final, content.replace(f" {tag}", ""), first,
+                        )
+                        whole[content, unit] = released, final, references
+                    expected_released, expected_final, references = whole[content, unit]
+                    released, final = self.mechanics_frames(payloads, unit)
+                    self.assertEqual(released, expected_released)
+                    self.assertEqual(final, expected_final)
+                    await self.assert_drawn_answer((*header, *released, final), references)
+
+    async def test_one_paragraph_of_four_claims_keeps_the_first_sentence(self) -> None:
+        """The interim path changed from an appended message event to replace while the final yield did not."""
+        sentences = (
+            "Fictitious quay opened.", "Fictitious ferry departed.",
+            "Fictitious pier closed.", "Fictitious watch ended.",
+        )
+        tag = f"[SRC:{CITATION_HIT.number}]"
+        text = " ".join(f"{sentence[:-1]} {tag}." for sentence in sentences)
+        released, final = self.mechanics_frames((payload({"content": text}, finish_reason="stop"),), "paragraph")
+        self.assertEqual(len(released), 1)
+        answer = event_data(final, "answer")
+        self.assertEqual([span["kind"] for span in answer["sentences"]], ["source_claim"] * len(sentences))
+        self.assertEqual(event_data(released[0], "text")["text"], " ".join(sentences))
+        header = self.cited_answer_header()
+        references = await self.whole_answer_reference(header, released, final, " ".join(sentences), sentences[0])
+        await self.assert_drawn_answer((*header, *released, final), references)
+
     async def test_statutes_are_composed_inline_and_shown_in_their_own_warning_box(self) -> None:
         case = turn_fixture("answer-looks.json")["statutes"]
         answer = case["answer"]
@@ -2587,7 +2797,7 @@ class Calls(unittest.IsolatedAsyncioTestCase):
             frame = events.encode("answer", {"text": "Fictitious answer.", "sentences": [], "parts": parts, "end": "complete"})
             for look, streamed in product(LOOKS, (True, False)):
                 with self.subTest(case=index, streamed=streamed, look=look):
-                    expected = error(PIPE._STREAM_ERROR)
+                    expected = error(notice.FAILED_TURN)
                     self.assertEqual(
                         await self.invoke(frame, streamed=streamed, look=look), [expected] if streamed else expected,
                     )
@@ -2639,7 +2849,7 @@ class Calls(unittest.IsolatedAsyncioTestCase):
             ((phase, events.encode("answer", case["answer"])), case["cards"]["stored"], [status(RETRIEVE_LINE)]),
             ((phase, events.failure(TurnFailure(State.INVALID_REQUEST))),
              error(cast(str, TurnFailure(State.INVALID_REQUEST).to_body()["error"]["message"])), [status(RETRIEVE_LINE)]),
-            ((phase, httpx.ReadTimeout("fictitious interruption")), error(PIPE._CONNECTION_ERROR), [status(RETRIEVE_LINE)]),
+            ((phase, httpx.ReadTimeout("fictitious interruption")), error(notice.FAILED_TURN), [status(RETRIEVE_LINE)]),
         ):
             self.emitted.clear()
             self.assertEqual(await self.invoke(*frames, look="lean"), [expected])
@@ -2796,6 +3006,7 @@ class Calls(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.requests), 3)
 
     async def test_injected_sources_refuse_before_settings_or_http(self) -> None:
+        self.enterContext(self.assertNoLogs(PIPE._LOG, level="DEBUG"))
         planted = "Fictitious planted document sentence."
         cases: tuple[object, ...] = ([{"document": [planted]}], [{"document": [""]}], {}, "", False)
         for sources in cases:
@@ -2805,7 +3016,7 @@ class Calls(unittest.IsolatedAsyncioTestCase):
                     with patch.dict(os.environ, {}, clear=True):
                         result = await self.invoke(metadata=metadata, streamed=streamed)
                     self.assertEqual(result, error(
-                        "File Context is enabled on this model — GIDEON refuses to answer over unverified context."
+                        "No answer can be given while File Context is on. Ask your CSA to turn it off."
                     ))
                     self.assertNotIn(planted, json.dumps(result))
         self.assertEqual(self.requests, [])
@@ -2819,33 +3030,38 @@ class Calls(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.emitted, [])
 
     async def test_unidentified_collection_refuses_before_http(self) -> None:
+        self.enterContext(self.assertNoLogs(PIPE._LOG, level="DEBUG"))
         for fields in ({}, {"collection_names": ["fictitious"]}, {"id": None}, {"id": ""}, {"id": 1}):
             with self.subTest(fields=fields):
                 files = [{"type": "collection", "id": "fictitious-base"}, {"type": "collection", **fields}]
                 result = await self.invoke(metadata={**METADATA, "files": files})
-                self.assertEqual(result, error("An attached knowledge base could not be identified."))
+                self.assertEqual(result, error("An attached matter could not be found. Attach it again."))
         self.assertEqual(self.requests, [])
         self.assertEqual(self.emitted, [])
 
     async def test_unidentified_file_refuses_before_http(self) -> None:
+        self.enterContext(self.assertNoLogs(PIPE._LOG, level="DEBUG"))
         planted = "Fictitious planted document sentence."
         for fields in ({}, {"name": "fictitious-name.txt", "content": planted}, {"id": None}, {"id": ""}, {"id": 1}):
             with self.subTest(fields=fields):
                 files = [{"type": "file", "id": FILE_IDS[0]}, {"type": "file", **fields}]
                 for streamed in (True, False):
                     result = await self.invoke(metadata={**METADATA, "files": files}, streamed=streamed)
-                    self.assertEqual(result, error("An attached file could not be identified."))
+                    self.assertEqual(result, error("An attached file could not be found. Attach it again."))
                     self.assertNotIn(planted, json.dumps(result))
         self.assertEqual(self.requests, [])
         self.assertEqual(self.emitted, [])
 
     async def test_request_refuses_a_missing_user_email_id_or_question_before_http(self) -> None:
+        self.enterContext(self.assertNoLogs(PIPE._LOG, level="DEBUG"))
         for user in (None, {}, {"id": USER["id"]}, {"email": USER["email"]}, {**USER, "email": " "}):
             with self.subTest(user=user):
-                self.assertEqual(await self.invoke(user=user), error(PIPE._USER_ERROR))
-        self.assertEqual(await self.invoke(body={"messages": []}), error(PIPE._MESSAGE_ERROR))
+                self.assertEqual(await self.invoke(user=user), error(notice.SIGN_IN))
+        self.assertEqual(await self.invoke(body={"messages": []}), error("No question was sent. Type one and send it."))
         oversized = {"messages": [{"role": "user", "content": "x" * endpoint._BODY_LIMIT_BYTES}]}
-        self.assertEqual(await self.invoke(body=oversized), error(PIPE._SIZE_ERROR))
+        self.assertEqual(await self.invoke(body=oversized), error(
+            "This message is too long. Shorten it, or send only the part you want answered."
+        ))
         self.assertEqual(self.requests, [])
         self.assertEqual(self.emitted, [])
 
@@ -2873,7 +3089,7 @@ class Calls(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.invoke(json.dumps(failure.to_body()).encode(), status_code=failure.status,
                                            streamed=False), error(message))
         self.assertEqual(await self.invoke(events.text("Fictitious partial text."), streamed=False),
-                         error(PIPE._INCOMPLETE_ERROR))
+                         error(notice.FAILED_TURN))
         self.assertEqual(self.emitted, [])
 
     async def test_streamed_refusal_uses_service_message_and_other_bodies_get_fixed_error(self) -> None:
@@ -2883,7 +3099,7 @@ class Calls(unittest.IsolatedAsyncioTestCase):
                          [error(message)])
         for data in (b"Fictitious proxy body", b'{"detail":"Fictitious detail"}', b'{"error":{"message":42}}'):
             with self.subTest(data=data):
-                self.assertEqual(await self.invoke(data, status_code=503), [error(PIPE._REFUSAL_ERROR)])
+                self.assertEqual(await self.invoke(data, status_code=503), [error(notice.FAILED_TURN)])
         self.assertEqual(self.emitted, [])
 
     async def test_search_unavailable_is_reported_as_a_frontend_error(self) -> None:
@@ -2918,7 +3134,7 @@ class Calls(unittest.IsolatedAsyncioTestCase):
         ):
             with self.subTest(bad=bad):
                 self.assertEqual(await self.invoke(bad, events.answer("Fictitious later answer.", "complete", {})),
-                                 [error(PIPE._STREAM_ERROR)])
+                                 [error(notice.FAILED_TURN)])
                 self.assertTrue(self.stream.closed)
         self.assertEqual(self.emitted, [])
 
@@ -2927,7 +3143,7 @@ class Calls(unittest.IsolatedAsyncioTestCase):
         result = await self.invoke(
             events.phase("retrieve", {}, line=RETRIEVE_LINE), events.text(first), events.text(second),
         )
-        self.assertEqual(result, [error(PIPE._INCOMPLETE_ERROR)])
+        self.assertEqual(result, [error(notice.FAILED_TURN)])
         self.assertEqual(self.emitted, [
             status(RETRIEVE_LINE), {"type": "replace", "data": {"content": first}},
             {"type": "replace", "data": {"content": first + second}}, status(RETRIEVE_LINE, done=True),
@@ -2946,13 +3162,13 @@ class Calls(unittest.IsolatedAsyncioTestCase):
                     *answer_look_frames(case)[:-2], events.encode("text", malformed),
                     AssertionError("A malformed event must end the read."), look=look,
                 )
-                self.assertEqual(result, [error(PIPE._STREAM_ERROR)])
+                self.assertEqual(result, [error(notice.FAILED_TURN)])
                 self.assertEqual(self.drawings(), case[look]["streamed"][:1])
                 self.assertTrue(self.stream.closed)
 
     async def test_incomplete_terminal_frame_is_a_stream_error(self) -> None:
         partial = events.answer("Fictitious incomplete answer.", "complete", {}).removesuffix(b"\n")
-        self.assertEqual(await self.invoke(partial), [error(PIPE._STREAM_ERROR)])
+        self.assertEqual(await self.invoke(partial), [error(notice.FAILED_TURN)])
 
     async def test_read_timeout_is_a_fixed_error_and_cancellation_passes_through(self) -> None:
         phase = events.phase("retrieve", {}, line=RETRIEVE_LINE)
@@ -2961,7 +3177,7 @@ class Calls(unittest.IsolatedAsyncioTestCase):
             with self.subTest(look=look):
                 self.emitted.clear()
                 self.assertEqual(await self.invoke(phase, httpx.ReadTimeout("fictitious internal detail"), look=look),
-                                 [error(PIPE._CONNECTION_ERROR)])
+                                 [error(notice.FAILED_TURN)])
                 self.assertEqual(self.emitted, [status(RETRIEVE_LINE), status(RETRIEVE_LINE, done=True)])
                 self.assertTrue(self.stream.closed)
                 self.emitted.clear()

@@ -6,7 +6,11 @@ from unittest.mock import patch
 
 from gideon.turn import research
 from gideon.turn.config import RETRIEVAL_CONFIG, config_hash
-from gideon.turn.prompt import LEGAL_INSTRUCTION_3, LEGAL_INSTRUCTION_CANNOT_TELL_2
+from gideon.turn.prompt import (
+    LEGAL_INSTRUCTION_3,
+    LEGAL_INSTRUCTION_ANSWER_FIRST_1,
+    LEGAL_INSTRUCTION_CANNOT_TELL_2,
+)
 from gideon.turn.research import (
     ADMITTED_VALUES,
     ANALYSIS_REPAIR,
@@ -204,6 +208,15 @@ class TurnResearch(unittest.TestCase):
         self.assertEqual(incumbent[INSTRUCTION], LEGAL_INSTRUCTION_3.id)
         self.assertNotEqual(turn_hash(RETRIEVAL_CONFIG, effective), turn_hash(RETRIEVAL_CONFIG, incumbent))
         self.assertEqual(effective_research_config(None)[INSTRUCTION], candidate)
+
+    def test_answer_first_is_an_eval_override_that_changes_the_turn_hash(self) -> None:
+        candidate = LEGAL_INSTRUCTION_ANSWER_FIRST_1.id
+        self.assertTrue(valid_instruction(candidate))
+        effective = effective_research_config(None, instruction=candidate)
+        self.assertIsNone(check_research_config(effective))
+        self.assertEqual(effective[INSTRUCTION], candidate)
+        self.assertNotEqual(turn_hash(RETRIEVAL_CONFIG, effective), turn_hash(RETRIEVAL_CONFIG))
+        self.assertEqual(effective_research_config(None)[INSTRUCTION], LEGAL_INSTRUCTION_CANNOT_TELL_2.id)
 
     def test_instruction_override_follows_registration_and_changes_the_turn_hash(self) -> None:
         """Cover the release key and an eval version in the turn hash."""

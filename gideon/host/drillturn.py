@@ -16,7 +16,7 @@ from gideon.host.turndoor import TURN_PATH as TURN_PATH
 QUESTION: Final = "What must a defendant show to establish ineffective assistance of counsel?"
 # The corresponding turn service values are held equal in the client tests.
 NO_LIVE_GENERATION: Final = "no_live_generation"
-SEARCH_UNAVAILABLE: Final = "Legal's search is unavailable right now. Try again later."
+SEARCH_UNAVAILABLE: Final = "Search is unavailable right now. Try again later."
 COMPLETE_END: Final = "complete"
 _ANSWER_END_WORDS: Final = frozenset({COMPLETE_END, "truncated", "tripped", "abstained", "unverified"})
 _ROW_COLUMNS: Final = (

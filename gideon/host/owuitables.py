@@ -1,8 +1,8 @@
-"""The frontend reconcile's table contract, read statements, and validated snapshot.
+"""The frontend reconcile's table and claim reads and validated snapshot.
 
 The column list is the pinned frontend's catalog for the four tables, and both
 the reader role's grants and the statements are built from it, so no statement
-names a column the role was not granted. Readers supply whole-table rows; this
+names a column the role was not granted. A definer returns claim pairs. This
 module keeps only validated ids and creation times, and opens no connection.
 """
 
@@ -66,6 +66,10 @@ def _statement(table: str, columns: tuple[Column, ...]) -> str:
 STATEMENTS: Final[Mapping[str, str]] = MappingProxyType({
     table: _statement(table, columns) for table, columns in TABLE_COLUMNS.items()
 })
+CLAIMS_SCHEMA: Final = "gideon_claims"
+CLAIMS_FUNCTION: Final = f"{CLAIMS_SCHEMA}.upload_claims"
+CLAIMS_SIGNATURE: Final = f"{CLAIMS_FUNCTION}()"
+CLAIMS_STATEMENT: Final = f"SELECT knowledge_id::text, file_id::text FROM {CLAIMS_SIGNATURE};"
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -76,6 +80,8 @@ class Snapshot:
     chats: frozenset[tuple[str, str]]
     dropped_rows: Mapping[str, int]
     dangling_memberships: int
+    claims: frozenset[tuple[str, str]]
+    dropped_claims: int
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "dropped_rows", MappingProxyType(dict(self.dropped_rows)))
@@ -85,7 +91,8 @@ class Snapshot:
             f"Snapshot(knowledge_bases={len(self.knowledge_bases)}, "
             f"memberships={len(self.memberships)}, files={len(self.files)}, "
             f"chats={len(self.chats)}, dropped_rows={dict(self.dropped_rows)}, "
-            f"dangling_memberships={self.dangling_memberships})"
+            f"dangling_memberships={self.dangling_memberships}, "
+            f"claims={len(self.claims)}, dropped_claims={self.dropped_claims})"
         )
 
 
@@ -102,15 +109,15 @@ def _read_time(value: object) -> int | None:
     return None
 
 
-def _owned(row: Sequence[object]) -> tuple[str, str] | None:
-    row_id, owner = row
-    if _is_id(row_id) and _is_id(owner):
-        return row_id, owner
+def _id_pair(row: Sequence[object]) -> tuple[str, str] | None:
+    first, second = row
+    if _is_id(first) and _is_id(second):
+        return first, second
     return None
 
 
 def _knowledge(row: Sequence[object]) -> tuple[str, str, int] | None:
-    owned = _owned(row[:2])
+    owned = _id_pair(row[:2])
     created_at = _read_time(row[2])
     if owned is not None and created_at is not None:
         return *owned, created_at
@@ -126,9 +133,8 @@ def _membership(row: Sequence[object]) -> tuple[str, str, str, int] | None:
 
 
 def _collect[Row](
-    table: str, rows: Iterable[object], decode: Callable[[Sequence[object]], Row | None],
+    field_count: int, rows: Iterable[object], decode: Callable[[Sequence[object]], Row | None],
 ) -> tuple[frozenset[Row], int]:
-    field_count = sum(column.read for column in TABLE_COLUMNS[table])
     kept: set[Row] = set()
     dropped = 0
     for row in rows:
@@ -145,18 +151,33 @@ def _collect[Row](
     return frozenset(kept), dropped
 
 
+def _table_rows[Row](
+    table: str, rows: Iterable[object], decode: Callable[[Sequence[object]], Row | None],
+) -> tuple[frozenset[Row], int]:
+    return _collect(sum(column.read for column in TABLE_COLUMNS[table]), rows, decode)
+
+
 def build_snapshot(
     knowledge_rows: Iterable[object], membership_rows: Iterable[object],
     file_rows: Iterable[object], chat_rows: Iterable[object],
+    claim_rows: Iterable[object] = (),
 ) -> Snapshot:
-    """Build a snapshot from the four statements' rows in table-list order."""
-    knowledge, dropped_knowledge = _collect("public.knowledge", knowledge_rows, _knowledge)
-    memberships, dropped_memberships = _collect("public.knowledge_file", membership_rows, _membership)
-    files, dropped_files = _collect("public.file", file_rows, _owned)
-    chats, dropped_chats = _collect("public.chat", chat_rows, _owned)
+    """Validate the four tables in table-list order and any claims against them."""
+    knowledge, dropped_knowledge = _table_rows("public.knowledge", knowledge_rows, _knowledge)
+    memberships, dropped_memberships = _table_rows("public.knowledge_file", membership_rows, _membership)
+    files, dropped_files = _table_rows("public.file", file_rows, _id_pair)
+    chats, dropped_chats = _table_rows("public.chat", chat_rows, _id_pair)
 
     knowledge_ids = {row[0] for row in knowledge}
     file_ids = {row[0] for row in files}
+
+    def claim(row: Sequence[object]) -> tuple[str, str] | None:
+        pair = _id_pair(row)
+        if pair is not None and pair[0] in knowledge_ids and pair[1] in file_ids:
+            return pair
+        return None
+
+    claims, dropped_claims = _collect(2, claim_rows, claim)
     dangling = sum(
         knowledge_id not in knowledge_ids or file_id not in file_ids
         for knowledge_id, file_id, _, _ in memberships
@@ -173,4 +194,6 @@ def build_snapshot(
             "public.chat": dropped_chats,
         },
         dangling_memberships=dangling,
+        claims=claims,
+        dropped_claims=dropped_claims,
     )

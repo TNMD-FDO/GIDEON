@@ -7,6 +7,14 @@ from gideon.host import owuifeedbackshapes, owuitables
 
 
 class TestTableContract(unittest.TestCase):
+    def test_claims_are_read_separately_in_snapshot_order(self) -> None:
+        self.assertTrue(owuitables.CLAIMS_FUNCTION.startswith(f"{owuitables.CLAIMS_SCHEMA}."))
+        self.assertEqual(owuitables.CLAIMS_SIGNATURE, f"{owuitables.CLAIMS_FUNCTION}()")
+        self.assertEqual(
+            owuitables.CLAIMS_STATEMENT,
+            f"SELECT knowledge_id::text, file_id::text FROM {owuitables.CLAIMS_SIGNATURE};",
+        )
+
     def test_statements_follow_the_granted_columns(self) -> None:
         self.assertEqual(tuple(owuitables.STATEMENTS), tuple(owuitables.TABLE_COLUMNS))
         for table, columns in owuitables.TABLE_COLUMNS.items():
@@ -59,6 +67,27 @@ class TestTableContract(unittest.TestCase):
 
 
 class TestSnapshot(unittest.TestCase):
+    def test_claims_require_both_validated_ids_and_count_each_rejected_row(self) -> None:
+        pair = ("sample-kb", "sample-file")
+        bad = [
+            None, "ab", ("sample-kb",), (*pair, "extra"), (None, pair[1]), (pair[0], 42),
+            ("bad id", pair[1]), (pair[0], "bad id"), ("missing", pair[1]), (pair[0], "missing"),
+            ("invalid-kb", pair[1]), (pair[0], "invalid-file"),
+        ]
+        snapshot = owuitables.build_snapshot(
+            [(pair[0], "sample-owner", 1), ("invalid-kb", "sample-owner", None)], [],
+            [(pair[1], "sample-uploader"), ("invalid-file", None)], [], iter([pair, pair, *bad]),
+        )
+        self.assertIsInstance(snapshot.claims, frozenset)
+        self.assertEqual(snapshot.claims, {pair})
+        self.assertEqual(snapshot.dropped_claims, len(bad))
+        self.assertEqual(snapshot.dropped_rows, {
+            "public.knowledge": 1, "public.file": 1, "public.knowledge_file": 0, "public.chat": 0,
+        })
+        self.assertIn("claims=1", repr(snapshot))
+        self.assertIn(f"dropped_claims={len(bad)}", repr(snapshot))
+        self.assertNotIn("sample-", repr(snapshot))
+
     def test_valid_rows_become_sets_and_times_are_integers(self) -> None:
         snapshot = owuitables.build_snapshot(
             iter([("kb-example", "kb-owner", "123"), ("kb-example", "kb-owner", 123)]),
@@ -139,6 +168,8 @@ class TestSnapshot(unittest.TestCase):
 
     def test_empty_snapshot_and_counts_are_immutable(self) -> None:
         snapshot = owuitables.build_snapshot([], [], [], [])
+        self.assertEqual(snapshot.claims, frozenset())
+        self.assertEqual(snapshot.dropped_claims, 0)
         self.assertEqual(snapshot.knowledge_bases, frozenset())
         self.assertEqual(snapshot.memberships, frozenset())
         self.assertEqual(snapshot.files, frozenset())

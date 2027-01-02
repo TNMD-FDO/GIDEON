@@ -8,14 +8,16 @@ from typing import Final
 PRODUCT: Final = "GIDEON"
 FALLBACK_HEADING: Final = "Full text of the cited opinion"
 NOTICE: Final = (
-    "The highlighted passage is the one the answer cited. "
-    "GIDEON shows the text only and has not checked whether the opinion still carries legal authority."
+    "Only the text is shown, with the cited passage highlighted. "
+    "Check whether the case still stands before relying on it."
 )
 NOT_FOUND_HEADING: Final = "Opinion not found"
 NOT_FOUND_FIX: Final = "Ask the question again and open the source from the new answer."
 UNAVAILABLE_HEADING: Final = "Opinion temporarily unavailable"
 UNAVAILABLE_FIX: Final = "Try opening the opinion again in a few minutes."
-NOT_PERMITTED_HEADING: Final = "Access denied"
+NOT_SHOWN_HEADING: Final = "Opinion cannot be shown"
+NOT_SHOWN_FIX: Final = "Look the case up by the citation in the answer."
+NOT_PERMITTED_HEADING: Final = "Opinion not open to this account"
 NOT_PERMITTED_FIX: Final = "Ask your administrator for access before opening this opinion."
 
 # A separate scrolling area keeps even a wrapped citation above the passage.
@@ -74,6 +76,10 @@ def not_found_page() -> str:
 
 def unavailable_page() -> str:
     return _page(UNAVAILABLE_HEADING, UNAVAILABLE_FIX)
+
+
+def not_shown_page() -> str:
+    return _page(NOT_SHOWN_HEADING, NOT_SHOWN_FIX)
 
 
 def not_permitted_page() -> str:
